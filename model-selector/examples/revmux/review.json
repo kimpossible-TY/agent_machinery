@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "review_id": "synthetic-review",
+  "revision": "synthetic-diff-and-lens-revision-1",
+  "preference": "balanced",
+  "finders": [
+    {
+      "name": "correctness",
+      "lenses": [
+        "bugs",
+        "adversarial"
+      ],
+      "goal": "Review the synthetic boundary and state transition changes for concrete regressions.",
+      "acceptance": [
+        "Report only evidence-based defects at exact file and line locations."
+      ]
+    },
+    {
+      "name": "reuse-design",
+      "lenses": [
+        "architecture",
+        "quality"
+      ],
+      "goal": "Review ownership, reuse and dependency direction in the synthetic change.",
+      "acceptance": [
+        "Distinguish equivalent duplicated contracts from merely similar syntax."
+      ]
+    }
+  ],
+  "synthesis": {
+    "goal": "Merge the synthetic finder reports without dropping unsupported or single-source findings.",
+    "acceptance": [
+      "Preserve provenance, open questions and disagreements for verification."
+    ]
+  },
+  "verify": {
+    "goal": "Verify the synthetic findings against the bounded source evidence.",
+    "acceptance": [
+      "Return confirmed, refined, rejected, immaterial, pre-existing or unverified for every finding."
+    ]
+  }
+}

@@ -1,0 +1,301 @@
+"""Pure routing policy. Model grades are operator policy, not benchmark claims."""
+import math
+import re
+
+
+POLICY_VERSION = "3"
+SPEC_SUFFICIENT_MIN_NOUL = 0.80
+SPEC_INSUFFICIENT_MAX_NOUL = 0.20
+BINARY_MIN_CONFIDENCE = 0.70
+SCORE_MIN_CONFIDENCE = 0.50
+SCORE_ADJACENT_MIN_CONFIDENCE = 0.40
+SCORE_SINGLE_MIN_MASS = 0.70
+SCORE_ADJACENT_MIN_MASS = 0.80
+SCORE_INTERIOR_MIN_PEAK = 0.50
+SCORE_INTERIOR_NEIGHBORHOOD_MIN_MASS = 0.90
+SCORE_INTERIOR_MAX_OPPOSITE_MASS = 0.05
+SCORE_SUM_TOLERANCE = 0.02
+HIGH_TAIL_THRESHOLD = 0.20
+VISUAL_OFF_MAX = 0.30
+VISUAL_ON_MIN = 0.80
+
+
+CLARIFICATION_QUESTIONS = {
+    "missing_tie_rule": "Which record should win when the specified keys tie?",
+    "missing_retention_rule": "How long should the records be retained?",
+    "missing_handoff_contents": "What must the prerequisite handoff contain before implementation can start?",
+}
+
+
+class InvalidInput(ValueError):
+    pass
+
+
+class MissingScoreDistribution(InvalidInput):
+    pass
+
+
+def strings(value, name):
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+        raise InvalidInput(f"{name} must be a list of nonempty strings")
+    return value
+
+
+def validate(task, catalog):
+    if not isinstance(task, dict) or not isinstance(catalog, dict):
+        raise InvalidInput("task and catalog must be JSON objects")
+    for key in ("task_id", "goal"):
+        if not isinstance(task.get(key), str) or not task[key].strip():
+            raise InvalidInput(f"{key} is required")
+    strings(task.get("acceptance", []), "acceptance")
+    strings(task.get("required_tools", []), "required_tools")
+    strings(task.get("verification", []), "verification")
+    strings(task.get("blocked_quota_groups", []), "blocked_quota_groups")
+    if task.get("preference", "balanced") not in ("balanced", "quality", "economy"):
+        raise InvalidInput("unknown preference")
+    if not isinstance(catalog.get("profiles"), list):
+        raise InvalidInput("profiles must be a list")
+    seen = set()
+    for p in catalog["profiles"]:
+        if not isinstance(p, dict):
+            raise InvalidInput("profile must be a JSON object")
+        for key in ("id", "executor", "model", "effort", "environment", "quota_group"):
+            if not isinstance(p.get(key), str) or not p[key]:
+                raise InvalidInput(f"profile {key} is required")
+        if p["id"] in seen:
+            raise InvalidInput("duplicate profile id")
+        seen.add(p["id"])
+        if "tools" not in p:
+            raise InvalidInput("profile tools is required")
+        strings(p["tools"], "tools")
+        if p.get("availability") not in ("available", "unavailable", "unknown"):
+            raise InvalidInput("invalid availability")
+        for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
+            if type(p.get(key)) is not int or p[key] < 0:
+                raise InvalidInput(f"{key} must be a nonnegative integer")
+        if "fallback_only" in p and not isinstance(p["fallback_only"], bool):
+            raise InvalidInput("fallback_only must be a boolean")
+    routing_prefs = catalog.get("routing_preferences")
+    if routing_prefs is not None:
+        if not isinstance(routing_prefs, dict):
+            raise InvalidInput("routing_preferences must be a mapping")
+        for intent_name, profile_ids in routing_prefs.items():
+            if not isinstance(intent_name, str) or not intent_name.strip():
+                raise InvalidInput("routing_preferences keys must be nonempty strings")
+            strings(profile_ids, f"routing_preferences.{intent_name}")
+    explicit = task.get("requested_profile")
+    if explicit is not None and (not isinstance(explicit, str) or not explicit):
+        raise InvalidInput("requested_profile must be a nonempty profile id")
+    intent = task.get("routing_intent")
+    if intent is not None and (not isinstance(intent, str) or not intent.strip()):
+        raise InvalidInput("routing_intent must be a nonempty string")
+
+
+# Structured intents cover planned work. Commands also cover older Selector inputs.
+CLOUD_INTENTS = {"rust_build", "ci_execution", "remote_repository"}
+RUST_BUILD = re.compile(
+    r"\bcargo\s+(?:\+[^\s]+\s+)?(?:build|test|check|bench|run|clippy|rustc|nextest)\b"
+    r"|\brustc\s+[^\s]+\.rs\b|(?:Rust|러스트)\s*(?:빌드|컴파일)"
+    r"|\b(?:build|compile)\s+(?:the\s+|a\s+)?rust\b|\brust\s+(?:build|compilation)\b", re.I)
+
+
+def requires_cloud(task):
+    return task.get("routing_intent") in CLOUD_INTENTS or any(
+        RUST_BUILD.search(line) for line in [task["goal"], *task.get("acceptance", []), *task.get("verification", [])]
+    )
+
+
+def eligible(task, catalog):
+    cloud = requires_cloud(task)
+    return [p for p in catalog["profiles"]
+            if p["availability"] == "available"
+            and (not cloud or p["environment"] == "cloud")
+            and set(task.get("required_tools", [])).issubset(p["tools"])
+            and (not task.get("environment") or p["environment"] == task["environment"])
+            and p["quota_group"] not in task.get("blocked_quota_groups", [])]
+
+
+def probability(value):
+    if type(value) not in (int, float) or not (0 <= value <= 1) or not math.isfinite(value):
+        raise InvalidInput("invalid decision probability")
+    return value
+
+
+def classify(response):
+    try:
+        a = response["answers"]
+        clear, complexity, impact, visual = (a[k] for k in
+                                            ("spec_sufficient", "complexity", "impact", "needs_visual"))
+        for x in (clear, visual, *(a[k] for k in CLARIFICATION_QUESTIONS if k in a)):
+            if x["type"] != "noul":
+                raise InvalidInput("expected noul answer")
+            probability(x["noul"])
+            probability(x["confidence"])
+        for x in (clear, complexity, impact, visual):
+            probability(x["confidence"])
+        for x in (complexity, impact):
+            if x["type"] != "score" or type(x["score"]) not in (float, int) or not (0 <= x["score"] <= 3) or not math.isfinite(x["score"]):
+                raise InvalidInput("invalid score")
+            if "probabilities" in x:
+                probabilities = x["probabilities"]
+                if not isinstance(probabilities, dict) or set(probabilities) != {"0", "1", "2", "3"}:
+                    raise InvalidInput("score levels must be 0..3")
+                if abs(sum(probability(v) for v in probabilities.values()) - 1) > SCORE_SUM_TOLERANCE:
+                    raise InvalidInput("score probabilities must sum to one")
+        if any("probabilities" not in x for x in (complexity, impact)):
+            raise MissingScoreDistribution("missing score probabilities")
+        return clear, complexity, impact, visual
+    except (KeyError, TypeError) as e:
+        raise InvalidInput("incomplete decision response") from e
+
+
+def score_metrics(answer):
+    p = tuple(answer["probabilities"][str(i)] for i in range(4))
+    expected = sum(i * p[i] for i in range(4))
+    max_p = max(p)
+    max_adj_pair_mass = max(p[0] + p[1], p[1] + p[2], p[2] + p[3])
+    std = math.sqrt(sum(p[i] * (i - expected) ** 2 for i in range(4)))
+    single_concentrated = max_p >= SCORE_SINGLE_MIN_MASS
+    adjacent_concentrated = max_adj_pair_mass >= SCORE_ADJACENT_MIN_MASS
+    interior_unimodal_concentrated = (
+        (
+            p[1] >= SCORE_INTERIOR_MIN_PEAK
+            and (p[0] + p[1] + p[2]) >= SCORE_INTERIOR_NEIGHBORHOOD_MIN_MASS
+            and p[3] <= SCORE_INTERIOR_MAX_OPPOSITE_MASS
+        )
+        or (
+            p[2] >= SCORE_INTERIOR_MIN_PEAK
+            and (p[1] + p[2] + p[3]) >= SCORE_INTERIOR_NEIGHBORHOOD_MIN_MASS
+            and p[0] <= SCORE_INTERIOR_MAX_OPPOSITE_MASS
+        )
+    )
+    concentrated = (
+        single_concentrated
+        or adjacent_concentrated
+        or interior_unimodal_concentrated
+    )
+    effective_score = max(answer["score"], expected)
+    return {
+        "p": p,
+        "expected": expected,
+        "max_p": max_p,
+        "max_adj_pair_mass": max_adj_pair_mass,
+        "std": std,
+        "single_concentrated": single_concentrated,
+        "adjacent_concentrated": adjacent_concentrated,
+        "interior_unimodal_concentrated": interior_unimodal_concentrated,
+        "concentrated": concentrated,
+        "effective_score": effective_score,
+    }
+
+
+def axis_tier(answer, metrics):
+    return max(1, math.ceil(metrics["effective_score"]),
+               3 if answer["probabilities"]["3"] >= HIGH_TAIL_THRESHOLD else 1)
+
+
+def score_min_confidence(metrics):
+    if metrics["adjacent_concentrated"]:
+        return SCORE_ADJACENT_MIN_CONFIDENCE
+    return SCORE_MIN_CONFIDENCE
+
+
+def preference_key(profile, preference):
+    if preference == "quality":
+        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
+    if preference == "economy":
+        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
+    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
+
+
+def sort_candidates(candidates, task, catalog):
+    """Order post-filter eligible profiles by fallback flag, optional intent, and preference."""
+    preference = task.get("preference", "balanced")
+    intent = task.get("routing_intent")
+    preferred_order = (catalog.get("routing_preferences") or {}).get(intent, []) if intent else []
+    rank = {}
+    for idx, pid in enumerate(preferred_order):
+        rank.setdefault(pid, idx)
+    default_rank = len(preferred_order)
+    candidates.sort(key=lambda p: (
+        bool(p.get("fallback_only", False)),
+        rank.get(p["id"], default_rank),
+        preference_key(p, preference),
+    ))
+
+
+def route(task, catalog, response=None):
+    validate(task, catalog)
+    result = {"task_id": task["task_id"], "policy_version": POLICY_VERSION, "catalog_version": catalog.get("version", "unspecified")}
+    def stop(status, reason):
+        return {**result, "status": status, "reason_codes": [reason]}
+    candidates = eligible(task, catalog)
+    explicit = task.get("requested_profile")
+    if explicit:
+        candidates = [p for p in candidates if p["id"] == explicit]
+        if not candidates:
+            return stop("unavailable", "requested_profile_not_eligible")
+        assessment = {"spec_status": "not_evaluated"}
+        reason = "user_selected_profile"
+    else:
+        if not task.get("acceptance"):
+            return {**stop("needs_clarification", "missing_acceptance_criteria"),
+                    "clarification_question": "What observable result should satisfy this task?"}
+        if not candidates:
+            return stop("unavailable", "no_available_eligible_profile")
+        if response is None:
+            return stop("needs_decision", "decision_required")
+        try:
+            clear, complexity, impact, visual = classify(response)
+        except MissingScoreDistribution:
+            return stop("needs_review", "score_distribution_missing")
+        if clear["confidence"] < BINARY_MIN_CONFIDENCE:
+            return stop("needs_review", "low_confidence_binary")
+        for key, question in CLARIFICATION_QUESTIONS.items():
+            answer = response["answers"].get(key)
+            if (answer and answer["noul"] >= SPEC_SUFFICIENT_MIN_NOUL
+                    and answer["confidence"] >= BINARY_MIN_CONFIDENCE):
+                if clear["noul"] <= SPEC_INSUFFICIENT_MAX_NOUL:
+                    return {**stop("needs_clarification", "spec_not_sufficiently_clear"),
+                            "clarification_question": question}
+                return stop("needs_review", "spec_sufficiency_uncertain")
+        if clear["noul"] < SPEC_SUFFICIENT_MIN_NOUL:
+            return stop("needs_review", "spec_sufficiency_uncertain")
+        complexity_metrics = score_metrics(complexity)
+        impact_metrics = score_metrics(impact)
+        if not complexity_metrics["concentrated"] or not impact_metrics["concentrated"]:
+            return stop("needs_review", "score_distribution_uncertain")
+        if (complexity["confidence"] < score_min_confidence(complexity_metrics)
+                or impact["confidence"] < score_min_confidence(impact_metrics)):
+            return stop("needs_review", "uncertain_decision")
+        complexity_tier = axis_tier(complexity, complexity_metrics)
+        impact_tier = axis_tier(impact, impact_metrics)
+        tier = max(complexity_tier, impact_tier)
+        candidates = [p for p in candidates if p["capability_tier"] >= tier]
+        visual_uncertain = (visual["confidence"] < BINARY_MIN_CONFIDENCE
+                            or VISUAL_OFF_MAX < visual["noul"] < VISUAL_ON_MIN)
+        visual_matters = any("gui" not in p["tools"] for p in candidates)
+        if visual_matters:
+            if visual["confidence"] < BINARY_MIN_CONFIDENCE:
+                return stop("needs_review", "low_confidence_binary")
+            if VISUAL_OFF_MAX < visual["noul"] < VISUAL_ON_MIN:
+                return stop("needs_review", "visual_uncertain")
+            if visual["noul"] >= VISUAL_ON_MIN:
+                candidates = [p for p in candidates if "gui" in p["tools"]]
+        if not candidates:
+            return stop("unavailable", "no_profile_meets_decision_requirements")
+        assessment = {
+            "spec_status": "sufficient", "minimum_tier": tier,
+            "requires_gui": ("gui" in task.get("required_tools", []) or visual["noul"] >= VISUAL_ON_MIN
+                             or (not visual_matters and visual_uncertain)),
+            "complexity_tier": complexity_tier,
+            "impact_tier": impact_tier,
+        }
+        assessment["independent_verification_recommended"] = assessment["impact_tier"] >= 3
+        sort_candidates(candidates, task, catalog)
+        reason = "eligible_profile_meets_rubric"
+    def public(p):
+        return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+    return {**result, "assessment": assessment, "status": "assigned", "selection": public(candidates[0]),
+            "fallbacks": [public(p) for p in candidates[1:]], "reason_codes": [reason],
+            "execution_authorized": False}

@@ -1,0 +1,445 @@
+"""SQLite WAL state store, transition enforcement, and resource leases for omb-runner."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
+PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
+TERMINAL_OR_PAUSED = TERMINAL_STATES | PAUSED_STATES
+
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED"},
+    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
+    "MODEL_SELECTED":  {"EXECUTING", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
+    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
+    "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
+    "GATING":          {"DONE", "FIX_LOOP", "BLOCKED", "FAILED"},
+    "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED"},
+    "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
+    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "CANCELLED"},
+}
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+  run_id                TEXT PRIMARY KEY,
+  plan_id               TEXT NOT NULL,
+  task_id               TEXT NOT NULL,
+  selector_task_id      TEXT,
+  bead_id               TEXT,
+  repo_root             TEXT NOT NULL,
+  base_sha              TEXT NOT NULL,
+  current_sha           TEXT,
+  resolved_catalog_sha  TEXT,
+  state                 TEXT NOT NULL,
+  retry_count           INTEGER NOT NULL DEFAULT 0,
+  max_retries           INTEGER NOT NULL DEFAULT 2,
+  authorized            INTEGER NOT NULL DEFAULT 0,
+  pause_reason          TEXT,
+  resume_after          INTEGER,
+  context_json          TEXT NOT NULL,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS step_attempts (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  step_name        TEXT NOT NULL,
+  attempt          INTEGER NOT NULL,
+  executor         TEXT,
+  profile_id       TEXT,
+  model            TEXT,
+  quota_group      TEXT,
+  cli_session_id   TEXT,
+  exit_code        INTEGER,
+  status           TEXT NOT NULL,
+  stdout_log_path  TEXT,
+  stderr_log_path  TEXT,
+  result_json      TEXT,
+  evidence_sha256  TEXT,
+  started_at       INTEGER NOT NULL,
+  finished_at      INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS transition_events (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  at               INTEGER NOT NULL,
+  from_state       TEXT NOT NULL,
+  to_state         TEXT NOT NULL,
+  reason           TEXT NOT NULL,
+  attempt_id       INTEGER REFERENCES step_attempts(id)
+);
+
+CREATE TABLE IF NOT EXISTS resource_leases (
+  resource_key     TEXT PRIMARY KEY,
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  owner_step       TEXT NOT NULL,
+  acquired_at      INTEGER NOT NULL,
+  expires_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_state_resume ON runs(state, resume_after);
+CREATE INDEX IF NOT EXISTS idx_attempts_run_step ON step_attempts(run_id, step_name, attempt);
+"""
+
+
+class StoreError(RuntimeError):
+    pass
+
+
+class InvalidTransitionError(StoreError):
+    pass
+
+
+class RunNotFoundError(StoreError):
+    pass
+
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    step_name: str
+    attempt: int
+    status: str
+    started_at: int
+    finished_at: int
+    executor: str | None = None
+    profile_id: str | None = None
+    model: str | None = None
+    quota_group: str | None = None
+    cli_session_id: str | None = None
+    exit_code: int | None = None
+    stdout_log_path: str | None = None
+    stderr_log_path: str | None = None
+    result_json: dict | None = None
+    evidence_sha256: str | None = None
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    if db_path.is_symlink():
+        raise StoreError("refusing symlink database path")
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
+    if not db_path.exists():
+        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(SCHEMA_SQL)
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def _row_to_run(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    data["context"] = json.loads(data.pop("context_json"))
+    data["authorized"] = bool(data["authorized"])
+    return data
+
+
+def create_run(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    plan_id: str,
+    task_id: str,
+    repo_root: str,
+    base_sha: str,
+    context: dict,
+    authorized: bool = False,
+    max_retries: int = 2,
+    now: int | None = None,
+) -> dict:
+    ts = int(time.time()) if now is None else now
+    encoded = json.dumps(context, ensure_ascii=False)
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO runs (
+              run_id, plan_id, task_id, selector_task_id, bead_id,
+              repo_root, base_sha, current_sha, resolved_catalog_sha,
+              state, retry_count, max_retries, authorized, pause_reason,
+              resume_after, context_json, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, NULL, 'INIT', 0, ?, ?, NULL, NULL, ?, ?, ?)
+            """,
+            (run_id, plan_id, task_id, repo_root, base_sha, base_sha, max_retries, int(authorized), encoded, ts, ts),
+        )
+    return load_run(conn, run_id)
+
+
+def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
+    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise RunNotFoundError(f"unknown run_id: {run_id}")
+    return _row_to_run(row)
+
+
+def list_runs(conn: sqlite3.Connection, *, state: str | None = None) -> list[dict]:
+    if state is not None:
+        rows = conn.execute("SELECT * FROM runs WHERE state = ? ORDER BY updated_at DESC", (state,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC").fetchall()
+    return [_row_to_run(r) for r in rows]
+
+
+def list_due_quota_runs(conn: sqlite3.Connection, *, now: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM runs WHERE state = 'PAUSED_QUOTA' AND (resume_after IS NULL OR resume_after <= ?) ORDER BY updated_at ASC",
+        (now,),
+    ).fetchall()
+    return [_row_to_run(r) for r in rows]
+
+
+def list_step_attempts(conn: sqlite3.Connection, run_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM step_attempts WHERE run_id = ? ORDER BY id ASC",
+        (run_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["result"] = json.loads(item.pop("result_json")) if item.get("result_json") else None
+        out.append(item)
+    return out
+
+
+def next_attempt_number(conn: sqlite3.Connection, run_id: str, step_name: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(MAX(attempt), 0) AS m FROM step_attempts WHERE run_id = ? AND step_name = ?",
+        (run_id, step_name),
+    ).fetchone()
+    return int(row["m"]) + 1
+
+
+def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM transition_events WHERE run_id = ? ORDER BY seq ASC",
+        (run_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _serialize_result_json(result: dict | None) -> str | None:
+    if result is None:
+        return None
+    raw = json.dumps(result, ensure_ascii=False)
+    if len(raw.encode("utf-8")) > 65536:
+        raw = json.dumps({"truncated": True, "keys": sorted(result.keys())}, ensure_ascii=False)
+    return raw
+
+
+_UNSET = object()
+
+
+def commit_step(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    next_state: str,
+    reason: str,
+    context: dict,
+    attempt_record: AttemptRecord | None = None,
+    attempt_records: list[AttemptRecord] | None = None,
+    selector_task_id=_UNSET,
+    bead_id=_UNSET,
+    base_sha=_UNSET,
+    current_sha=_UNSET,
+    resolved_catalog_sha=_UNSET,
+    retry_count=_UNSET,
+    pause_reason=_UNSET,
+    resume_after=_UNSET,
+    authorized=_UNSET,
+    now: int | None = None,
+) -> dict:
+    ts = int(time.time()) if now is None else now
+    encoded_ctx = json.dumps(context, ensure_ascii=False)
+    with transaction(conn):
+        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise RunNotFoundError(f"unknown run_id: {run_id}")
+        from_state = row["state"]
+        allowed = ALLOWED_TRANSITIONS.get(from_state, set())
+        if next_state not in allowed:
+            raise InvalidTransitionError(f"transition {from_state} -> {next_state} is not allowed")
+
+        records: list[AttemptRecord] = []
+        if attempt_record is not None:
+            records.append(attempt_record)
+        if attempt_records:
+            records.extend(attempt_records)
+
+        attempt_id = None
+        for rec in records:
+            cur = conn.execute(
+                """
+                INSERT INTO step_attempts (
+                  run_id, step_name, attempt, executor, profile_id, model, quota_group,
+                  cli_session_id, exit_code, status, stdout_log_path, stderr_log_path,
+                  result_json, evidence_sha256, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    rec.step_name,
+                    rec.attempt,
+                    rec.executor,
+                    rec.profile_id,
+                    rec.model,
+                    rec.quota_group,
+                    rec.cli_session_id,
+                    rec.exit_code,
+                    rec.status,
+                    rec.stdout_log_path,
+                    rec.stderr_log_path,
+                    _serialize_result_json(rec.result_json),
+                    rec.evidence_sha256,
+                    rec.started_at,
+                    rec.finished_at,
+                ),
+            )
+            attempt_id = cur.lastrowid
+
+        conn.execute(
+            """
+            INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, ts, from_state, next_state, reason, attempt_id),
+        )
+
+        new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
+        new_bead_id = row["bead_id"] if bead_id is _UNSET else bead_id
+        new_base_sha = row["base_sha"] if base_sha is _UNSET else base_sha
+        new_current_sha = row["current_sha"] if current_sha is _UNSET else current_sha
+        new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
+        new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
+        new_pause_reason = (None if next_state not in PAUSED_STATES else row["pause_reason"]) if pause_reason is _UNSET else pause_reason
+        new_resume_after = (None if next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
+        new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
+
+        conn.execute(
+            """
+            UPDATE runs SET
+              selector_task_id = ?,
+              bead_id = ?,
+              base_sha = ?,
+              current_sha = ?,
+              resolved_catalog_sha = ?,
+              state = ?,
+              retry_count = ?,
+              authorized = ?,
+              pause_reason = ?,
+              resume_after = ?,
+              context_json = ?,
+              updated_at = ?
+            WHERE run_id = ?
+            """,
+            (
+                new_selector_task_id,
+                new_bead_id,
+                new_base_sha,
+                new_current_sha,
+                new_resolved_sha,
+                next_state,
+                new_retry_count,
+                new_authorized,
+                new_pause_reason,
+                new_resume_after,
+                encoded_ctx,
+                ts,
+                run_id,
+            ),
+        )
+
+        if next_state in TERMINAL_OR_PAUSED:
+            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+
+    return load_run(conn, run_id)
+
+
+def build_resource_keys(repo_root: str, write_paths: list[str], resources: list[str]) -> list[str]:
+    root = str(Path(repo_root).resolve())
+    keys = {f"write:{root}/{rel}" for rel in write_paths}
+    keys.update(f"res:{res}" for res in resources)
+    return sorted(keys)
+
+
+def acquire_leases(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    owner_step: str,
+    resource_keys: list[str],
+    now: int | None = None,
+    ttl_sec: int = 1800,
+) -> tuple[bool, list[dict]]:
+    if not resource_keys:
+        return True, []
+    ts = int(time.time()) if now is None else now
+    expires_at = ts + ttl_sec
+    ordered_keys = sorted(set(resource_keys))
+    placeholders = ",".join("?" for _ in ordered_keys)
+    with transaction(conn):
+        conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
+        conflicts = conn.execute(
+            f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
+            (*ordered_keys, run_id),
+        ).fetchall()
+        if conflicts:
+            return False, [dict(c) for c in conflicts]
+        for key in ordered_keys:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (key, run_id, owner_step, ts, expires_at),
+            )
+    return True, []
+
+
+def release_run_leases(conn: sqlite3.Connection, run_id: str) -> int:
+    with transaction(conn):
+        cur = conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+        return cur.rowcount
+
+
+def release_resource_keys(conn: sqlite3.Connection, run_id: str, resource_keys: list[str]) -> int:
+    if not resource_keys:
+        return 0
+    ordered = sorted(set(resource_keys))
+    placeholders = ",".join("?" for _ in ordered)
+    with transaction(conn):
+        cur = conn.execute(
+            f"DELETE FROM resource_leases WHERE run_id = ? AND resource_key IN ({placeholders})",
+            (run_id, *ordered),
+        )
+        return cur.rowcount
+
+
+def gc_expired_leases(conn: sqlite3.Connection, *, now: int | None = None) -> int:
+    ts = int(time.time()) if now is None else now
+    with transaction(conn):
+        cur = conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
+        return cur.rowcount

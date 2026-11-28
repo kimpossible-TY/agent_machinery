@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Single synthetic mock review terminal result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "review_id",
+    "task_id",
+    "run_id",
+    "revision",
+    "execution_mode",
+    "finder_expected",
+    "state",
+    "verification_verdict",
+    "finder_reported"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "review_id": {
+      "type": "string",
+      "const": "mock-synthetic-review-001"
+    },
+    "task_id": {
+      "type": "string",
+      "const": "human-synthetic-only"
+    },
+    "run_id": {
+      "type": "string",
+      "const": "mock-01"
+    },
+    "revision": {
+      "type": "string",
+      "const": "b40edfb514972c716d700a4b5b53c680be3ea35e4166cb751ccd588129e92c1c",
+      "description": "SHA-256 digest of the bundled synthetic patch bytes, not a Git commit."
+    },
+    "execution_mode": {
+      "type": "string",
+      "const": "mock"
+    },
+    "finder_expected": {
+      "type": "integer",
+      "const": 2
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "timed_out"
+      ]
+    },
+    "verification_verdict": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "confirmed",
+        "no_findings",
+        null
+      ]
+    },
+    "finder_reported": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "succeeded"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "finder_reported": {
+            "const": 2
+          },
+          "verification_verdict": {
+            "enum": [
+              "confirmed",
+              "no_findings"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "verification_verdict": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

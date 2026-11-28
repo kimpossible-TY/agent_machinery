@@ -1,0 +1,1007 @@
+"""Command-line interface for math-agent-linter (`section-check`, `reader-check`, `document-check`, `render-excerpt`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from math_agent_linter.catalog import build_questions
+from math_agent_linter.engine import (
+    DecisionClient,
+    MockGenAIClient,
+    RenderError,
+    RenderedArtifact,
+    evaluate_document,
+    render_section_excerpt,
+    render_typst_document,
+)
+from math_agent_linter.engine.cache import resolve_decision_cache
+from math_agent_linter.lexicon import (
+    check_lexicon_deterministically,
+    discover_lexicon_path,
+    load_project_lexicon,
+)
+from math_agent_linter.models import EvaluationReport, ParsedDocument
+from math_agent_linter.parser.blocks import extract_blocks
+
+
+def _is_within_dir(path: Path, directory: Path) -> bool:
+    try:
+        path.resolve().relative_to(directory.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _infer_book_repo_root(target_path: Path) -> Path | None:
+    """Infer enclosing Typst book root (`main.typ`) when `<file>` lives inside a multi-file book."""
+    resolved = target_path.resolve()
+    try:
+        target_src = resolved.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    parent = resolved.parent
+    for cand in (parent, *list(parent.parents)[:3]):
+        main_typ = cand / "main.typ"
+        if not main_typ.is_file() or main_typ.resolve() == resolved:
+            continue
+        try:
+            main_src = main_typ.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if resolved.name in main_src or '#import "../' in target_src:
+            return cand
+    return None
+
+
+def _emit_render_failure(
+    message: str,
+    *,
+    target_path: Path,
+    as_json: bool,
+) -> int:
+    """Report a hard `document-check` render/compile failure and return exit code 2."""
+    print(message, file=sys.stderr)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "error": message,
+                    "mode": "document-check",
+                    "target_path": str(target_path),
+                    "passed": False,
+                    "exit_code": 2,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    return 2
+
+
+def _parse_line_range(raw: str | None) -> tuple[int, int] | None:
+    """Parse `--lines START:END` (or `START-END` / single `LINE`) into `(start, end)`."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    sep = ":" if ":" in cleaned else ("-" if "-" in cleaned else None)
+    try:
+        if sep is None:
+            val = int(cleaned)
+            start, end = val, val
+        else:
+            left, right = cleaned.split(sep, 1)
+            start, end = int(left.strip()), int(right.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid --lines specification {raw!r}: expected START:END (e.g. 145:175)"
+        ) from exc
+    if start < 1 or end < start:
+        raise ValueError(
+            f"Invalid --lines range {raw!r}: expected 1 <= START <= END"
+        )
+    return (start, end)
+
+
+def _load_glossary_arg(glossary: str | None) -> str | None:
+    if glossary is None:
+        return None
+    candidate = Path(glossary)
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8")
+    return glossary
+
+
+def _summarize_payload_input(inp: Any) -> Any:
+    """Keep dry-run JSON concise by summarizing binary base64 media blocks."""
+    if isinstance(inp, str):
+        return {"type": "text", "length_chars": len(inp)}
+    if isinstance(inp, list):
+        summary: list[dict[str, Any]] = []
+        for item in inp:
+            if not isinstance(item, dict):
+                summary.append({"raw": str(item)})
+                continue
+            item_type = item.get("type")
+            if item_type == "text":
+                summary.append(
+                    {"type": "text", "length_chars": len(item.get("text", ""))}
+                )
+            else:
+                summary.append(
+                    {
+                        "type": item_type,
+                        "mime_type": item.get("mime_type"),
+                        "resolution": item.get("resolution"),
+                        "data_base64_chars": len(item.get("data", "") or ""),
+                    }
+                )
+        return summary
+    return inp
+
+
+def _attach_cache_stats(
+    report: EvaluationReport,
+    cache_stats: dict[str, int],
+) -> EvaluationReport:
+    """Attach `cache_stats` cleanly regardless of `EvaluationReport` field presence."""
+    if "cache_stats" in type(report).model_fields:
+        return report.model_copy(update={"cache_stats": dict(cache_stats)})
+    if hasattr(report, "cache_stats"):
+        report.cache_stats = dict(cache_stats)  # type: ignore[attr-defined]
+    else:
+        object.__setattr__(report, "__dict__", {**report.__dict__, "cache_stats": dict(cache_stats)})
+    return report
+
+
+def _format_human_report(
+    report: EvaluationReport,
+    *,
+    dry_run: bool = False,
+    question_count: int | None = None,
+    batch_count: int | None = None,
+    cache_stats: dict[str, int] | None = None,
+) -> str:
+    status = "PASS" if report.passed else "FAIL"
+    tier1 = "PASS" if report.tier1_math_gate_passed else "VETOED (<= 0.50 cap)"
+    lines = [
+        f"math-agent-linter [{report.mode}] — {report.target_path}",
+        f"  Status: {status} | Overall Score: {report.overall_score:.3f} | Tier-1 Math Gate: {tier1}",
+    ]
+    if report.scoped_line_range is not None and report.scoped_score is not None:
+        s_start, s_end = report.scoped_line_range
+        s_status = "PASS" if report.scoped_passed else "FAIL"
+        lines.append(
+            f"  Scoped Range L{s_start}-L{s_end}: {s_status} | "
+            f"Scoped Score: {report.scoped_score:.3f} | "
+            f"Scoped Defects: {len(report.scoped_defects)}"
+        )
+    effective_stats = cache_stats or getattr(report, "cache_stats", None)
+    if dry_run:
+        lines.append(
+            f"  Dry-run: {question_count or 0} questions across {batch_count or 0} API batch(es)"
+        )
+    elif isinstance(effective_stats, dict) and effective_stats.get("total", 0) > 0:
+        lines.append(
+            f"  Incremental Cache: {effective_stats.get('hits', 0)}/{effective_stats.get('total', 0)} hits "
+            f"({effective_stats.get('misses', 0)} misses)"
+        )
+    qs = report.quantitative_signals
+    if qs.subsection_density_ratio_tail_vs_head is not None or qs.tail_collapse_warning:
+        lines.append(
+            f"  Quantitative Signals: tail/head density ratio={qs.subsection_density_ratio_tail_vs_head} "
+            f"| tail_collapse_warning={qs.tail_collapse_warning}"
+        )
+    if report.subsection_scores:
+        sub_str = ", ".join(
+            f"{sid}={score:.3f}" for sid, score in sorted(report.subsection_scores.items())
+        )
+        lines.append(f"  Subsections: {sub_str}")
+    if report.mode == "reader-check":
+        if report.reader_paragraphs:
+            lines.append(f"  Proof Paragraphs ({len(report.reader_paragraphs)}):")
+            for rp in report.reader_paragraphs:
+                p_status = "PASS" if rp.get("passed") else "FAIL"
+                parent = rp.get("parent_block_id") or "-"
+                checks = rp.get("checks") or {}
+                rm = checks.get("opening_roadmap")
+                pu = checks.get("purpose_before_operation")
+                ct = checks.get("repeated_tool_contrast")
+                rm_s = f"{rm:.2f}" if rm is not None else "n/a"
+                pu_s = f"{pu:.2f}" if pu is not None else "n/a"
+                ct_s = f"{ct:.2f}" if ct is not None else "n/a"
+                lines.append(
+                    f"    - {rp.get('block_id')} ({parent}, {rp.get('subsection_id')}, "
+                    f"L{rp.get('line_start')}-L{rp.get('line_end')}): {p_status} | "
+                    f"score={float(rp.get('score', 1.0)):.3f} | "
+                    f"roadmap={rm_s}, purpose={pu_s}, contrast={ct_s}"
+                )
+        else:
+            lines.append("  Proof Paragraphs: none found in scope")
+    if report.defects:
+        lines.append(f"  Defects ({len(report.defects)}):")
+        for d in report.defects:
+            lines.append(
+                f"    - [{d.severity.upper()}] {d.block_id} (L{d.line_start}-L{d.line_end}) "
+                f"{d.template_id} (p_defect={d.defect_probability:.2f}, conf={d.confidence:.2f}): "
+                f"{d.prescription}"
+            )
+    else:
+        lines.append("  Defects: none")
+    if report.low_confidence_review_flags:
+        lines.append(
+            f"  Low-Confidence Review Flags ({len(report.low_confidence_review_flags)}):"
+        )
+        for flag in report.low_confidence_review_flags:
+            lines.append(
+                f"    - {flag.get('key')} ({flag.get('block_id')}, conf={flag.get('confidence')}): "
+                f"{flag.get('reason')}"
+            )
+    return "\n".join(lines)
+
+
+def _parse_document(
+    target_path: Path,
+    *,
+    mode: str,
+    subsection_id: str | None = None,
+    repo_root: Path | None = None,
+    line_range: tuple[int, int] | None = None,
+    all_proof_paragraphs: bool = False,
+    lexicon_path: str | Path | None = None,
+) -> ParsedDocument:
+    from math_agent_linter.parser import parse_typst_file
+
+    kwargs: dict[str, Any] = {
+        "mode": mode,
+        "subsection_id": subsection_id,
+        "repo_root": repo_root,
+        "line_range": line_range,
+        "all_proof_paragraphs": all_proof_paragraphs,
+    }
+    if lexicon_path is not None:
+        kwargs["lexicon_path"] = lexicon_path
+    return parse_typst_file(target_path, **kwargs)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="math-agent-linter",
+        description=(
+            "Semantic linter for mathematical Typst notes powered by "
+            "Gemini Decisions API (gemini-decision-1)."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # Stage 1: section-check
+    sec = subparsers.add_parser(
+        "section-check",
+        help="Fast text-only gate run right after drafting a subsection.",
+    )
+    sec.add_argument("file", help="Path to target .typ file.")
+    sec.add_argument(
+        "--subsection",
+        dest="subsection_id",
+        default=None,
+        help="Optional subsection ID to evaluate (e.g. S01).",
+    )
+    sec.add_argument(
+        "--glossary",
+        default=None,
+        help="Optional glossary summary text or path to a glossary text file.",
+    )
+    sec.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional Typst project root for resolving cross-file references.",
+    )
+    sec.add_argument(
+        "--lines",
+        default=None,
+        help="Optional line range START:END (e.g. 145:175) for strict localized gating.",
+    )
+    sec.add_argument(
+        "--lexicon",
+        default=None,
+        help="Optional path to project lexicon.yaml (auto-discovers <repo_root>/rules/lexicon.yaml if omitted).",
+    )
+    sec.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=None,
+        help="Optional directory (or SQLite file path) for the incremental Decisions API cache.",
+    )
+    sec.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        help="Bypass the incremental Decisions API cache for this run.",
+    )
+    sec.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build payloads and score with offline mock without calling Gemini API.",
+    )
+    sec.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
+    # Lightweight Sequential Reader Pass: reader-check
+    rdr = subparsers.add_parser(
+        "reader-check",
+        help=(
+            "Lightweight Sequential Reader Pass isolating #paragraph_tab sub-proof "
+            "paragraphs inside #proof[...] blocks (roadmap, purpose-before-operation, "
+            "and repeated-tool contrast)."
+        ),
+    )
+    rdr.add_argument("file", help="Path to target .typ file.")
+    rdr.add_argument(
+        "--subsection",
+        dest="subsection_id",
+        default=None,
+        help="Optional subsection ID to scope proof paragraphs (e.g. S01).",
+    )
+    rdr.add_argument(
+        "--lines",
+        default=None,
+        help="Optional line range START:END (e.g. 170:185) to isolate specific proof paragraphs.",
+    )
+    rdr.add_argument(
+        "--all-proof-paragraphs",
+        action="store_true",
+        help="Evaluate all paragraphs inside #proof[...] blocks (including opening paragraphs without #paragraph_tab).",
+    )
+    rdr.add_argument(
+        "--glossary",
+        default=None,
+        help="Optional glossary summary text or path to a glossary text file.",
+    )
+    rdr.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional Typst project root for resolving cross-file references.",
+    )
+    rdr.add_argument(
+        "--lexicon",
+        default=None,
+        help="Optional path to project lexicon.yaml (auto-discovers <repo_root>/rules/lexicon.yaml if omitted).",
+    )
+    rdr.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=None,
+        help="Optional directory (or SQLite file path) for the incremental Decisions API cache.",
+    )
+    rdr.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        help="Bypass the incremental Decisions API cache for this run.",
+    )
+    rdr.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build payloads and score with offline mock without calling Gemini API.",
+    )
+    rdr.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
+    # Stage 2: document-check
+    doc = subparsers.add_parser(
+        "document-check",
+        help="Full-document multimodal gate (text + compiled PDF/page PNGs).",
+    )
+    doc.add_argument("file", help="Path to target .typ file.")
+    doc.add_argument(
+        "--pdf",
+        default=None,
+        help="Optional pre-compiled PDF path (skips typst compile).",
+    )
+    doc.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional Typst project root for references, imports, and fonts.",
+    )
+    doc.add_argument(
+        "--font-path",
+        action="append",
+        default=[],
+        help="Extra font directory passed to `typst compile --font-path` (repeatable).",
+    )
+    doc.add_argument(
+        "--replace-in-repo",
+        default=None,
+        help=(
+            "Relative path inside --repo-root where <file> is mounted in a "
+            "temporary fork before compiling main.typ (e.g. 'chapter 4/4.1.typ')."
+        ),
+    )
+    doc.add_argument(
+        "--output-pdf",
+        default=None,
+        help=(
+            "Save the sliced section excerpt PDF to this path (when --theme both, "
+            "dark PDF is saved alongside as <stem>_dark.pdf unless --output-dark-pdf is set)."
+        ),
+    )
+    doc.add_argument(
+        "--output-dark-pdf",
+        default=None,
+        help="Optional explicit output path for the dark-theme excerpt PDF.",
+    )
+    doc.add_argument(
+        "--theme",
+        choices=("light", "dark", "both"),
+        default="light",
+        help="Theme(s) to compile when slicing from a full book repo (default: light).",
+    )
+    doc.add_argument(
+        "--compile-mode",
+        dest="compile_mode",
+        choices=("auto", "section", "book"),
+        default="auto",
+        help=(
+            "Compilation strategy for book excerpts: 'auto' (fast single-section compile "
+            "with safe full-book fallback, default), 'section' (fast single-section only), "
+            "or 'book' (full-book compile)."
+        ),
+    )
+    doc.add_argument(
+        "--lines",
+        default=None,
+        help="Optional line range START:END (e.g. 145:175) for strict localized gating.",
+    )
+    doc.add_argument(
+        "--lexicon",
+        default=None,
+        help="Optional path to project lexicon.yaml (auto-discovers <repo_root>/rules/lexicon.yaml if omitted).",
+    )
+    doc.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=None,
+        help="Optional directory (or SQLite file path) for the incremental Decisions API cache.",
+    )
+    doc.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        help="Bypass the incremental Decisions API cache for this run.",
+    )
+    doc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build payloads and score with offline mock without calling Gemini API.",
+    )
+    doc.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
+    # Fast 0-API deterministic lexicon/register check: lexicon-check
+    lex = subparsers.add_parser(
+        "lexicon-check",
+        help="Fast 0-API deterministic terminology/register check against rules/lexicon.yaml.",
+    )
+    lex.add_argument("file", help="Path to target .typ file.")
+    lex.add_argument(
+        "--subsection",
+        dest="subsection_id",
+        default=None,
+        help="Optional subsection ID to filter (e.g. S01).",
+    )
+    lex.add_argument(
+        "--lines",
+        default=None,
+        help="Optional line range START:END (e.g. 145:175).",
+    )
+    lex.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional Typst project root for discovering rules/lexicon.yaml.",
+    )
+    lex.add_argument(
+        "--lexicon",
+        default=None,
+        help="Optional path to lexicon.yaml (auto-discovers <repo_root>/rules/lexicon.yaml if omitted).",
+    )
+    lex.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+
+    # First-class fork-compile-slice PDF excerpt command
+    exc = subparsers.add_parser(
+        "render-excerpt",
+        help=(
+            "Fork Typst sources from --repo-root, compile main.typ, and slice "
+            "only the target section's pages into a clean PDF excerpt."
+        ),
+    )
+    exc.add_argument("file", help="Path to target .typ file.")
+    exc.add_argument(
+        "--repo-root",
+        required=True,
+        help="Typst book repository root containing main.typ.",
+    )
+    exc.add_argument(
+        "--replace-in-repo",
+        default=None,
+        help=(
+            "Relative path inside --repo-root where <file> should be swapped in "
+            "(optional when <file> already lives inside --repo-root)."
+        ),
+    )
+    exc.add_argument(
+        "--output-pdf",
+        required=True,
+        help=(
+            "Destination path for the sliced excerpt PDF (when --theme both, "
+            "dark PDF is saved alongside as <stem>_dark.pdf unless --output-dark-pdf is set)."
+        ),
+    )
+    exc.add_argument(
+        "--output-dark-pdf",
+        default=None,
+        help="Optional explicit output path for the dark-theme excerpt PDF.",
+    )
+    exc.add_argument(
+        "--theme",
+        choices=("light", "dark", "both"),
+        default="light",
+        help="Theme(s) to compile: light, dark, or both (default: light).",
+    )
+    exc.add_argument(
+        "--compile-mode",
+        dest="compile_mode",
+        choices=("auto", "section", "book"),
+        default="auto",
+        help=(
+            "Compilation strategy: 'auto' (fast single-section compile with safe "
+            "full-book fallback, default), 'section' (fast single-section only), "
+            "or 'book' (full-book compile)."
+        ),
+    )
+    exc.add_argument(
+        "--font-path",
+        action="append",
+        default=[],
+        help="Extra font directory passed to `typst compile --font-path` (repeatable).",
+    )
+    exc.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON summary.",
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    target_path = Path(args.file)
+    if not target_path.is_file():
+        print(f"Error: target file not found: {target_path}", file=sys.stderr)
+        return 2
+
+    repo_root = Path(args.repo_root) if args.repo_root else None
+    mode = args.command  # "section-check", "document-check", or "render-excerpt"
+
+    if mode == "render-excerpt":
+        assert repo_root is not None
+        try:
+            with render_section_excerpt(
+                target_path,
+                repo_root,
+                replace_relpath=args.replace_in_repo,
+                output_pdf=args.output_pdf,
+                output_dark_pdf=args.output_dark_pdf,
+                theme=args.theme,
+                compile_mode=args.compile_mode,
+                font_paths=args.font_path,
+                include_page_images=False,
+                include_pdf_base64=False,
+            ) as artifact:
+                start_p, end_p = artifact.page_range or (None, None)
+                page_count = (
+                    (end_p - start_p + 1)
+                    if (start_p is not None and end_p is not None)
+                    else None
+                )
+                result_payload = {
+                    "target_path": str(target_path),
+                    "repo_root": str(repo_root),
+                    "replace_in_repo": args.replace_in_repo,
+                    "theme": args.theme,
+                    "compile_mode_used": artifact.compile_mode_used,
+                    "section_heading": artifact.section_heading,
+                    "page_start": start_p,
+                    "page_end": end_p,
+                    "page_count": page_count,
+                    "total_book_pages": artifact.total_book_pages,
+                    "output_pdf": str(artifact.pdf_path) if artifact.pdf_path else None,
+                    "output_dark_pdf": (
+                        str(artifact.dark_pdf_path) if artifact.dark_pdf_path else None
+                    ),
+                }
+        except RenderError as exc:
+            print(f"Error rendering section excerpt: {exc}", file=sys.stderr)
+            return 2
+
+        if args.as_json:
+            print(json.dumps(result_payload, indent=2, ensure_ascii=False))
+        else:
+            if result_payload["total_book_pages"] is not None:
+                pages_summary = (
+                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
+                    f"({result_payload['page_count']} of {result_payload['total_book_pages']} book pages)"
+                )
+            else:
+                pages_summary = (
+                    f"  Pages: {result_payload['page_start']}-{result_payload['page_end']} "
+                    f"({result_payload['page_count']} section pages, mode={result_payload['compile_mode_used']})"
+                )
+            lines = [
+                f"Rendered section excerpt: {result_payload['section_heading']}",
+                pages_summary,
+                f"  PDF ({args.theme}): {result_payload['output_pdf']}",
+            ]
+            if result_payload["output_dark_pdf"] and args.theme == "both":
+                lines.append(f"  Dark PDF: {result_payload['output_dark_pdf']}")
+            print("\n".join(lines))
+        return 0
+
+    try:
+        line_range = _parse_line_range(getattr(args, "lines", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if mode == "lexicon-check":
+        if repo_root is None:
+            repo_root = _infer_book_repo_root(target_path)
+        try:
+            lex_path = discover_lexicon_path(
+                target_path,
+                repo_root=repo_root,
+                explicit_lexicon=getattr(args, "lexicon", None),
+            )
+            defects = []
+            if lex_path is not None:
+                lex_obj = load_project_lexicon(lex_path)
+                src_text = target_path.read_text(encoding="utf-8")
+                blocks = extract_blocks(src_text)
+                defects = check_lexicon_deterministically(
+                    src_text,
+                    lex_obj,
+                    blocks=blocks,
+                    subsection_id=args.subsection_id,
+                    line_range=line_range,
+                )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        passed = len(defects) == 0
+        payload = {
+            "mode": "lexicon-check",
+            "target_path": str(target_path),
+            "lexicon_path": str(lex_path) if lex_path else None,
+            "passed": passed,
+            "defect_count": len(defects),
+            "defects": [d.model_dump(mode="json") for d in defects],
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            status = "PASS" if passed else "FAIL"
+            lines = [
+                f"math-agent-linter [lexicon-check] — {target_path}",
+                f"  Status: {status} | Lexicon: {lex_path or 'none'} | Defects: {len(defects)}",
+            ]
+            for d in defects:
+                lines.append(
+                    f"    - [{d.severity.upper()}] {d.block_id} (L{d.line_start}-L{d.line_end}) "
+                    f"{d.template_id}: {d.prescription}"
+                )
+            print("\n".join(lines))
+        return 0 if passed else 1
+
+    lexicon_arg = getattr(args, "lexicon", None)
+
+    if mode == "reader-check":
+        try:
+            parse_kw: dict[str, Any] = {
+                "mode": "reader-check",
+                "subsection_id": args.subsection_id,
+                "repo_root": repo_root,
+                "line_range": line_range,
+                "all_proof_paragraphs": args.all_proof_paragraphs,
+            }
+            if lexicon_arg is not None:
+                parse_kw["lexicon_path"] = lexicon_arg
+            parsed_doc = _parse_document(target_path, **parse_kw)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        glossary_text = _load_glossary_arg(args.glossary)
+        media_blocks: list[dict[str, Any]] = []
+        include_multimodal = False
+        rendered: RenderedArtifact | None = None
+    elif mode == "section-check":
+        try:
+            parse_kw = {
+                "mode": "section-check",
+                "subsection_id": args.subsection_id,
+                "repo_root": repo_root,
+            }
+            if lexicon_arg is not None:
+                parse_kw["lexicon_path"] = lexicon_arg
+            parsed_doc = _parse_document(target_path, **parse_kw)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        glossary_text = _load_glossary_arg(args.glossary)
+        media_blocks = []
+        include_multimodal = False
+        rendered = None
+    else:
+        if args.replace_in_repo is not None and repo_root is None:
+            print(
+                "Error: --replace-in-repo requires --repo-root to be specified.",
+                file=sys.stderr,
+            )
+            return 2
+
+        if repo_root is None:
+            repo_root = _infer_book_repo_root(target_path)
+
+        try:
+            parse_kw = {
+                "mode": "document-check",
+                "subsection_id": None,
+                "repo_root": repo_root,
+            }
+            if lexicon_arg is not None:
+                parse_kw["lexicon_path"] = lexicon_arg
+            parsed_doc = _parse_document(target_path, **parse_kw)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        glossary_text = None
+        rendered = None
+        media_blocks = []
+        include_multimodal = False
+
+        has_book_main = repo_root is not None and (repo_root / "main.typ").is_file()
+        use_excerpt_pipeline = (
+            args.replace_in_repo is not None
+            or (
+                has_book_main
+                and (
+                    args.output_pdf is not None
+                    or args.output_dark_pdf is not None
+                    or _is_within_dir(target_path, repo_root)  # type: ignore[arg-type]
+                )
+            )
+        )
+
+        if args.pdf is not None:
+            try:
+                rendered = render_typst_document(
+                    target_path,
+                    pdf_path=args.pdf,
+                    repo_root=repo_root,
+                    font_paths=args.font_path,
+                )
+                total_imgs = len(rendered.page_images_base64) + len(
+                    rendered.dark_page_images_base64
+                )
+                img_resolution = "medium" if total_imgs > 16 else "high"
+                media_blocks = rendered.to_multimodal_blocks(
+                    prefer="images",
+                    resolution=img_resolution,
+                    include_labels=True,
+                    blocks=parsed_doc.blocks,
+                )
+                if not media_blocks:
+                    raise RenderError(f"PDF produced no multimodal blocks: {args.pdf}")
+                include_multimodal = True
+            except RenderError as exc:
+                if rendered is not None:
+                    rendered.cleanup()
+                return _emit_render_failure(
+                    f"Error rendering PDF: {exc}",
+                    target_path=target_path,
+                    as_json=args.as_json,
+                )
+        elif not args.dry_run:
+            if use_excerpt_pipeline:
+                assert repo_root is not None
+                try:
+                    rendered = render_section_excerpt(
+                        target_path,
+                        repo_root,
+                        replace_relpath=args.replace_in_repo,
+                        output_pdf=args.output_pdf,
+                        output_dark_pdf=args.output_dark_pdf,
+                        theme=args.theme,
+                        compile_mode=args.compile_mode,
+                        font_paths=args.font_path,
+                    )
+                    total_imgs = len(rendered.page_images_base64) + len(
+                        rendered.dark_page_images_base64
+                    )
+                    img_resolution = "medium" if total_imgs > 16 else "high"
+                    media_blocks = rendered.to_multimodal_blocks(
+                        prefer="images",
+                        resolution=img_resolution,
+                        include_labels=True,
+                        blocks=parsed_doc.blocks,
+                    )
+                    if not media_blocks:
+                        raise RenderError(
+                            f"Section excerpt produced no multimodal blocks for {target_path}"
+                        )
+                    include_multimodal = True
+                except RenderError as exc:
+                    if rendered is not None:
+                        rendered.cleanup()
+                    return _emit_render_failure(
+                        f"Error rendering section excerpt: {exc}",
+                        target_path=target_path,
+                        as_json=args.as_json,
+                    )
+            else:
+                try:
+                    rendered = render_typst_document(
+                        target_path,
+                        repo_root=repo_root,
+                        font_paths=args.font_path,
+                    )
+                    total_imgs = len(rendered.page_images_base64) + len(
+                        rendered.dark_page_images_base64
+                    )
+                    img_resolution = "medium" if total_imgs > 16 else "high"
+                    media_blocks = rendered.to_multimodal_blocks(
+                        prefer="images",
+                        resolution=img_resolution,
+                        include_labels=True,
+                        blocks=parsed_doc.blocks,
+                    )
+                    if not media_blocks:
+                        raise RenderError(
+                            f"Typst document produced no multimodal blocks for {target_path}"
+                        )
+                    include_multimodal = True
+                except RenderError as exc:
+                    if rendered is not None:
+                        rendered.cleanup()
+                    return _emit_render_failure(
+                        f"Error rendering Typst document: {exc}",
+                        target_path=target_path,
+                        as_json=args.as_json,
+                    )
+        else:
+            # In document-check --dry-run without --pdf, include multimodal questions
+            # so dry-run payload inspection exercises V_rendered_legibility too.
+            include_multimodal = True
+
+    cache = None
+    try:
+        questions = build_questions(parsed_doc, include_multimodal=include_multimodal)
+        if args.dry_run:
+            mock_client = MockGenAIClient()
+            client = DecisionClient(client=mock_client, no_cache=True)
+            payloads = client.build_request_payloads(
+                parsed_doc,
+                questions,
+                media_blocks=media_blocks or None,
+                glossary_text=glossary_text,
+            )
+            report = evaluate_document(
+                parsed_doc,
+                decision_client=client,
+                media_blocks=media_blocks or None,
+                glossary_text=glossary_text,
+                include_multimodal=include_multimodal,
+                questions=questions,
+                line_range=line_range,
+            )
+            dry_stats = {
+                "hits": 0,
+                "misses": len(questions),
+                "total": len(questions),
+            }
+            report = _attach_cache_stats(report, dry_stats)
+            if args.as_json:
+                out_data = report.model_dump(mode="json")
+                out_data["cache_stats"] = dry_stats
+                out_data["dry_run"] = True
+                out_data["question_count"] = len(questions)
+                out_data["batch_count"] = len(payloads)
+                out_data["batches"] = [
+                    {
+                        "model": batch["model"],
+                        "input_summary": _summarize_payload_input(batch["input"]),
+                        "question_count": len(batch["questions"]),
+                        "questions": batch["questions"],
+                    }
+                    for batch in payloads
+                ]
+                print(json.dumps(out_data, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    _format_human_report(
+                        report,
+                        dry_run=True,
+                        question_count=len(questions),
+                        batch_count=len(payloads),
+                        cache_stats=dry_stats,
+                    )
+                )
+            return 0
+
+        no_cache_flag = bool(getattr(args, "no_cache", False))
+        cache = resolve_decision_cache(
+            cache_dir=getattr(args, "cache_dir", None),
+            no_cache=no_cache_flag,
+            dry_run=False,
+        )
+        client = DecisionClient(
+            cache=cache,
+            rendered=rendered,
+            no_cache=no_cache_flag,
+        )
+        report = evaluate_document(
+            parsed_doc,
+            decision_client=client,
+            media_blocks=media_blocks or None,
+            glossary_text=glossary_text,
+            include_multimodal=include_multimodal,
+            questions=questions,
+            line_range=line_range,
+        )
+        cache_stats = dict(client.last_cache_stats)
+        report = _attach_cache_stats(report, cache_stats)
+        if args.as_json:
+            out_data = report.model_dump(mode="json")
+            out_data["cache_stats"] = cache_stats
+            print(json.dumps(out_data, indent=2, ensure_ascii=False))
+        else:
+            print(_format_human_report(report, cache_stats=cache_stats))
+        effective_passed = (
+            report.scoped_passed
+            if report.scoped_passed is not None
+            else report.passed
+        )
+        return 0 if effective_passed else 1
+    finally:
+        if cache is not None:
+            cache.close()
+        if rendered is not None:
+            rendered.cleanup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

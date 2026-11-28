@@ -1,0 +1,12 @@
+{
+  "task_id": "selector-smoke-list-filter-v1",
+  "goal": "In a synthetic Python module filtering.py, implement filter_titles(titles: list[str], query: str) -> list[str]. Return a new list of titles containing query using casefold() substring matching. An empty query returns all original titles in original order. Preserve duplicates and do not mutate the input. Inputs are always strings; no database, UI, network or filesystem changes are required.",
+  "acceptance": [
+    "For titles ['Alpha', 'Beta', 'ALPHA'], query 'alpha' returns ['Alpha', 'ALPHA'].",
+    "An empty query returns a new list with all titles, preserving order and duplicates.",
+    "An unmatched query and an empty input list both return an empty list.",
+    "Unit tests demonstrate that the input list is unchanged."
+  ],
+  "required_tools": ["repository", "shell"],
+  "preference": "balanced"
+}

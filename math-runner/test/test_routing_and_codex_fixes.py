@@ -1,0 +1,441 @@
+"""Unit tests for `selector.py` live-selector enrichment/fallback and `CodexAdapter` non-git support."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+from unittest import mock
+import unittest
+
+from math_runner.adapters.base import CliRequest
+from math_runner.adapters.codex import CodexAdapter
+from math_runner.cli import main as cli_main
+from math_runner.config import MathRunnerConfig
+from math_runner.selector import (
+    DEFAULT_MATH_PROFILE_ORDER,
+    build_math_selector_input,
+    resolve_routing_candidates,
+)
+
+from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir
+
+
+def _sample_catalog() -> dict:
+    return {
+        "version": "test-routing-v1",
+        "profiles": [
+            {
+                "id": "codex-sol",
+                "executor": "codex",
+                "model": "gpt-6.1-sol",
+                "effort": "high",
+                "quota_group": "chatgpt-primary",
+                "capability_tier": 3,
+                "usage_rank": 3,
+                "latency_rank": 3,
+                "priority": 1,
+                "environment": "local",
+                "tools": ["repository", "shell"],
+                "availability": "available",
+            },
+            {
+                "id": "agy-neon-high",
+                "executor": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "quota_group": "google-primary",
+                "capability_tier": 3,
+                "usage_rank": 3,
+                "latency_rank": 3,
+                "priority": 15,
+                "environment": "local",
+                "tools": ["repository", "shell"],
+                "availability": "available",
+            },
+            {
+                "id": "opencode-deepseek",
+                "executor": "opencode",
+                "model": "opencode/deepseek-v4.1-flash-free",
+                "effort": "default",
+                "quota_group": "opencode-free",
+                "capability_tier": 1,
+                "usage_rank": 0,
+                "latency_rank": 2,
+                "priority": 8,
+                "environment": "local",
+                "tools": ["repository", "shell"],
+                "availability": "available",
+            },
+        ],
+    }
+
+
+class RoutingAndCodexFixesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.case_dir = make_case_dir("routing-codex")
+        self.state_dir = self.case_dir / "state"
+        self.run_dir = self.state_dir / "runs" / "r-test"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.repo_dir = self.case_dir / "non_git_repo"
+        self.repo_dir.mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "main.typ").write_text("// Non-git book root\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        cleanup_tree_with_unlink(self.case_dir)
+
+    def test_build_math_selector_input_enriches_goal_acceptance_and_task_id_digest(self) -> None:
+        target = str(self.repo_dir / "chapter 4" / "4.1.typ")
+        scope_lines = {
+            "mode": "lines",
+            "subsection_ids": ["S01", "S02", "S03", "S04"],
+            "lines": [86, 250],
+            "document_stage": True,
+        }
+        repair_task = build_math_selector_input(
+            target_file=target,
+            scope=scope_lines,
+            has_authoring_prompt=False,
+        )
+        self.assertIn(target, repair_task["goal"])
+        self.assertIn("mode=lines", repair_task["goal"])
+        self.assertIn("S01, S02, S03, S04", repair_task["goal"])
+        self.assertIn("lines 86:250", repair_task["goal"])
+        self.assertIn("scoped repair", repair_task["goal"])
+        self.assertIn("SHA-256", repair_task["goal"])
+        self.assertEqual(repair_task["preference"], "quality")
+        self.assertEqual(repair_task["environment"], "local")
+        self.assertEqual(repair_task["required_tools"], ["repository", "shell"])
+        # Ensure provisional routing_intent override is absent so catalog priority (codex-sol #1) holds
+        self.assertNotIn("routing_intent", repair_task)
+
+        joined_acc = "\n".join(repair_task["acceptance"])
+        for marker in ("SHA-256", "Stage 1", "Stage 2", "Stage 3", "Stage 4", target):
+            self.assertIn(marker, joined_acc)
+
+        # Authoring mode produces distinct goal & task_id
+        author_task = build_math_selector_input(
+            target_file=target,
+            scope=scope_lines,
+            has_authoring_prompt=True,
+        )
+        self.assertIn("authoring workflow", author_task["goal"])
+        self.assertNotEqual(repair_task["task_id"], author_task["task_id"])
+
+        # Changing blocked_quota_groups or requested_profile updates task_id so model-selector SQLite cache never collides
+        blocked_task = build_math_selector_input(
+            target_file=target,
+            scope=scope_lines,
+            has_authoring_prompt=False,
+            blocked_quota_groups=["chatgpt-primary"],
+        )
+        self.assertNotEqual(repair_task["task_id"], blocked_task["task_id"])
+        self.assertEqual(blocked_task["blocked_quota_groups"], ["chatgpt-primary"])
+
+        # Deterministic: identical inputs yield identical task_id
+        repair_task_again = build_math_selector_input(
+            target_file=target,
+            scope=scope_lines,
+            has_authoring_prompt=False,
+        )
+        self.assertEqual(repair_task["task_id"], repair_task_again["task_id"])
+
+    def test_live_selector_defense_in_depth_falls_back_to_catalog_chain_instead_of_stranding(self) -> None:
+        cat_path = self.case_dir / "catalog.json"
+        cat_path.write_text(json.dumps(_sample_catalog()), encoding="utf-8")
+        readiness_path = self.case_dir / "readiness.json"
+        readiness_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "updated_at": 1_700_000_000,
+                    "profiles": {
+                        "codex-sol": {"availability": "available"},
+                        "agy-neon-high": {"availability": "available"},
+                        "opencode-deepseek": {"availability": "available"},
+                    },
+                    "quota_groups": {
+                        "chatgpt-primary": {"blocked_until": 1_700_000_600, "reason": "quota_429"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        scope = {"mode": "lines", "subsection_ids": ["S01"], "lines": [86, 96], "document_stage": False}
+        fake_sel_out = {
+            "task_id": "math-runner:4.1:test",
+            "status": "needs_clarification",
+            "reason_codes": ["spec_not_sufficiently_clear"],
+        }
+
+        with mock.patch("math_runner.selector.recommend_model", return_value=(2, fake_sel_out, "")):
+            routing = resolve_routing_candidates(
+                cfg,
+                run_dir=self.run_dir,
+                target_file=str(self.repo_dir / "4.1.typ"),
+                scope=scope,
+                has_authoring_prompt=False,
+                catalog_path=str(cat_path),
+                readiness_path=str(readiness_path),
+                selector_state_path=str(self.case_dir / "sel.sqlite3"),
+                live_selector=True,
+                now=1_700_000_100,
+            )
+
+        self.assertEqual(routing["status"], "assigned")
+        self.assertEqual(routing["routing_mode"], "selector_fallback")
+        self.assertEqual(routing["selector_fallback_reason"], "needs_clarification")
+        self.assertEqual(routing["selector_raw"], fake_sel_out)
+        # chatgpt-primary is cooling down at now=1_700_000_100, so agy-neon-high leads, followed by opencode-deepseek
+        self.assertEqual([c["id"] for c in routing["candidates"]], ["agy-neon-high", "opencode-deepseek"])
+        self.assertEqual(DEFAULT_MATH_PROFILE_ORDER[0], "codex-sol")
+
+    def test_cli_dry_run_with_live_selector_fallback_reaches_dry_run_ready_with_active_candidate(self) -> None:
+        target = self.repo_dir / "4.1.typ"
+        target.write_text((FIXTURES_DIR / "completeness_defect.typ").read_text(encoding="utf-8"), encoding="utf-8")
+        cat_path = self.case_dir / "catalog.json"
+        cat_path.write_text(json.dumps(_sample_catalog()), encoding="utf-8")
+
+        fake_sel_out = {
+            "task_id": "math-runner:4.1:test",
+            "status": "needs_review",
+            "reason_codes": ["low_confidence_binary"],
+        }
+        env = {
+            **os.environ,
+            "MATH_RUNNER_STATE_DIR": str(self.state_dir),
+            "MATH_RUNNER_DB": str(self.state_dir / "mr.sqlite3"),
+            "MATH_RUNNER_DEFAULT_READINESS": str(self.case_dir / "no_readiness.json"),
+        }
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("math_runner.selector.recommend_model", return_value=(2, fake_sel_out, "")),
+            mock.patch("sys.stdout", out_buf),
+            mock.patch("sys.stderr", err_buf),
+        ):
+            rc = cli_main(
+                [
+                    "run",
+                    str(target),
+                    "--subsection",
+                    "S01",
+                    "--repo-root",
+                    str(self.repo_dir),
+                    "--catalog",
+                    str(cat_path),
+                    "--live-selector",
+                    "--dry-run",
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc, 11, err_buf.getvalue())
+        summary = json.loads(out_buf.getvalue())
+        self.assertEqual(summary["state"], "PAUSED_APPROVAL")
+        self.assertEqual(summary["pause_reason"], "dry_run_ready")
+        self.assertIsNotNone(summary["routing"]["active_candidate"])
+        self.assertEqual(summary["routing"]["active_candidate"]["id"], "codex-sol")
+
+    def test_offline_decision_file_preserves_paused_approval_and_populates_question(self) -> None:
+        cat_path = self.case_dir / "catalog.json"
+        cat_path.write_text(json.dumps(_sample_catalog()), encoding="utf-8")
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+
+        # 1) Ambiguous spec without clarification_question -> paused_approval (needs_review in policy v3) with reason_codes in question
+        uncertain_decision = self.case_dir / "uncertain_decision.json"
+        uncertain_decision.write_text(
+            json.dumps(
+                {
+                    "answers": {
+                        "spec_sufficient": {"type": "noul", "noul": 0.25, "confidence": 0.95},
+                        "needs_visual": {"type": "noul", "noul": 0.02, "confidence": 0.95},
+                        "complexity": {
+                            "type": "score",
+                            "score": 1.0,
+                            "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0},
+                            "confidence": 0.95,
+                        },
+                        "impact": {
+                            "type": "score",
+                            "score": 1.0,
+                            "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0},
+                            "confidence": 0.95,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        routing_rev = resolve_routing_candidates(
+            cfg,
+            run_dir=self.run_dir,
+            target_file=str(self.repo_dir / "4.1.typ"),
+            scope={"mode": "subsection", "subsection_ids": ["S01"], "lines": None, "document_stage": False},
+            has_authoring_prompt=False,
+            catalog_path=str(cat_path),
+            selector_state_path=str(self.case_dir / "sel_offline_1.sqlite3"),
+            decision_file=str(uncertain_decision),
+            live_selector=False,
+            now=1_700_000_000,
+        )
+        self.assertEqual(routing_rev["status"], "paused_approval")
+        self.assertIn(routing_rev["pause_reason"], ("needs_review", "needs_clarification"))
+        self.assertIsInstance(routing_rev.get("question"), str)
+        self.assertTrue(
+            "spec_sufficiency_uncertain" in routing_rev["question"]
+            or "spec_not_sufficiently_clear" in routing_rev["question"]
+        )
+
+        # 2) Policy v3 clarification decision (`noul <= 0.20` + triggered clarification question) -> needs_clarification + exact clarification_question
+        clarify_decision = self.case_dir / "clarify_decision.json"
+        clarify_decision.write_text(
+            json.dumps(
+                {
+                    "answers": {
+                        "spec_sufficient": {"type": "noul", "noul": 0.10, "confidence": 0.95},
+                        "missing_handoff_contents": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                        "needs_visual": {"type": "noul", "noul": 0.02, "confidence": 0.95},
+                        "complexity": {
+                            "type": "score",
+                            "score": 1.0,
+                            "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0},
+                            "confidence": 0.95,
+                        },
+                        "impact": {
+                            "type": "score",
+                            "score": 1.0,
+                            "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0},
+                            "confidence": 0.95,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        routing_clar = resolve_routing_candidates(
+            cfg,
+            run_dir=self.run_dir,
+            target_file=str(self.repo_dir / "4.1.typ"),
+            scope={"mode": "subsection", "subsection_ids": ["S01"], "lines": None, "document_stage": False},
+            has_authoring_prompt=False,
+            catalog_path=str(cat_path),
+            selector_state_path=str(self.case_dir / "sel_offline_2.sqlite3"),
+            decision_file=str(clarify_decision),
+            live_selector=False,
+            now=1_700_000_000,
+        )
+        self.assertEqual(routing_clar["status"], "paused_approval")
+        self.assertEqual(routing_clar["pause_reason"], "needs_clarification")
+        self.assertEqual(
+            routing_clar["question"],
+            "What must the prerequisite handoff contain before implementation can start?",
+        )
+
+        # 3) Explicit `question` field in selector_raw takes precedence over clarification_question / reason_codes
+        custom_sel_out = {
+            "status": "needs_clarification",
+            "question": "Specify boundary regularity assumption on Omega.",
+            "clarification_question": "Fallback clarification question.",
+            "reason_codes": ["spec_not_sufficiently_clear"],
+        }
+        with mock.patch("math_runner.selector.recommend_model", return_value=(2, custom_sel_out, "")):
+            routing_q = resolve_routing_candidates(
+                cfg,
+                run_dir=self.run_dir,
+                target_file=str(self.repo_dir / "4.1.typ"),
+                scope={"mode": "subsection", "subsection_ids": ["S01"], "lines": None, "document_stage": False},
+                has_authoring_prompt=False,
+                catalog_path=str(cat_path),
+                decision_file=str(clarify_decision),
+                live_selector=False,
+                now=1_700_000_000,
+            )
+        self.assertEqual(routing_q["status"], "paused_approval")
+        self.assertEqual(routing_q["question"], "Specify boundary regularity assumption on Omega.")
+
+    def test_codex_adapter_includes_skip_git_repo_check_for_exec_and_resume(self) -> None:
+        adapter = CodexAdapter()
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        last_msg = str(self.case_dir / "last_msg.json")
+        schema_path = str(cfg.worker_schema_path)
+
+        fresh_req = CliRequest(
+            run_id="r-1",
+            step_name="scoped_fix:S01",
+            repo_root=str(self.repo_dir),
+            executor="codex",
+            model="gpt-6.1-sol",
+            effort="high",
+            prompt="Fix defects.",
+            output_schema_path=schema_path,
+            read_only=True,
+        )
+        fresh_cmd = adapter.build_command(fresh_req, cfg, last_msg)
+        self.assertEqual(fresh_cmd.argv[:3], [cfg.codex_bin, "exec", "--skip-git-repo-check"])
+        self.assertNotIn("resume", fresh_cmd.argv[:4])
+        self.assertIn("-C", fresh_cmd.argv)
+        self.assertEqual(fresh_cmd.argv[fresh_cmd.argv.index("-C") + 1], str(self.repo_dir))
+        self.assertIn("--json", fresh_cmd.argv)
+        self.assertIn('sandbox_mode="read-only"', fresh_cmd.argv)
+        self.assertEqual(fresh_cmd.argv[-3:], ["-o", last_msg, "-"])
+        self.assertEqual(fresh_cmd.cwd, str(self.repo_dir))
+
+        resume_req = CliRequest(
+            run_id="r-1",
+            step_name="authoring",
+            repo_root=str(self.repo_dir),
+            executor="codex",
+            model="gpt-6.1-sol",
+            effort="high",
+            prompt="Continue authoring.",
+            resume_session_id="00000000-0000-0000-0000-000000000001",
+            output_schema_path=schema_path,
+        )
+        resume_cmd = adapter.build_command(resume_req, cfg, last_msg)
+        self.assertEqual(
+            resume_cmd.argv[:5],
+            [
+                cfg.codex_bin,
+                "exec",
+                "resume",
+                "--skip-git-repo-check",
+                "00000000-0000-0000-0000-000000000001",
+            ],
+        )
+        self.assertIn("resume", resume_cmd.argv[1:4])
+        self.assertEqual(resume_cmd.argv[-3:], ["-o", last_msg, "-"])
+
+        # Verify against real local codex CLI in a non-git directory using a missing --output-schema
+        # path so zero API calls are made while proving git-repo trust check no longer aborts early.
+        if Path(cfg.codex_bin).is_file():
+            missing_schema = str(self.case_dir / "missing_schema.json")
+            probe_req = CliRequest(
+                run_id="r-probe",
+                step_name="probe",
+                repo_root=str(self.repo_dir),
+                executor="codex",
+                model="gpt-6.1-sol",
+                effort="high",
+                prompt="noop",
+                output_schema_path=missing_schema,
+            )
+            probe_cmd = adapter.build_command(probe_req, cfg, last_msg)
+            proc = subprocess.run(
+                probe_cmd.argv,
+                cwd=probe_cmd.cwd,
+                input="noop",
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            self.assertNotIn("Not inside a trusted directory", combined)
+
+
+if __name__ == "__main__":
+    unittest.main()

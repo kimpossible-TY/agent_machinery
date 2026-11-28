@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "task-model-selector"
+version = "0.1.0"
+description = "Task routing with Gemini Decisions and explicit execution policies"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+model-selector = "model_selector.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

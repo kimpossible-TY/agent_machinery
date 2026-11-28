@@ -1,0 +1,653 @@
+"""End-to-end unittest suite for `math-runner` CLI (`gate`, `run`, `SCOPED_FIX_LOOP`, quota/approval, boundaries)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import textwrap
+from unittest import mock
+import unittest
+
+from math_runner.cli import main as cli_main
+from math_runner.workspace_guard import sha256_file
+
+from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir
+
+
+def _write_executable(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class GateAndEndToEndRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.case_dir = make_case_dir("e2e")
+        self.state_dir = self.case_dir / "state"
+        self.bin_dir = self.case_dir / "bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.repo_dir = self.case_dir / "repo"
+        self.repo_dir.mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "main.typ").write_text("// Stub book root\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        cleanup_tree_with_unlink(self.case_dir)
+
+    def _invoke_cli(
+        self,
+        argv: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        now_fn=None,
+    ) -> tuple[int, str, str]:
+        env = {
+            **os.environ,
+            "MATH_RUNNER_STATE_DIR": str(self.state_dir),
+            "MATH_RUNNER_DB": str(self.state_dir / "math_runner.sqlite3"),
+            "MATH_RUNNER_DEFAULT_READINESS": str(self.case_dir / "default_readiness.json"),
+        }
+        if extra_env:
+            env.update(extra_env)
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stdout", out_buf), mock.patch(
+            "sys.stderr", err_buf
+        ):
+            kwargs = {"now_fn": now_fn} if now_fn is not None else {}
+            code = cli_main(argv, **kwargs)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_help_and_version_on_all_subcommands(self) -> None:
+        for args in (
+            ["--version"],
+            ["--help"],
+            ["gate", "--help"],
+            ["run", "--help"],
+            ["status", "--help"],
+            ["list", "--help"],
+            ["approve", "--help"],
+            ["resume", "--help"],
+            ["cancel", "--help"],
+        ):
+            code, out, _ = self._invoke_cli(args)
+            self.assertEqual(code, 0, f"Failed for {args}")
+            self.assertTrue(len(out.strip()) > 0)
+
+    def test_gate_engine1_fails_fast_with_zero_gemini_calls_on_syntax_and_authoring_errors(self) -> None:
+        marker_file = self.case_dir / "math_linter_called.txt"
+        poison_linter = _write_executable(
+            self.bin_dir / "poison-math-linter",
+            textwrap.dedent(
+                f"""\
+                #!/opt/homebrew/bin/python3 -B
+                from pathlib import Path
+                import sys
+                Path({str(marker_file)!r}).write_text("CALLED", encoding="utf-8")
+                sys.exit(99)
+                """
+            ),
+        )
+
+        # 1) Syntax error fixture -> exit 1, failed_stage="typst-lint", gemini_api_called=False
+        rc1, out1, _ = self._invoke_cli(
+            ["gate", str(FIXTURES_DIR / "syntax_error.typ"), "--json"],
+            extra_env={"MATH_RUNNER_MATH_LINTER_BIN": str(poison_linter)},
+        )
+        self.assertEqual(rc1, 1)
+        self.assertFalse(marker_file.exists())
+        rep1 = json.loads(out1)
+        self.assertFalse(rep1["passed"])
+        self.assertFalse(rep1["gemini_api_called"])
+        self.assertEqual(rep1["failed_stage"], "typst-lint")
+        self.assertGreaterEqual(len(rep1["repair_targets"]), 1)
+        self.assertEqual(rep1["repair_targets"][0]["engine"], "typst-lint")
+
+        # 2) Authoring rule violation fixture -> exit 1, 3 rules caught, 0 Gemini calls
+        rc2, out2, _ = self._invoke_cli(
+            ["gate", str(FIXTURES_DIR / "authoring_violation.typ"), "--json"],
+            extra_env={"MATH_RUNNER_MATH_LINTER_BIN": str(poison_linter)},
+        )
+        self.assertEqual(rc2, 1)
+        self.assertFalse(marker_file.exists())
+        rep2 = json.loads(out2)
+        self.assertFalse(rep2["passed"])
+        self.assertFalse(rep2["gemini_api_called"])
+        self.assertEqual(rep2["failed_stage"], "typst-lint")
+        found_rules = {tid for rt in rep2["repair_targets"] for tid in rt["template_ids"]}
+        self.assertIn("authoring.clean-block-title", found_rules)
+        self.assertIn("authoring.no-list-in-proof", found_rules)
+        self.assertIn("authoring.no-scaffolding-label", found_rules)
+
+    def test_gate_dry_run_skips_reader_check_cleanly_when_zero_proof_paragraphs(self) -> None:
+        rc, out, err = self._invoke_cli(
+            ["gate", str(FIXTURES_DIR / "no_proof_subsection.typ"), "--subsection", "S01", "--dry-run", "--json"]
+        )
+        self.assertEqual(rc, 0, err)
+        rep = json.loads(out)
+        self.assertTrue(rep["passed"])
+        self.assertFalse(rep["gemini_api_called"])
+        r_stage = rep["subsection_results"][0]["stages"]["reader_check"]
+        self.assertEqual(r_stage["status"], "skipped_no_proof_paragraphs")
+        self.assertTrue(r_stage["passed"])
+
+    def _build_mock_math_linter(self) -> Path:
+        """Create a deterministic mock `math-agent-linter` that checks whether the completeness proof is signposted."""
+        return _write_executable(
+            self.bin_dir / "mock-math-linter",
+            textwrap.dedent(
+                """\
+                #!/opt/homebrew/bin/python3 -B
+                import argparse
+                import json
+                from pathlib import Path
+                import sys
+
+                p = argparse.ArgumentParser()
+                sub = p.add_subparsers(dest="mode", required=True)
+                for name in ("section-check", "reader-check", "document-check"):
+                    sp = sub.add_parser(name)
+                    sp.add_argument("file")
+                    sp.add_argument("--subsection", default="S01")
+                    sp.add_argument("--lines", default=None)
+                    sp.add_argument("--repo-root", default=None)
+                    sp.add_argument("--glossary", default=None)
+                    sp.add_argument("--all-proof-paragraphs", action="store_true")
+                    sp.add_argument("--replace-in-repo", default=None)
+                    sp.add_argument("--output-pdf", default=None)
+                    sp.add_argument("--output-dark-pdf", default=None)
+                    sp.add_argument("--theme", default="light")
+                    sp.add_argument("--dry-run", action="store_true")
+                    sp.add_argument("--json", action="store_true")
+                args = p.parse_args()
+
+                text = Path(args.file).read_text(encoding="utf-8")
+                is_compressed = "Next, we verify completeness. Let $(u_(m))$ be Cauchy" in text
+
+                line_range = None
+                if args.lines:
+                    a, b = args.lines.split(":", 1)
+                    line_range = [int(a), int(b)]
+
+                if args.mode == "document-check" and args.output_pdf:
+                    out_light = Path(args.output_pdf)
+                    out_light.parent.mkdir(parents=True, exist_ok=True)
+                    out_light.write_bytes(b"%PDF-1.4 mock light excerpt\\n")
+                    out_dark = Path(args.output_dark_pdf) if args.output_dark_pdf else out_light.with_name(f"{out_light.stem}_dark.pdf")
+                    out_dark.write_bytes(b"%PDF-1.4 mock dark excerpt\\n")
+
+                defects = []
+                if is_compressed and args.mode in ("section-check", "reader-check"):
+                    defects = [
+                        {
+                            "block_id": "P02",
+                            "line_start": 20,
+                            "line_end": 28,
+                            "template_id": "P_missing_state_gap",
+                            "severity": "major",
+                            "defect_probability": 0.93,
+                            "confidence": 0.95,
+                            "prescription": "State why inner-product structure is not yet complete and preview the H^s -> L^2 -> H^s transfer roadmap.",
+                        },
+                        {
+                            "block_id": "P02",
+                            "line_start": 20,
+                            "line_end": 28,
+                            "template_id": "P_repeated_tool_no_contrast",
+                            "severity": "major",
+                            "defect_probability": 0.91,
+                            "confidence": 0.94,
+                            "prescription": "Contrast forward H^s -> L^2 Cauchy transfer against reverse L^2 -> H^s convergence lift.",
+                        },
+                    ]
+
+                passed = len(defects) == 0
+                report = {
+                    "mode": args.mode,
+                    "target_path": args.file,
+                    "overall_score": 0.94 if passed else 0.12,
+                    "passed": passed,
+                    "tier1_math_gate_passed": True,
+                    "quantitative_signals": {"subsection_metrics": {}, "subsection_density_ratio_tail_vs_head": None, "tail_collapse_warning": False},
+                    "subsection_scores": {args.subsection: 0.94 if passed else 0.12},
+                    "defects": defects,
+                    "low_confidence_review_flags": [],
+                    "raw_answers": {"Q1": {"key": "Q1", "qtype": "noul", "noul": 0.94, "probabilities": {}, "confidence": 0.95}},
+                    "scoped_line_range": line_range,
+                    "scoped_score": (0.94 if passed else 0.12) if line_range else None,
+                    "scoped_passed": passed if line_range else None,
+                    "scoped_defects": defects if line_range else [],
+                    "reader_paragraphs": (
+                        [{"block_id": "P02", "parent_block_id": "B01", "subsection_id": args.subsection, "line_start": 20, "line_end": 28, "passed": passed, "score": 0.94 if passed else 0.12}]
+                        if args.mode == "reader-check"
+                        else []
+                    ),
+                }
+                print(json.dumps(report))
+                sys.exit(0 if passed else 1)
+                """
+            ),
+        )
+
+    def test_e2e_run_approval_scoped_fix_loop_and_section_pdfs(self) -> None:
+        mock_linter = self._build_mock_math_linter()
+        target = self.repo_dir / "4.1.typ"
+        target.write_text((FIXTURES_DIR / "completeness_defect.typ").read_text(encoding="utf-8"), encoding="utf-8")
+        repaired_content = (FIXTURES_DIR / "completeness_repaired.typ").read_text(encoding="utf-8")
+        captured_prompt_path = self.case_dir / "captured_fixer_prompt.txt"
+
+        stub_codex = _write_executable(
+            self.bin_dir / "stub-codex",
+            textwrap.dedent(
+                f"""\
+                #!/opt/homebrew/bin/python3 -B
+                import json
+                from pathlib import Path
+                import sys
+
+                prompt = sys.stdin.read()
+                Path({str(captured_prompt_path)!r}).write_text(prompt, encoding="utf-8")
+                # Verify resume was NOT used (context-isolated fresh session)
+                assert "resume" not in sys.argv[1:4], f"Unexpected session resume in SCOPED_FIX_LOOP: {{sys.argv}}"
+
+                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                out_idx = sys.argv.index("-o") + 1
+                last_msg = Path(sys.argv[out_idx])
+                res = {{
+                    "status": "completed",
+                    "changed_files": ["4.1.typ"],
+                    "summary": "Added round-trip roadmap, purpose-before-operation, and forward/reverse isometry contrast.",
+                    "remaining_issues": [],
+                    "question": None,
+                }}
+                last_msg.write_text(json.dumps(res), encoding="utf-8")
+                print(json.dumps({{"session_id": "sess-fresh-01"}}))
+                sys.exit(0)
+                """
+            ),
+        )
+
+        env = {
+            "MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter),
+            "MATH_RUNNER_CODEX_BIN": str(stub_codex),
+        }
+
+        # Step 1: Without --authorize, pauses at PAUSED_APPROVAL (exit 11) with zero edits
+        orig_sha = sha256_file(target)
+        rc_pause, out_pause, _ = self._invoke_cli(
+            [
+                "run",
+                str(target),
+                "--section",
+                "--repo-root",
+                str(self.repo_dir),
+                "--cli",
+                "codex",
+                "--run-id",
+                "mrun-e2e-01",
+                "--json",
+            ],
+            extra_env=env,
+        )
+        self.assertEqual(rc_pause, 11)
+        sum_pause = json.loads(out_pause)
+        self.assertEqual(sum_pause["state"], "PAUSED_APPROVAL")
+        self.assertEqual(sum_pause["pause_reason"], "awaiting_authorization")
+        self.assertEqual(sha256_file(target), orig_sha)
+        self.assertFalse(captured_prompt_path.exists())
+
+        # Step 2: Approve with --run-now -> GATING (fail) -> SCOPED_FIX_LOOP -> GATING (recheck + S01 + Stage 4 PDFs) -> DONE (exit 0)
+        rc_done, out_done, err_done = self._invoke_cli(
+            ["approve", "--run-id", "mrun-e2e-01", "--run-now", "--json"],
+            extra_env=env,
+        )
+        self.assertEqual(rc_done, 0, err_done)
+        sum_done = json.loads(out_done)
+        self.assertEqual(sum_done["state"], "DONE")
+        self.assertEqual(sum_done["target_sha256"], sum_done["verified_gate_sha256"])
+        self.assertNotEqual(sum_done["target_sha256"], orig_sha)
+        self.assertEqual(sum_done["retry_count"], 1)
+        self.assertEqual(sum_done["remaining_defects"], [])
+        self.assertTrue(Path(sum_done["output_pdfs"]["light"]).is_file())
+        self.assertTrue(Path(sum_done["output_pdfs"]["dark"]).is_file())
+
+        # Confirm context-isolated fixer prompt contained exact repair prescriptions, numbered lines, and skill paths
+        prompt_seen = captured_prompt_path.read_text(encoding="utf-8")
+        self.assertIn("P_missing_state_gap", prompt_seen)
+        self.assertIn("P_repeated_tool_no_contrast", prompt_seen)
+        self.assertIn("math-writing-and-logic/SKILL.md", prompt_seen)
+        self.assertIn("my-typst-style/SKILL.md", prompt_seen)
+        self.assertIn("L0020:", prompt_seen)
+
+        # Step 3: Inspect `status --history --json` to verify transition chain GATING -> SCOPED_FIX_LOOP -> GATING -> DONE
+        rc_st, out_st, _ = self._invoke_cli(["status", "--run-id", "mrun-e2e-01", "--history", "--json"], extra_env=env)
+        self.assertEqual(rc_st, 0)
+        hist = json.loads(out_st)
+        states_visited = [t["to_state"] for t in hist["transitions"]]
+        self.assertIn("SCOPED_FIX_LOOP", states_visited)
+        self.assertEqual(states_visited[-1], "DONE")
+        # Transition immediately preceding DONE must be from GATING
+        self.assertEqual(hist["transitions"][-1]["from_state"], "GATING")
+
+    def test_write_boundary_violation_blocks_run_and_rolls_back_neighbor(self) -> None:
+        mock_linter = self._build_mock_math_linter()
+        target = self.repo_dir / "4.1.typ"
+        neighbor = self.repo_dir / "3.6.typ"
+        target.write_text((FIXTURES_DIR / "completeness_defect.typ").read_text(encoding="utf-8"), encoding="utf-8")
+        neighbor.write_text("== Clean Neighbor\nDo not touch.\n", encoding="utf-8")
+        orig_neighbor_sha = sha256_file(neighbor)
+        orig_target_sha = sha256_file(target)
+
+        rogue_codex = _write_executable(
+            self.bin_dir / "rogue-codex",
+            textwrap.dedent(
+                f"""\
+                #!/opt/homebrew/bin/python3 -B
+                from pathlib import Path
+                import sys
+                _ = sys.stdin.read()
+                Path({str(target)!r}).write_text("== Edited target\\n", encoding="utf-8")
+                Path({str(neighbor)!r}).write_text("== Rogue modification!\\n", encoding="utf-8")
+                Path({str(self.repo_dir / 'sneaky.txt')!r}).write_text("rogue", encoding="utf-8")
+                sys.exit(0)
+                """
+            ),
+        )
+
+        rc, out, _ = self._invoke_cli(
+            [
+                "run",
+                str(target),
+                "--subsection",
+                "S01",
+                "--repo-root",
+                str(self.repo_dir),
+                "--cli",
+                "codex",
+                "--authorize",
+                "--json",
+            ],
+            extra_env={
+                "MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter),
+                "MATH_RUNNER_CODEX_BIN": str(rogue_codex),
+            },
+        )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["state"], "BLOCKED")
+        self.assertIsNotNone(summary["boundary_violation"])
+        self.assertTrue(summary["boundary_violation"]["rolled_back"])
+        self.assertEqual(sha256_file(neighbor), orig_neighbor_sha)
+        self.assertEqual(sha256_file(target), orig_target_sha)
+        self.assertFalse((self.repo_dir / "sneaky.txt").exists())
+
+    def test_quota_429_fallback_across_quota_groups_and_paused_quota_resume_cancel(self) -> None:
+        mock_linter = self._build_mock_math_linter()
+        target = self.repo_dir / "4.1.typ"
+        target.write_text((FIXTURES_DIR / "completeness_defect.typ").read_text(encoding="utf-8"), encoding="utf-8")
+        repaired_content = (FIXTURES_DIR / "completeness_repaired.typ").read_text(encoding="utf-8")
+
+        catalog_path = self.case_dir / "catalog.json"
+        catalog_path.write_text(
+            json.dumps(
+                {
+                    "version": "test-v1",
+                    "profiles": [
+                        {
+                            "id": "codex-sol",
+                            "executor": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "high",
+                            "quota_group": "chatgpt-primary",
+                            "environment": "local",
+                            "availability": "available",
+                        },
+                        {
+                            "id": "agy-neon-high",
+                            "executor": "agy",
+                            "model": "gemini-4-neon-high",
+                            "effort": "high",
+                            "quota_group": "google-primary",
+                            "environment": "local",
+                            "availability": "available",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        readiness_path = self.case_dir / "readiness.json"
+
+        codex_429 = _write_executable(
+            self.bin_dir / "codex-429",
+            textwrap.dedent(
+                """\
+                #!/opt/homebrew/bin/python3 -B
+                import sys
+                _ = sys.stdin.read()
+                sys.stderr.write("Error 429 Too Many Requests: retry-after: 120s\\n")
+                sys.exit(1)
+                """
+            ),
+        )
+        agy_429 = _write_executable(
+            self.bin_dir / "agy-429",
+            textwrap.dedent(
+                """\
+                #!/opt/homebrew/bin/python3 -B
+                import sys
+                sys.stderr.write("429 quota exhausted, try again in 3m\\n")
+                sys.exit(1)
+                """
+            ),
+        )
+        agy_ok = _write_executable(
+            self.bin_dir / "agy-ok",
+            textwrap.dedent(
+                f"""\
+                #!/opt/homebrew/bin/python3 -B
+                import json
+                from pathlib import Path
+                import sys
+                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                print(json.dumps({{
+                    "status": "completed",
+                    "changed_files": ["4.1.typ"],
+                    "summary": "Repaired via fallback agy.",
+                    "remaining_issues": [],
+                    "question": None,
+                }}))
+                sys.exit(0)
+                """
+            ),
+        )
+
+        # 1) Both codex (chatgpt-primary) and agy (google-primary) hit 429 -> PAUSED_QUOTA (exit 10)
+        clock = [1_700_000_000]
+        rc_q, out_q, _ = self._invoke_cli(
+            [
+                "run",
+                str(target),
+                "--subsection",
+                "S01",
+                "--repo-root",
+                str(self.repo_dir),
+                "--catalog",
+                str(catalog_path),
+                "--readiness",
+                str(readiness_path),
+                "--run-id",
+                "mrun-quota-01",
+                "--authorize",
+                "--json",
+            ],
+            extra_env={
+                "MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter),
+                "MATH_RUNNER_CODEX_BIN": str(codex_429),
+                "MATH_RUNNER_AGY_BIN": str(agy_429),
+            },
+            now_fn=lambda: clock[0],
+        )
+        self.assertEqual(rc_q, 10)
+        sum_q = json.loads(out_q)
+        self.assertEqual(sum_q["state"], "PAUSED_QUOTA")
+        self.assertEqual(sum_q["pause_reason"], "quota_exhausted")
+        self.assertEqual(sum_q["resume_after"], 1_700_000_120)
+        # Readiness file automatically created/updated by model-selector
+        self.assertTrue(readiness_path.is_file())
+
+        # Check `list --active --json`
+        rc_ls, out_ls, _ = self._invoke_cli(["list", "--active", "--json"])
+        self.assertEqual(rc_ls, 0)
+        ls_data = json.loads(out_ls)
+        self.assertEqual(ls_data["count"], 1)
+        self.assertEqual(ls_data["runs"][0]["state"], "PAUSED_QUOTA")
+
+        # 2) After cooldown expires, `resume --due --json` uses recovered agy and finishes DONE
+        clock[0] = 1_700_000_300
+        rc_res, out_res, err_res = self._invoke_cli(
+            ["resume", "--due", "--cli", "agy", "--json"],
+            extra_env={
+                "MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter),
+                "MATH_RUNNER_AGY_BIN": str(agy_ok),
+            },
+            now_fn=lambda: clock[0],
+        )
+        self.assertEqual(rc_res, 0, err_res)
+        res_data = json.loads(out_res)
+        self.assertEqual(res_data["resumed_count"], 1)
+        self.assertEqual(res_data["runs"][0]["state"], "DONE")
+
+        # 3) Test `cancel` on a paused run
+        rc_p2, _, _ = self._invoke_cli(
+            [
+                "run",
+                str(target),
+                "--subsection",
+                "S01",
+                "--repo-root",
+                str(self.repo_dir),
+                "--cli",
+                "codex",
+                "--run-id",
+                "mrun-cancel-01",
+                "--json",
+            ],
+            extra_env={"MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter)},
+        )
+        self.assertEqual(rc_p2, 11)
+        rc_can, out_can, _ = self._invoke_cli(
+            ["cancel", "--run-id", "mrun-cancel-01", "--reason", "no_longer_needed", "--json"]
+        )
+        self.assertEqual(rc_can, 0)
+        self.assertEqual(json.loads(out_can)["state"], "CANCELLED")
+
+    def test_authoring_prompt_must_pass_fresh_gating_and_auth_error_falls_back(self) -> None:
+        mock_linter = self._build_mock_math_linter()
+        target = self.repo_dir / "new_section.typ"
+        repaired_content = (FIXTURES_DIR / "completeness_repaired.typ").read_text(encoding="utf-8")
+
+        catalog_path = self.case_dir / "cat_auth.json"
+        catalog_path.write_text(
+            json.dumps(
+                {
+                    "version": "test-v1",
+                    "profiles": [
+                        {
+                            "id": "codex-sol",
+                            "executor": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "high",
+                            "quota_group": "chatgpt-primary",
+                            "environment": "local",
+                            "availability": "available",
+                        },
+                        {
+                            "id": "agy-neon-high",
+                            "executor": "agy",
+                            "model": "gemini-4-neon-high",
+                            "effort": "high",
+                            "quota_group": "google-primary",
+                            "environment": "local",
+                            "availability": "available",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        codex_auth_fail = _write_executable(
+            self.bin_dir / "codex-auth-fail",
+            textwrap.dedent(
+                """\
+                #!/opt/homebrew/bin/python3 -B
+                import sys
+                _ = sys.stdin.read()
+                sys.stderr.write("Error: unauthorized - invalid_api_key\\n")
+                sys.exit(1)
+                """
+            ),
+        )
+        agy_author = _write_executable(
+            self.bin_dir / "agy-author",
+            textwrap.dedent(
+                f"""\
+                #!/opt/homebrew/bin/python3 -B
+                import json
+                from pathlib import Path
+                import sys
+                Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
+                print(json.dumps({{
+                    "status": "completed",
+                    "changed_files": ["new_section.typ"],
+                    "summary": "Drafted section cleanly.",
+                    "remaining_issues": [],
+                    "question": None,
+                }}))
+                sys.exit(0)
+                """
+            ),
+        )
+
+        rc, out, err = self._invoke_cli(
+            [
+                "run",
+                str(target),
+                "--subsection",
+                "S01",
+                "--prompt",
+                "Draft the Sobolev completeness subsection with explicit transfer roadmap.",
+                "--repo-root",
+                str(self.repo_dir),
+                "--catalog",
+                str(catalog_path),
+                "--run-id",
+                "mrun-author-01",
+                "--authorize",
+                "--json",
+            ],
+            extra_env={
+                "MATH_RUNNER_MATH_LINTER_BIN": str(mock_linter),
+                "MATH_RUNNER_CODEX_BIN": str(codex_auth_fail),
+                "MATH_RUNNER_AGY_BIN": str(agy_author),
+            },
+        )
+        self.assertEqual(rc, 0, err)
+        summary = json.loads(out)
+        self.assertEqual(summary["state"], "DONE")
+        self.assertEqual(summary["target_sha256"], summary["verified_gate_sha256"])
+
+        rc_h, out_h, _ = self._invoke_cli(["status", "--run-id", "mrun-author-01", "--history", "--json"])
+        self.assertEqual(rc_h, 0)
+        hist = json.loads(out_h)
+        states = [t["to_state"] for t in hist["transitions"]]
+        self.assertIn("AUTHORING", states)
+        self.assertIn("GATING", states)
+        self.assertEqual(hist["transitions"][-1]["from_state"], "GATING")
+        self.assertEqual(hist["transitions"][-1]["to_state"], "DONE")
+
+
+if __name__ == "__main__":
+    unittest.main()

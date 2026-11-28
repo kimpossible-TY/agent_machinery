@@ -1,0 +1,275 @@
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from model_selector import cli
+from model_selector.core import InvalidInput
+from model_selector.readiness import load_readiness, resolve_catalog, update_readiness
+
+ROOT = Path(__file__).resolve().parents[1]
+TASK_PLANNER_BIN = Path("/Users/taeyoung/Developer/task-planner/bin/task-planner")
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))
+        self.example_catalog = json.loads((ROOT / "examples/catalog.json").read_text(encoding="utf-8"))
+        self.decision = json.loads((ROOT / "examples/decision.json").read_text(encoding="utf-8"))
+        self.task = json.loads((ROOT / "examples/task.json").read_text(encoding="utf-8"))
+
+    def _run_cli(self, argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli.main(argv)
+        return code, buf.getvalue()
+
+    def test_unknown_baseline_never_auto_promoted_and_operator_verification_works(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            update_readiness(
+                rpath,
+                event="set-availability",
+                profile_id="agy-neon-high",
+                availability="available",
+                verified_by="operator",
+                now=1000,
+            )
+            r = load_readiness(rpath)
+            resolved = resolve_catalog(self.local_catalog, r, now=1000)
+            self.assertIn("+readiness:", resolved["version"])
+
+            by_id = {p["id"]: p for p in resolved["profiles"]}
+            self.assertEqual(by_id["agy-neon-high"]["availability"], "available")
+            # Every other profile in catalog.local.json stays unknown.
+            self.assertEqual(by_id["codex-sol"]["availability"], "unknown")
+            self.assertEqual(by_id["agy-hydrogen-low"]["availability"], "unknown")
+
+    def test_unverified_available_promotion_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            with self.assertRaises(InvalidInput):
+                update_readiness(
+                    rpath,
+                    event="set-availability",
+                    profile_id="codex-sol",
+                    availability="available",
+                    verified_by=None,
+                    now=1000,
+                )
+            # Direct hand-crafted unverified availability in file is also rejected.
+            bad_path = Path(directory) / "bad.json"
+            bad_path.write_text(json.dumps({
+                "schema_version": 1,
+                "updated_at": 1000,
+                "profiles": {"codex-sol": {"availability": "available"}},
+                "quota_groups": {},
+            }))
+            bad_path.chmod(0o600)
+            with self.assertRaises(InvalidInput):
+                load_readiness(bad_path)
+
+    def test_quota_429_masks_group_until_expiry_without_promoting_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            # Verify only agy-neon-high; leave agy-hydrogen-low as unknown.
+            update_readiness(
+                rpath,
+                event="set-availability",
+                profile_id="agy-neon-high",
+                availability="available",
+                verified_by="operator",
+                now=1000,
+            )
+            # Hit 429 on google-primary until 2000.
+            update_readiness(
+                rpath,
+                event="quota_429",
+                quota_group="google-primary",
+                blocked_until=2000,
+                source_run_id="run-1",
+                now=1100,
+            )
+            # A shorter subsequent 429 must NOT shorten blocked_until=2000.
+            update_readiness(
+                rpath,
+                event="quota_429",
+                quota_group="google-primary",
+                blocked_until=1500,
+                source_run_id="run-2",
+                now=1200,
+            )
+            r = load_readiness(rpath)
+            self.assertEqual(r["quota_groups"]["google-primary"]["blocked_until"], 2000)
+
+            # During cooldown (now=1999): all google-primary profiles are unavailable.
+            masked = resolve_catalog(self.local_catalog, r, now=1999)
+            by_id_masked = {p["id"]: p for p in masked["profiles"]}
+            self.assertEqual(by_id_masked["agy-neon-high"]["availability"], "unavailable")
+            self.assertEqual(by_id_masked["opencode-neon-high"]["availability"], "unavailable")
+
+            # After cooldown (now=2000): agy-neon-high returns to available, unknown stays unknown.
+            unmasked = resolve_catalog(self.local_catalog, r, now=2000)
+            by_id_unmasked = {p["id"]: p for p in unmasked["profiles"]}
+            self.assertEqual(by_id_unmasked["agy-neon-high"]["availability"], "available")
+            self.assertEqual(by_id_unmasked["opencode-neon-high"]["availability"], "unknown")
+
+    def test_auth_error_demotes_even_after_cooldown_expiry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            update_readiness(
+                rpath,
+                event="set-availability",
+                profile_id="codex-sol",
+                availability="available",
+                verified_by="live_probe",
+                now=1000,
+            )
+            update_readiness(
+                rpath,
+                event="quota_429",
+                quota_group="chatgpt-primary",
+                blocked_until=1500,
+                now=1100,
+            )
+            update_readiness(
+                rpath,
+                event="auth_error",
+                profile_id="codex-sol",
+                now=1200,
+            )
+            r = load_readiness(rpath)
+            resolved = resolve_catalog(self.local_catalog, r, now=3000)
+            by_id = {p["id"]: p for p in resolved["profiles"]}
+            self.assertEqual(by_id["codex-sol"]["availability"], "unavailable")
+
+    def test_symlink_and_loose_permissions_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            good = root / "good.json"
+            update_readiness(
+                good,
+                event="set-availability",
+                profile_id="codex-sol",
+                availability="available",
+                verified_by="operator",
+                now=1000,
+            )
+            good.chmod(0o644)
+            with self.assertRaises(InvalidInput):
+                load_readiness(good)
+            good.chmod(0o600)
+
+            link = root / "link.json"
+            link.symlink_to(good)
+            with self.assertRaises(InvalidInput):
+                load_readiness(link)
+            with self.assertRaises(InvalidInput):
+                update_readiness(link, event="quota_429", quota_group="chatgpt-primary", blocked_until=2000, now=1000)
+
+    def test_concurrent_update_readiness_preserves_all_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+            procs = []
+            for idx in range(6):
+                cmd = [
+                    sys.executable, "-B", "-m", "model_selector.cli", "update-readiness",
+                    "--readiness", str(rpath),
+                    "--event", "quota_429",
+                    "--quota-group", f"qg-{idx}",
+                    "--blocked-until", str(2000 + idx),
+                    "--now", "1000",
+                ]
+                procs.append(subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for proc in procs:
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0, msg=err or out)
+
+            r = load_readiness(rpath)
+            self.assertEqual(set(r["quota_groups"].keys()), {f"qg-{i}" for i in range(6)})
+            for idx in range(6):
+                self.assertEqual(r["quota_groups"][f"qg-{idx}"]["blocked_until"], 2000 + idx)
+
+    def test_resolve_catalog_cli_compatible_with_task_planner_preflight(self):
+        if not TASK_PLANNER_BIN.exists():
+            self.skipTest("task-planner binary not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rpath = root / "readiness.local.json"
+            resolved_path = root / "resolved-catalog.json"
+            plan_path = root / "plan.json"
+
+            # Verify one local profile available.
+            code, _ = self._run_cli([
+                "update-readiness", "--readiness", str(rpath),
+                "--event", "set-availability", "--profile", "agy-neon-high",
+                "--availability", "available", "--verified-by", "operator", "--now", "1000",
+            ])
+            self.assertEqual(code, 0)
+
+            code, _ = self._run_cli([
+                "resolve-catalog", "--catalog", str(ROOT / "config/catalog.local.json"),
+                "--readiness", str(rpath), "--now", "1000", "--output", str(resolved_path),
+            ])
+            self.assertEqual(code, 0)
+
+            plan = {
+                "schema_version": 1,
+                "plan_id": "readiness-preflight-test-v1",
+                "project_root": str(root),
+                "goal": "Check resolved catalog compatibility",
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "Run task",
+                        "goal": "Edit a file",
+                        "depends_on": [],
+                        "acceptance": ["File updated"],
+                        "verification": ["true"],
+                        "write_paths": ["a.txt"],
+                        "read_paths": [],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "role": "worker",
+                    }
+                ],
+            }
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+            ok = subprocess.run(
+                [str(TASK_PLANNER_BIN), "preflight", "--plan", str(plan_path), "--catalog", str(resolved_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stdout + ok.stderr)
+            self.assertEqual(json.loads(ok.stdout)["status"], "compatible")
+
+            # Now cool down google-primary and re-resolve -> task-planner preflight blocks!
+            code, _ = self._run_cli([
+                "update-readiness", "--readiness", str(rpath),
+                "--event", "quota_429", "--quota-group", "google-primary",
+                "--blocked-until", "2000", "--now", "1200",
+            ])
+            self.assertEqual(code, 0)
+            code, _ = self._run_cli([
+                "resolve-catalog", "--catalog", str(ROOT / "config/catalog.local.json"),
+                "--readiness", str(rpath), "--now", "1200", "--output", str(resolved_path),
+            ])
+            self.assertEqual(code, 0)
+
+            blocked = subprocess.run(
+                [str(TASK_PLANNER_BIN), "preflight", "--plan", str(plan_path), "--catalog", str(resolved_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(blocked.returncode, 2, msg=blocked.stdout + blocked.stderr)
+            self.assertEqual(json.loads(blocked.stdout)["status"], "blocked")
+
+
+if __name__ == "__main__":
+    unittest.main()

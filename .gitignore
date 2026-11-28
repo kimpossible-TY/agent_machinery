@@ -1,0 +1,38 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.*
+
+# Python & Tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+
+# Runtime state, databases & caches
+state/
+.state/
+.cache/
+.test-work/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+model-selector/.opencode/
+
+# Separate Git repository (managed as a worktree of typst-packages)
+linters/typst-linter/
+
+# Large ad-hoc experiment scratch & raw API dumps
+math-runner/test/e2e_4_1_dense_tail/
+common-tools/archive/
+linters/math-agent-linter/test/ab_4_1/
+linters/math-agent-linter/test/dense_para/

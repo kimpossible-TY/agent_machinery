@@ -1,0 +1,56 @@
+{
+  "version": "example-1",
+  "profiles": [
+    {
+      "id": "fast",
+      "executor": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high",
+      "environment": "local",
+      "quota_group": "chatgpt-primary",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 1,
+      "priority": 1
+    },
+    {
+      "id": "standard",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "environment": "local",
+      "quota_group": "chatgpt-primary",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available",
+      "capability_tier": 2,
+      "usage_rank": 2,
+      "latency_rank": 2,
+      "priority": 2
+    },
+    {
+      "id": "deep",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "xhigh",
+      "environment": "local",
+      "quota_group": "chatgpt-primary",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available",
+      "capability_tier": 3,
+      "usage_rank": 4,
+      "latency_rank": 4,
+      "priority": 3
+    }
+  ]
+}

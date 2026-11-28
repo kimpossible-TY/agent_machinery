@@ -1,0 +1,78 @@
+{
+  "method": "existing_shared_GLOBAL_instructions",
+  "connected": 13,
+  "profile_changes": 0,
+  "common_instructions": "/Users/taeyoung/Developer/agent_skills/GLOBAL.md",
+  "entrypoint": "/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common",
+  "before_sha256": "a546ffeb5b020994b49d79343d6b1160f901c1b111b5cd8d3202a87442824c1d",
+  "after_sha256": "8886a546029971e88c9114d8b1d23420eb07eb79a86989f396840574f7110681",
+  "original_bytes_preserved_as_prefix": true,
+  "bots": [
+    {
+      "name": "UI Design Reviewer",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Typst Linter PM",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Code Tester",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Task Planner",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Storage Manager",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Typst Supporter",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Dogfood Eater",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "PDE PM",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Model selector",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Docs Auditor",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Code Reviewer",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Lagrangian",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    },
+    {
+      "name": "Primary",
+      "shared_reference_verified": true,
+      "profile_unchanged": true
+    }
+  ],
+  "activation": "When each bot next reads its existing GLOBAL.md instructions; no bot/model invocation performed."
+}

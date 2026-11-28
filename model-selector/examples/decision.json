@@ -1,0 +1,36 @@
+{
+  "answers": {
+    "spec_sufficient": {
+      "type": "noul",
+      "noul": 0.95,
+      "confidence": 0.95
+    },
+    "needs_visual": {
+      "type": "noul",
+      "noul": 0.05,
+      "confidence": 0.95
+    },
+    "complexity": {
+      "type": "score",
+      "score": 1.9,
+      "probabilities": {
+        "0": 0,
+        "1": 0.1,
+        "2": 0.9,
+        "3": 0
+      },
+      "confidence": 0.9
+    },
+    "impact": {
+      "type": "score",
+      "score": 1,
+      "probabilities": {
+        "0": 0,
+        "1": 1,
+        "2": 0,
+        "3": 0
+      },
+      "confidence": 1
+    }
+  }
+}

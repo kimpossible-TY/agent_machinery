@@ -1,0 +1,670 @@
+"""Model-selector and direct `--cli` routing, readiness cooldown updates, and cross-quota-group fallback."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+from .config import MathRunnerConfig
+from .workspace_guard import sha256_file
+
+# Default ordered profile priority for Math + Typst from GLOBAL.md:
+# 1. codex Sol (high) -> 2. agy Gemini 4 Neon -> 3. opencode Gemini 4 Neon
+# -> 4. agy Gemini 4 Hydrogen (high) -> 5. opencode DeepSeek
+DEFAULT_MATH_PROFILE_ORDER: tuple[str, ...] = (
+    "codex-sol",
+    "agy-neon-high",
+    "opencode-neon-high",
+    "agy-hydrogen-high",
+    "opencode-deepseek",
+)
+
+DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
+    "codex": {
+        "id": "direct-codex",
+        "executor": "codex",
+        "model": "gpt-6.1-sol",
+        "effort": "high",
+        "quota_group": "chatgpt-primary",
+    },
+    "agy": {
+        "id": "direct-agy",
+        "executor": "agy",
+        "model": "gemini-4-neon-high",
+        "effort": "high",
+        "quota_group": "google-primary",
+    },
+    "opencode": {
+        "id": "direct-opencode",
+        "executor": "opencode",
+        "model": "google/antigravity-gemini-4-neon-high",
+        "effort": "model-defined",
+        "quota_group": "google-primary",
+    },
+}
+
+
+def _selector_env(config: MathRunnerConfig) -> dict[str, str]:
+    src = str(config.model_selector_root / "src")
+    prev = os.environ.get("PYTHONPATH", "")
+    return {"PYTHONPATH": f"{src}:{prev}" if prev else src}
+
+
+def _run_json_tool(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> tuple[int, dict | None, str]:
+    merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    parsed = None
+    raw = (proc.stdout or "").strip()
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+    return proc.returncode, parsed, proc.stderr or proc.stdout
+
+
+def resolve_catalog(
+    config: MathRunnerConfig,
+    *,
+    catalog_path: str,
+    readiness_path: str,
+    output_path: str,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "resolve-catalog",
+        "--catalog",
+        catalog_path,
+        "--readiness",
+        readiness_path,
+        "--output",
+        output_path,
+    ]
+    if now is not None:
+        argv.extend(["--now", str(now)])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def recommend_model(
+    config: MathRunnerConfig,
+    *,
+    task_path: str,
+    catalog_path: str,
+    state_path: str,
+    readiness_path: str | None = None,
+    decision_file: str | None = None,
+    live: bool = False,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "recommend",
+        "--task",
+        task_path,
+        "--catalog",
+        catalog_path,
+        "--state",
+        state_path,
+    ]
+    if readiness_path:
+        argv.extend(["--readiness", readiness_path])
+        if now is not None:
+            argv.extend(["--now", str(now)])
+    if decision_file:
+        argv.extend(["--decision-file", decision_file])
+    elif live:
+        argv.append("--live")
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def update_readiness(
+    config: MathRunnerConfig,
+    *,
+    readiness_path: str,
+    event: str,
+    profile_id: str | None = None,
+    quota_group: str | None = None,
+    blocked_until: int | None = None,
+    source_run_id: str | None = None,
+    reason: str | None = None,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    if not readiness_path:
+        return 0, None, ""
+    if not (config.model_selector_root / "src" / "model_selector").is_dir():
+        return 0, None, "model_selector_unavailable"
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "update-readiness",
+        "--readiness",
+        readiness_path,
+        "--event",
+        event,
+    ]
+    if profile_id:
+        argv.extend(["--profile", profile_id])
+    if quota_group:
+        argv.extend(["--quota-group", quota_group])
+    if blocked_until is not None:
+        argv.extend(["--blocked-until", str(blocked_until)])
+    if source_run_id:
+        argv.extend(["--source-run-id", source_run_id])
+    if reason:
+        argv.extend(["--reason", reason])
+    if now is not None:
+        argv.extend(["--now", str(now)])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def build_math_selector_input(
+    *,
+    target_file: str,
+    scope: dict,
+    has_authoring_prompt: bool,
+    requested_profile: str | None = None,
+    blocked_quota_groups: list[str] | None = None,
+) -> dict:
+    mode = str(scope.get("mode") or "section")
+    sub_ids = [str(s) for s in (scope.get("subsection_ids") or []) if s]
+    sub_desc = ", ".join(sub_ids) if sub_ids else "file-wide"
+    raw_lines = scope.get("lines")
+    if isinstance(raw_lines, (list, tuple)) and len(raw_lines) == 2:
+        line_desc = f"lines {int(raw_lines[0])}:{int(raw_lines[1])}"
+    else:
+        line_desc = "full scope span"
+    doc_stage = bool(scope.get("document_stage"))
+
+    if has_authoring_prompt:
+        goal = (
+            f"Execute a deterministic math-runner authoring workflow on target Typst source file "
+            f"{target_file} (scope mode={mode}, subsections=[{sub_desc}], range={line_desc}, "
+            f"document_stage={doc_stage}). Prerequisite handoff: math-runner provides the explicit "
+            f"operator authoring prompt specifying the mathematical definitions, propositions/theorems, "
+            f"and proofs to write, the exact target file path {target_file}, the resolved scope metadata, "
+            f"and local style/exposition reference guides (math-writing-and-logic/SKILL.md and "
+            f"my-typst-style/SKILL.md). Draft or update only {target_file} in-place while preserving "
+            f"all other repository files byte-identically under a SHA-256 workspace boundary snapshot, "
+            f"return the structured JSON worker result, and satisfy the headless 4-stage CLI "
+            f"verification gate; no viewing or operating of any rendered UI, database, or network "
+            f"service is required."
+        )
+    else:
+        goal = (
+            f"Execute a deterministic context-isolated math-runner scoped repair workflow on target "
+            f"Typst source file {target_file} (scope mode={mode}, subsections=[{sub_desc}], "
+            f"range={line_desc}, document_stage={doc_stage}). Prerequisite handoff: math-runner first "
+            f"runs its read-only 4-stage Typst and mathematical exposition gate and hands the worker "
+            f"failing repair_targets with exact subsection IDs, block/equation IDs, 1-based line ranges, "
+            f"defect template_id codes, concrete repair prescriptions, numbered source window excerpts "
+            f"with enclosing theorem/definition statements, and local style/exposition reference guides "
+            f"(math-writing-and-logic/SKILL.md and my-typst-style/SKILL.md). Apply surgical in-place "
+            f"Typst edits strictly inside {target_file} to resolve every reported defect without "
+            f"compressing surrounding mathematical arguments, preserving all other repository files "
+            f"byte-identically under a SHA-256 workspace boundary guard, and return the structured JSON "
+            f"worker result; no viewing or operating of any rendered UI, database, or network service "
+            f"is required."
+        )
+
+    stage4_criterion = (
+        "Stage 4 (math-agent-linter document-check --theme both): headless CLI compilation of light "
+        "and dark excerpt PDFs exits 0 and passes cross-subsection document exposition checks with "
+        "zero remaining defects; no interactive GUI or visual viewer operation is required."
+        if doc_stage
+        else "Stage 4 (math-agent-linter document-check): not active when document_stage=False for "
+        "this scoped run (Stages 1-3 govern completion); if document_stage=True is enabled, headless "
+        "CLI light/dark compilation and document-check must also exit 0 without GUI operation."
+    )
+    acceptance = [
+        (
+            f"Single-file SHA-256 write boundary: modify only {target_file}; creating, modifying, or "
+            "deleting any other repository file is forbidden and verified byte-identically by SHA-256 "
+            "workspace snapshot."
+        ),
+        (
+            "Stage 1 (typst-lint check-authoring): headless CLI check exits 0 with zero Typst syntax "
+            "errors and zero authoring rule violations (parenthesized math scripts, non-empty citation-free "
+            "theorem block titles, blank lines around #paragraph_tab and #proof[...], no lists or "
+            "scaffolding labels inside proofs, text-only #highlight[...])."
+        ),
+        (
+            f"Stage 2 (math-agent-linter section-check on subsections [{sub_desc}], {line_desc}): "
+            "headless CLI check exits 0 with passed=true, tier1_math_gate_passed=true, and zero "
+            "remaining exposition or mathematical rigor defects."
+        ),
+        (
+            f"Stage 3 (math-agent-linter reader-check on proof paragraphs in [{sub_desc}], {line_desc}): "
+            "headless CLI check exits 0 with passed=true across opening state-gap/roadmap, "
+            "purpose-before-operation, and repeated-tool role contrast."
+        ),
+        stage4_criterion,
+        (
+            "Worker output contract: return a single valid JSON object matching "
+            "{status:'completed', changed_files:[...], summary:'...', remaining_issues:[], question:null}, "
+            "followed by a fresh headless GATING checkpoint with target_sha256 == verified_gate_sha256."
+        ),
+    ]
+
+    task_body: dict = {
+        "goal": goal,
+        "acceptance": acceptance,
+        "required_tools": ["repository", "shell"],
+        "preference": "quality",
+        "environment": "local",
+    }
+    if requested_profile:
+        task_body["requested_profile"] = requested_profile
+    if blocked_quota_groups:
+        task_body["blocked_quota_groups"] = list(blocked_quota_groups)
+
+    fingerprint_source = {
+        "target_file": target_file,
+        "scope": scope,
+        "mode": "authoring" if has_authoring_prompt else "repair",
+        "task": task_body,
+    }
+    fp = hashlib.sha256(
+        json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    stem = Path(target_file).stem.replace(" ", "_") or "typst"
+    return {
+        "task_id": f"math-runner:{stem}:{fp}",
+        **task_body,
+    }
+
+
+def _read_readiness_cooldowns(readiness_path: str | None, *, now: int) -> tuple[dict[str, int], set[str]]:
+    """Inspect readiness JSON directly for active quota cooldown timestamps and unavailable profiles."""
+    group_resets: dict[str, int] = {}
+    disabled_profiles: set[str] = set()
+    if not readiness_path or not Path(readiness_path).is_file():
+        return group_resets, disabled_profiles
+    try:
+        raw = json.loads(Path(readiness_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return group_resets, disabled_profiles
+    if not isinstance(raw, dict):
+        return group_resets, disabled_profiles
+
+    qgroups = raw.get("quota_groups") or raw.get("cooldowns") or {}
+    if isinstance(qgroups, dict):
+        for gname, ginfo in qgroups.items():
+            if isinstance(ginfo, dict):
+                bu = ginfo.get("blocked_until")
+                if isinstance(bu, int) and bu > now:
+                    group_resets[str(gname)] = bu
+            elif isinstance(ginfo, int) and ginfo > now:
+                group_resets[str(gname)] = ginfo
+
+    profs = raw.get("profiles") or {}
+    if isinstance(profs, dict):
+        for pid, pinfo in profs.items():
+            if isinstance(pinfo, dict):
+                avail = pinfo.get("availability")
+                if avail in ("unavailable", "blocked", "disabled"):
+                    disabled_profiles.add(str(pid))
+                bu = pinfo.get("blocked_until")
+                if isinstance(bu, int) and bu > now:
+                    disabled_profiles.add(str(pid))
+    return group_resets, disabled_profiles
+
+
+def _normalize_profile_entry(entry: dict) -> dict:
+    return {
+        "id": str(entry["id"]),
+        "executor": str(entry["executor"]),
+        "model": str(entry["model"]),
+        "effort": str(entry.get("effort") or "default"),
+        "quota_group": str(entry.get("quota_group") or f"{entry['executor']}-default"),
+        "environment": str(entry.get("environment") or "local"),
+    }
+
+
+def _format_selector_question(sel_out: dict, status: str | None) -> str:
+    for key in ("question", "clarification_question"):
+        raw_q = sel_out.get(key)
+        if isinstance(raw_q, str) and raw_q.strip():
+            return raw_q.strip()
+    rcodes = sel_out.get("reason_codes")
+    if isinstance(rcodes, list):
+        cleaned = [str(code).strip() for code in rcodes if str(code).strip()]
+        if cleaned:
+            return f"model-selector {status or 'paused'}: {', '.join(cleaned)}"
+    return f"model-selector {status or 'paused'}"
+
+
+def _resolve_deterministic_catalog_candidates(
+    *,
+    effective_catalog_path: str | None,
+    catalog_path: str | None,
+    profile_id: str | None,
+    readiness_disabled: set[str],
+    blocked_groups: set[str],
+    group_resets: dict[str, int],
+    resolved_catalog_sha: str | None,
+) -> dict:
+    profiles_by_id: dict[str, dict] = {}
+    cat_source = effective_catalog_path or catalog_path
+    if cat_source and Path(cat_source).is_file():
+        try:
+            cat_data = json.loads(Path(cat_source).read_text(encoding="utf-8"))
+            for p in cat_data.get("profiles", []):
+                if isinstance(p, dict) and "id" in p:
+                    profiles_by_id[str(p["id"])] = p
+        except (OSError, ValueError):
+            pass
+
+    if profile_id and profile_id not in profiles_by_id:
+        return {"status": "error", "error": f"unknown_profile:{profile_id}"}
+
+    ordered_ids: list[str] = []
+    if profile_id:
+        ordered_ids.append(profile_id)
+    for pid in DEFAULT_MATH_PROFILE_ORDER:
+        if pid in profiles_by_id and pid not in ordered_ids:
+            ordered_ids.append(pid)
+    for pid, p in profiles_by_id.items():
+        if pid not in ordered_ids and p.get("environment", "local") == "local":
+            ordered_ids.append(pid)
+
+    candidates: list[dict] = []
+    for pid in ordered_ids:
+        p = profiles_by_id.get(pid)
+        if not p:
+            continue
+        avail = p.get("availability")
+        # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
+        # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
+        if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:
+            continue
+        norm = _normalize_profile_entry(p)
+        if norm["quota_group"] in blocked_groups:
+            continue
+        candidates.append(norm)
+
+    if not candidates:
+        if profiles_by_id and group_resets:
+            return {
+                "status": "paused_quota",
+                "routing_mode": "profile" if profile_id else "catalog_default",
+                "selector_task_id": None,
+                "resolved_catalog_sha": resolved_catalog_sha,
+                "resume_after": min(group_resets.values()),
+            }
+        if not profiles_by_id:
+            # Synthesize local fallback if catalog is absent
+            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol")]
+        else:
+            return {"status": "error", "error": "no_available_profiles"}
+
+    return {
+        "status": "assigned",
+        "routing_mode": "profile" if profile_id else "catalog_default",
+        "selector_task_id": None,
+        "resolved_catalog_sha": resolved_catalog_sha,
+        "candidates": candidates,
+        "quota_resets": sorted(group_resets.values()),
+        "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
+    }
+
+
+def extract_explicit_effort(routing_request: dict | None) -> str | None:
+    """Return the caller's explicit `--effort` override if non-empty and not `'default'`, else `None`."""
+    if not isinstance(routing_request, dict):
+        return None
+    raw = routing_request.get("effort")
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or val == "default":
+        return None
+    return val
+
+
+def resolve_routing_candidates(
+    config: MathRunnerConfig,
+    *,
+    run_dir: Path,
+    target_file: str,
+    scope: dict,
+    has_authoring_prompt: bool,
+    cli: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    profile_id: str | None = None,
+    catalog_path: str | None = None,
+    readiness_path: str | None = None,
+    selector_state_path: str | None = None,
+    decision_file: str | None = None,
+    live_selector: bool = False,
+    blocked_quota_groups: list[str] | None = None,
+    now: int,
+) -> dict:
+    """Resolve ordered CLI/model candidates via direct `--cli`, `model-selector`, or catalog+readiness.
+
+    Preserves whether the caller explicitly requested `--effort` via `explicit_effort` in assigned
+    responses (and never mutates the caller's `routing_request`), while keeping each candidate's
+    profile/default `effort` intact when `effort` is `None`.
+    """
+    explicit_effort = extract_explicit_effort({"effort": effort})
+    group_resets, readiness_disabled = _read_readiness_cooldowns(readiness_path, now=now)
+    blocked_groups = set(blocked_quota_groups or []) | set(group_resets.keys())
+
+    # 1. Direct interactive CLI selection (`--cli codex|agy|opencode [--model ...]`)
+    if cli:
+        if cli not in DIRECT_CLI_DEFAULTS:
+            return {"status": "error", "error": f"unsupported --cli {cli!r}"}
+        base = dict(DIRECT_CLI_DEFAULTS[cli])
+        chosen_model = model or base["model"]
+        chosen_effort = explicit_effort or base["effort"]
+        chosen_group = base["quota_group"]
+        chosen_id = base["id"]
+
+        # Match catalog profile metadata (id / quota_group) when model matches catalog
+        if catalog_path and Path(catalog_path).is_file():
+            try:
+                cat = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+                for p in cat.get("profiles", []):
+                    if p.get("executor") == cli and (
+                        (model and p.get("model") == model) or (not model and p.get("model") == chosen_model)
+                    ):
+                        chosen_group = str(p.get("quota_group") or chosen_group)
+                        chosen_id = str(p.get("id") or chosen_id)
+                        if not explicit_effort and p.get("effort"):
+                            chosen_effort = str(p["effort"])
+                        break
+            except (OSError, ValueError):
+                pass
+        if cli == "opencode" and chosen_model.startswith("opencode/"):
+            chosen_group = "opencode-free"
+
+        candidate = {
+            "id": chosen_id,
+            "executor": cli,
+            "model": chosen_model,
+            "effort": chosen_effort,
+            "quota_group": chosen_group,
+            "environment": "local",
+        }
+        # Explicit `--cli` always attempts the caller-selected CLI first; if it hits 429 at runtime,
+        # `_execute_cli_with_boundary` updates readiness and transitions to PAUSED_QUOTA (exit 10).
+        return {
+            "status": "assigned",
+            "routing_mode": "cli",
+            "selector_task_id": None,
+            "resolved_catalog_sha": None,
+            "candidates": [candidate],
+            "explicit_effort": explicit_effort,
+            "quota_resets": [],
+            "blocked_quota_groups_from_readiness": [],
+        }
+
+    # Resolve catalog with model-selector when readiness file exists
+    resolved_catalog_sha = None
+    effective_catalog_path = catalog_path
+    if (
+        catalog_path
+        and Path(catalog_path).is_file()
+        and readiness_path
+        and Path(readiness_path).is_file()
+        and (config.model_selector_root / "src" / "model_selector").is_dir()
+    ):
+        resolved_out = run_dir / "resolved-catalog.json"
+        rc_res, _, _ = resolve_catalog(
+            config,
+            catalog_path=catalog_path,
+            readiness_path=readiness_path,
+            output_path=str(resolved_out),
+            now=now,
+        )
+        if rc_res == 0 and resolved_out.is_file():
+            effective_catalog_path = str(resolved_out)
+            resolved_catalog_sha = sha256_file(resolved_out)
+
+    # 2. Live or decision-file `model-selector recommend`
+    if live_selector or decision_file:
+        if not catalog_path or not Path(catalog_path).is_file():
+            return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
+        sel_input = build_math_selector_input(
+            target_file=target_file,
+            scope=scope,
+            has_authoring_prompt=has_authoring_prompt,
+            requested_profile=profile_id,
+            blocked_quota_groups=sorted(blocked_groups),
+        )
+        sel_input_path = run_dir / "selector-input.json"
+        sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
+        sel_state = selector_state_path or str(config.default_selector_state)
+        rc, sel_out, err = recommend_model(
+            config,
+            task_path=str(sel_input_path),
+            catalog_path=catalog_path,
+            state_path=sel_state,
+            readiness_path=readiness_path if (readiness_path and Path(readiness_path).is_file()) else None,
+            decision_file=decision_file,
+            live=live_selector,
+            now=now,
+        )
+        if not sel_out:
+            return {
+                "status": "error",
+                "error": f"selector_failed:{(err or '')[:300]}",
+                "exit_code": rc,
+            }
+        s_status = sel_out.get("status")
+        if s_status == "assigned":
+            raw_cands = [sel_out["selection"], *sel_out.get("fallbacks", [])]
+            candidates = [_normalize_profile_entry(c) for c in raw_cands]
+            return {
+                "status": "assigned",
+                "routing_mode": "selector",
+                "selector_task_id": sel_input["task_id"],
+                "resolved_catalog_sha": resolved_catalog_sha,
+                "candidates": candidates,
+                "explicit_effort": explicit_effort,
+                "quota_resets": sorted(group_resets.values()),
+                "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
+                "selector_raw": sel_out,
+            }
+        if s_status in ("needs_review", "needs_clarification", "needs_decision"):
+            # Defense-in-depth: on automated live `--live-selector` runs (without an explicit offline
+            # `decision_file`), fall back cleanly to the deterministic catalog + readiness chain
+            # (`DEFAULT_MATH_PROFILE_ORDER`) while preserving `selector_raw` metadata instead of
+            # stranding the run in PAUSED_APPROVAL with active_candidate=None.
+            if live_selector and not decision_file:
+                fallback = _resolve_deterministic_catalog_candidates(
+                    effective_catalog_path=effective_catalog_path,
+                    catalog_path=catalog_path,
+                    profile_id=profile_id,
+                    readiness_disabled=readiness_disabled,
+                    blocked_groups=blocked_groups,
+                    group_resets=group_resets,
+                    resolved_catalog_sha=resolved_catalog_sha,
+                )
+                if fallback["status"] == "assigned":
+                    return {
+                        **fallback,
+                        "routing_mode": "selector_fallback",
+                        "selector_task_id": sel_input["task_id"],
+                        "explicit_effort": explicit_effort,
+                        "selector_raw": sel_out,
+                        "selector_fallback_reason": s_status,
+                    }
+                if fallback["status"] == "paused_quota":
+                    return {
+                        **fallback,
+                        "routing_mode": "selector_fallback",
+                        "selector_task_id": sel_input["task_id"],
+                        "selector_raw": sel_out,
+                        "selector_fallback_reason": s_status,
+                    }
+                return {
+                    **fallback,
+                    "selector_raw": sel_out,
+                }
+            return {
+                "status": "paused_approval",
+                "pause_reason": s_status,
+                "question": _format_selector_question(sel_out, s_status),
+                "routing_mode": "selector",
+                "selector_task_id": sel_input["task_id"],
+                "resolved_catalog_sha": resolved_catalog_sha,
+                "selector_raw": sel_out,
+            }
+        if group_resets:
+            return {
+                "status": "paused_quota",
+                "routing_mode": "selector",
+                "selector_task_id": sel_input["task_id"],
+                "resolved_catalog_sha": resolved_catalog_sha,
+                "resume_after": min(group_resets.values()),
+                "selector_raw": sel_out,
+            }
+        return {
+            "status": "error",
+            "error": f"selector_{s_status or 'rejected'}",
+            "selector_raw": sel_out,
+        }
+
+    # 3. Explicit `--profile` or deterministic catalog + readiness fallback chain
+    det = _resolve_deterministic_catalog_candidates(
+        effective_catalog_path=effective_catalog_path,
+        catalog_path=catalog_path,
+        profile_id=profile_id,
+        readiness_disabled=readiness_disabled,
+        blocked_groups=blocked_groups,
+        group_resets=group_resets,
+        resolved_catalog_sha=resolved_catalog_sha,
+    )
+    if det.get("status") == "assigned":
+        return {**det, "explicit_effort": explicit_effort}
+    return det

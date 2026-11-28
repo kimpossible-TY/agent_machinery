@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "summary",
+    "question",
+    "patches"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "needs_input", "blocked"]
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise summary of the mathematical and Typst repairs proposed."
+    },
+    "question": {
+      "type": ["string", "null"],
+      "description": "Clarification question when status is needs_input; otherwise null."
+    },
+    "patches": {
+      "type": "array",
+      "description": "Non-overlapping 1-indexed inclusive line replacements in the target .typ file.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "line_start",
+          "line_end",
+          "replacement_text"
+        ],
+        "properties": {
+          "line_start": {
+            "type": "integer",
+            "description": "1-indexed start line (inclusive) of the span to replace."
+          },
+          "line_end": {
+            "type": "integer",
+            "description": "1-indexed end line (inclusive, >= line_start) of the span to replace."
+          },
+          "replacement_text": {
+            "type": "string",
+            "description": "Exact replacement Typst text for lines line_start..line_end without Lxxxx: prefixes."
+          }
+        }
+      }
+    }
+  }
+}

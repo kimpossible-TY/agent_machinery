@@ -1,0 +1,25 @@
+{
+  "unit_tests": 20,
+  "integration": [
+    {
+      "test": "existing_planner_passthrough",
+      "allow_simulation": false,
+      "passed": true
+    },
+    {
+      "test": "existing_planner_passthrough",
+      "allow_simulation": true,
+      "passed": true
+    },
+    {
+      "test": "actual_repo_status",
+      "passed": true,
+      "revision": "5d71618e7ee320edbe759511fe634024fc8104a6",
+      "dirty": true
+    },
+    {
+      "test": "actual_openmausbot_health",
+      "passed": true
+    }
+  ]
+}

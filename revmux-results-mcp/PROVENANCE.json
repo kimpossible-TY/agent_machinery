@@ -1,0 +1,18 @@
+{
+  "approved_identity": {
+    "task_id": "human-synthetic-only",
+    "run_id": "01"
+  },
+  "source_report_sha256": "d061d922a25037684e56b09e28dcb9f61d0a65d6e18be6cfb33a8367986de37f",
+  "source_manifest_sha256": "0c73c6fcf80b8e51b5263d35e8629c390b478fa450b7ed512254ac2d7ed62c54",
+  "fixture_sha256": "feddbee8a9285b6b8458d8386e96c26e35a89818c7f94b9d973025671b14b80d",
+  "checks": [
+    "exact task/run/profile",
+    "matching start/end/duration",
+    "matching agents/stages in report and manifest",
+    "2 of 2 finders and no degradation",
+    "synthesis and verify present",
+    "one major confirmed synthetic empty-query finding"
+  ],
+  "runtime_reads_original_artifacts": false
+}

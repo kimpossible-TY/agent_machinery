@@ -1,0 +1,3 @@
+#!/bin/sh
+base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 2
+exec /opt/homebrew/bin/python3 -I -B "$base/common_tools.py" "$@"

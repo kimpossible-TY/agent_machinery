@@ -1,0 +1,75 @@
+{
+  "version": "revmux-synthetic-fixture-v1",
+  "readiness_note": "SYNTHETIC FIXTURE. Availability is fabricated for offline adapter tests only.",
+  "profiles": [
+    {
+      "id": "codex-luna",
+      "executor": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 1,
+      "priority": 3,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available"
+    },
+    {
+      "id": "codex-terra",
+      "executor": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 2,
+      "usage_rank": 2,
+      "latency_rank": 2,
+      "priority": 2,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available"
+    },
+    {
+      "id": "codex-sol",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 3,
+      "usage_rank": 3,
+      "latency_rank": 3,
+      "priority": 1,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available"
+    },
+    {
+      "id": "codex-sol-deep",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "xhigh",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 3,
+      "usage_rank": 4,
+      "latency_rank": 4,
+      "priority": 4,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "available"
+    }
+  ],
+  "simulation": true
+}

@@ -1,0 +1,290 @@
+"""Subprocess wrappers for task-planner, model-selector, omb-common, and verification commands."""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+
+from .config import RunnerConfig
+
+
+class IntegrationError(RuntimeError):
+    pass
+
+
+def canonical_digest(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_selector_input(plan: dict, task: dict) -> dict:
+    """Capture task inputs and the plan-contract fingerprint before Planner preflight."""
+    contract = {
+        "plan_id": plan["plan_id"],
+        "project_root": plan["project_root"],
+        "plan_goal": plan["goal"],
+        "task": copy.deepcopy(task),
+    }
+    fp = canonical_digest(contract)
+    result = {
+        "task_id": f"{plan['plan_id']}:{task['task_id']}:{fp[:12]}",
+        "goal": task["goal"],
+        "acceptance": list(task["acceptance"]),
+        "required_tools": list(task["required_tools"]),
+        "preference": task.get("preference", "balanced"),
+    }
+    for key in ("environment", "requested_profile", "blocked_quota_groups", "routing_intent"):
+        if key in task:
+            result[key] = copy.deepcopy(task[key])
+    return result
+
+
+def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None = None, timeout: int = 60) -> tuple[int, dict | None, str]:
+    merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    parsed = None
+    raw = (proc.stdout or "").strip()
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+    return proc.returncode, parsed, proc.stderr or proc.stdout
+
+
+def repo_status(config: RunnerConfig, repo_root: str, *, revision: str | None = None) -> tuple[int, dict | None, str]:
+    argv = [config.omb_common_bin, "repo-status", "--repo", repo_root]
+    if revision:
+        argv.extend(["--revision", revision])
+    return _run_json_tool(argv)
+
+
+def verify_files(config: RunnerConfig, repo_root: str, revision: str, paths: list[str]) -> tuple[int, dict | None, str]:
+    argv = [config.omb_common_bin, "verify-files", "--repo", repo_root, "--revision", revision]
+    for rel in paths:
+        argv.extend(["--path", rel])
+    return _run_json_tool(argv)
+
+
+def test_log_unittest(config: RunnerConfig, log_path: str, exit_code: int) -> tuple[int, dict | None, str]:
+    return _run_json_tool([
+        config.omb_common_bin,
+        "test-log",
+        "--format",
+        "unittest",
+        "--file",
+        log_path,
+        "--exit-code",
+        str(exit_code),
+    ])
+
+
+def acceptance_check(config: RunnerConfig, plan_path: str, results_path: str | None = None) -> tuple[int, dict | None, str]:
+    argv = [config.omb_common_bin, "acceptance-check", "--plan", plan_path]
+    if results_path:
+        argv.extend(["--results", results_path])
+    return _run_json_tool(argv)
+
+
+def pm_packet(
+    config: RunnerConfig,
+    *,
+    plan_path: str,
+    handoff_path: str,
+    results_path: str,
+    allow_simulation: bool = False,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.omb_common_bin,
+        "pm-packet",
+        "--plan",
+        plan_path,
+        "--handoff",
+        handoff_path,
+        "--results",
+        results_path,
+    ]
+    if allow_simulation:
+        argv.append("--allow-simulation")
+    return _run_json_tool(argv)
+
+
+def validate_plan(config: RunnerConfig, plan_path: str, *, catalog_path: str | None = None) -> tuple[int, dict | None, str]:
+    argv = [config.task_planner_bin, "validate", "--plan", plan_path]
+    if catalog_path:
+        argv.extend(["--catalog", catalog_path])
+    return _run_json_tool(argv)
+
+
+def _selector_env(config: RunnerConfig) -> dict[str, str]:
+    src = str(config.model_selector_root / "src")
+    prev = os.environ.get("PYTHONPATH", "")
+    return {"PYTHONPATH": f"{src}:{prev}" if prev else src}
+
+
+def resolve_catalog(
+    config: RunnerConfig,
+    *,
+    catalog_path: str,
+    readiness_path: str,
+    output_path: str,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "resolve-catalog",
+        "--catalog",
+        catalog_path,
+        "--readiness",
+        readiness_path,
+        "--output",
+        output_path,
+    ]
+    if now is not None:
+        argv.extend(["--now", str(now)])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def check_candidates(config, packet_path, catalog_path, readiness_path, now):
+    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
+            "--packet", str(packet_path), "--catalog", catalog_path, "--now", str(now)]
+    if readiness_path:
+        argv.extend(["--readiness", readiness_path])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def recommend_model(
+    config: RunnerConfig,
+    *,
+    task_path: str,
+    catalog_path: str,
+    state_path: str,
+    readiness_path: str | None = None,
+    decision_file: str | None = None,
+    live: bool = False,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "recommend",
+        "--task",
+        task_path,
+        "--catalog",
+        catalog_path,
+        "--state",
+        state_path,
+    ]
+    if readiness_path:
+        argv.extend(["--readiness", readiness_path])
+        if now is not None:
+            argv.extend(["--now", str(now)])
+    if live:
+        argv.append("--live")
+    elif decision_file:
+        argv.extend(["--decision-file", decision_file])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def update_readiness(
+    config: RunnerConfig,
+    *,
+    readiness_path: str,
+    event: str,
+    profile_id: str | None = None,
+    quota_group: str | None = None,
+    blocked_until: int | None = None,
+    source_run_id: str | None = None,
+    reason: str | None = None,
+    now: int | None = None,
+) -> tuple[int, dict | None, str]:
+    argv = [
+        config.python_bin,
+        "-B",
+        "-m",
+        "model_selector.cli",
+        "update-readiness",
+        "--readiness",
+        readiness_path,
+        "--event",
+        event,
+    ]
+    if profile_id:
+        argv.extend(["--profile", profile_id])
+    if quota_group:
+        argv.extend(["--quota-group", quota_group])
+    if blocked_until is not None:
+        argv.extend(["--blocked-until", str(blocked_until)])
+    if source_run_id:
+        argv.extend(["--source-run-id", source_run_id])
+    if reason:
+        argv.extend(["--reason", reason])
+    if now is not None:
+        argv.extend(["--now", str(now)])
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
+def run_verification_command(command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300) -> tuple[int, bool]:
+    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    with log_path.open("wb") as out_f:
+        proc = subprocess.Popen(
+            ["/bin/zsh", "-lc", command],
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            code = proc.wait(timeout=timeout_sec)
+            return code, False
+        except subprocess.TimeoutExpired:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait(timeout=5)
+            return -1, True

@@ -1,0 +1,96 @@
+# Task Planner → Model Selector → PM, policy v3
+
+Planner handoff: `/Users/taeyoung/Developer/task-planner/docs/CONTRACT.md`.
+For each `handoff.tasks[]`, pass its `selector_input` unchanged to this CLI. Keep
+the surrounding DAG, `bead_id`, verification steps, project root, resources and
+Beads status in the PM's handoff. The selector does not update these fields.
+
+## CLI invocation
+
+Run from `/Users/taeyoung/Developer/agent_machinery/model-selector`:
+
+```sh
+PYTHONPATH=src python3 -m model_selector.cli recommend \
+  --task /path/to/selector-input.json --catalog /path/to/verified-catalog.json \
+  --live --state .state/production.sqlite3
+```
+
+`--live` uses the Google API and can incur charges. It reads the locally configured
+key without taking a key value in the command line. Only `goal`, `acceptance`, and
+`required_tools` are sent to `decision.evaluate`. Do not copy keys into bot
+profiles, prompts, task JSON, transcripts or logs. No MCP endpoint is implemented
+yet; PM can use this CLI through its permitted shell tools.
+
+Optional `--readiness <PATH>` merges runtime availability overrides and active
+`quota_groups` cooldowns (`blocked_until > now`) over `--catalog` without mutating the
+static catalog file; `resolve-catalog` emits the same merged snapshot for
+`task-planner preflight --catalog`, and `update-readiness` records `quota_429` cooldowns,
+`auth_error` demotions, or explicit operator-verified `set-availability` updates using
+`flock` + atomic replacement. `inventory.py` never promotes availability.
+
+The example catalog is for smoke tests only. Confirm each model ID, effort,
+executor, tool support, quota group, availability and environment before using
+real assignments. Policy tiers/ranks are manual configuration, not measured
+model capabilities. Unknown availability excludes a candidate.
+
+## Result handling (`task-planner pm-packet` compatible)
+
+Selector `status` values remain strictly `{"assigned", "needs_review",
+"needs_clarification", "needs_decision", "unavailable", "error"}` as required by
+`task-planner pm-packet`:
+
+| Exit | Status | `reason_codes` | PM action |
+| --- | --- | --- | --- |
+| 0 | `assigned` | `user_selected_profile`, `eligible_profile_meets_rubric` | Read `selection`/`fallbacks` (`policy_version: "3"` on new assignments, original version on cache hits). Verify DAG readiness and dispatch eligibility separately. |
+| 2 | `needs_clarification` | `missing_acceptance_criteria`, `spec_not_sufficiently_clear` | Forward the returned `clarification_question` to the requirement owner. A changed task needs a new `task_id`. |
+| 2 | `needs_review` | `spec_sufficiency_uncertain`, `low_confidence_binary`, `visual_uncertain`, `score_distribution_missing`, `score_distribution_uncertain`, `uncertain_decision`, `stored_assignment_no_longer_available` | Inspect uncertain binary/score classification, missing distribution, or unavailable cached assignment. Do not silently pick a model. |
+| 2 | `unavailable` | `requested_profile_not_eligible`, `no_available_eligible_profile`, `no_profile_meets_decision_requirements` | Resolve capability tier, `gui`/tool, environment, or quota constraints. |
+| 2 | `needs_decision` | `decision_required` | Run an authorized `--live` evaluation or explicitly select an eligible `requested_profile`. |
+| 1 | `error` | `invalid_input_state_or_provider_failure` | Inspect input/configuration/state/provider connectivity. Do not dispatch. |
+
+### Interpreting an assignment
+
+Read `assessment.spec_status` alongside `status`. Explicit selections have `not_evaluated`; rubric assignments have `sufficient`. High-impact rubric assignments include an independent-verification recommendation. PM retains the decision on verification and authorization. Review the [v3 evaluation order and resume rules](../README.md#policy-v3).
+
+`check-candidates --packet FILE --catalog FILE [--readiness FILE] [--now EPOCH]` rechecks the saved public profile identities, task constraints and recorded tier/GUI requirements against current availability. The packet contains `task` (Selector input), `assessment` (saved assignment assessment, or an empty object for legacy rows), and `candidates` (the selected profile followed by its fallbacks). Successful output contains `candidates` in original order, possibly empty. Use the execution-time result before launching a worker. After a quota error exclude the affected quota group across executors.
+
+### Checking model performance against execution evidence
+
+Runner saves the assignment assessment with the run. The `exec` attempt records the profile actually dispatched, which can differ from the initial selection. To find comparable work, use the read-only query below on a consistent runner database snapshot. Each row identifies a task and starting revision with successful worker attempts by at least two distinct profiles. Inspect their verifier and gate evidence before counting accepted results, and account for retries and work already performed on each attempt. An empty result provides no paired estimate.
+
+```sql
+SELECT r.selector_task_id, r.base_sha, COUNT(DISTINCT a.profile_id) AS profiles
+FROM runs AS r
+JOIN step_attempts AS a USING (run_id)
+WHERE a.step_name = 'exec' AND a.status = 'ok'
+  AND r.selector_task_id IS NOT NULL
+GROUP BY r.selector_task_id, r.base_sha
+HAVING COUNT(DISTINCT a.profile_id) >= 2
+```
+
+For prospective calibration, run the same task on independent copies of one starting revision, with the same acceptance criteria, tools and independent verification. Record each actual profile, both assessment axes and the first-attempt verification result, including failed and unverified attempts. Compare outcomes within the same tasks before changing the catalog's capability tiers.
+
+## Revmux read-only compatibility
+
+`src/model_selector/revmux.py` and `src/model_selector/revmux_selector.py` are
+read-only review preview/adapter modules outside the general Policy v2 change scope.
+They retain `POLICY_VERSION = "revmux-review-1"` and their existing slot/envelope
+contracts (including envelope/slot statuses such as `timeout`, `blocked`,
+`fixture_review_only`, `selector_review_simulation`, and `selector_review_candidate`,
+which are distinct from the `task-planner pm-packet` general Selector status set).
+Under Revmux opt-in (`--live`), `revmux_selector` makes **1 provider call per review
+slot** (1 per finder + 1 `synthesis` + 1 `verify` = **3–18 total calls** if run to
+completion, halting early on any non-`assigned` slot or deadline), which is distinct from
+the fixed 7-case Policy v2 validation runner (`tools/live_validation_v2.py`, `call_cap = 7`).
+See [REVMUX.md](REVMUX.md) and [REVMUX_SELECTOR.md](REVMUX_SELECTOR.md).
+
+## Historical verification of v2
+
+Policy v2 (`POLICY_VERSION = "2"`, see [POLICY_V2.md](POLICY_V2.md)) is verified by
+offline unit/integration tests (`PYTHONPATH=src python3 -m unittest discover -s tests -v`),
+`task-planner pm-packet --allow-simulation` compatibility checks, and dry-run
+validation via `tools/live_validation_v2.py`. Live Policy v2 Decisions API validation runs (2026-11-19 initial Policy v2 and
+2026-11-20 Policy v2 refinement) are recorded in [LIVE_VALIDATION.md](LIVE_VALIDATION.md).
+The earlier 2026-11-12 v1 live check verified key-file authentication and two Google
+classifications (`needs_clarification` and `needs_review`). OpenMausBot per-task model
+application has not been tested by this project.

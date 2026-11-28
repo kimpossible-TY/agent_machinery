@@ -1,0 +1,73 @@
+"""Configuration and default tool paths for omb-runner."""
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+
+RUNNER_ROOT = Path(__file__).resolve().parents[2]
+HUB_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or RUNNER_ROOT.parent).resolve()
+
+
+def _resolve_omb_common(hub: Path) -> str:
+    local = hub / "common-tools" / "bin" / "omb-common"
+    if local.is_file():
+        return str(local)
+    return shutil.which("omb-common") or str(local)
+
+
+def _resolve_task_planner(hub: Path) -> str:
+    sibling = hub.parent / "task-planner" / "bin" / "task-planner"
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("task-planner") or str(sibling)
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    runner_root: Path = RUNNER_ROOT
+    state_dir: Path = RUNNER_ROOT / "state"
+    db_path: Path = RUNNER_ROOT / "state" / "runner.sqlite3"
+    python_bin: str = "/opt/homebrew/bin/python3"
+    task_planner_bin: str = _resolve_task_planner(HUB_ROOT)
+    model_selector_root: Path = HUB_ROOT / "model-selector"
+    default_catalog: Path = HUB_ROOT / "model-selector" / "config" / "catalog.local.json"
+    default_readiness: Path = HUB_ROOT / "model-selector" / ".state" / "readiness.local.json"
+    default_selector_state: Path = HUB_ROOT / "model-selector" / ".state" / "production.sqlite3"
+    omb_common_bin: str = _resolve_omb_common(HUB_ROOT)
+    codex_bin: str = "/opt/homebrew/bin/codex"
+    agy_bin: str = "/Users/taeyoung/.local/bin/agy"
+    opencode_bin: str = "/opt/homebrew/bin/opencode"
+    cursor_bin: str = "/Users/taeyoung/.local/bin/cursor"
+    worker_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "worker-result.schema.json"
+    verifier_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "verifier-result.schema.json"
+    egm_plugin_root: Path = Path("/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1")
+    jscpd_bin: str = "/opt/homebrew/bin/jscpd"
+    default_quota_cooldown_sec: int = 1800
+    default_cli_timeout_sec: int = 900
+    default_gate_timeout_sec: int = 300
+    default_lease_ttl_sec: int = 1800
+
+    @classmethod
+    def from_env(cls, *, state_dir: Path | None = None, db_path: Path | None = None) -> "RunnerConfig":
+        hub = Path(os.environ.get("AGENT_MACHINERY_ROOT") or RUNNER_ROOT.parent).resolve()
+        ms_root = Path(os.environ.get("OMB_MODEL_SELECTOR_ROOT", str(hub / "model-selector")))
+        sdir = Path(state_dir or os.environ.get("OMB_RUNNER_STATE_DIR") or cls.state_dir)
+        dpath = Path(db_path or os.environ.get("OMB_RUNNER_DB") or (sdir / "runner.sqlite3"))
+        return cls(
+            runner_root=RUNNER_ROOT,
+            state_dir=sdir,
+            db_path=dpath,
+            python_bin=os.environ.get("OMB_PYTHON_BIN", cls.python_bin),
+            task_planner_bin=os.environ.get("OMB_TASK_PLANNER_BIN", _resolve_task_planner(hub)),
+            model_selector_root=ms_root,
+            default_catalog=Path(os.environ.get("OMB_DEFAULT_CATALOG", str(ms_root / "config" / "catalog.local.json"))),
+            default_readiness=Path(os.environ.get("OMB_DEFAULT_READINESS", str(ms_root / ".state" / "readiness.local.json"))),
+            default_selector_state=Path(os.environ.get("OMB_DEFAULT_SELECTOR_STATE", str(ms_root / ".state" / "production.sqlite3"))),
+            omb_common_bin=os.environ.get("OMB_COMMON_BIN", _resolve_omb_common(hub)),
+            codex_bin=os.environ.get("OMB_CODEX_BIN", cls.codex_bin),
+            agy_bin=os.environ.get("OMB_AGY_BIN", cls.agy_bin),
+            opencode_bin=os.environ.get("OMB_OPENCODE_BIN", cls.opencode_bin),
+            cursor_bin=os.environ.get("OMB_CURSOR_BIN", cls.cursor_bin),
+            egm_plugin_root=Path(os.environ.get("OMB_EGM_PLUGIN_ROOT", str(cls.egm_plugin_root))),
+            jscpd_bin=os.environ.get("OMB_JSCPD_BIN", cls.jscpd_bin),
+        )

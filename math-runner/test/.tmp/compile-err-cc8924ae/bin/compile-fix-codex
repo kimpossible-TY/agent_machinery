@@ -1,0 +1,24 @@
+#!/opt/homebrew/bin/python3 -B
+import json
+from pathlib import Path
+import sys
+
+prompt = sys.stdin.read()
+assert 'sandbox_mode="read-only"' in sys.argv, sys.argv
+log = Path('/Volumes/devSSD/Developer/agent_machinery/math-runner/test/.tmp/compile-err-cc8924ae/compile_fix_prompts.json')
+arr = json.loads(log.read_text(encoding="utf-8"))
+arr.append(prompt)
+log.write_text(json.dumps(arr), encoding="utf-8")
+
+lines = Path('/Volumes/devSSD/Developer/agent_machinery/math-runner/test/.tmp/compile-err-cc8924ae/repo/sec.typ').read_text(encoding="utf-8").splitlines()
+ln = next(i for i, l in enumerate(lines, 1) if "widehat" in l)
+payload = {
+    "status": "completed",
+    "summary": "Replaced LaTeX-only widehat with Typst hat.",
+    "question": None,
+    "patches": [{"line_start": ln, "line_end": ln, "replacement_text": lines[ln - 1].replace("widehat(", "hat(")}],
+}
+out_idx = sys.argv.index("-o") + 1
+Path(sys.argv[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps({"session_id": "compile-fix"}))
+sys.exit(0)

@@ -1,0 +1,293 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from omb_runner.cli import main as runner_main
+
+MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
+
+
+def _write_exec(path: Path, body: str) -> str:
+    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (repo / "test_app.py").write_text(
+        "import unittest\nfrom src.app import add\n\nclass AppTests(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+
+
+def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path:
+    rpath = root / "readiness.local.json"
+    for pid in profiles:
+        code = subprocess.run(
+            [
+                "/opt/homebrew/bin/python3", "-B", "-m", "model_selector.cli",
+                "update-readiness", "--readiness", str(rpath),
+                "--event", "set-availability", "--profile", pid,
+                "--availability", "available", "--verified-by", "operator",
+                "--now", str(now),
+            ],
+            cwd=MODEL_SELECTOR_ROOT,
+            env={"PYTHONPATH": str(MODEL_SELECTOR_ROOT / "src"), "PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True, check=True,
+        )
+        assert code.returncode == 0
+    return rpath
+
+
+def _make_decision() -> dict:
+    return {
+        "answers": {
+            "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+            "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+            "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
+            "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
+        }
+    }
+
+
+class StateMachineIntegrationTests(unittest.TestCase):
+    def _run_cli(self, argv, *, now_val=1000):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = runner_main(argv, now_fn=lambda: now_val)
+        return code, json.loads(buf.getvalue())
+
+    def test_unapproved_pause_then_approve_to_done_and_simulation_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["codex-sol"])
+            decision_path = root / "decision.json"
+            decision_path.write_text(json.dumps(_make_decision()), encoding="utf-8")
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "sm-approve-test",
+                "project_root": str(repo),
+                "goal": "Fix add function",
+                "tasks": [{
+                    "task_id": "fix-add",
+                    "title": "Fix add",
+                    "goal": "Return a + b",
+                    "depends_on": [],
+                    "acceptance": ["add(2, 3) == 5"],
+                    "verification": ["/opt/homebrew/bin/python3 -B -m unittest -v test_app.py"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": ["test_app.py"],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            mock_codex = _write_exec(
+                root / "mock-codex",
+                """
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+_ = sys.stdin.read()
+Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+subprocess.run(["git", "add", "src/app.py"], check=True)
+subprocess.run(["git", "commit", "-q", "-m", "fix add"], check=True)
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+out_path = Path(args[args.index("-o") + 1])
+out_path.write_text(json.dumps({
+    "status": "completed",
+    "changed_files": ["src/app.py"],
+    "commit_sha": sha,
+    "test_summary": "1 passed",
+    "remaining_issues": [],
+    "question": None,
+}))
+print(json.dumps({"type": "thread.started", "thread_id": "thr-1"}))
+""",
+            )
+            env_backup = None
+            import os
+            env_backup = os.environ.get("OMB_CODEX_BIN")
+            os.environ["OMB_CODEX_BIN"] = mock_codex
+            try:
+                sel_state = root / "selector.sqlite3"
+                db_path = root / "runner.sqlite3"
+                sdir = root / "rstate"
+
+                # 1. Simulation decision without --dry-run MUST block before running worker CLI.
+                code_blk, res_blk = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "fix-add", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--decision-file", str(decision_path), "--authorize", "--run-id", "run-sim-block",
+                ])
+                self.assertEqual(code_blk, 1)
+                self.assertEqual(res_blk["state"], "BLOCKED")
+
+                # 2. With --dry-run, pauses safely at PAUSED_APPROVAL (dry_run_ready) without running worker.
+                code_dry, res_dry = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "fix-add", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--decision-file", str(decision_path), "--dry-run", "--run-id", "run-dry-1",
+                ])
+                self.assertEqual(code_dry, 11)
+                self.assertEqual(res_dry["state"], "PAUSED_APPROVAL")
+                self.assertEqual(res_dry["pause_reason"], "dry_run_ready")
+
+                # 3. Approve and run now -> worker fixes src/app.py, commits, omb-common gates pass -> DONE!
+                code_done, res_done = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "approve", "--run-id", "run-dry-1", "--run-now",
+                ])
+                self.assertEqual(code_done, 0, msg=res_done)
+                self.assertEqual(res_done["state"], "DONE")
+                self.assertTrue(res_done["gate_summary"]["passed"])
+            finally:
+                if env_backup is None:
+                    os.environ.pop("OMB_CODEX_BIN", None)
+                else:
+                    os.environ["OMB_CODEX_BIN"] = env_backup
+
+    def test_fix_loop_resumes_worker_session_and_max_retries_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "sm-fixloop-test",
+                "project_root": str(repo),
+                "goal": "Fix add with gate retry",
+                "tasks": [
+                    {
+                        "task_id": "t-fix",
+                        "title": "Fix add",
+                        "goal": "Return a + b",
+                        "depends_on": [],
+                        "acceptance": ["add(2, 3) == 5"],
+                        "verification": ["/opt/homebrew/bin/python3 -B -m unittest -v test_app.py"],
+                        "write_paths": ["src/app.py"],
+                        "read_paths": ["test_app.py"],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "requested_profile": "agy-neon-high",
+                        "role": "worker",
+                    },
+                    {
+                        "task_id": "t-always-fail",
+                        "title": "Out-of-scope writer",
+                        "goal": "Always touches unexpected file",
+                        "depends_on": [],
+                        "acceptance": ["passes"],
+                        "verification": ["true"],
+                        "write_paths": ["src/app.py"],
+                        "read_paths": [],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "requested_profile": "agy-neon-high",
+                        "role": "worker",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            calls_log = root / "agy_calls.jsonl"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "") or sys.stdin.read()
+with open({str(calls_log)!r}, "a") as f:
+    f.write(json.dumps({{"args": args, "prompt": prompt}}) + "\\n")
+if "touches unexpected file" in prompt or Path("unexpected.txt").exists():
+    Path("unexpected.txt").write_text("bad\\n", encoding="utf-8")
+elif "--conversation" not in args:
+    # First attempt leaves bug intact -> gate unittest fails!
+    Path("src/app.py").write_text("def add(a, b):\\n    return a * b\\n", encoding="utf-8")
+else:
+    # Second attempt (resumed with --conversation) fixes bug!
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+print(json.dumps({{
+    "conversation_id": "conv-agy-fix-1",
+    "structured_output": {{
+        "status": "completed",
+        "changed_files": ["src/app.py"],
+        "commit_sha": None,
+        "test_summary": "ran",
+        "remaining_issues": [],
+        "question": None,
+    }},
+}}))
+""",
+            )
+            import os
+            env_backup = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sel_state = root / "selector.sqlite3"
+                db_path = root / "runner.sqlite3"
+                sdir = root / "rstate"
+
+                # 1. Fails gate on attempt 1 -> FIX_LOOP -> resumes --conversation -> DONE on retry 1.
+                code_ok, res_ok = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t-fix", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--authorize", "--max-retries", "2", "--run-id", "run-fix-1",
+                ])
+                self.assertEqual(code_ok, 0, msg=res_ok)
+                self.assertEqual(res_ok["state"], "DONE")
+                self.assertEqual(res_ok["retry_count"], 1)
+
+                calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+                self.assertEqual(len(calls), 2)
+                self.assertNotIn("--conversation", calls[0]["args"])
+                self.assertIn("--conversation", calls[1]["args"])
+                self.assertIn("conv-agy-fix-1", calls[1]["args"])
+                self.assertIn("verification_command_failed", calls[1]["prompt"])
+
+                # 2. Out-of-scope file modification exceeds max_retries=1 -> BLOCKED.
+                code_blk, res_blk = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t-always-fail", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--authorize", "--max-retries", "1", "--run-id", "run-scope-block",
+                ])
+                self.assertEqual(code_blk, 1, msg=res_blk)
+                self.assertEqual(res_blk["state"], "BLOCKED")
+                self.assertEqual(res_blk["retry_count"], 1)
+                self.assertEqual(res_blk["gate_summary"]["failures"][0]["reason"], "unexpected_modified_paths")
+            finally:
+                if env_backup is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = env_backup
+
+
+if __name__ == "__main__":
+    unittest.main()

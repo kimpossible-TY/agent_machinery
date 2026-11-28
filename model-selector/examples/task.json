@@ -1,0 +1,12 @@
+{
+  "task_id": "reader-search-fix-v1",
+  "goal": "Fix document list restoration after clearing the search input",
+  "acceptance": [
+    "Search reset regression test passes"
+  ],
+  "required_tools": [
+    "repository",
+    "shell"
+  ],
+  "preference": "balanced"
+}

@@ -1,0 +1,539 @@
+{
+  "schema_version": "1.0",
+  "repo_root_env_var": "PDE_REPO_ROOT",
+  "default_repo_root": "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations",
+  "pass_threshold_default": 0.75,
+  "documents": [
+    {
+      "id": "ch3_3_3",
+      "relative_path": "chapter 3/3.3.typ",
+      "split": "gold_positive",
+      "expected_pass": true,
+      "expected_tail_collapse": false,
+      "title": "From differential operators to tempered distributions",
+      "total_lines": 1161,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "From differential operators to tempered distributions",
+          "line_start": 8,
+          "line_end": 141,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "Fourier analysis and differential operator",
+          "line_start": 142,
+          "line_end": 329,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Distributional differentiation and the first generalized derivative",
+          "line_start": 330,
+          "line_end": 410,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "Distributional derivative",
+          "line_start": 411,
+          "line_end": 531,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S04",
+          "heading": "Singular distributions: the Dirac delta",
+          "line_start": 532,
+          "line_end": 663,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S05",
+          "heading": "Tempered distributions and Fourier duality",
+          "line_start": 664,
+          "line_end": 829,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S06",
+          "heading": "Fundamental solutions and convolution",
+          "line_start": 830,
+          "line_end": 1161,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        }
+      ],
+      "labeled_defects": []
+    },
+    {
+      "id": "ch3_3_4",
+      "relative_path": "chapter 3/3.4.typ",
+      "split": "gold_positive",
+      "expected_pass": true,
+      "expected_tail_collapse": false,
+      "title": "Classical evolution equations: constructing kernels",
+      "total_lines": 1132,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "Classical evolution equations: constructing kernels",
+          "line_start": 10,
+          "line_end": 255,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "Translation invariance reduces two positions to one difference",
+          "line_start": 256,
+          "line_end": 695,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Fourier representation of translation-invariant operators",
+          "line_start": 696,
+          "line_end": 831,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "A common operator for heat, Poisson, and waves",
+          "line_start": 832,
+          "line_end": 896,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S04",
+          "heading": "Subordination: construct the Poisson kernel from heat",
+          "line_start": 897,
+          "line_end": 1132,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        }
+      ],
+      "labeled_defects": []
+    },
+    {
+      "id": "ch3_3_5",
+      "relative_path": "chapter 3/3.5.typ",
+      "split": "gold_positive",
+      "expected_pass": true,
+      "expected_tail_collapse": false,
+      "title": "Radial distributions, polar coordinates, and Bessel functions",
+      "total_lines": 980,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "Radial distributions, polar coordinates, and Bessel functions",
+          "line_start": 7,
+          "line_end": 16,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "Polar coordinates and the radial Laplacian",
+          "line_start": 17,
+          "line_end": 151,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Fourier transformation and Bessel functions",
+          "line_start": 152,
+          "line_end": 672,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "Hankel transforms and radial distributions",
+          "line_start": 673,
+          "line_end": 980,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        }
+      ],
+      "labeled_defects": []
+    },
+    {
+      "id": "ch3_3_6",
+      "relative_path": "chapter 3/3.6.typ",
+      "split": "gold_positive",
+      "expected_pass": true,
+      "expected_tail_collapse": false,
+      "title": "The method of images and Poisson's summation formula",
+      "total_lines": 775,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "The method of images and Poisson's summation formula",
+          "line_start": 7,
+          "line_end": 225,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "Two reflecting walls create a doubled period",
+          "line_start": 226,
+          "line_end": 527,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Periodization and the heat kernel on a torus",
+          "line_start": 528,
+          "line_end": 628,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "Jacobi's transformation and the Mellin transform",
+          "line_start": 629,
+          "line_end": 775,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        }
+      ],
+      "labeled_defects": []
+    },
+    {
+      "id": "supp_schwartz_kernel",
+      "relative_path": "Supplementary/Schwartz_kernel_theorem.typ",
+      "split": "gold_positive",
+      "expected_pass": true,
+      "expected_tail_collapse": false,
+      "title": "The Schwartz kernel theorem <schwartz-kernel-theorem-supplement>",
+      "total_lines": 305,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "The Schwartz kernel theorem <schwartz-kernel-theorem-supplement>",
+          "line_start": 7,
+          "line_end": 22,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "Topological framework",
+          "line_start": 23,
+          "line_end": 52,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Density of separable test functions",
+          "line_start": 53,
+          "line_end": 134,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "From separate to joint continuity",
+          "line_start": 135,
+          "line_end": 214,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S04",
+          "heading": "The representation theorem",
+          "line_start": 215,
+          "line_end": 305,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        }
+      ],
+      "labeled_defects": []
+    },
+    {
+      "id": "ch4_4_1",
+      "relative_path": "chapter 4/4.1.typ",
+      "fixture_path": "fixtures/4.1_original_negative.typ",
+      "split": "hard_negative",
+      "expected_pass": false,
+      "expected_tail_collapse": true,
+      "title": "Sobolev spaces on Euclidean space",
+      "total_lines": 320,
+      "subsections": [
+        {
+          "subsection_id": "S00",
+          "heading": "Sobolev spaces on Euclidean space",
+          "line_start": 5,
+          "line_end": 9,
+          "expected_pass": true,
+          "expected_defective": false,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S01",
+          "heading": "From integer derivatives to real orders",
+          "line_start": 10,
+          "line_end": 166,
+          "expected_pass": false,
+          "expected_defective": true,
+          "expected_tail_collapse": false
+        },
+        {
+          "subsection_id": "S02",
+          "heading": "Derivatives and difference quotients",
+          "line_start": 167,
+          "line_end": 201,
+          "expected_pass": false,
+          "expected_defective": true,
+          "expected_tail_collapse": true
+        },
+        {
+          "subsection_id": "S03",
+          "heading": "From integral regularity to classical continuity",
+          "line_start": 202,
+          "line_end": 269,
+          "expected_pass": false,
+          "expected_defective": true,
+          "expected_tail_collapse": true
+        },
+        {
+          "subsection_id": "S04",
+          "heading": "Traces and the loss of half an order",
+          "line_start": 270,
+          "line_end": 320,
+          "expected_pass": false,
+          "expected_defective": true,
+          "expected_tail_collapse": true
+        }
+      ],
+      "labeled_defects": [
+        {
+          "defect_id": "4.1_spatial_deixis_L25",
+          "template_id": "E_spatial_deixis_prose",
+          "subsection_id": "S01",
+          "line_start": 21,
+          "line_end": 25,
+          "category": "spatial_deixis",
+          "severity": "major",
+          "expected_excerpt": "the right-hand side is the integral of $|hat(u)(xi)|^(2)$ weighted at each frequency by $P_(k)(xi)$. The term $alpha=0$ contributes $norm(u)_(2)^(2)$ on the left",
+          "rationale": "Post-equation prose at line 25 points verbally to 'the right-hand side', 'on the left', and 'inside the integral' instead of using in-place mannot or direct symbolic decomposition."
+        },
+        {
+          "defect_id": "4.1_verbal_algebra_L32",
+          "template_id": "P_verbal_algebra",
+          "subsection_id": "S01",
+          "line_start": 32,
+          "line_end": 32,
+          "category": "verbal_algebra",
+          "severity": "major",
+          "expected_excerpt": "Each monomial $|xi^(alpha)|^(2)$ in $P_(k)$ is a product of $|alpha|$ coordinate squares, so we can form it by taking squares from $|alpha|$ copies of $P_(1)$ and taking $1$ from the remaining $k-|alpha|$ copies.",
+          "rationale": "Combinatorial multinomial expansion mechanics are narrated in prose instead of shown symbolically."
+        },
+        {
+          "defect_id": "4.1_trivial_mannot_L38_44",
+          "template_id": "V_nontrivial_value",
+          "subsection_id": "S01",
+          "line_start": 38,
+          "line_end": 44,
+          "category": "trivial_visual_decoration",
+          "severity": "major",
+          "expected_excerpt": "mark(2xi_(1)^(2)xi_(2)^(2), tag: #(m.tag)(\"mixed\"))",
+          "rationale": "Uses mannot mark + #annot to explain the trivial distributive identity 2*xi_1^2*xi_2^2 = xi_1^2*xi_2^2 + xi_2^2*xi_1^2."
+        },
+        {
+          "defect_id": "4.1_verbal_algebra_L52",
+          "template_id": "P_verbal_algebra",
+          "subsection_id": "S01",
+          "line_start": 52,
+          "line_end": 52,
+          "category": "verbal_algebra",
+          "severity": "major",
+          "expected_excerpt": "the multinomial coefficient counts only those choices among the $(n+1)^(k)$ total choices for which $xi_(j)^(2)$ is selected exactly $alpha_(j)$ times",
+          "rationale": "Bounds 1 <= multinomial_coeff <= (n+1)^k are narrated verbally rather than displayed in a crisp symbolic inequality."
+        },
+        {
+          "defect_id": "4.1_lexical_drift_L72",
+          "template_id": "P_lexical_drift",
+          "subsection_id": "S01",
+          "line_start": 72,
+          "line_end": 72,
+          "category": "lexical_drift",
+          "severity": "major",
+          "expected_excerpt": "For positive $s$, the weight in #(s.ref)(\"definition\") penalizes high frequencies.",
+          "rationale": "Unannounced alias drift across 'Fourier weight' (L20), 'base' (L28), 'weight' (L72), 'Fourier multiplier' (L75), and 'reciprocal weight' (L136, L153), combined with imprecise colloquial 'penalizes'."
+        },
+        {
+          "defect_id": "4.1_spatial_deixis_L87_93",
+          "template_id": "E_spatial_deixis_prose",
+          "subsection_id": "S01",
+          "line_start": 87,
+          "line_end": 93,
+          "category": "spatial_deixis",
+          "severity": "major",
+          "expected_excerpt": "The two terms in the second derivative come from differentiating $s xi_(j)$ and differentiating the power, respectively.",
+          "rationale": "Line 93 verbally points back to 'The two terms in the second derivative' in lines 87-92 instead of using in-place mannot."
+        },
+        {
+          "defect_id": "4.1_fuzzy_verb_L113",
+          "template_id": "P_fuzzy_metaphor_verb",
+          "subsection_id": "S01",
+          "line_start": 113,
+          "line_end": 113,
+          "category": "fuzzy_metaphor_verb",
+          "severity": "major",
+          "expected_excerpt": "The rapid decay of the derivatives of $phi$ absorbs the polynomial growth in each term.",
+          "rationale": "Relies on colloquial metaphor verb 'absorbs' inside a formal proof instead of stating the exact Schwartz seminorm bound."
+        },
+        {
+          "defect_id": "4.1_tail_collapse_S02",
+          "template_id": "S_exposition_density",
+          "subsection_id": "S02",
+          "line_start": 167,
+          "line_end": 201,
+          "category": "tail_collapse",
+          "severity": "major",
+          "expected_excerpt": "=== Derivatives and difference quotients",
+          "rationale": "Subsection opens directly with #proposition (L169) without motivation and compresses proofs into 5-line textbook sketches."
+        },
+        {
+          "defect_id": "4.1_verbal_algebra_L176",
+          "template_id": "P_verbal_algebra",
+          "subsection_id": "S02",
+          "line_start": 176,
+          "line_end": 176,
+          "category": "verbal_algebra",
+          "severity": "major",
+          "expected_excerpt": "Since $|xi^(alpha)|<=(1+|xi|^(2))^(|alpha|/2)$, lowering the Sobolev weight by $|alpha|$ bounds $norm(D^(alpha)u)_(H^(s-|alpha|))$ by $norm(u)_(H^(s))$.",
+          "rationale": "Compresses a two-line weighted L^2 norm inequality chain into a verbal prose sentence inside the proof."
+        },
+        {
+          "defect_id": "4.1_bare_reference_L183",
+          "template_id": "R_local_reconnection",
+          "subsection_id": "S02",
+          "line_start": 183,
+          "line_end": 183,
+          "category": "bare_reference",
+          "severity": "major",
+          "expected_excerpt": "take $a=-y$ in @translation-trigonometric-basis.",
+          "rationale": "Bare cross-reference to @translation-trigonometric-basis without restating the translation-modulation identity locally."
+        },
+        {
+          "defect_id": "4.1_verbal_algebra_L200",
+          "template_id": "P_verbal_algebra",
+          "subsection_id": "S02",
+          "line_start": 200,
+          "line_end": 200,
+          "category": "verbal_algebra",
+          "severity": "major",
+          "expected_excerpt": "In the forward direction use $|e^(i y dot xi)-e^(i z dot xi)|<=|y-z||xi|$; in the reverse direction take coordinate increments.",
+          "rationale": "Sketches both directions of an equivalence via terse verbal instructions rather than displaying the explicit norm inequalities."
+        },
+        {
+          "defect_id": "4.1_tail_collapse_S03",
+          "template_id": "S_exposition_density",
+          "subsection_id": "S03",
+          "line_start": 202,
+          "line_end": 269,
+          "category": "tail_collapse",
+          "severity": "major",
+          "expected_excerpt": "=== From integral regularity to classical continuity",
+          "rationale": "Stacks three consecutive propositions (Sobolev embedding, Holder embedding, critical counterexample) with no opening motivation and terse proofs."
+        },
+        {
+          "defect_id": "4.1_missing_visual_aid_S03",
+          "template_id": "S_missing_visual_aid",
+          "subsection_id": "S03",
+          "line_start": 202,
+          "line_end": 269,
+          "category": "missing_visual_aid",
+          "severity": "major",
+          "expected_excerpt": "split at $|xi|=rho^(-1)$",
+          "rationale": "Reasons through a three-regime frequency split (|xi|<=1, 1<|xi|<rho^-1, |xi|>=rho^-1) and critical threshold s=n/2 with zero figures or flowboxes."
+        },
+        {
+          "defect_id": "4.1_fuzzy_verb_L213",
+          "template_id": "P_fuzzy_metaphor_verb",
+          "subsection_id": "S03",
+          "line_start": 213,
+          "line_end": 213,
+          "category": "fuzzy_metaphor_verb",
+          "severity": "major",
+          "expected_excerpt": "The weight is harmless near zero.",
+          "rationale": "Uses vague colloquial adjective 'harmless' inside a proof instead of stating boundedness (1+|xi|^2)^(-s) <= 1 on |xi| <= 1."
+        },
+        {
+          "defect_id": "4.1_spatial_deixis_L230_234",
+          "template_id": "E_spatial_deixis_prose",
+          "subsection_id": "S03",
+          "line_start": 230,
+          "line_end": 234,
+          "category": "spatial_deixis",
+          "severity": "major",
+          "expected_excerpt": "The first term accounts for $|xi|<=1$. The middle integral uses $alpha<1$, and the tail uses $alpha>0$.",
+          "rationale": "Line 234 verbally points to 'The first term', 'The middle integral', and 'the tail' in lines 230-232 instead of in-place mannot."
+        },
+        {
+          "defect_id": "4.1_tail_collapse_S04",
+          "template_id": "S_exposition_density",
+          "subsection_id": "S04",
+          "line_start": 270,
+          "line_end": 320,
+          "category": "tail_collapse",
+          "severity": "major",
+          "expected_excerpt": "=== Traces and the loss of half an order",
+          "rationale": "Compresses Trace theorem and Extension right-inverse theorem back-to-back into dense textbook summaries."
+        },
+        {
+          "defect_id": "4.1_missing_visual_aid_S04",
+          "template_id": "S_missing_visual_aid",
+          "subsection_id": "S04",
+          "line_start": 270,
+          "line_end": 320,
+          "category": "missing_visual_aid",
+          "severity": "major",
+          "expected_excerpt": "Write $x=(x_(1),x')$ and define $tau u(x')=u(0,x')$ on $cal(S)$.",
+          "rationale": "Hyperplane restriction x=(x_1, x') -> (0, x') and normal-frequency integration over xi_1 are presented without any geometric diagram or flowbox."
+        }
+      ]
+    }
+  ]
+}

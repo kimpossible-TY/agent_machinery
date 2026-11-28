@@ -1,0 +1,603 @@
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+from omb_runner import cli as runner_cli
+
+
+def _write_exec(path: Path, body: str) -> str:
+    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (repo / "test").mkdir()
+    (repo / "test" / "test_basic.py").write_text(
+        "import unittest\nfrom app import add\n\nclass BasicTest(unittest.TestCase):\n    def test_pos(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
+    rpath = root / "readiness.local.json"
+    rpath.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "updated_at": now,
+            "profiles": {
+                pid: {"availability": "available", "verified_by": "operator", "verified_at": now}
+                for pid in profiles
+            },
+            "quota_groups": {},
+        }),
+        encoding="utf-8",
+    )
+    rpath.chmod(0o600)
+    return rpath
+
+
+class CodeTestIsolatedTests(unittest.TestCase):
+    def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = runner_cli.main(argv, now_fn=lambda: now_val)
+        return code, json.loads(buf.getvalue())
+
+    def test_code_test_isolated_runs_in_worktree_exports_patch_and_leaves_main_repo_clean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-1",
+                "project_root": str(repo),
+                "goal": "Fix add to sum a and b",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add(a, b) to return a + b for positive, negative, and zero inputs",
+                    "depends_on": [],
+                    "acceptance": ["add(2, 3) == 5", "add(-4, 1) == -3"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": ["test/test_basic.py"],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            cwds_log = root / "cwds.jsonl"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+cwd = os.getcwd()
+with open({str(cwds_log)!r}, "a") as f:
+    f.write(json.dumps({{"is_tester": "독립 코드 테스터" in prompt, "cwd": cwd, "has_conv": "--conversation" in args}}) + "\\n")
+
+if "독립 코드 테스터" in prompt:
+    # Verify uncommitted worker edit is visible inside the isolated worktree!
+    assert "return a + b" in Path("src/app.py").read_text(encoding="utf-8")
+    Path("test/test_adversarial.py").write_text(
+        "import unittest\\nfrom app import add\\n\\nclass AdvTest(unittest.TestCase):\\n"
+        "    def test_negative(self):\\n        self.assertEqual(add(-4, 1), -3)\\n"
+        "    def test_zero(self):\\n        self.assertEqual(add(0, 0), 0)\\n",
+        encoding="utf-8",
+    )
+    out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["wrote test_adversarial.py"], "unverified_items": [], "next_action": None}}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-ct", "structured_output": out}}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--authorize", "--run-id", "run-ct-1",
+                ])
+                self.assertEqual(code, 0, msg=res)
+                self.assertEqual(res["state"], "DONE")
+                self.assertEqual(res["verification_results"]["code-tester"]["verdict"], "pass")
+
+                # Verify tester ran in an ephemeral worktree (not main repo) and fresh context
+                cwds = [json.loads(line) for line in cwds_log.read_text().splitlines()]
+                self.assertEqual(len(cwds), 2)
+                self.assertFalse(cwds[0]["is_tester"])
+                self.assertTrue(cwds[1]["is_tester"])
+                self.assertFalse(cwds[1]["has_conv"])
+                self.assertNotEqual(Path(cwds[1]["cwd"]).resolve(), repo.resolve())
+                # Worktree must be cleaned up after completion!
+                self.assertFalse(Path(cwds[1]["cwd"]).exists())
+
+                # Main repo must NOT be polluted by tester's test file
+                self.assertFalse((repo / "test" / "test_adversarial.py").exists())
+
+                # Report & valid git-applicable patch must exist
+                report_path = sdir / "runs" / "run-ct-1" / "reports" / "code-test-report.md"
+                patch_path = sdir / "runs" / "run-ct-1" / "reports" / "code-tester-tests.patch"
+                self.assertTrue(report_path.is_file())
+                self.assertTrue(patch_path.is_file())
+                rep_text = report_path.read_text(encoding="utf-8")
+                self.assertIn("product_source_immutability=verified", rep_text)
+                self.assertIn("test/test_adversarial.py", rep_text)
+                chk = subprocess.run(["git", "apply", "--check", str(patch_path)], cwd=repo, capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_rejects_product_source_modification_physically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-imm",
+                "project_root": str(repo),
+                "goal": "Fix add",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["ok"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": [],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    # Tester illegally tampers with product source!
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b + 0  # tampered\\n", encoding="utf-8")
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["looks good"], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-imm", "structured_output": out}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", "run-ct-imm",
+                ])
+                self.assertEqual(code, 1, msg=res)
+                self.assertEqual(res["state"], "BLOCKED")
+                vr = res["verification_results"]["code-tester"]
+                self.assertEqual(vr["verdict"], "unverified")
+                self.assertIn("code-tester:source_immutability", vr["unverified_items"])
+                self.assertTrue(any("tester_modified_product_source: src/app.py" in f for f in vr["findings"]))
+                # Main repo product source must NOT have the tampered line!
+                self.assertNotIn("tampered", (repo / "src" / "app.py").read_text(encoding="utf-8"))
+                rep = (sdir / "runs" / "run-ct-imm" / "reports" / "code-test-report.md").read_text(encoding="utf-8")
+                self.assertIn("product_source_immutability=VIOLATED", rep)
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_catches_false_pass_and_drives_fix_loop_to_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-fix",
+                "project_root": str(repo),
+                "goal": "Fix add for all integers including negatives",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add(a, b) for positive and negative numbers",
+                    "depends_on": [],
+                    "acceptance": ["add(-4, 1) == -3"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": [],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            worker_prompts = root / "worker_prompts.jsonl"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    Path("test/test_neg.py").write_text(
+        "import unittest\\nfrom app import add\\n\\nclass NegTest(unittest.TestCase):\\n"
+        "    def test_neg(self):\\n        self.assertEqual(add(-4, 1), -3)\\n",
+        encoding="utf-8",
+    )
+    # Even if LLM falsely claims pass, deterministic re-execution catches the failure!
+    out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["claimed ok"], "unverified_items": [], "next_action": None}}
+else:
+    with open({str(worker_prompts)!r}, "a") as f:
+        f.write(json.dumps({{"has_conv": "--conversation" in args, "prompt": prompt}}) + "\\n")
+    if "--conversation" not in args:
+        # Buggy for negatives, passes BasicTest(2, 3) == 5!
+        Path("src/app.py").write_text("def add(a, b):\\n    return abs(a) + abs(b)\\n", encoding="utf-8")
+    else:
+        Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-fix", "structured_output": out}}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--authorize", "--max-retries", "2", "--run-id", "run-ct-fix",
+                ])
+                self.assertEqual(code, 0, msg=res)
+                self.assertEqual(res["state"], "DONE")
+                self.assertEqual(res["retry_count"], 1)
+                wprompts = [json.loads(line) for line in worker_prompts.read_text().splitlines()]
+                self.assertEqual(len(wprompts), 2)
+                self.assertTrue(wprompts[1]["has_conv"])
+                self.assertIn("deterministic_test_failed", wprompts[1]["prompt"])
+                self.assertIn("code-tester-tests.patch", wprompts[1]["prompt"])
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_blocks_all_skipped_unittest_as_unverified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-skip",
+                "project_root": str(repo),
+                "goal": "Fix add",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["ok"],
+                    "verification": ["true"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": [],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    Path("test/test_lazy.py").write_text(
+        "import unittest\\nclass Lazy(unittest.TestCase):\\n"
+        "    @unittest.skip('lazy')\\n    def test_nothing(self):\\n        pass\\n",
+        encoding="utf-8",
+    )
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test",
+                    "--test-cmd", "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_lazy.py -v",
+                    "--authorize", "--max-retries", "0", "--run-id", "run-ct-skip",
+                ])
+                self.assertEqual(code, 1, msg=res)
+                self.assertEqual(res["state"], "BLOCKED")
+                vr = res["verification_results"]["code-tester"]
+                self.assertEqual(vr["verdict"], "unverified")
+                self.assertTrue(any("unittest_log_unverified" in u for u in vr["unverified_items"]))
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_429_cleans_up_worktree_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["codex-sol", "agy-neon-high"], now=1000)
+
+            decision_path = root / "decision.json"
+            decision_path.write_text(json.dumps({
+                "answers": {
+                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+                    "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
+                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
+                }
+            }), encoding="utf-8")
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-429",
+                "project_root": str(repo),
+                "goal": "Fix add",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["ok"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": [],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "preference": "quality",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            mock_codex = _write_exec(
+                root / "mock-codex",
+                """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+out_path = Path(args[args.index("-o") + 1])
+if "독립 코드 테스터" in prompt:
+    sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 300\\n")
+    sys.exit(1)
+Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+out_path.write_text(json.dumps({"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}))
+print(json.dumps({"type": "thread.started", "thread_id": "thr-ct"}))
+""",
+            )
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+assert "독립 코드 테스터" in prompt
+Path("test/test_fallback.py").write_text(
+    "import unittest\\nfrom app import add\\nclass FB(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(add(10, -3), 7)\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "conversation_id": "conv-fb",
+    "structured_output": {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["fallback ok"], "unverified_items": [], "next_action": None},
+}))
+""",
+            )
+            old_codex = os.environ.get("OMB_CODEX_BIN")
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_CODEX_BIN"] = mock_codex
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                db_path = root / "runner.sqlite3"
+                c0, _ = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--decision-file", str(decision_path), "--verify-code-test", "--dry-run", "--run-id", "run-ct-429",
+                ], now_val=1000)
+                self.assertEqual(c0, 11)
+                c1, r1 = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "approve", "--run-id", "run-ct-429", "--run-now",
+                ], now_val=1000)
+                self.assertEqual(c1, 0, msg=r1)
+                self.assertEqual(r1["state"], "DONE")
+                wt_root = sdir / "runs" / "run-ct-429" / "worktrees"
+                self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
+            finally:
+                if old_codex is None:
+                    os.environ.pop("OMB_CODEX_BIN", None)
+                else:
+                    os.environ["OMB_CODEX_BIN"] = old_codex
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_copy_ignored_paths_mirrors_prebuilt_binary_and_guards_immutability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            (repo / ".gitignore").write_text("prebuilt/\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "ignore prebuilt"], cwd=repo, check=True)
+            # Create a gitignored executable binary in repo
+            (repo / "prebuilt").mkdir()
+            bin_path = repo / "prebuilt" / "helper-bin"
+            bin_path.write_text("#!/bin/sh\necho PREBUILT_OK\n", encoding="utf-8")
+            bin_path.chmod(0o755)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-ign",
+                "project_root": str(repo),
+                "goal": "Fix add with prebuilt helper",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["ok"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": [],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            tamper_flag = root / "tamper"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    helper = Path("prebuilt/helper-bin")
+    assert helper.is_file(), "copy_ignored_paths failed to mirror prebuilt/helper-bin"
+    out_txt = subprocess.check_output([str(helper)], text=True).strip()
+    assert out_txt == "PREBUILT_OK"
+    if Path({str(tamper_flag)!r}).exists():
+        helper.write_text("#!/bin/sh\\necho TAMPERED\\n", encoding="utf-8")
+    else:
+        Path("test/test_prebuilt.py").write_text(
+            "import subprocess, unittest\\nclass PrebuiltTest(unittest.TestCase):\\n"
+            "    def test_bin(self):\\n        self.assertEqual(subprocess.check_output(['./prebuilt/helper-bin'], text=True).strip(), 'PREBUILT_OK')\\n",
+            encoding="utf-8",
+        )
+    out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["prebuilt ok"], "unverified_items": [], "next_action": None}}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                db_path = root / "runner.sqlite3"
+                # 1. Clean run mirrors ignored binary and passes DONE
+                c1, r1 = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--copy-ignored-path", "prebuilt/helper-bin",
+                    "--authorize", "--run-id", "run-ct-ign-ok",
+                ])
+                self.assertEqual(c1, 0, msg=r1)
+                self.assertEqual(r1["state"], "DONE")
+                self.assertEqual(r1["verification_results"]["code-tester"]["verdict"], "pass")
+
+                # 2. Tampering with mirrored ignored binary is caught by SHA-256 immutability gate!
+                tamper_flag.write_text("1", encoding="utf-8")
+                c2, r2 = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--copy-ignored-path", "prebuilt/helper-bin",
+                    "--authorize", "--max-retries", "0", "--run-id", "run-ct-ign-tamper",
+                ])
+                self.assertEqual(c2, 1, msg=r2)
+                self.assertEqual(r2["state"], "BLOCKED")
+                vr2 = r2["verification_results"]["code-tester"]
+                self.assertEqual(vr2["verdict"], "unverified")
+                self.assertTrue(any("prebuilt/helper-bin" in f for f in vr2["findings"]))
+                self.assertIn("PREBUILT_OK", bin_path.read_text(encoding="utf-8"))
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+
+if __name__ == "__main__":
+    unittest.main()

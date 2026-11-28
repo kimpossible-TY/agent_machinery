@@ -1,0 +1,308 @@
+{
+  "version": "local-candidates-2026-11-25-v3",
+  "readiness_note": "Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy. Execution readiness remains unknown on all profiles.",
+  "routing_preferences": {
+    "routine": [
+      "codex-luna",
+      "agy-hydrogen-low",
+      "opencode-deepseek",
+      "opencode-hydrogen-low",
+      "agy-hydrogen-medium",
+      "opencode-hydrogen-medium"
+    ],
+    "implementation": [
+      "codex-terra",
+      "agy-hydrogen-high",
+      "opencode-deepseek",
+      "opencode-hydrogen-high",
+      "codex-sol",
+      "agy-neon-high",
+      "opencode-neon-high"
+    ],
+    "deep_reasoning": [
+      "agy-neon-xhigh",
+      "opencode-neon-xhigh",
+      "agy-neon-high",
+      "opencode-neon-high"
+    ],
+    "analysis": [
+      "agy-neon-high",
+      "opencode-neon-high",
+      "codex-terra",
+      "agy-neon-xhigh",
+      "opencode-neon-xhigh"
+    ],
+    "review": [
+      "codex-sol",
+      "agy-neon-high",
+      "opencode-neon-high"
+    ],
+    "math": [
+      "codex-sol",
+      "agy-neon-high",
+      "agy-hydrogen-low"
+    ],
+    "documentation": [
+      "opencode-deepseek",
+      "agy-hydrogen-low",
+      "codex-luna"
+    ]
+  },
+  "profiles": [
+    {
+      "id": "codex-luna",
+      "executor": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 1,
+      "priority": 3,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "codex-terra",
+      "executor": "codex",
+      "model": "gpt-6.1-terra",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 2,
+      "usage_rank": 2,
+      "latency_rank": 2,
+      "priority": 2,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "codex-sol",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 3,
+      "usage_rank": 3,
+      "latency_rank": 3,
+      "priority": 1,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "codex-sol-deep",
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "xhigh",
+      "quota_group": "chatgpt-primary",
+      "capability_tier": 3,
+      "usage_rank": 4,
+      "latency_rank": 4,
+      "priority": 4,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-deepseek",
+      "executor": "opencode",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "effort": "default",
+      "quota_group": "opencode-free",
+      "capability_tier": 1,
+      "usage_rank": 0,
+      "latency_rank": 2,
+      "priority": 8,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "agy-hydrogen-low",
+      "executor": "agy",
+      "model": "gemini-4-hydrogen-low",
+      "effort": "low",
+      "quota_group": "google-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 1,
+      "priority": 9,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-hydrogen-low",
+      "executor": "opencode",
+      "model": "google/antigravity-gemini-4-hydrogen-low",
+      "effort": "model-defined",
+      "quota_group": "google-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 1,
+      "priority": 10,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "agy-hydrogen-medium",
+      "executor": "agy",
+      "model": "gemini-4-hydrogen-medium",
+      "effort": "medium",
+      "quota_group": "google-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 2,
+      "priority": 11,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-hydrogen-medium",
+      "executor": "opencode",
+      "model": "google/antigravity-gemini-4-hydrogen-medium",
+      "effort": "model-defined",
+      "quota_group": "google-primary",
+      "capability_tier": 1,
+      "usage_rank": 1,
+      "latency_rank": 2,
+      "priority": 12,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "agy-hydrogen-high",
+      "executor": "agy",
+      "model": "gemini-4-hydrogen-high",
+      "effort": "high",
+      "quota_group": "google-primary",
+      "capability_tier": 2,
+      "usage_rank": 2,
+      "latency_rank": 2,
+      "priority": 13,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-hydrogen-high",
+      "executor": "opencode",
+      "model": "google/antigravity-gemini-4-hydrogen-high",
+      "effort": "model-defined",
+      "quota_group": "google-primary",
+      "capability_tier": 2,
+      "usage_rank": 2,
+      "latency_rank": 2,
+      "priority": 14,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "agy-neon-high",
+      "executor": "agy",
+      "model": "gemini-4-neon-high",
+      "effort": "high",
+      "quota_group": "google-primary",
+      "capability_tier": 3,
+      "usage_rank": 3,
+      "latency_rank": 3,
+      "priority": 15,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-neon-high",
+      "executor": "opencode",
+      "model": "google/antigravity-gemini-4-neon-high",
+      "effort": "model-defined",
+      "quota_group": "google-primary",
+      "capability_tier": 3,
+      "usage_rank": 3,
+      "latency_rank": 3,
+      "priority": 16,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "agy-neon-xhigh",
+      "executor": "agy",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "quota_group": "google-primary",
+      "capability_tier": 3,
+      "usage_rank": 4,
+      "latency_rank": 4,
+      "priority": 17,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-neon-xhigh",
+      "executor": "opencode",
+      "model": "google/antigravity-gemini-4-neon-xhigh",
+      "effort": "model-defined",
+      "quota_group": "google-primary",
+      "capability_tier": 3,
+      "usage_rank": 4,
+      "latency_rank": 4,
+      "priority": 18,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    }
+  ]
+}

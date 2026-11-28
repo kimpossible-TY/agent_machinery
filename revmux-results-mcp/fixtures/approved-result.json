@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "task_id": "human-synthetic-only",
+  "run_id": "01",
+  "profile": "code-reviewer-readonly",
+  "record_kind": "sanitized_completed_synthetic_run",
+  "status": "completed",
+  "duration_ms": 110746,
+  "sources": {
+    "expected": 2,
+    "reported": 2,
+    "degraded": []
+  },
+  "agents": [
+    {
+      "name": "correctness",
+      "executor": "codex",
+      "requested_model": "gpt-6.1-sol",
+      "actual_model": "gpt-6.1-sol",
+      "effort": "xhigh"
+    },
+    {
+      "name": "reuse-design",
+      "executor": "codex",
+      "requested_model": "gpt-6.1-sol",
+      "actual_model": "gpt-6.1-sol",
+      "effort": "xhigh"
+    }
+  ],
+  "stages": [
+    {
+      "name": "find",
+      "duration_ms": 80474
+    },
+    {
+      "name": "synthesis",
+      "duration_ms": 11149,
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "xhigh"
+    },
+    {
+      "name": "verify",
+      "duration_ms": 19114,
+      "executor": "codex",
+      "model": "gpt-6.1-sol",
+      "effort": "xhigh"
+    }
+  ],
+  "findings": [
+    {
+      "finding_id": "finding-1",
+      "severity": "major",
+      "verdict": "confirmed",
+      "summary": "The planted synthetic empty-query regression was confirmed."
+    }
+  ],
+  "limitations": [
+    "Saved result snapshot only; no execution or live status.",
+    "Synthetic review only; not evidence of product-code coverage.",
+    "Finder actual models are recorded telemetry; synthesis and verify model fields are manifest configuration."
+  ]
+}

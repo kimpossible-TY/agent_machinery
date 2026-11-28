@@ -1,0 +1,278 @@
+"""Command-line interface for omb-runner."""
+import argparse
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+import uuid
+
+from . import __version__
+from .config import RunnerConfig
+from . import dashboard
+from . import state_machine as sm
+from . import store
+
+
+def _exit_code_for_state(state: str) -> int:
+    if state == "DONE":
+        return 0
+    if state == "PAUSED_QUOTA":
+        return 10
+    if state == "PAUSED_APPROVAL":
+        return 11
+    if state in ("BLOCKED", "FAILED"):
+        return 1
+    return 0
+
+
+def _default_run_id(task_id: str) -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    short = uuid.uuid4().hex[:6]
+    return f"run-{stamp}-{task_id}-{short}"
+
+
+def _emit(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def main(argv=None, *, now_fn=time.time) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
+    parser.add_argument("--db", help="Override SQLite DB path")
+    parser.add_argument("--state-dir", help="Override state directory")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start")
+    p_start.add_argument("--plan", required=True)
+    p_start.add_argument("--task-id", required=True)
+    p_start.add_argument("--repo")
+    p_start.add_argument("--run-id")
+    p_start.add_argument("--catalog")
+    p_start.add_argument("--readiness")
+    p_start.add_argument("--selector-state")
+    p_start.add_argument("--acceptance-plan")
+    p_start.add_argument("--acceptance-results")
+    p_start.add_argument("--handoff")
+    p_start.add_argument("--selector-results")
+    p_start.add_argument("--allow-simulation-packet", action="store_true")
+    p_start.add_argument("--verify-role", action="append", dest="verify_roles")
+    p_start.add_argument("--verify-spec")
+    p_start.add_argument("--verify-deep-code", action="store_true")
+    p_start.add_argument("--verify-code-test", action="store_true")
+    p_start.add_argument("--test-cmd", action="append", dest="test_commands")
+    p_start.add_argument("--copy-ignored-path", action="append", dest="copy_ignored_paths")
+    p_start.add_argument("--verify-egm-docs", action="append", dest="verify_egm_docs")
+    p_start.add_argument("--egm-preset", choices=["light", "feature_spec", "implementation", "full"], default="light")
+    p_start.add_argument("--verify-gui-external", action="store_true")
+    p_start.add_argument("--decision-file")
+    p_start.add_argument("--live-selector", action="store_true")
+    p_start.add_argument("--authorize", action="store_true")
+    p_start.add_argument("--dry-run", action="store_true")
+    p_start.add_argument("--max-retries", type=int, default=2)
+    p_start.add_argument("--strict-unittest-log", action="store_true")
+
+    p_resume = sub.add_parser("resume")
+    g_resume = p_resume.add_mutually_exclusive_group(required=True)
+    g_resume.add_argument("--run-id")
+    g_resume.add_argument("--due", action="store_true")
+
+    p_approve = sub.add_parser("approve")
+    p_approve.add_argument("--run-id", required=True)
+    p_approve.add_argument("--note")
+    p_approve.add_argument("--acceptance-plan")
+    p_approve.add_argument("--acceptance-results")
+    p_approve.add_argument("--run-now", action="store_true")
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--run-id", required=True)
+    p_status.add_argument("--history", action="store_true")
+
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--state")
+    p_list.add_argument("--active", action="store_true")
+    p_list.add_argument("--watch", "-w", action="store_true")
+    p_list.add_argument("--interval", type=float, default=1.5)
+    p_list.add_argument("--once", action="store_true")
+
+    p_watch = sub.add_parser("watch")
+    p_watch.add_argument("--run-id")
+    p_watch.add_argument("--active", action="store_true")
+    p_watch.add_argument("--interval", type=float, default=1.5)
+    p_watch.add_argument("--once", action="store_true")
+
+    p_cancel = sub.add_parser("cancel")
+    p_cancel.add_argument("--run-id", required=True)
+    p_cancel.add_argument("--reason", required=True)
+
+    sub.add_parser("gc-leases")
+
+    args = parser.parse_args(argv)
+    config = RunnerConfig.from_env(
+        state_dir=Path(args.state_dir) if args.state_dir else None,
+        db_path=Path(args.db) if args.db else None,
+    )
+
+    try:
+        if args.command == "watch":
+            return dashboard.run_watch(
+                config,
+                run_id=args.run_id,
+                active_only=args.active,
+                interval=args.interval,
+                once=args.once,
+                now_fn=now_fn,
+            )
+
+        if args.command == "list" and args.watch:
+            return dashboard.run_watch(
+                config,
+                active_only=args.active,
+                interval=args.interval,
+                once=args.once,
+                now_fn=now_fn,
+            )
+
+        if args.command == "resume" and args.due:
+            if not config.db_path.exists():
+                _emit({"schema_version": 1, "tool_version": __version__, "status": "no_db", "resumed_count": 0, "runs": []})
+                return 0
+            config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_path = config.state_dir / "resume-due.lock"
+            if lock_path.is_symlink():
+                raise store.StoreError("refusing symlink resume-due lock")
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
+                    return 0
+                with closing(store.connect(config.db_path)) as conn:
+                    due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                    results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
+                    return 0
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock_fd)
+
+        with closing(store.connect(config.db_path)) as conn:
+            if args.command == "start":
+                run_id = args.run_id or _default_run_id(args.task_id)
+                summary = sm.start_run(
+                    conn,
+                    config,
+                    run_id=run_id,
+                    plan_path=args.plan,
+                    task_id=args.task_id,
+                    repo_root=args.repo,
+                    catalog_path=args.catalog,
+                    readiness_path=args.readiness,
+                    selector_state_path=args.selector_state,
+                    acceptance_plan_path=args.acceptance_plan,
+                    acceptance_results_path=args.acceptance_results,
+                    handoff_path=args.handoff,
+                    selector_results_path=args.selector_results,
+                    allow_simulation_packet=args.allow_simulation_packet,
+                    verify_roles=args.verify_roles,
+                    verify_spec_path=args.verify_spec,
+                    verify_deep_code=args.verify_deep_code,
+                    verify_code_test=args.verify_code_test,
+                    test_commands=args.test_commands,
+                    copy_ignored_paths=args.copy_ignored_paths,
+                    verify_egm_docs=args.verify_egm_docs,
+                    egm_preset=args.egm_preset,
+                    verify_gui_external=args.verify_gui_external,
+                    decision_file=args.decision_file,
+                    live_selector=args.live_selector,
+                    authorized=args.authorize,
+                    dry_run=args.dry_run,
+                    max_retries=args.max_retries,
+                    strict_unittest_log=args.strict_unittest_log,
+                    now_fn=now_fn,
+                )
+                _emit(summary)
+                return _exit_code_for_state(summary["state"])
+
+            if args.command == "resume":
+                summary = sm.resume_run(conn, config, args.run_id, now_fn=now_fn)
+                _emit(summary)
+                return _exit_code_for_state(summary["state"])
+
+            if args.command == "approve":
+                summary = sm.approve_run(
+                    conn,
+                    config,
+                    args.run_id,
+                    note=args.note,
+                    acceptance_plan_path=args.acceptance_plan,
+                    acceptance_results_path=args.acceptance_results,
+                    run_now=args.run_now,
+                    now_fn=now_fn,
+                )
+                _emit(summary)
+                return _exit_code_for_state(summary["state"]) if args.run_now else 0
+
+            if args.command == "status":
+                summary = sm.build_summary(conn, args.run_id)
+                if args.history:
+                    summary["attempts"] = store.list_step_attempts(conn, args.run_id)
+                    summary["transitions"] = store.list_transition_events(conn, args.run_id)
+                _emit(summary)
+                return 0
+
+            if args.command == "list":
+                snap = dashboard.collect_runs_snapshot(
+                    config,
+                    active_only=args.active,
+                    state_filter=args.state,
+                    now=int(now_fn()),
+                )
+                rows = [
+                    {
+                        "run_id": r["run_id"],
+                        "plan_id": r["plan_id"],
+                        "task_id": r["task_id"],
+                        "repo_name": r["repo_name"],
+                        "state": r["state"],
+                        "is_active": r["is_active"],
+                        "current_step": r["current_step"],
+                        "verifications_done": r["verifications_done"],
+                        "verifications_total": r["verifications_total"],
+                        "retry_count": r["retry_count"],
+                        "max_retries": r["max_retries"],
+                        "pause_reason": r["pause_reason"],
+                        "resume_after": r["resume_after"],
+                        "created_at": r["created_at"],
+                        "updated_at": r["updated_at"],
+                        "elapsed_sec": r["elapsed_sec"],
+                    }
+                    for r in snap["runs"]
+                ]
+                _emit({"schema_version": 1, "tool_version": __version__, "count": len(rows), "counts": snap["counts"], "runs": rows})
+                return 0
+
+            if args.command == "cancel":
+                summary = sm.cancel_run(conn, args.run_id, reason=args.reason, now_fn=now_fn)
+                _emit(summary)
+                return 0
+
+            if args.command == "gc-leases":
+                removed = store.gc_expired_leases(conn, now=int(now_fn()))
+                _emit({"schema_version": 1, "tool_version": __version__, "removed": removed})
+                return 0
+    except (sm.RunnerError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
+        _emit({"schema_version": 1, "tool_version": __version__, "status": "error", "error": str(exc)})
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

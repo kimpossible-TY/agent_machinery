@@ -1,0 +1,35 @@
+{
+  "handoff_kind": "offline_snapshot",
+  "execution_mode": "mock",
+  "producer_path": "/Users/taeyoung/Documents/Codex/2026-11-15/task/revmux-manual-runner",
+  "producer_files_sha256": {
+    "runner.py": "13f180ce2d1226f021fdc119ae34db1e15c0a71080ec3245d06c3f2cae84b2aa",
+    "contract.schema.json": "8edbc3a3aa893eb47999f09e1e2f2115392d32b1fa80657dce83e55656fcf522",
+    "fixtures/source.txt": "24cd4bd39ffbd81cfce72aa3c5de1e1d4efd74355176c7a4603ab3a7fd387b7c",
+    "fixtures/patch.diff": "b40edfb514972c716d700a4b5b53c680be3ea35e4166cb751ccd588129e92c1c"
+  },
+  "expected_identity_from_pinned_inputs": {
+    "review_id": "mock-synthetic-review-001",
+    "task_id": "human-synthetic-only",
+    "run_id": "mock-01",
+    "revision": "b40edfb514972c716d700a4b5b53c680be3ea35e4166cb751ccd588129e92c1c"
+  },
+  "finder_expected": 2,
+  "result_sha256": "16cac39867858f54e3d0f54987675dc7a51dff1e985b3d6501c4782112067e00",
+  "generation_command_in_disposable_copy": "python3 -I -B runner.py run mock-synthetic-review-001",
+  "pre_alignment": {
+    "old_mcp_fixture_sha256": "d2992b82d3ef464e5b739970f0b5daf39964a6ab7615672f38befa55ca3da58c",
+    "old_identity": {
+      "review_id": "mock-review-01",
+      "task_id": "mock-synthetic-only",
+      "run_id": "mock-01",
+      "revision": "6ebc754ec82737e1fd8bef73857791f167901fa4e752c2493feb3da446021011"
+    },
+    "old_fixture_rejected_against_producer_identity": true,
+    "generated_result_rejected_against_old_mcp_identity": true
+  },
+  "durable_producer_state_consumed": false,
+  "runtime_reads_producer": false,
+  "runtime_executes_producer": false,
+  "real_ssh_snapshot_changed": false
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "changed_files",
+    "summary",
+    "remaining_issues",
+    "question"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "needs_input", "blocked"]
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "summary": {
+      "type": "string"
+    },
+    "remaining_issues": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "question": {
+      "type": ["string", "null"]
+    }
+  }
+}

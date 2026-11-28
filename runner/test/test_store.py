@@ -1,0 +1,86 @@
+from contextlib import closing
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+
+from omb_runner import store
+
+
+class StoreTests(unittest.TestCase):
+    def test_db_permissions_and_atomic_transitions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "state" / "runner.sqlite3"
+            with closing(store.connect(db_path)) as conn:
+                mode = stat.S_IMODE(db_path.stat().st_mode)
+                self.assertEqual(mode, 0o600)
+
+                run = store.create_run(
+                    conn,
+                    run_id="run-1",
+                    plan_id="plan-1",
+                    task_id="t1",
+                    repo_root=directory,
+                    base_sha="abc123",
+                    context={"k": "v"},
+                    authorized=True,
+                    now=1000,
+                )
+                self.assertEqual(run["state"], "INIT")
+
+                # Illegal direct jump INIT -> DONE must fail.
+                with self.assertRaises(store.InvalidTransitionError):
+                    store.commit_step(conn, "run-1", next_state="DONE", reason="illegal", context=run["context"], now=1001)
+
+                store.commit_step(conn, "run-1", next_state="PLAN_VALIDATED", reason="ok", context=run["context"], now=1002)
+                store.commit_step(conn, "run-1", next_state="MODEL_SELECTED", reason="ok", context=run["context"], now=1003)
+                store.commit_step(conn, "run-1", next_state="EXECUTING", reason="ok", context=run["context"], now=1004)
+
+                # EXECUTING -> DONE directly is forbidden; must pass GATING.
+                with self.assertRaises(store.InvalidTransitionError):
+                    store.commit_step(conn, "run-1", next_state="DONE", reason="bypass_gate", context=run["context"], now=1005)
+
+                events = store.list_transition_events(conn, "run-1")
+                self.assertEqual([e["to_state"] for e in events], ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"])
+
+    def test_leases_conflict_expiry_and_release_on_pause_or_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "runner.sqlite3"
+            with closing(store.connect(db_path)) as conn:
+                for rid in ("run-a", "run-b"):
+                    store.create_run(
+                        conn, run_id=rid, plan_id="p", task_id=rid,
+                        repo_root=directory, base_sha="sha", context={}, authorized=True, now=1000,
+                    )
+                    store.commit_step(conn, rid, next_state="PLAN_VALIDATED", reason="ok", context={}, now=1001)
+                    store.commit_step(conn, rid, next_state="MODEL_SELECTED", reason="ok", context={}, now=1002)
+
+                keys = store.build_resource_keys(directory, ["src/a.py"], ["safari:window:1"])
+                ok_a, conflicts_a = store.acquire_leases(conn, run_id="run-a", owner_step="EXECUTING", resource_keys=keys, now=1010, ttl_sec=100)
+                self.assertTrue(ok_a)
+                self.assertEqual(conflicts_a, [])
+
+                # run-b collides on shared write path / resource before expiry
+                ok_b, conflicts_b = store.acquire_leases(conn, run_id="run-b", owner_step="EXECUTING", resource_keys=keys, now=1020, ttl_sec=100)
+                self.assertFalse(ok_b)
+                self.assertEqual(len(conflicts_b), 2)
+
+                # Different resource keys succeed concurrently (no global GUI lock!)
+                other_keys = store.build_resource_keys(directory, ["src/b.py"], ["safari:window:2"])
+                ok_other, _ = store.acquire_leases(conn, run_id="run-b", owner_step="EXECUTING", resource_keys=other_keys, now=1020, ttl_sec=100)
+                self.assertTrue(ok_other)
+
+                # Pausing run-a for quota automatically releases run-a's leases.
+                store.commit_step(conn, "run-a", next_state="EXECUTING", reason="go", context={}, now=1025)
+                store.commit_step(conn, "run-a", next_state="PAUSED_QUOTA", reason="429", context={}, pause_reason="quota_exhausted", resume_after=2000, now=1026)
+
+                ok_b_after, _ = store.acquire_leases(conn, run_id="run-b", owner_step="EXECUTING", resource_keys=keys, now=1030, ttl_sec=50)
+                self.assertTrue(ok_b_after)
+
+                # Expired lease (1030 + 50 = 1080) is garbage-collected on next acquire at now=1080.
+                ok_a_after_exp, _ = store.acquire_leases(conn, run_id="run-a", owner_step="EXECUTING", resource_keys=keys, now=1080, ttl_sec=100)
+                self.assertTrue(ok_a_after_exp)
+
+
+if __name__ == "__main__":
+    unittest.main()

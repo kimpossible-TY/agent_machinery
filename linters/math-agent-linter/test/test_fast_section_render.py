@@ -1,0 +1,454 @@
+"""Unit and integration tests for symlink source forking and fast single-section rendering."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from math_agent_linter.catalog import build_questions
+from math_agent_linter.cli import main as cli_main
+from math_agent_linter.engine import (
+    DecisionClient,
+    MockGenAIClient,
+    RenderError,
+    fork_typst_sources,
+    render_section_excerpt,
+)
+from math_agent_linter.engine.cache import compute_document_cache_keys
+from math_agent_linter.engine.renderer import _is_target_file_compile_error
+from math_agent_linter.parser import parse_typst_file
+
+HAS_RENDER_TOOLS = all(
+    shutil.which(bin_name) is not None
+    for bin_name in ("typst", "pdftotext", "qpdf", "pdftoppm")
+)
+
+
+def _make_multichapter_book_repo(base_dir: Path) -> tuple[Path, Path]:
+    """Create a realistic 2-chapter Typst book with cross-chapter refs, bib, and chapter wrappers."""
+    repo = base_dir / "pde_mini_book"
+    (repo / "chapter 1").mkdir(parents=True)
+    (repo / "chapter 2").mkdir(parents=True)
+    (repo / "Styles").mkdir(parents=True)
+    (repo / "fonts").mkdir(parents=True)
+
+    (repo / "Styles" / "styles.typ").write_text(
+        '#let definition(title: none, body) = figure(\n'
+        '  kind: "definition",\n'
+        '  supplement: [Definition],\n'
+        '  block(inset: 4pt)[*Definition (#title):* #body],\n'
+        ')\n'
+        '#let theorem(title: none, body) = figure(\n'
+        '  kind: "theorem",\n'
+        '  supplement: [Theorem],\n'
+        '  block(inset: 4pt)[*Theorem (#title):* #body],\n'
+        ')\n',
+        encoding="utf-8",
+    )
+
+    (repo / "references.bib").write_text(
+        "@book{Fourier,\n"
+        "  author = {E. Stein and R. Shakarchi},\n"
+        "  title = {Fourier Analysis: An Introduction},\n"
+        "  year = {2003},\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (repo / "main.typ").write_text(
+        '#import "Styles/styles.typ": *\n'
+        '#let theme = sys.inputs.at("theme", default: "light")\n'
+        '#set page(\n'
+        '  width: 14cm,\n'
+        '  height: 18cm,\n'
+        '  fill: if theme == "dark" { rgb("#121212") } else { white },\n'
+        ')\n'
+        '#set text(fill: if theme == "dark" { rgb("#f0f0f0") } else { black })\n'
+        '#set heading(numbering: "1.1 :")\n'
+        '#set math.equation(numbering: "(1)")\n'
+        '#show heading.where(level: 1): it => {\n'
+        '  pagebreak(weak: true)\n'
+        '  align(center + horizon, it)\n'
+        '  pagebreak()\n'
+        '}\n\n'
+        '#include "chapter 1/chapter_1.typ"\n'
+        '#include "chapter 2/chapter_2.typ"\n'
+        '#bibliography("references.bib")\n',
+        encoding="utf-8",
+    )
+
+    (repo / "chapter 1" / "chapter_1.typ").write_text(
+        '= Preliminaries and Distributions\n\n'
+        '#include "1.1.typ"\n',
+        encoding="utf-8",
+    )
+    (repo / "chapter 1" / "1.1.typ").write_text(
+        '#import "../Styles/styles.typ": *\n\n'
+        '== Tempered Distributions\n\n'
+        '#definition(title: [Distributional Derivative])[\n'
+        '  Weak derivative tested against Schwartz functions.\n'
+        '] <definition_of_distributional_derivative>\n\n'
+        '$ hat(u)(xi) = integral u(x) e^(-i x dot xi) d x $ <unitary_fourier_transform>\n',
+        encoding="utf-8",
+    )
+
+    (repo / "chapter 2" / "chapter_2.typ").write_text(
+        '= Sobolev Spaces\n\n'
+        '#include "2.1.typ"\n',
+        encoding="utf-8",
+    )
+    target_path = repo / "chapter 2" / "2.1.typ"
+    target_path.write_text(
+        '#import "../Styles/styles.typ": *\n\n'
+        '== Sobolev spaces on Euclidean space\n\n'
+        'By @definition_of_distributional_derivative and @unitary_fourier_transform., '
+        'we define fractional Sobolev norms using Plancherel (@Fourier).\n\n'
+        '#definition(title: [Sobolev Space])[\n'
+        '  $ norm(u)_(H^s)^2 = integral (1 + |xi|^2)^s |hat(u)(xi)|^2 d xi $ <sobolev_norm_eq>\n'
+        '] <def_sobolev_space>\n\n'
+        'As shown in @def_sobolev_space and @sobolev_norm_eq, the weight is strictly positive.\n\n'
+        '#pagebreak()\n\n'
+        '=== Embedding properties\n\n'
+        'Second page of the Sobolev section for page-count verification.\n',
+        encoding="utf-8",
+    )
+    return repo, target_path
+
+
+# ---------------------------------------------------------------------------
+# 1. Symlink-based fork_typst_sources isolation & fallback
+# ---------------------------------------------------------------------------
+
+
+def test_fork_typst_sources_symlinks_unmodified_and_isolates_target(tmp_path: Path):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+    (repo / "fonts" / "dummy.ttf").write_bytes(b"TTFDATA")
+
+    # Case A: In-repo target (no replace_relpath)
+    fork_a, mounted_a = fork_typst_sources(repo, tmp_path / "fork_a", target_path=target)
+    assert mounted_a is not None
+    assert (fork_a / "main.typ").is_symlink()
+    assert (fork_a / "references.bib").is_symlink()
+    assert (fork_a / "fonts" / "dummy.ttf").is_symlink()
+    assert (fork_a / "chapter 1" / "1.1.typ").is_symlink()
+    assert not mounted_a.is_symlink()
+    assert mounted_a.is_file()
+
+    # Mutating the mounted copy must NEVER mutate the original repo file
+    original_text = target.read_text(encoding="utf-8")
+    mounted_a.write_text("== Mutated Fork Copy\n", encoding="utf-8")
+    assert target.read_text(encoding="utf-8") == original_text
+
+    # Case B: External replacement draft via replace_relpath
+    draft = tmp_path / "draft_2_1.typ"
+    draft.write_text("== Replaced Sobolev Draft\nFresh content.\n", encoding="utf-8")
+    fork_b, mounted_b = fork_typst_sources(
+        repo,
+        tmp_path / "fork_b",
+        target_path=draft,
+        replace_relpath="chapter 2/2.1.typ",
+    )
+    assert mounted_b == (fork_b / "chapter 2" / "2.1.typ").resolve()
+    assert not mounted_b.is_symlink()
+    assert "Fresh content." in mounted_b.read_text(encoding="utf-8")
+    assert target.read_text(encoding="utf-8") == original_text
+
+
+def test_fork_typst_sources_falls_back_to_copy_on_symlink_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("symlinks disabled")
+
+    monkeypatch.setattr(os, "symlink", _raise_oserror)
+    fork_root, mounted = fork_typst_sources(repo, tmp_path / "fork_copy", target_path=target)
+    assert mounted is not None
+    assert (fork_root / "main.typ").is_file()
+    assert not (fork_root / "main.typ").is_symlink()
+    assert mounted.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 2. Fast section compilation, cross-chapter stubbing, and cache compatibility
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not HAS_RENDER_TOOLS,
+    reason="typst, pdftotext, qpdf, and pdftoppm required for fast section render tests",
+)
+def test_fast_section_render_handles_cross_chapter_refs_and_matches_book_pages(
+    tmp_path: Path,
+):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+    out_sec = tmp_path / "out_sec" / "sec.pdf"
+    out_book = tmp_path / "out_book" / "book.pdf"
+
+    # auto mode chooses fast section compile on nested multi-chapter books
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=out_sec,
+        theme="both",
+        compile_mode="auto",
+        dpi=96,
+    ) as sec_art:
+        assert sec_art.compile_mode_used == "section"
+        assert sec_art.page_range == (1, 2)
+        assert sec_art.total_book_pages is None
+        assert len(sec_art.page_texts) == 2
+        assert len(sec_art.page_images_base64) == 2
+        assert len(sec_art.dark_page_images_base64) == 2
+        # Verify cross-chapter stubs rendered cleanly without blank pages or bibliography bleed
+        assert "2.1 : Sobolev spaces on Euclidean space" in sec_art.page_texts[0]
+        assert "Definition 0.0" in sec_art.page_texts[0]
+        assert "Equation (0.0)" in sec_art.page_texts[0]
+        assert "Bibliography" not in "\n".join(sec_art.page_texts)
+        assert "Embedding properties" in sec_art.page_texts[1]
+        # Verify Light and Dark themes are distinct
+        assert sec_art.page_images_base64[0] != sec_art.dark_page_images_base64[0]
+
+        # Check incremental cache key determinism on fast-section RenderedArtifact
+        parsed = parse_typst_file(target, mode="document-check", repo_root=repo)
+        questions = build_questions(parsed, include_multimodal=True)
+        keys_run1 = compute_document_cache_keys(parsed, questions, rendered=sec_art)
+        assert len(keys_run1) == len(questions)
+
+    # Second fast-section run produces identical cache keys (100% cache hit compatibility)
+    with render_section_excerpt(
+        target,
+        repo,
+        theme="both",
+        compile_mode="section",
+        dpi=96,
+    ) as sec_art2:
+        assert sec_art2.compile_mode_used == "section"
+        keys_run2 = compute_document_cache_keys(parsed, questions, rendered=sec_art2)
+        assert keys_run2 == keys_run1
+
+    # Compare page count against explicit compile_mode="book"
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=out_book,
+        theme="light",
+        compile_mode="book",
+        dpi=96,
+    ) as book_art:
+        assert book_art.compile_mode_used == "book"
+        assert book_art.total_book_pages is not None
+        assert len(book_art.page_texts) == 2
+
+    sec_txt = subprocess.run(
+        ["pdftotext", str(out_sec), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    assert "Tempered Distributions" not in sec_txt
+    assert "Sobolev spaces on Euclidean space" in sec_txt
+
+
+# ---------------------------------------------------------------------------
+# 3. Genuine target errors fail fast; non-target fast errors fall back in auto
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not HAS_RENDER_TOOLS,
+    reason="typst, pdftotext, qpdf, and pdftoppm required for fallback tests",
+)
+def test_broken_ref_and_syntax_error_in_target_fail_fast_without_book_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+    # Introduce a genuinely nonexistent reference typo in target
+    target.write_text(
+        target.read_text(encoding="utf-8") + "\nSee @completely_nonexistent_label_xyz.\n",
+        encoding="utf-8",
+    )
+
+    from math_agent_linter.engine import renderer as renderer_mod
+
+    compile_calls: list[str] = []
+    real_compile = renderer_mod.compile_typst_to_pdf
+
+    def _spy_compile(entry_path, output_pdf, **kwargs):
+        compile_calls.append(Path(entry_path).name)
+        return real_compile(entry_path, output_pdf, **kwargs)
+
+    monkeypatch.setattr(renderer_mod, "compile_typst_to_pdf", _spy_compile)
+
+    with pytest.raises(RenderError, match="completely_nonexistent_label_xyz"):
+        render_section_excerpt(target, repo, theme="light", compile_mode="auto", dpi=96)
+
+    # Must fail fast on _fast_section_entry.typ without falling back to main.typ!
+    assert compile_calls == ["_fast_section_entry.typ"]
+
+
+@pytest.mark.skipif(
+    not HAS_RENDER_TOOLS,
+    reason="typst, pdftotext, qpdf, and pdftoppm required for fallback tests",
+)
+def test_auto_mode_falls_back_to_book_when_fast_entry_fails_outside_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+
+    from math_agent_linter.engine import renderer as renderer_mod
+
+    compile_calls: list[str] = []
+    real_compile = renderer_mod.compile_typst_to_pdf
+
+    def _fail_fast_entry(entry_path, output_pdf, **kwargs):
+        name = Path(entry_path).name
+        compile_calls.append(name)
+        if name == "_fast_section_entry.typ":
+            raise RenderError(
+                "typst compile failed (exit 1) for _fast_section_entry.typ: "
+                "error: unknown variable: exotic_book_helper\n"
+                "  ┌─ _fast_section_entry.typ:12:3\n"
+            )
+        return real_compile(entry_path, output_pdf, **kwargs)
+
+    monkeypatch.setattr(renderer_mod, "compile_typst_to_pdf", _fail_fast_entry)
+
+    # compile_mode="auto" falls back cleanly to main.typ ("book")
+    with render_section_excerpt(
+        target, repo, theme="light", compile_mode="auto", dpi=96
+    ) as art:
+        assert art.compile_mode_used == "book"
+        assert len(art.page_texts) == 2
+        assert compile_calls == ["_fast_section_entry.typ", "main.typ"]
+
+    # compile_mode="section" raises without fallback
+    compile_calls.clear()
+    with pytest.raises(RenderError, match="exotic_book_helper"):
+        render_section_excerpt(
+            target, repo, theme="light", compile_mode="section", dpi=96
+        )
+    assert compile_calls == ["_fast_section_entry.typ"]
+
+
+def test_is_target_file_compile_error_allows_fallback_for_dynamic_cross_chapter_label(
+    tmp_path: Path,
+):
+    fork_root = tmp_path / "fork"
+    (fork_root / "chapter 1").mkdir(parents=True)
+    (fork_root / "chapter 2").mkdir(parents=True)
+    ch1 = fork_root / "chapter 1" / "1.1.typ"
+    ch2 = fork_root / "chapter 2" / "2.1.typ"
+    ch1.write_text('#my_macro("dyn_cross_label")\n', encoding="utf-8")
+    ch2.write_text("See @dyn_cross_label.\n", encoding="utf-8")
+
+    err_dyn = (
+        "error: label <dyn_cross_label> does not exist in the document\n"
+        "  ┌─ chapter 2/2.1.typ:1:5\n"
+    )
+    assert _is_target_file_compile_error(err_dyn, fork_root, {ch2}) is False
+
+    err_typo = (
+        "error: label <totally_missing_label> does not exist in the document\n"
+        "  ┌─ chapter 2/2.1.typ:1:5\n"
+    )
+    assert _is_target_file_compile_error(err_typo, fork_root, {ch2}) is True
+
+
+# ---------------------------------------------------------------------------
+# 4. CLI `--compile-mode` on `render-excerpt` and `document-check`
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not HAS_RENDER_TOOLS,
+    reason="typst, pdftotext, qpdf, and pdftoppm required for CLI compile-mode tests",
+)
+def test_cli_compile_mode_flag_on_render_excerpt_and_document_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    repo, target = _make_multichapter_book_repo(tmp_path)
+
+    # 1. render-excerpt --compile-mode section --theme both --json
+    out_sec = tmp_path / "cli_sec" / "excerpt.pdf"
+    rc_sec = cli_main(
+        [
+            "render-excerpt",
+            str(target),
+            "--repo-root",
+            str(repo),
+            "--output-pdf",
+            str(out_sec),
+            "--theme",
+            "both",
+            "--compile-mode",
+            "section",
+            "--json",
+        ]
+    )
+    assert rc_sec == 0
+    payload_sec = json.loads(capsys.readouterr().out)
+    assert payload_sec["compile_mode_used"] == "section"
+    assert payload_sec["page_count"] == 2
+    assert payload_sec["total_book_pages"] is None
+    assert Path(payload_sec["output_pdf"]).is_file()
+    assert Path(payload_sec["output_dark_pdf"]).is_file()
+
+    # 2. render-excerpt --compile-mode book --json
+    out_book = tmp_path / "cli_book" / "excerpt.pdf"
+    rc_book = cli_main(
+        [
+            "render-excerpt",
+            str(target),
+            "--repo-root",
+            str(repo),
+            "--output-pdf",
+            str(out_book),
+            "--theme",
+            "light",
+            "--compile-mode",
+            "book",
+            "--json",
+        ]
+    )
+    assert rc_book == 0
+    payload_book = json.loads(capsys.readouterr().out)
+    assert payload_book["compile_mode_used"] == "book"
+    assert payload_book["page_count"] == 2
+    assert payload_book["total_book_pages"] is not None
+
+    # 3. document-check --compile-mode section --theme both --json (mocked Gemini)
+    mock_genai = MockGenAIClient()
+    monkeypatch.setattr(
+        "math_agent_linter.cli.DecisionClient",
+        lambda *a, **kw: DecisionClient(client=mock_genai, no_cache=True),
+    )
+    rc_doc = cli_main(
+        [
+            "document-check",
+            str(target),
+            "--repo-root",
+            str(repo),
+            "--theme",
+            "both",
+            "--compile-mode",
+            "section",
+            "--no-cache",
+            "--json",
+        ]
+    )
+    assert rc_doc == 0
+    doc_payload = json.loads(capsys.readouterr().out)
+    assert doc_payload["passed"] is True
+    assert len(mock_genai.decisions.calls) >= 1
+    sent_input = mock_genai.decisions.calls[0]["input"]
+    img_blocks = [p for p in sent_input if isinstance(p, dict) and p.get("type") == "image"]
+    assert len(img_blocks) == 4  # 2 pages * 2 themes

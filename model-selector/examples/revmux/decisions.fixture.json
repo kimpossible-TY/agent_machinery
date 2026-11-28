@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "simulation": true,
+  "decisions": {
+    "finder:correctness": {
+      "response": {
+        "answers": {
+          "spec_sufficient": {
+            "type": "noul",
+            "noul": 0.95,
+            "confidence": 0.95
+          },
+          "needs_visual": {
+            "type": "noul",
+            "noul": 0.05,
+            "confidence": 0.95
+          },
+          "complexity": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          },
+          "impact": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          }
+        }
+      }
+    },
+    "finder:reuse-design": {
+      "response": {
+        "answers": {
+          "spec_sufficient": {
+            "type": "noul",
+            "noul": 0.95,
+            "confidence": 0.95
+          },
+          "needs_visual": {
+            "type": "noul",
+            "noul": 0.05,
+            "confidence": 0.95
+          },
+          "complexity": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          },
+          "impact": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          }
+        }
+      }
+    },
+    "synthesis": {
+      "response": {
+        "answers": {
+          "spec_sufficient": {
+            "type": "noul",
+            "noul": 0.95,
+            "confidence": 0.95
+          },
+          "needs_visual": {
+            "type": "noul",
+            "noul": 0.05,
+            "confidence": 0.95
+          },
+          "complexity": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          },
+          "impact": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          }
+        }
+      }
+    },
+    "verify": {
+      "response": {
+        "answers": {
+          "spec_sufficient": {
+            "type": "noul",
+            "noul": 0.95,
+            "confidence": 0.95
+          },
+          "needs_visual": {
+            "type": "noul",
+            "noul": 0.05,
+            "confidence": 0.95
+          },
+          "complexity": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          },
+          "impact": {
+            "type": "score",
+            "score": 2.1,
+            "probabilities": {
+              "0": 0,
+              "1": 0,
+              "2": 0.9,
+              "3": 0.1
+            },
+            "confidence": 0.85
+          }
+        }
+      }
+    }
+  },
+  "review_sha256": "c8cf7ddbce0c41e23db1d42df47e25b9f64434a7a92fe06133253d5857e3b20b"
+}

@@ -1,0 +1,1404 @@
+"""Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-external`)."""
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+
+from .adapters import CliRequest
+from .cli_runner import run_cli
+from .config import RunnerConfig
+from . import integrations
+from . import store
+
+VALID_STRATEGIES = frozenset({"standard", "code-review-deep", "code-test-isolated", "egm-docs", "gui-external"})
+DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
+
+EGM_PRESETS: dict[str, list[str]] = {
+    "light": ["comprehension", "codebase-details"],
+    "feature_spec": ["zoom-out", "comprehension", "design", "structural", "style"],
+    "implementation": ["comprehension", "implementation-readiness", "codebase-details", "style"],
+    "full": [
+        "zoom-out",
+        "comprehension",
+        "design",
+        "structural",
+        "style",
+        "implementation-readiness",
+        "codebase-details",
+    ],
+}
+
+EGM_LENS_MAP: dict[str, tuple[str, str | None]] = {
+    "zoom-out": ("agents/zoom_out.md", "resources/document_standards/zoom-out-standard.md"),
+    "comprehension": ("agents/comprehension.md", None),
+    "design": ("agents/design_critic.md", "resources/document_standards/feature-spec-standard.md"),
+    "structural": ("agents/structural.md", "resources/document_standards/feature-spec-standard.md"),
+    "style": ("agents/style.md", None),
+    "implementation-readiness": (
+        "agents/implementation_readiness.md",
+        "resources/document_standards/implementation-readiness-standard.md",
+    ),
+    "codebase-details": (
+        "agents/codebase_details.md",
+        "resources/document_standards/implementation-readiness-standard.md",
+    ),
+}
+
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+
+class VerifierSpecError(ValueError):
+    pass
+
+
+def normalize_verification_specs(
+    verify_roles: list[str] | None = None,
+    verify_spec_path: str | None = None,
+    *,
+    verify_deep_code: bool = False,
+    verify_code_test: bool = False,
+    test_commands: list[str] | None = None,
+    copy_ignored_paths: list[str] | None = None,
+    verify_egm_docs: list[str] | None = None,
+    egm_preset: str = "light",
+    verify_gui_external: bool = False,
+) -> list[dict]:
+    raw_items: list[dict] = []
+    if verify_spec_path:
+        spec_file = Path(verify_spec_path).resolve()
+        if not spec_file.is_file():
+            raise VerifierSpecError("verify_spec_file_not_found")
+        loaded = json.loads(spec_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise VerifierSpecError("verify_spec_must_be_list")
+        for item in loaded:
+            if not isinstance(item, dict):
+                raise VerifierSpecError("verify_spec_entry_must_be_object")
+            raw_items.append(dict(item))
+
+    for role in (verify_roles or []):
+        raw_items.append({"role": role, "strategy": "standard", "read_only": True, "resources": [], "profile": None, "required": True})
+
+    existing_roles = {item.get("role") for item in raw_items if isinstance(item.get("role"), str)}
+    if verify_deep_code and "code-reviewer" not in existing_roles:
+        raw_items.append({"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": True, "required": True})
+        existing_roles.add("code-reviewer")
+
+    if verify_code_test and "code-tester" not in existing_roles:
+        item_ct: dict = {"role": "code-tester", "strategy": "code-test-isolated", "required": True}
+        if test_commands:
+            item_ct["test_commands"] = list(test_commands)
+        if copy_ignored_paths:
+            item_ct["copy_ignored_paths"] = list(copy_ignored_paths)
+        raw_items.append(item_ct)
+        existing_roles.add("code-tester")
+
+    if verify_egm_docs:
+        if "docs-auditor" not in existing_roles:
+            raw_items.append({
+                "role": "docs-auditor",
+                "strategy": "egm-docs",
+                "target_files": list(verify_egm_docs),
+                "preset": egm_preset,
+                "required": True,
+            })
+            existing_roles.add("docs-auditor")
+
+    if verify_gui_external and "dogfood-eater" not in existing_roles:
+        raw_items.append({"role": "dogfood-eater", "strategy": "gui-external", "required": True})
+        existing_roles.add("dogfood-eater")
+
+    specs: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        role = item.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise VerifierSpecError("verifier_role_must_be_nonempty_string")
+        role = role.strip()
+        if role in seen:
+            raise VerifierSpecError(f"duplicate_verifier_role:{role}")
+        seen.add(role)
+
+        strategy = item.get("strategy", "standard")
+        if strategy not in VALID_STRATEGIES:
+            raise VerifierSpecError(f"unsupported_verifier_strategy:{strategy}")
+
+        read_only = item.get("read_only", True)
+        if type(read_only) is not bool:
+            raise VerifierSpecError("verifier_read_only_must_be_bool")
+        if strategy in ("code-review-deep", "egm-docs"):
+            read_only = True
+        elif strategy == "code-test-isolated":
+            read_only = False
+
+        resources = item.get("resources", [])
+        if not isinstance(resources, list) or any(not isinstance(r, str) or not r.strip() for r in resources):
+            raise VerifierSpecError("verifier_resources_must_be_nonempty_strings")
+
+        profile = item.get("profile")
+        if profile is not None and (not isinstance(profile, str) or not profile.strip()):
+            raise VerifierSpecError("verifier_profile_must_be_nonempty_string")
+
+        required = item.get("required", True)
+        if type(required) is not bool:
+            raise VerifierSpecError("verifier_required_must_be_bool")
+
+        normalized = {
+            "role": role,
+            "strategy": strategy,
+            "read_only": read_only,
+            "resources": list(resources),
+            "profile": profile.strip() if profile else None,
+            "required": required,
+        }
+
+        if strategy == "code-review-deep":
+            use_jscpd = item.get("use_jscpd", False)
+            verify_uncertain = item.get("verify_uncertain", False)
+            if type(use_jscpd) is not bool or type(verify_uncertain) is not bool:
+                raise VerifierSpecError("code_review_deep_flags_must_be_bool")
+            normalized["use_jscpd"] = use_jscpd
+            normalized["verify_uncertain"] = verify_uncertain
+        elif strategy == "code-test-isolated":
+            tpaths = item.get("test_paths", list(DEFAULT_TEST_PATHS))
+            if not isinstance(tpaths, list) or not tpaths or any(not isinstance(p, str) or not p.strip() for p in tpaths):
+                raise VerifierSpecError("code_test_isolated_invalid_test_paths")
+            tcmds = item.get("test_commands")
+            if tcmds is not None:
+                if not isinstance(tcmds, list) or any(not isinstance(c, str) or not c.strip() for c in tcmds):
+                    raise VerifierSpecError("code_test_isolated_invalid_test_commands")
+            cignored = item.get("copy_ignored_paths", [])
+            if not isinstance(cignored, list) or any(
+                not isinstance(p, str) or not p.strip() or PurePosixPath(p.strip()).is_absolute() or ".." in PurePosixPath(p.strip()).parts
+                for p in cignored
+            ):
+                raise VerifierSpecError("code_test_isolated_invalid_copy_ignored_paths")
+            export_patch = item.get("export_test_patch", True)
+            if type(export_patch) is not bool:
+                raise VerifierSpecError("code_test_isolated_export_test_patch_must_be_bool")
+            normalized["test_paths"] = [p.strip() for p in tpaths]
+            normalized["test_commands"] = [c.strip() for c in tcmds] if tcmds else None
+            normalized["copy_ignored_paths"] = [p.strip() for p in cignored]
+            normalized["export_test_patch"] = export_patch
+        elif strategy == "egm-docs":
+            targets = item.get("target_files")
+            if not isinstance(targets, list) or not targets or any(not isinstance(t, str) or not t.strip() for t in targets):
+                raise VerifierSpecError("egm_docs_requires_nonempty_target_files")
+            preset = item.get("preset", "light")
+            if preset not in EGM_PRESETS:
+                raise VerifierSpecError(f"invalid_egm_preset:{preset}")
+            lenses = item.get("lenses")
+            if lenses is not None:
+                if not isinstance(lenses, list) or not lenses or any(l not in EGM_LENS_MAP for l in lenses):
+                    raise VerifierSpecError("invalid_egm_lenses")
+            gctx = item.get("goldfish_context", [])
+            if not isinstance(gctx, list) or any(not isinstance(g, str) or not g.strip() for g in gctx):
+                raise VerifierSpecError("invalid_goldfish_context")
+            normalized["target_files"] = list(targets)
+            normalized["preset"] = preset
+            normalized["lenses"] = list(lenses) if lenses is not None else None
+            normalized["goldfish_context"] = list(gctx)
+
+        specs.append(normalized)
+    return specs
+
+
+def _verifier_schema_hint() -> str:
+    return (
+        '{"role":"...","verdict":"pass"|"fail"|"blocked"|"unverified","findings":["..."],'
+        '"checked_sha":string|null,"evidence":["..."],"unverified_items":["..."],"next_action":string|null}'
+    )
+
+
+def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:
+    repo = Path(run["repo_root"])
+    log_dir = run_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diff_path = log_dir / "code-review-diff.patch"
+
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), "diff", run["base_sha"]],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    diff_text = proc.stdout or ""
+    if not diff_text.strip():
+        # Include working tree contents of write_paths if changes are untracked
+        parts = []
+        for rel in run["context"]["task_snapshot"].get("write_paths", []):
+            fp = repo / rel
+            if fp.is_file():
+                parts.append(f"=== {rel} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:8192])
+        diff_text = "\n".join(parts)
+    diff_path.write_text(diff_text[:65536], encoding="utf-8")
+
+    jscpd_summary = None
+    if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
+        jscpd_out = log_dir / "jscpd"
+        jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        targets = [str(repo / rel) for rel in run["context"]["task_snapshot"].get("write_paths", []) if (repo / rel).exists()]
+        if not targets:
+            targets = [str(repo)]
+        subprocess.run(
+            [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        rep = jscpd_out / "jscpd-report.json"
+        if rep.is_file():
+            try:
+                data = json.loads(rep.read_text(encoding="utf-8"))
+                stats = data.get("statistics", {}).get("total", {})
+                dups = data.get("duplicates", [])[:10]
+                jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
+            except ValueError:
+                jscpd_summary = None
+    return diff_path, jscpd_summary
+
+
+def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: int, finished_at: int, res) -> store.AttemptRecord:
+    return store.AttemptRecord(
+        step_name=step_name,
+        attempt=attempt,
+        executor=cand["executor"],
+        profile_id=cand["id"],
+        model=cand["model"],
+        quota_group=cand["quota_group"],
+        cli_session_id=res.session_id,
+        exit_code=res.exit_code,
+        status=res.status,
+        stdout_log_path=res.stdout_log_path,
+        stderr_log_path=res.stderr_log_path,
+        result_json=res.structured_output or ({"error": res.error_detail} if res.error_detail else None),
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+
+
+def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: dict, res, finished_at: int) -> None:
+    if res.status == "quota_429":
+        cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
+        reset_ts = finished_at + cooldown
+        if ctx.get("readiness_path"):
+            integrations.update_readiness(
+                config,
+                readiness_path=ctx["readiness_path"],
+                event="quota_429",
+                quota_group=cand["quota_group"],
+                blocked_until=reset_ts,
+                source_run_id=run_id,
+                now=finished_at,
+            )
+        groups = list(ctx.get("blocked_quota_groups", []))
+        if cand["quota_group"] not in groups:
+            groups.append(cand["quota_group"])
+        ctx["blocked_quota_groups"] = groups
+        resets = list(ctx.get("quota_resets", []))
+        resets.append(reset_ts)
+        ctx["quota_resets"] = resets
+    elif res.status == "auth_error":
+        if ctx.get("readiness_path"):
+            integrations.update_readiness(
+                config,
+                readiness_path=ctx["readiness_path"],
+                event="auth_error",
+                profile_id=cand["id"],
+                now=finished_at,
+            )
+        disabled = list(ctx.get("disabled_profiles", []))
+        if cand["id"] not in disabled:
+            disabled.append(cand["id"])
+        ctx["disabled_profiles"] = disabled
+
+
+def _run_fresh_verifier_cli(config: RunnerConfig, run: dict, step_name: str, cand: dict, prompt: str, attempt: int, now_fn) -> tuple[int, int, object]:
+    started_at = int(now_fn())
+    log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
+    res = run_cli(
+        CliRequest(
+            run_id=run["run_id"],
+            step_name=step_name,
+            repo_root=run["repo_root"],
+            executor=cand["executor"],
+            model=cand["model"],
+            effort=cand.get("effort"),
+            prompt=prompt,
+            resume_session_id=None,
+            output_schema_path=str(config.verifier_schema_path),
+            timeout_sec=config.default_cli_timeout_sec,
+            read_only=True,
+            log_dir=str(log_dir),
+            attempt=attempt,
+            result_kind="verifier",
+        ),
+        config,
+    )
+    finished_at = int(now_fn())
+    return started_at, finished_at, res
+
+
+def _run_code_review_deep(
+    conn,
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    *,
+    pick_candidate_fn,
+    next_attempt_fn,
+    now_fn,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    run_id = run["run_id"]
+    role = spec["role"]
+    task = ctx["task_snapshot"]
+    run_dir = config.state_dir / "runs" / run_id
+    reports_dir = run_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    report_path = reports_dir / "code-review-deep.md"
+
+    substeps = dict(ctx.get("verifier_substeps") or {})
+    sub = dict(substeps.get(role) or {"finders": {}})
+    finders_done = dict(sub.get("finders") or {})
+
+    diff_path, jscpd_summary = _capture_diff_and_jscpd(config, run, spec, run_dir)
+    diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
+
+    pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
+    attempt_records: list[store.AttemptRecord] = []
+
+    if pending_finders:
+        cand = pick_candidate_fn(ctx, spec)
+        if cand is None:
+            return attempt_records, "no_candidate", None
+
+        prompts = {
+            "finder1": "\n".join([
+                f"역할: 독립 코드 리뷰어 Finder 1 (정확성·회귀 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+                f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+                f"원래 목표: {task['goal']}",
+                f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
+                f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+                f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+                "검토 범위: 정확성, 경계 조건, 오류/복구 경로, 회귀 위험, 누락된 테스트만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+                f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+            ]),
+            "finder2": "\n".join([
+                f"역할: 독립 코드 리뷰어 Finder 2 (재사용·설계 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+                f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+                f"원래 목표: {task['goal']}",
+                f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+                f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+                f"jscpd 중복 보고(참고용, 차단 근거 아님): {jscpd_summary or 'none'}",
+                "검토 범위: 기존 코드/유틸 재사용성, 중복 로직, SOLID/의존 경계, YAGNI만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+                f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+            ]),
+        }
+
+        jobs = []
+        for fkey in pending_finders:
+            att = next_attempt_fn(conn, run_id, f"verify:{role}:{fkey}")
+            jobs.append((fkey, att, prompts[fkey]))
+
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futs = [
+                (fkey, att, pool.submit(_run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
+                for fkey, att, pr in jobs
+            ]
+            raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
+
+        needs_retry = False
+        failed_finder = None
+        for fkey, att, (st, fn, res) in raw_outcomes:
+            attempt_records.append(_make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
+            if res.status == "ok":
+                finders_done[fkey] = res.structured_output
+            elif res.status in ("quota_429", "auth_error"):
+                _record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+                needs_retry = True
+            else:
+                failed_finder = (fkey, res.error_detail or res.status)
+
+        sub["finders"] = finders_done
+        substeps[role] = sub
+        ctx["verifier_substeps"] = substeps
+
+        if needs_retry:
+            return attempt_records, "retry", None
+        if failed_finder is not None:
+            fkey, err = failed_finder
+            report_path.write_text(
+                f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
+                f"finder1={'completed' if 'finder1' in finders_done else 'failed'}\n"
+                f"finder2={'completed' if 'finder2' in finders_done else 'failed'}\n\n"
+                f"Failed finder: {fkey} ({err})\n",
+                encoding="utf-8",
+            )
+            results = dict(ctx.get("verification_results") or {})
+            results[role] = {
+                "role": role,
+                "verdict": "unverified",
+                "findings": [f"review_status=incomplete: {fkey} failed ({err})"],
+                "checked_sha": run["current_sha"],
+                "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:{fkey}"],
+                "next_action": "inspect finder logs and re-run deep code review",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
+
+    # Both Finders completed -> run Parent Synthesizer
+    cand = pick_candidate_fn(ctx, spec)
+    if cand is None:
+        return attempt_records, "no_candidate", None
+
+    synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:synth")
+    synth_prompt = "\n".join([
+        f"역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
+        f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+        f"원래 목표: {task['goal']}",
+        f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
+        f"Finder 1 (정확성·회귀): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
+        f"Finder 2 (재사용·설계): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 unverified_items가 비어 있으면 verdict='pass'. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. 파일은 수정하지 말 것.",
+        f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+    ])
+    st, fn, res = _run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
+    attempt_records.append(_make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res))
+
+    if res.status in ("quota_429", "auth_error"):
+        _record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+        return attempt_records, "retry", None
+
+    results = dict(ctx.get("verification_results") or {})
+    if res.status != "ok":
+        err = res.error_detail or res.status
+        report_path.write_text(
+            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
+            f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n",
+            encoding="utf-8",
+        )
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": [f"review_status=incomplete: synthesizer failed ({err})"],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(report_path)],
+            "unverified_items": [f"{role}:synth"],
+            "next_action": "inspect synthesizer logs",
+        }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+
+    synth_out = dict(res.structured_output)
+    findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
+    report_path.write_text(
+        f"review_status=complete\n"
+        f"task_id={run['task_id']}\n"
+        f"revision={run['base_sha']}..{run['current_sha']}\n"
+        f"finder1=completed\n"
+        f"finder2=completed\n"
+        f"verdict={synth_out['verdict']}\n\n"
+        f"## Findings\n{findings_md}\n",
+        encoding="utf-8",
+    )
+    ev = list(synth_out.get("evidence") or [])
+    if str(report_path) not in ev:
+        ev.append(str(report_path))
+    synth_out["evidence"] = ev
+    synth_out["role"] = role
+    results[role] = synth_out
+    ctx["verification_results"] = results
+    return attempt_records, "done", None
+
+
+def _resolve_repo_relative_file(repo: Path, rel: str) -> Path | None:
+    p = PurePosixPath(rel)
+    if p.is_absolute() or ".." in p.parts or not p.parts:
+        return None
+    full = (repo / p)
+    if not full.is_file():
+        return None
+    try:
+        resolved = full.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(repo.resolve()):
+        return None
+    return resolved
+
+
+def _discover_egm_context(repo: Path, target_paths: list[Path], explicit_ctx: list[str], task_read_paths: list[str]) -> list[Path]:
+    seen: dict[str, Path] = {}
+    target_set = {p.resolve() for p in target_paths}
+    repo_resolved = repo.resolve()
+
+    for rel in [*explicit_ctx, *task_read_paths]:
+        resolved = _resolve_repo_relative_file(repo, rel)
+        if resolved and resolved not in target_set:
+            seen[str(resolved)] = resolved
+
+    for tpath in target_paths:
+        text = tpath.read_text(encoding="utf-8", errors="replace")
+        for match in MD_LINK_RE.findall(text):
+            link = match.strip().split()[0]
+            if not link or link.startswith("#") or "://" in link or link.startswith("mailto:"):
+                continue
+            link_no_frag = link.split("#", 1)[0]
+            if not link_no_frag:
+                continue
+            candidate = tpath.parent / link_no_frag
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_file() and resolved.is_relative_to(repo_resolved) and resolved not in target_set:
+                seen[str(resolved)] = resolved
+    return [seen[k] for k in sorted(seen)]
+
+
+def _run_egm_docs(
+    conn,
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    *,
+    pick_candidate_fn,
+    next_attempt_fn,
+    now_fn,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    run_id = run["run_id"]
+    role = spec["role"]
+    repo = Path(run["repo_root"])
+    run_dir = config.state_dir / "runs" / run_id
+    egm_report_dir = run_dir / "reports" / "egm"
+    egm_report_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    comp_report_path = egm_report_dir / "comprehension_report.md"
+    final_report_path = egm_report_dir / "goldfish_review_report.md"
+
+    egm_root = Path(config.egm_plugin_root)
+    if not (egm_root / "agents").is_dir() or not (egm_root / "resources" / "document_standards").is_dir():
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": ["EGM plugin directory missing"],
+            "checked_sha": run["current_sha"],
+            "evidence": [],
+            "unverified_items": ["egm_plugin_missing"],
+            "next_action": "verify OMB_EGM_PLUGIN_ROOT",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+
+    target_paths: list[Path] = []
+    for rel in spec["target_files"]:
+        resolved = _resolve_repo_relative_file(repo, rel)
+        if resolved is None:
+            results = dict(ctx.get("verification_results") or {})
+            results[role] = {
+                "role": role,
+                "verdict": "unverified",
+                "findings": [f"invalid or missing EGM target file: {rel}"],
+                "checked_sha": run["current_sha"],
+                "evidence": [],
+                "unverified_items": [f"egm_target_missing:{rel}"],
+                "next_action": "fix target_files path",
+            }
+            ctx["verification_results"] = results
+            return [], "done", None
+        target_paths.append(resolved)
+
+    lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
+    goldfish_ctx_paths = _discover_egm_context(
+        repo,
+        target_paths,
+        spec.get("goldfish_context", []),
+        ctx["task_snapshot"].get("read_paths", []),
+    )
+
+    substeps = dict(ctx.get("verifier_substeps") or {})
+    sub = dict(substeps.get(role) or {"lenses": {}, "lens_retries": {}, "not_run": []})
+    lenses_done = dict(sub.get("lenses") or {})
+    lens_retries = dict(sub.get("lens_retries") or {})
+    not_run = list(sub.get("not_run") or [])
+
+    uncompleted = [l for l in lenses if l not in lenses_done and l not in not_run]
+    attempt_records: list[store.AttemptRecord] = []
+
+    if uncompleted:
+        cand = pick_candidate_fn(ctx, spec)
+        if cand is None:
+            return attempt_records, "no_candidate", None
+
+        jobs = []
+        target_list_str = "\n".join(f"- {p}" for p in target_paths)
+        ctx_list_str = "\n".join(f"- {p}" for p in goldfish_ctx_paths) or "- (none)"
+
+        for lens in uncompleted:
+            persona_rel, std_rel = EGM_LENS_MAP[lens]
+            persona_text = (egm_root / persona_rel).read_text(encoding="utf-8", errors="replace")
+            if lens == "comprehension":
+                # Strict isolation: NO document standard, NO goldfish_context, NO task.goal!
+                prompt = "\n\n".join([
+                    f"Mode: REVIEW\nTargetFiles (checked_sha={run['current_sha']}):\n{target_list_str}",
+                    persona_text,
+                    "IMPORTANT: Do NOT assume unstated context or read unrelated files. "
+                    "Put your full Paraphrase ('What this proposes' and 'How the existing system works, per this document') "
+                    "into evidence[0]. Report any Blocker/Major/Nit findings in findings[]. Set verdict='fail' if any Blocker or Major exists, else 'pass'.",
+                    f"Output ONLY a raw JSON object matching: {_verifier_schema_hint()}",
+                ])
+            else:
+                std_text = (egm_root / std_rel).read_text(encoding="utf-8", errors="replace") if std_rel else "(No extra standard)"
+                prompt = "\n\n".join([
+                    f"Mode: REVIEW\nTargetFiles (checked_sha={run['current_sha']}):\n{target_list_str}\nGoldfishContext (bounded in-repo reading list):\n{ctx_list_str}",
+                    persona_text,
+                    f"Target Standard:\n{std_text}",
+                    "IMPORTANT: Strict read-only. Do NOT modify any file. Prefix each finding with [Blocker], [Major], or [Nit] and include exact file/line references. Set verdict='fail' if any Blocker or Major exists, else 'pass'.",
+                    f"Output ONLY a raw JSON object matching: {_verifier_schema_hint()}",
+                ])
+            att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:{lens}")
+            jobs.append((lens, att, prompt))
+
+        with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+            futs = [
+                (lens, att, pool.submit(_run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn))
+                for lens, att, pr in jobs
+            ]
+            raw_outcomes = [(lens, att, fut.result()) for lens, att, fut in futs]
+
+        needs_retry = False
+        for lens, att, (st, fn, res) in raw_outcomes:
+            attempt_records.append(_make_attempt_record(f"verify:{role}:egm:{lens}", att, cand, st, fn, res))
+            if res.status == "ok":
+                lenses_done[lens] = res.structured_output
+                if lens == "comprehension":
+                    para = "\n".join(res.structured_output.get("evidence") or [])
+                    finds = "\n".join(f"- {x}" for x in res.structured_output.get("findings") or []) or "- (none)"
+                    comp_report_path.write_text(
+                        f"# Comprehension Report\n\n**Target SHA:** `{run['current_sha']}`\n\n## Paraphrase & Evidence\n{para}\n\n## Findings\n{finds}\n",
+                        encoding="utf-8",
+                    )
+            elif res.status in ("quota_429", "auth_error"):
+                _record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+                needs_retry = True
+            else:
+                retries_used = int(lens_retries.get(lens, 0))
+                if retries_used < 1:
+                    lens_retries[lens] = retries_used + 1
+                    needs_retry = True
+                else:
+                    if lens not in not_run:
+                        not_run.append(lens)
+
+        sub["lenses"] = lenses_done
+        sub["lens_retries"] = lens_retries
+        sub["not_run"] = not_run
+        substeps[role] = sub
+        ctx["verifier_substeps"] = substeps
+
+        if needs_retry:
+            return attempt_records, "retry", None
+
+    # All lenses either completed or marked not_run
+    status_rows = "\n".join(
+        f"| `{l}` | {'not run' if l in not_run else 'completed'} |"
+        for l in lenses
+    )
+
+    if not_run:
+        raw_findings = [f"[{l}] {f}" for l in lenses if l in lenses_done for f in lenses_done[l].get("findings", [])]
+        findings_md = "\n".join(f"- {x}" for x in raw_findings) or "- (none)"
+        final_report_path.write_text(
+            f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
+            f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\n"
+            f"## Prioritized Findings\n{findings_md}\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": raw_findings or ["one or more EGM lenses marked not run"],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(final_report_path), *([str(comp_report_path)] if comp_report_path.is_file() else [])],
+            "unverified_items": [f"egm:{l}:not_run" for l in not_run],
+            "next_action": "re-run failed EGM lenses",
+        }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+
+    # Synthesize all completed lenses
+    cand = pick_candidate_fn(ctx, spec)
+    if cand is None:
+        return attempt_records, "no_candidate", None
+
+    synth_persona = (egm_root / "agents" / "synthesizer.md").read_text(encoding="utf-8", errors="replace")
+    synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:synth")
+    synth_prompt = "\n\n".join([
+        f"Mode: REVIEW\nTargetFiles: {', '.join(spec['target_files'])} (checked_sha={run['current_sha']})",
+        synth_persona,
+        f"Completed Goldfish Lens Outputs:\n{json.dumps(lenses_done, ensure_ascii=False)}",
+        "Deduplicate findings across lenses, preserve [Blocker]/[Major]/[Nit] severity tags, and do NOT modify any file. "
+        "Set verdict='fail' if any Blocker or Major finding remains; set verdict='pass' if only Nit or 0 findings remain.",
+        f"Output ONLY a raw JSON object matching: {_verifier_schema_hint()}",
+    ])
+    st, fn, res = _run_fresh_verifier_cli(config, run, f"verify:{role}:egm:synth", cand, synth_prompt, synth_att, now_fn)
+    attempt_records.append(_make_attempt_record(f"verify:{role}:egm:synth", synth_att, cand, st, fn, res))
+
+    if res.status in ("quota_429", "auth_error"):
+        _record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+        return attempt_records, "retry", None
+
+    results = dict(ctx.get("verification_results") or {})
+    if res.status != "ok":
+        err = res.error_detail or res.status
+        final_report_path.write_text(
+            f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
+            f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\nSynthesizer failed: {err}\n",
+            encoding="utf-8",
+        )
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": [f"EGM synthesizer failed ({err})"],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(final_report_path)],
+            "unverified_items": [f"{role}:synth"],
+            "next_action": "inspect EGM synthesizer logs",
+        }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+
+    synth_out = dict(res.structured_output)
+    findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
+    final_report_path.write_text(
+        f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
+        f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\n"
+        f"## Prioritized Findings (Blockers -> Major -> Nits)\n\n{findings_md}\n",
+        encoding="utf-8",
+    )
+    ev = list(synth_out.get("evidence") or [])
+    for p in (final_report_path, comp_report_path):
+        if p.is_file() and str(p) not in ev:
+            ev.append(str(p))
+    synth_out["evidence"] = ev
+    synth_out["role"] = role
+    results[role] = synth_out
+    ctx["verification_results"] = results
+    return attempt_records, "done", None
+
+
+def _run_gui_external(
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    role = spec["role"]
+    ap = ctx.get("acceptance_plan_path")
+    ar = ctx.get("acceptance_results_path")
+
+    if ap and ar and Path(ap).is_file() and Path(ar).is_file():
+        rev_ok = False
+        try:
+            ar_data = json.loads(Path(ar).read_text(encoding="utf-8"))
+            rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
+        except ValueError:
+            rev_ok = False
+        rc_ac, ac_out, _ = integrations.acceptance_check(config, ap, ar)
+        if rc_ac == 0 and rev_ok:
+            results = dict(ctx.get("verification_results") or {})
+            results[role] = {
+                "role": role,
+                "verdict": "pass",
+                "findings": [],
+                "checked_sha": run["current_sha"],
+                "evidence": [str(ar)],
+                "unverified_items": [],
+                "next_action": None,
+            }
+            ctx["verification_results"] = results
+            return [], "done", None
+
+        if ctx.get("gui_results_submitted"):
+            reason = "acceptance_results_revision_mismatch" if not rev_ok else "acceptance_check_failed"
+            results = dict(ctx.get("verification_results") or {})
+            results[role] = {
+                "role": role,
+                "verdict": "fail",
+                "findings": [reason],
+                "checked_sha": run["current_sha"],
+                "evidence": [str(ar)],
+                "unverified_items": [role],
+                "next_action": "fix failed GUI cases and re-verify on current revision",
+            }
+            ctx["verification_results"] = results
+            return [], "done", None
+
+    reports_dir = config.state_dir / "runs" / run["run_id"] / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handoff_file = reports_dir / "gui-handoff.json"
+    handoff_file.write_text(
+        json.dumps(
+            {
+                "run_id": run["run_id"],
+                "task_id": run["task_id"],
+                "repo_root": run["repo_root"],
+                "current_sha": run["current_sha"],
+                "role": role,
+                "resources": spec.get("resources", []),
+                "acceptance_plan_path": ap,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return [], "paused_approval", "awaiting_external_gui_verification"
+
+
+def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
+    norm = PurePosixPath(rel_posix).as_posix().lstrip("./")
+    for raw in patterns:
+        pat = raw.strip().lstrip("./")
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        elif pat.endswith("/"):
+            prefix = pat.rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        if fnmatch.fnmatch(norm, pat):
+            return True
+    return False
+
+
+def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    root_str = str(worktree_dir)
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        for fname in filenames:
+            if fname.endswith(".pyc") or fname == ".DS_Store":
+                continue
+            full = Path(dirpath) / fname
+            rel = full.relative_to(worktree_dir).as_posix()
+            if full.is_symlink():
+                snap[rel] = "symlink:" + os.readlink(full)
+            elif full.is_file():
+                snap[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+    return snap
+
+
+def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return
+    repo_resolved = repo_root.resolve()
+    wt_resolved = worktree_dir.resolve()
+    entries = proc.stdout.split("\0")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        if not entry or len(entry) < 4:
+            idx += 1
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        orig_rel = None
+        if "R" in xy or "C" in xy:
+            if idx + 1 < len(entries):
+                orig_rel = entries[idx + 1]
+            idx += 2
+        else:
+            idx += 1
+
+        if orig_rel and "R" in xy and orig_rel != rel:
+            orig_posix = PurePosixPath(orig_rel)
+            if not orig_posix.is_absolute() and ".." not in orig_posix.parts:
+                orig_dst = worktree_dir / orig_posix
+                if orig_dst.exists() and not (repo_root / orig_posix).exists():
+                    orig_dst.unlink(missing_ok=True)
+
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        src = repo_root / rel_posix
+        dst = worktree_dir / rel_posix
+        if "D" in xy or not src.exists():
+            dst.unlink(missing_ok=True)
+            continue
+        if src.is_symlink() or not src.is_file():
+            continue
+        try:
+            src.resolve().relative_to(repo_resolved)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.parent.resolve().relative_to(wt_resolved)
+        except ValueError:
+            continue
+        shutil.copy2(src, dst)
+
+
+def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
+    if not ignored_paths:
+        return
+    repo_resolved = repo_root.resolve()
+    wt_resolved = worktree_dir.resolve()
+    for rel in ignored_paths:
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        src = repo_root / rel_posix
+        dst = worktree_dir / rel_posix
+        if not src.exists() or src.is_symlink():
+            continue
+        try:
+            src.resolve().relative_to(repo_resolved)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.parent.resolve().relative_to(wt_resolved)
+        except ValueError:
+            continue
+        if src.is_file():
+            shutil.copy2(src, dst)
+        elif src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                symlinks=False,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".DS_Store"),
+            )
+
+
+def _create_isolated_worktree(
+    repo_root: Path,
+    worktree_dir: Path,
+    head_sha: str,
+    *,
+    copy_ignored_paths: list[str] | None = None,
+) -> None:
+    worktree_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if worktree_dir.exists():
+        _cleanup_isolated_worktree(repo_root, worktree_dir)
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+    _mirror_dirty_working_tree(repo_root, worktree_dir)
+    _mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
+
+
+def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
+    subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if worktree_dir.exists():
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+    subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "prune"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def _export_unified_test_patch(
+    before_texts: dict[str, str],
+    worktree_dir: Path,
+    touched_test_paths: list[str],
+    patch_path: Path,
+) -> bool:
+    chunks: list[str] = []
+    for rel in touched_test_paths:
+        old_text = before_texts.get(rel)
+        target = worktree_dir / rel
+        new_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
+        old_lines = old_text.splitlines(keepends=True) if old_text is not None else []
+        new_lines = new_text.splitlines(keepends=True) if new_text is not None else []
+        fromfile = f"a/{rel}" if old_text is not None else "/dev/null"
+        tofile = f"b/{rel}" if new_text is not None else "/dev/null"
+        diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile))
+        if diff_lines:
+            header = [f"diff --git a/{rel} b/{rel}\n"]
+            if old_text is None and new_text is not None:
+                header.append("new file mode 100644\n")
+            elif old_text is not None and new_text is None:
+                header.append("deleted file mode 100644\n")
+            body = "".join(header) + "".join(diff_lines)
+            if not body.endswith("\n"):
+                body += "\n\\ No newline at end of file\n"
+            chunks.append(body)
+    if not chunks:
+        return False
+    patch_path.write_text("".join(chunks), encoding="utf-8")
+    return True
+
+
+def _run_isolated_tester_cli(
+    config: RunnerConfig,
+    run: dict,
+    worktree_dir: Path,
+    step_name: str,
+    cand: dict,
+    prompt: str,
+    attempt: int,
+    now_fn,
+) -> tuple[int, int, object]:
+    started_at = int(now_fn())
+    log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
+    res = run_cli(
+        CliRequest(
+            run_id=run["run_id"],
+            step_name=step_name,
+            repo_root=str(worktree_dir),
+            executor=cand["executor"],
+            model=cand["model"],
+            effort=cand.get("effort"),
+            prompt=prompt,
+            resume_session_id=None,
+            output_schema_path=str(config.verifier_schema_path),
+            timeout_sec=config.default_cli_timeout_sec,
+            read_only=False,
+            log_dir=str(log_dir),
+            attempt=attempt,
+            result_kind="verifier",
+        ),
+        config,
+    )
+    finished_at = int(now_fn())
+    return started_at, finished_at, res
+
+
+def _run_code_test_isolated(
+    conn,
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    *,
+    pick_candidate_fn,
+    next_attempt_fn,
+    now_fn,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    run_id = run["run_id"]
+    role = spec["role"]
+    task = ctx["task_snapshot"]
+    repo_root = Path(run["repo_root"])
+    run_dir = config.state_dir / "runs" / run_id
+    reports_dir = run_dir / "reports"
+    logs_dir = run_dir / "logs"
+    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    report_path = reports_dir / "code-test-report.md"
+    patch_path = reports_dir / "code-tester-tests.patch"
+
+    cand = pick_candidate_fn(ctx, spec)
+    if cand is None:
+        return [], "no_candidate", None
+
+    diff_path, _ = _capture_diff_and_jscpd(config, run, {"use_jscpd": False}, run_dir)
+    diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
+    test_paths = list(spec.get("test_paths") or DEFAULT_TEST_PATHS)
+    configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
+
+    att = next_attempt_fn(conn, run_id, f"verify:{role}:isolated")
+    worktree_dir = run_dir / "worktrees" / f"{role}-attempt-{att}"
+    attempt_records: list[store.AttemptRecord] = []
+
+    try:
+        _create_isolated_worktree(
+            repo_root,
+            worktree_dir,
+            run["current_sha"],
+            copy_ignored_paths=spec.get("copy_ignored_paths") or [],
+        )
+        before_snap = _snapshot_worktree_files(worktree_dir)
+        before_test_texts: dict[str, str] = {}
+        for rel in before_snap:
+            if _is_allowed_test_path(rel, test_paths):
+                fp = worktree_dir / rel
+                if fp.is_file():
+                    before_test_texts[rel] = fp.read_text(encoding="utf-8", errors="replace")
+
+        prompt = "\n".join([
+            "역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.",
+            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+            f"원래 목표: {task['goal']}",
+            f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
+            f"워커 변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+            f"허용된 테스트 작성 경로(이 경로 밖은 절대 수정 금지): {json.dumps(test_paths, ensure_ascii=False)}",
+            f"기준 검증 명령: {json.dumps(configured_cmds, ensure_ascii=False)}",
+            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+            "규칙:",
+            "1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라.",
+            "2. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
+            "3. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
+            "4. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. 테스트를 건너뛰거나 0건만 실행했다면 verdict='unverified'로 보고하라.",
+            f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+        ])
+
+        st, fn, res = _run_isolated_tester_cli(
+            config, run, worktree_dir, f"verify:{role}:isolated", cand, prompt, att, now_fn
+        )
+        attempt_records.append(_make_attempt_record(f"verify:{role}:isolated", att, cand, st, fn, res))
+
+        if res.status in ("quota_429", "auth_error"):
+            _record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+            return attempt_records, "retry", None
+
+        after_snap = _snapshot_worktree_files(worktree_dir)
+        changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
+        deleted = {p for p in before_snap if p not in after_snap}
+        all_touched = sorted(changed_or_added | deleted)
+        illegal_product_changes = [p for p in all_touched if not _is_allowed_test_path(p, test_paths)]
+        tester_test_changes = [p for p in all_touched if _is_allowed_test_path(p, test_paths)]
+
+        results = dict(ctx.get("verification_results") or {})
+
+        # Physical product-source immutability gate
+        if illegal_product_changes:
+            report_path.write_text(
+                "\n".join([
+                    "# Code Test Isolated Report",
+                    "",
+                    "test_status=violation",
+                    "product_source_immutability=VIOLATED",
+                    f"task_id={run['task_id']}",
+                    f"revision={run['base_sha']}..{run['current_sha']}",
+                    f"illegal_product_changes={json.dumps(illegal_product_changes, ensure_ascii=False)}",
+                    "",
+                    "The isolated Code Tester modified files outside allowed test_paths. Results are rejected.",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            results[role] = {
+                "role": role,
+                "verdict": "unverified",
+                "findings": [f"tester_modified_product_source: {', '.join(illegal_product_changes)}"],
+                "checked_sha": run["current_sha"],
+                "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:source_immutability"],
+                "next_action": "re-run code-tester without modifying product source files",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
+
+        if res.status != "ok":
+            err = res.error_detail or res.status
+            report_path.write_text(
+                "\n".join([
+                    "# Code Test Isolated Report",
+                    "",
+                    "test_status=incomplete",
+                    "product_source_immutability=verified",
+                    f"task_id={run['task_id']}",
+                    f"revision={run['base_sha']}..{run['current_sha']}",
+                    f"cli_error={err}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            results[role] = {
+                "role": role,
+                "verdict": "unverified",
+                "findings": [f"test_status=incomplete: code-tester CLI failed ({err})"],
+                "checked_sha": run["current_sha"],
+                "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:cli_failed"],
+                "next_action": "inspect code-tester logs and re-run",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
+
+        patch_written = False
+        if spec.get("export_test_patch", True) and tester_test_changes:
+            patch_written = _export_unified_test_patch(before_test_texts, worktree_dir, tester_test_changes, patch_path)
+
+        # Build deterministic re-execution command list
+        commands_to_run = list(configured_cmds)
+        touched_py_tests = [
+            p for p in tester_test_changes
+            if p.endswith(".py") and (PurePosixPath(p).name.startswith("test") or PurePosixPath(p).name.endswith("_test.py"))
+        ]
+        if touched_py_tests and not any(("unittest" in c or "pytest" in c) for c in commands_to_run):
+            top_dirs = sorted({PurePosixPath(p).parts[0] for p in touched_py_tests if PurePosixPath(p).parts})
+            py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
+            for tdir in top_dirs:
+                commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {tdir} -v")
+
+        # Independently re-execute commands inside isolated worktree
+        cmd_results: list[dict] = []
+        det_failures: list[str] = []
+        det_unverified: list[str] = []
+        cmd_env = dict(os.environ)
+        cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        for idx, cmd in enumerate(commands_to_run):
+            cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
+            try:
+                cproc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(worktree_dir),
+                    env=cmd_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=config.default_gate_timeout_sec,
+                    check=False,
+                )
+                c_code = cproc.returncode
+                c_out = (cproc.stdout or "") + ("\n" + cproc.stderr if cproc.stderr else "")
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                c_code = 124
+                out_b = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                err_b = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                c_out = out_b + "\n" + err_b
+                timed_out = True
+            cmd_log_path.write_text(c_out, encoding="utf-8")
+
+            rec: dict = {
+                "command": cmd,
+                "exit_code": c_code,
+                "timed_out": timed_out,
+                "log_path": str(cmd_log_path),
+                "test_log": None,
+            }
+            if c_code != 0 or timed_out:
+                tail_excerpt = c_out.strip()[-400:] if c_out.strip() else f"exit_code={c_code}"
+                det_failures.append(f"deterministic_test_failed ({cmd}, exit={c_code}): {tail_excerpt}")
+            elif "unittest" in cmd or ctx.get("strict_unittest_log"):
+                rc_tl, tl_out, _ = integrations.test_log_unittest(config, str(cmd_log_path), c_code)
+                rec["test_log"] = tl_out
+                tl_test_status = (tl_out.get("result") or {}).get("test_status") if isinstance(tl_out, dict) else None
+                if rc_tl != 0 or not tl_out or tl_out.get("status") != "ok" or tl_test_status != "passed":
+                    det_unverified.append(f"{role}:unittest_log_unverified:{idx}")
+                    det_failures.append(f"unittest_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
+            cmd_results.append(rec)
+
+        if not commands_to_run:
+            det_unverified.append(f"{role}:no_test_commands")
+
+        out = dict(res.structured_output)
+        llm_verdict = out.get("verdict", "unverified")
+        findings = list(out.get("findings") or [])
+        unverified_items = list(out.get("unverified_items") or [])
+        evidence = list(out.get("evidence") or [])
+        evidence.append(str(report_path))
+        if patch_written:
+            evidence.append(str(patch_path))
+        for rec in cmd_results:
+            evidence.append(rec["log_path"])
+
+        if det_failures and not det_unverified:
+            final_verdict = "fail"
+            findings.extend(det_failures)
+        elif det_unverified:
+            # If a command actually exited non-zero alongside unverified, prefer fail; otherwise unverified
+            any_nonzero = any(r["exit_code"] != 0 or r["timed_out"] for r in cmd_results)
+            final_verdict = "fail" if any_nonzero else "unverified"
+            findings.extend(det_failures)
+            unverified_items.extend(det_unverified)
+        else:
+            final_verdict = llm_verdict
+
+        report_lines = [
+            "# Code Test Isolated Report",
+            "",
+            "test_status=complete",
+            "product_source_immutability=verified",
+            f"task_id={run['task_id']}",
+            f"revision={run['base_sha']}..{run['current_sha']}",
+            f"verdict={final_verdict}",
+            f"tester_test_files={json.dumps(tester_test_changes, ensure_ascii=False)}",
+            f"test_patch_path={str(patch_path) if patch_written else 'none'}",
+            "",
+            "## Deterministic Re-execution Results",
+        ]
+        if not cmd_results:
+            report_lines.append("- (no test commands executed)")
+        for rec in cmd_results:
+            tl_status = (rec["test_log"].get("result") or {}).get("test_status") if isinstance(rec["test_log"], dict) else "n/a"
+            report_lines.append(
+                f"- `{rec['command']}` -> exit={rec['exit_code']}, timed_out={rec['timed_out']}, test_log={tl_status}, log={rec['log_path']}"
+            )
+        report_lines.extend(["", "## Findings"])
+        report_lines.extend([f"- {f}" for f in findings] or ["- (none)"])
+        if unverified_items:
+            report_lines.extend(["", "## Unverified Items"])
+            report_lines.extend([f"- {u}" for u in unverified_items])
+        report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+
+        results[role] = {
+            "role": role,
+            "verdict": final_verdict,
+            "findings": findings,
+            "checked_sha": out.get("checked_sha") or run["current_sha"],
+            "evidence": evidence,
+            "unverified_items": unverified_items,
+            "next_action": out.get("next_action") or ("fix failing tests and re-run" if final_verdict != "pass" else None),
+        }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+    finally:
+        _cleanup_isolated_worktree(repo_root, worktree_dir)
+
+
+def run_specialized_verifier(
+    conn,
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    *,
+    pick_candidate_fn,
+    next_attempt_fn,
+    now_fn,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    strategy = spec.get("strategy", "standard")
+    if strategy == "code-review-deep":
+        return _run_code_review_deep(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "code-test-isolated":
+        return _run_code_test_isolated(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "egm-docs":
+        return _run_egm_docs(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "gui-external":
+        return _run_gui_external(config, run, ctx, spec)
+    raise ValueError(f"not a specialized strategy: {strategy}")

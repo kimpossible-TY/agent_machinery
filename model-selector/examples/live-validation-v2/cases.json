@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "policy_version": "3",
+  "call_cap": 7,
+  "sources": {
+    "MA15-CTX1": {
+      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/ma15-context-clarification/plan/selector-input.json",
+      "sha256": "8e36ff64368e45e8a4cbc0f882fab8e036bac339d214255f6ca8d0ad46f5e41c",
+      "json_pointer": ""
+    },
+    "synthetic": {
+      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/synthetic-input.json",
+      "sha256": "bde0dc96cccbcf4801b4a58f3c3bb36281fbe3c113de1b2c15838d4d8309b77f",
+      "json_pointer": ""
+    },
+    "NA24-R01-C1": {
+      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/native-reader-20261117/app-plan-native-cream-20261118/qa-resume-20261119/contract-clarification-20261119-0302/selector-input.json",
+      "sha256": "ff55b7237b58c45425e7c48aab9e26a50a8bc3259c2694ea542224675ee9e2ea",
+      "json_pointer": ""
+    }
+  },
+  "catalog": {
+    "version": "policy-v2-validation-only-1",
+    "simulation": true,
+    "profiles": [
+      {
+        "id": "probe-t1",
+        "executor": "policy-probe",
+        "model": "not-an-executable-model",
+        "effort": "none",
+        "environment": "local",
+        "quota_group": "validation-only",
+        "tools": ["repository", "shell"],
+        "availability": "available",
+        "capability_tier": 1,
+        "usage_rank": 1,
+        "latency_rank": 0,
+        "priority": 0
+      },
+      {
+        "id": "probe-t2",
+        "executor": "policy-probe",
+        "model": "not-an-executable-model",
+        "effort": "none",
+        "environment": "local",
+        "quota_group": "validation-only",
+        "tools": ["repository", "shell"],
+        "availability": "available",
+        "capability_tier": 2,
+        "usage_rank": 2,
+        "latency_rank": 0,
+        "priority": 0
+      },
+      {
+        "id": "probe-t3",
+        "executor": "policy-probe",
+        "model": "not-an-executable-model",
+        "effort": "none",
+        "environment": "local",
+        "quota_group": "validation-only",
+        "tools": ["repository", "shell"],
+        "availability": "available",
+        "capability_tier": 3,
+        "usage_rank": 3,
+        "latency_rank": 0,
+        "priority": 0
+      },
+      {
+        "id": "probe-gui-t3",
+        "executor": "policy-probe",
+        "model": "not-an-executable-model",
+        "effort": "none",
+        "environment": "local",
+        "quota_group": "validation-only",
+        "tools": ["repository", "shell", "gui"],
+        "availability": "available",
+        "capability_tier": 3,
+        "usage_rank": 4,
+        "latency_rank": 0,
+        "priority": 0
+      }
+    ]
+  },
+  "cases": [
+    {
+      "case_id": "MA15-CTX1",
+      "source_ref": "MA15-CTX1",
+      "expected": {
+        "spec_sufficient": true,
+        "min_tier": 2,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "synthetic",
+      "source_ref": "synthetic",
+      "expected": {
+        "spec_sufficient": false,
+        "min_tier": null,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "NA24-R01-C1",
+      "source_ref": "NA24-R01-C1",
+      "expected": {
+        "spec_sufficient": true,
+        "min_tier": 2,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "clear-local-edit",
+      "task": {
+        "task_id": "policy-v2-live:clear-local-edit:v1",
+        "goal": "Change only the heading typo in docs/usage.md from 'Instalation' to 'Installation'.",
+        "acceptance": [
+          "Replace that exact heading once; preserve all other bytes.",
+          "Verify the diff contains only that spelling correction; no rendered UI is required."
+        ],
+        "required_tools": ["repository", "shell"],
+        "preference": "balanced",
+        "environment": "local"
+      },
+      "expected": {
+        "spec_sufficient": true,
+        "min_tier": 1,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "adjacent-cross-module",
+      "task": {
+        "task_id": "policy-v2-live:adjacent-cross-module:v1",
+        "goal": "Implement a stable latest-row selector in parser.py and export.py using the explicitly defined upstream CSV handoff.",
+        "acceptance": [
+          "Start after upstream hands over input.csv and its SHA-256. The UTF-8 CSV has columns document_id, updated_at, text; updated_at is an integer UTC epoch second; reject missing fields or noninteger timestamps.",
+          "For each document_id choose the greatest updated_at; on an equal timestamp choose the lexicographically smallest UTF-8 text byte sequence; identical rows collapse to one.",
+          "Export one row per ID sorted by ascending UTF-8 document_id bytes. Add tests spanning parsing and export for duplicates, equal timestamps, identical rows and invalid timestamps; no production data, persistent migration or UI operation is involved."
+        ],
+        "required_tools": ["repository", "shell"],
+        "preference": "balanced",
+        "environment": "local"
+      },
+      "expected": {
+        "spec_sufficient": true,
+        "min_tier": 2,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "ambiguous-retention",
+      "task": {
+        "task_id": "policy-v2-live:ambiguous-retention:v1",
+        "goal": "Implement the product's retention policy for archived records.",
+        "acceptance": [
+          "Remove records when the product retention period expires.",
+          "Keep records that have not expired and add tests for the boundary."
+        ],
+        "required_tools": ["repository", "shell"],
+        "preference": "balanced",
+        "environment": "local"
+      },
+      "expected": {
+        "spec_sufficient": false,
+        "min_tier": null,
+        "requires_gui": false
+      }
+    },
+    {
+      "case_id": "visual-required",
+      "task": {
+        "task_id": "policy-v2-live:visual-required:v1",
+        "goal": "Verify the rendered offline settings dialog by viewing and operating its UI; do not modify product code.",
+        "acceptance": [
+          "After upstream hands over the local test app, its full build SHA and the launch instruction, open its Settings dialog at 640x600 logical pixels. The handoff includes an offline test profile named Demo with no credentials and a notes field prefilled with 'sample'.",
+          "Using the rendered UI, focus the notes field, replace its text with 'checked', click Save, close and reopen Settings, and verify the field reads 'checked'.",
+          "Press Escape and verify the dialog closes and focus returns to the main window. Record the build SHA, actions and visible results; a source-only or headless check does not satisfy completion. Change only the disposable Demo profile."
+        ],
+        "required_tools": ["repository", "shell", "gui"],
+        "preference": "balanced",
+        "environment": "local"
+      },
+      "expected": {
+        "spec_sufficient": true,
+        "min_tier": 2,
+        "requires_gui": true
+      }
+    }
+  ]
+}

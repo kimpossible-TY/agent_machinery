@@ -1,0 +1,503 @@
+{
+  "observed_at": "2026-11-20T02:39:34.381804+00:00",
+  "executors": {
+    "codex": {
+      "installed": true,
+      "models": [
+        {
+          "model": "gpt-6.2-sol",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6.2-astra",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6.1-sol",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6-astra",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6-sol",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-6-luna",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        },
+        {
+          "model": "gpt-5.6-sol",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-5.6-terra",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra"
+          ]
+        },
+        {
+          "model": "gpt-5.6-luna",
+          "efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "execution_readiness": "unknown",
+      "source": "codex_model_cache",
+      "source_updated_at": "2026-11-20T02:38:13.614005Z",
+      "status": "observed"
+    },
+    "agy": {
+      "installed": true,
+      "models": [
+        {
+          "model": "gemini-4-neon-high"
+        },
+        {
+          "model": "gemini-4-neon-xhigh"
+        },
+        {
+          "model": "gemini-4-neon-medium"
+        },
+        {
+          "model": "gemini-4-neon-low"
+        },
+        {
+          "model": "gemini-4-carbon-medium"
+        },
+        {
+          "model": "gemini-4-carbon-high"
+        },
+        {
+          "model": "gemini-4-carbon-low"
+        },
+        {
+          "model": "gemini-4-argon-medium"
+        },
+        {
+          "model": "gemini-4-argon-high"
+        },
+        {
+          "model": "gemini-4-argon-low"
+        },
+        {
+          "model": "gemini-4-hydrogen-high"
+        },
+        {
+          "model": "gemini-4-hydrogen-xhigh"
+        },
+        {
+          "model": "gemini-4-hydrogen-medium"
+        },
+        {
+          "model": "gemini-4-hydrogen-low"
+        },
+        {
+          "model": "gemini-pro-orchestrator-neon"
+        },
+        {
+          "model": "gemini-pro-orchestrator"
+        },
+        {
+          "model": "gemini-pro-orchestrator-argon"
+        },
+        {
+          "model": "gemini-3.8-flash-high"
+        },
+        {
+          "model": "gemini-3.8-flash-medium"
+        },
+        {
+          "model": "gemini-3.8-flash-low"
+        },
+        {
+          "model": "claude-opus-5-5-low"
+        },
+        {
+          "model": "claude-opus-5-5-medium"
+        },
+        {
+          "model": "claude-opus-5-5-high"
+        },
+        {
+          "model": "claude-sonnet-5-5-low"
+        },
+        {
+          "model": "claude-sonnet-5-5-medium"
+        },
+        {
+          "model": "claude-sonnet-5-5-high"
+        },
+        {
+          "model": "gpt-oss-120b-medium"
+        }
+      ],
+      "execution_readiness": "unknown",
+      "source": "cli_models",
+      "status": "observed"
+    },
+    "opencode": {
+      "installed": true,
+      "models": [
+        {
+          "model": "google/antigravity-claude-opus-5-5-high"
+        },
+        {
+          "model": "google/antigravity-claude-opus-5-5-low"
+        },
+        {
+          "model": "google/antigravity-claude-opus-5-5-medium"
+        },
+        {
+          "model": "google/antigravity-claude-sonnet-5-5-high"
+        },
+        {
+          "model": "google/antigravity-claude-sonnet-5-5-low"
+        },
+        {
+          "model": "google/antigravity-claude-sonnet-5-5-medium"
+        },
+        {
+          "model": "google/antigravity-gemini-3.5-flash-lite"
+        },
+        {
+          "model": "google/antigravity-gemini-3.8-flash-high"
+        },
+        {
+          "model": "google/antigravity-gemini-3.8-flash-low"
+        },
+        {
+          "model": "google/antigravity-gemini-3.8-flash-medium"
+        },
+        {
+          "model": "google/antigravity-gemini-4-argon-high"
+        },
+        {
+          "model": "google/antigravity-gemini-4-argon-low"
+        },
+        {
+          "model": "google/antigravity-gemini-4-argon-medium"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-high"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-low"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-medium"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-tiered-high"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-tiered-xhigh"
+        },
+        {
+          "model": "google/antigravity-gemini-4-hydrogen-xhigh"
+        },
+        {
+          "model": "google/antigravity-gemini-4-neon-high"
+        },
+        {
+          "model": "google/antigravity-gemini-4-neon-low"
+        },
+        {
+          "model": "google/antigravity-gemini-4-neon-medium"
+        },
+        {
+          "model": "google/antigravity-gemini-4-neon-xhigh"
+        },
+        {
+          "model": "google/antigravity-gpt-oss-120b-medium"
+        },
+        {
+          "model": "openai/gpt-5.6-cyber"
+        },
+        {
+          "model": "openai/gpt-5.6-luna"
+        },
+        {
+          "model": "openai/gpt-5.6-luna-fast"
+        },
+        {
+          "model": "openai/gpt-5.6-luna-flex"
+        },
+        {
+          "model": "openai/gpt-5.6-sol"
+        },
+        {
+          "model": "openai/gpt-5.6-sol-fast"
+        },
+        {
+          "model": "openai/gpt-5.6-sol-flex"
+        },
+        {
+          "model": "openai/gpt-5.6-terra"
+        },
+        {
+          "model": "openai/gpt-5.6-terra-fast"
+        },
+        {
+          "model": "openai/gpt-5.6-terra-flex"
+        },
+        {
+          "model": "openai/gpt-6-astra"
+        },
+        {
+          "model": "openai/gpt-6-astra-fast"
+        },
+        {
+          "model": "openai/gpt-6-astra-flex"
+        },
+        {
+          "model": "openai/gpt-6-astra-ultrafast"
+        },
+        {
+          "model": "openai/gpt-6-cyber"
+        },
+        {
+          "model": "openai/gpt-6-luna"
+        },
+        {
+          "model": "openai/gpt-6-luna-fast"
+        },
+        {
+          "model": "openai/gpt-6-luna-flex"
+        },
+        {
+          "model": "openai/gpt-6-sol"
+        },
+        {
+          "model": "openai/gpt-6-sol-fast"
+        },
+        {
+          "model": "openai/gpt-6-sol-flex"
+        },
+        {
+          "model": "openai/gpt-6.1-sol"
+        },
+        {
+          "model": "openai/gpt-6.1-sol-fast"
+        },
+        {
+          "model": "openai/gpt-6.1-sol-flex"
+        },
+        {
+          "model": "openai/gpt-6.1-sol-ultrafast"
+        },
+        {
+          "model": "openai/gpt-6.1-terra"
+        },
+        {
+          "model": "openai/gpt-6.1-terra-fast"
+        },
+        {
+          "model": "openai/gpt-6.1-terra-flex"
+        },
+        {
+          "model": "openai/gpt-6.2-astra"
+        },
+        {
+          "model": "openai/gpt-6.2-astra-fast"
+        },
+        {
+          "model": "openai/gpt-6.2-astra-ultrafast"
+        },
+        {
+          "model": "openai/gpt-6.2-sol"
+        },
+        {
+          "model": "openai/gpt-6.2-sol-fast"
+        },
+        {
+          "model": "openai/gpt-6.2-sol-ultrafast"
+        },
+        {
+          "model": "opencode/beam-free"
+        },
+        {
+          "model": "opencode/big-pickle"
+        },
+        {
+          "model": "opencode/deepseek-v4.1-flash-free"
+        },
+        {
+          "model": "opencode/flint-40b-free"
+        },
+        {
+          "model": "opencode/hy4-flash-free"
+        },
+        {
+          "model": "opencode/iceman-free"
+        },
+        {
+          "model": "opencode/longcat-2.5-free"
+        },
+        {
+          "model": "opencode/mimo-v2.6-flash-free"
+        },
+        {
+          "model": "opencode/nemotron-3.5-lightning-free"
+        },
+        {
+          "model": "opencode/nemotron-3.5-super-vl-free"
+        },
+        {
+          "model": "opencode/tidepool-alpha-free"
+        }
+      ],
+      "execution_readiness": "unknown",
+      "source": "cli_models",
+      "status": "observed"
+    }
+  },
+  "catalog_checks": [
+    {
+      "profile_id": "codex-luna",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "codex-terra",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "codex-sol",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "codex-sol-deep",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-deepseek",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "agy-hydrogen-low",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-hydrogen-low",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "agy-hydrogen-medium",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-hydrogen-medium",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "agy-hydrogen-high",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-hydrogen-high",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "agy-neon-high",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-neon-high",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "agy-neon-xhigh",
+      "registry_status": "observed",
+      "availability": "unknown"
+    },
+    {
+      "profile_id": "opencode-neon-xhigh",
+      "registry_status": "observed",
+      "availability": "unknown"
+    }
+  ]
+}
