@@ -215,10 +215,13 @@ matching each pattern. If `require_any_paths` is also set, at least one of those
 patterns must match as well. The reader example uses server/web paths as a
 conservative trigger for contract changes.
 
-The Lagrangian example is the stage-one profile. Delivery inventory and reader
-contracts block immediately. Workflow, task evidence, findings and companion
-failures produce warnings. Existing production rules keep their enforcement.
+The Lagrangian example is the stage-one profile. Of the new rules, only
+`delivery_inventory` blocks immediately. Reader contracts, workflow, task
+evidence, findings and companion failures produce warnings. Existing production rules keep their enforcement.
 For subsequent stages, promote workflow checks, new-task evidence, documentation
 companions and findings in that order as each backlog clears. After provisioning
 the reviewer ledger, set `missing_ledger` to `block`. Enable
 `require_branch_review_on_push` once branch review runs cover the intended pushes.
+Promote `reader_contracts` to `block` after resolving the remaining issues on
+`main`: the `http.py` poll shim, missing `mtime=0` in `state.py` gzip calls,
+duplicated EMA weights and duplicated `Connection` header handling.

@@ -107,7 +107,7 @@ class ReaderInvariants(unittest.TestCase):
                  for rule in profile["invariant_rules"] + profile["companion_path_rules"]
                  if "enforcement" in rule}
         self.assertEqual(modes, {
-            "delivery_inventory": "block", "reader_contracts": "block",
+            "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
         })
