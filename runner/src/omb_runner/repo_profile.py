@@ -153,6 +153,8 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
             name = rule.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"invariant_rules[{idx}].name must be a non-empty string: {source}")
+            if rule.get("enforcement", "block") not in ("warn", "block"):
+                raise ValueError(f"invalid enforcement for {name}: {source}")
             scope = rule.get("scope", "both")
             if not isinstance(scope, str) or scope not in VALID_RULE_SCOPES:
                 raise ValueError(f"invariant_rules[{idx}].scope must be one of both|gating|push: {source}")
@@ -177,6 +179,8 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
             name = rule.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"companion_path_rules[{idx}].name must be a non-empty string: {source}")
+            if rule.get("enforcement", "block") not in ("warn", "block"):
+                raise ValueError(f"invalid enforcement for {name}: {source}")
             scope = rule.get("scope", "both")
             if not isinstance(scope, str) or scope not in VALID_RULE_SCOPES:
                 raise ValueError(f"companion_path_rules[{idx}].scope must be one of both|gating|push: {source}")
@@ -401,6 +405,7 @@ def evaluate_companion_path_rules(
         results.append({
             "rule": rule["name"],
             "scope": rule_scope,
+            "enforcement": rule.get("enforcement", "block"),
             "triggered_count": len(triggered),
             "min_changed_files": min_files,
             "matched_trigger_paths": triggered[:20],

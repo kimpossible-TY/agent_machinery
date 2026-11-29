@@ -195,3 +195,11 @@ each checked task line (unchecked tasks and fenced code examples are ignored).
 Both paths must be existing repo-relative regular files. The test name must
 occur in the test file and the implementation commit must resolve to an ancestor
 of HEAD. The audit checks references. The tests themselves run in their normal gate.
+
+### Invariant rollout
+
+Set a new invariant or companion rule's `enforcement` to `"warn"` to collect
+failures in the `warnings` array of verify-push JSON and the gating summary.
+Warnings alone allow verification to pass. Review the affected paths and command
+output, correct outstanding findings, then change that rule to `"block"`.
+Omitting enforcement preserves the default blocking behavior.

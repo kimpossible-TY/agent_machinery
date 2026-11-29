@@ -1412,6 +1412,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     failures = []
     gate_checks = {}
+    warnings = []
     advisory_unverified = {}
 
     # 0. Check independent verifier results when verification specs are configured
@@ -1624,21 +1625,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 }
                 invariant_results.append(inv_rec)
                 if timed_out or code != 0:
-                    failures.append({
-                        "gate": "repo_invariants",
-                        "rule": rule["name"],
-                        "command": cmd,
-                        "exit_code": code,
-                        "timed_out": timed_out,
-                        "log_path": str(log_path),
-                    })
+                    issues = warnings if rule.get("enforcement") == "warn" else failures
+                    issues.append({"gate": "repo_invariants", **inv_rec})
                 inv_idx += 1
         gate_checks["repo_invariants"] = invariant_results
 
         companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="gating")
         for crec in companion_results:
             if not crec["passed"]:
-                failures.append({
+                issues = warnings if crec["enforcement"] == "warn" else failures
+                issues.append({
                     "gate": "companion_paths",
                     "rule": crec["rule"],
                     "reason": "missing_required_companion_path",
@@ -1653,6 +1649,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         "passed": not failures,
         "checks": gate_checks,
         "failures": failures,
+        "warnings": warnings,
         "advisory_unverified": advisory_unverified,
     }
     finished_at = int(now_fn())
@@ -1994,7 +1991,9 @@ def verify_push(
         raise RunnerError(f"invalid_git_revision:{sha or 'HEAD'}")
 
     canonical_root = repo_profile.resolve_canonical_repo_root(repo_path)
+    warnings = []
     base_payload = {
+        "warnings": warnings,
         "schema_version": 1,
         "tool_version": __version__,
         "sha": resolved_sha,
@@ -2076,7 +2075,8 @@ def verify_push(
 
     sorted_touched = sorted(touched_paths_set)
     companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="push")
-    failed_companion = next((c for c in companion_results if not c["passed"]), None)
+    warnings.extend(c for c in companion_results if not c["passed"] and c["enforcement"] == "warn")
+    failed_companion = next((c for c in companion_results if not c["passed"] and c["enforcement"] == "block"), None)
     if failed_companion is not None:
         return {
             **base_payload,
@@ -2133,8 +2133,11 @@ def verify_push(
                             "output_tail": output_tail,
                         })
                         inv_idx += 1
-                        if (timed_out or code != 0) and failed_rule_name is None:
-                            failed_rule_name = rule["name"]
+                        if timed_out or code != 0:
+                            if rule.get("enforcement") == "warn":
+                                warnings.append(invariant_results[-1])
+                            elif failed_rule_name is None:
+                                failed_rule_name = rule["name"]
             finally:
                 verifiers._cleanup_isolated_worktree(repo_path, wt_dir)
 

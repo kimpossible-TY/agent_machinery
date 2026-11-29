@@ -531,6 +531,29 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
             self.assertEqual(inv_failures[0]["exit_code"], 1)
             self.assertFalse(inv_failures[0]["timed_out"])
 
+    def test_verify_push_reports_warn_rules_without_masking_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            state = root / "state"
+            db = state / "runner.sqlite3"
+            with closing(store.connect(db)) as conn:
+                _record_run(conn, run_id="warn", repo_root=repo, base_sha=sha,
+                            current_sha=sha, final_state="DONE", canonical_repo_root=repo.resolve())
+            rule = dict(name="lint", enforcement="warn", when_paths=["src/**"], commands=["echo diagnostic && false"])
+            profile = dict(invariant_rules=[rule], companion_path_rules=[
+                dict(name="docs", when_paths=["src/**"], require_any_paths=["docs/**"], enforcement="warn")])
+            argv = ["--db", str(db), "--state-dir", str(state), "verify-push", "--repo", str(repo)]
+            for severity, expected in (("warn", 0), ("block", 1)):
+                rule["enforcement"] = severity
+                (repo / ".omb-runner.json").write_text(json.dumps(profile))
+                code, result = self._run_cli(argv)
+                self.assertEqual(code, expected, result)
+                names = {w["rule"] for w in result["warnings"]}
+                self.assertEqual(names, {"docs", "lint"} if severity == "warn" else {"docs"})
+                self.assertIn("diagnostic", result["invariant_results"][0]["output_tail"])
+
     def test_verify_push_blocks_non_done_rebased_and_failing_invariants_and_passes_worktree_done(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
