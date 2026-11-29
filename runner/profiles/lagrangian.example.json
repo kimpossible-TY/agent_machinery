@@ -181,6 +181,18 @@
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-compiler-result-guard.py"
       ],
       "enforcement": "warn"
+    },
+    {
+      "name": "openspec_active_conflicts",
+      "scope": "both",
+      "when_paths": [
+        "openspec/**",
+        "apps/macos/**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-openspec-conflicts.py"
+      ],
+      "enforcement": "warn"
     }
   ]
 }

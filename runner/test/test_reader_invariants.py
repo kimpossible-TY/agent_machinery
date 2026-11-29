@@ -110,7 +110,7 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
-            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn", "compiler_result_guard": "warn",
+            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn", "compiler_result_guard": "warn", "openspec_active_conflicts": "warn",
         })
 
     def test_agents_workstation_scope(self):
@@ -161,6 +161,24 @@ class ReaderInvariants(unittest.TestCase):
         self.assertIn("compiler_pool must be checked", self.check("check-compiler-result-guard.py", ok=False))
         path.write_text(pre + guard + '    def nested():\n        return 3\n    if unrelated:\n        return 4\n' + read)
         self.check("check-compiler-result-guard.py", ok=True)
+
+    def test_openspec_replacement_requires_delta(self):
+        changes = self.repo / "openspec/changes"
+        old = changes / "old/specs/cap/spec.md"
+        old.parent.mkdir(parents=True)
+        old.write_text("## ADDED Requirements\n### Requirement: Home\n")
+        new = changes / "new"
+        new.mkdir()
+        (new / "proposal.md").write_text("This supersedes Home in active `old`.\n")
+        self.assertIn("lacks corresponding", self.check("check-openspec-conflicts.py", ok=False))
+        spec = new / "specs/cap/spec.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("## MODIFIED Requirements\n### Requirement: Home\n")
+        self.check("check-openspec-conflicts.py", ok=True)
+        (new / "proposal.md").write_text("This supersedes all of `old`.\n")
+        self.check("check-openspec-conflicts.py", ok=False)
+        spec.write_text("## REMOVED Requirements\n### Requirement: Home\n")
+        self.check("check-openspec-conflicts.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"
