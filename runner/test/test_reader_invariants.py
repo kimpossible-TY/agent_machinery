@@ -105,7 +105,7 @@ class ReaderInvariants(unittest.TestCase):
         guard = "github.event.pull_request.head.repo.full_name == github.repository"
         def write(condition, wrapper):
             path.write_text(f"""on: pull_request
-env: {{RUSTC_WRAPPER: '{wrapper}'}}
+env: {{RUSTC_WRAPPER: '{wrapper}', SCCACHE_DIR: /cache}}
 jobs:
   build:
     runs-on: [self-hosted, linux]
@@ -119,8 +119,34 @@ jobs:
         for condition in ("true", f"{guard} || success()", f"contains('{guard}', 'github')"):
             write(condition, "sccache")
             self.assertIn("PR guard", self.check("check-workflows.py", ok=False))
+        for condition in ("github.event.pull_request.head.repo.fork == false",
+                          "!github.event.pull_request.head.repo.fork"):
+            write(condition, "sccache")
+            self.check("check-workflows.py", ok=True)
         write(guard, "")
         self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False))
+
+    def test_linux_rust_check_and_flow_engine_workflows(self):
+        workflows = self.repo / ".github/workflows"
+        workflows.mkdir(parents=True)
+        linux = workflows / "linux-rust-check.yml"
+        linux.write_text("""on:
+  workflow_dispatch:
+jobs:
+  rust:
+    runs-on: [self-hosted, linux]
+    env: {SCCACHE_DIR: /cache, RUSTC_WRAPPER: sccache}
+    steps: [{run: 'cargo test'}]
+""")
+        (workflows / "flow-engine.yml").write_text("""on: [push, workflow_dispatch]
+jobs:
+  engine:
+    runs-on: macos-latest
+    steps: [{run: 'cargo build'}]
+""")
+        self.check("check-workflows.py", ok=True)
+        linux.write_text(linux.read_text().replace("workflow_dispatch:", "pull_request_target:"))
+        self.assertIn("PR guard", self.check("check-workflows.py", ok=False))
 
     def test_reader_contracts_detect_three_independent_regressions(self):
         root = self.repo / "tools/flow-reader"
