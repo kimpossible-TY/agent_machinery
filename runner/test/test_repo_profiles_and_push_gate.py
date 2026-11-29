@@ -1169,6 +1169,18 @@ print(json.dumps({
         self.assertIsNone(integrations.detect_test_log_format("eslint src/ --max-warnings 0"))
         self.assertEqual(integrations.detect_test_log_format("custom-cmd", strict_unittest_log=True), "unittest")
 
+    def test_default_gate_timeout_and_env_override(self):
+        self.assertEqual(RunnerConfig().default_gate_timeout_sec, 600)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMB_RUNNER_GATE_TIMEOUT_SEC", None)
+            self.assertEqual(RunnerConfig.from_env().default_gate_timeout_sec, 600)
+        with patch.dict(os.environ, {"OMB_RUNNER_GATE_TIMEOUT_SEC": "900"}):
+            self.assertEqual(RunnerConfig.from_env().default_gate_timeout_sec, 900)
+        for bad in ("0", "-5", "abc"):
+            with patch.dict(os.environ, {"OMB_RUNNER_GATE_TIMEOUT_SEC": bad}):
+                with self.assertRaises(ValueError):
+                    RunnerConfig.from_env()
+
 
 if __name__ == "__main__":
     unittest.main()

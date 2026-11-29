@@ -22,6 +22,19 @@ def _resolve_task_planner(hub: Path) -> str:
     return shutil.which("task-planner") or str(sibling)
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     runner_root: Path = RUNNER_ROOT
@@ -44,7 +57,7 @@ class RunnerConfig:
     jscpd_bin: str = "/opt/homebrew/bin/jscpd"
     default_quota_cooldown_sec: int = 1800
     default_cli_timeout_sec: int = 900
-    default_gate_timeout_sec: int = 300
+    default_gate_timeout_sec: int = 600
     default_lease_ttl_sec: int = 1800
 
     @classmethod
@@ -70,4 +83,8 @@ class RunnerConfig:
             cursor_bin=os.environ.get("OMB_CURSOR_BIN", cls.cursor_bin),
             egm_plugin_root=Path(os.environ.get("OMB_EGM_PLUGIN_ROOT", str(cls.egm_plugin_root))),
             jscpd_bin=os.environ.get("OMB_JSCPD_BIN", cls.jscpd_bin),
+            default_gate_timeout_sec=_positive_int_env(
+                "OMB_RUNNER_GATE_TIMEOUT_SEC",
+                cls.default_gate_timeout_sec,
+            ),
         )
