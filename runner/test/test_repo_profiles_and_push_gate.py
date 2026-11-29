@@ -131,6 +131,22 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_delivery_gate_checks_all_branch_paths_against_ci_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            _init_git_repo(repo)
+            _commit_file(repo, "scripts/stage-native-reader-delivery.py",
+                         "def integrated_sources(root):\n    return {'files': {'registered': 'digest'}}\n")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            _commit_file(repo, "registered", "good")
+            command = ["/opt/homebrew/bin/python3", "-B", RUNNER_ROOT / "scripts/check-delivery.py"]
+            subprocess.run(command, cwd=repo, check=True)
+            _commit_file(repo, "unexpected", "missing from inventory")
+            _commit_file(repo, "registered", "later")
+            result = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unexpected", result.stderr)
+
     def test_version_is_0_6_0(self):
         self.assertEqual(omb_runner.__version__, "0.6.0")
         self.assertEqual((RUNNER_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "0.6.0")

@@ -1,0 +1,65 @@
+{
+  "branch_base_ref": "origin/main",
+  "review_context_files": [
+    "AGENTS.md",
+    "tools/flow-reader/AGENTS.md",
+    "docs/dev-guide.md",
+    "openspec/config.yaml"
+  ],
+  "invariant_rules": [
+    {
+      "name": "reader_bundle_contract",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/**",
+        "tools/reader-common/**",
+        "scripts/reader_bundle.py",
+        "scripts/package-reader-bundle.py",
+        "scripts/fetch-reader-bundle.py"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B -m unittest tests/flow-app/test_reader_bundle.py"
+      ]
+    },
+    {
+      "name": "native_reader_source_provenance_binding",
+      "scope": "push",
+      "when_paths": [
+        "tools/flow-reader/**",
+        "tools/reader-common/**",
+        "apps/macos/**",
+        "scripts/**",
+        "docs/tinymist/**",
+        "tests/flow-app/**",
+        ".github/workflows/flow-engine.yml",
+        "AGENTS.md"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B -m unittest tests/flow-app/test_native_source_binding.py"
+      ]
+    },
+    {
+      "name": "remote_rust_check",
+      "scope": "gating",
+      "when_paths": [
+        "crates/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml"
+      ],
+      "commands": [
+        "/Users/taeyoung/.local/bin/lagrangian-builder rust-check ."
+      ]
+    },
+    {
+      "name": "delivery_inventory",
+      "scope": "push",
+      "when_paths": [
+        "**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery.py"
+      ]
+    }
+  ]
+}
