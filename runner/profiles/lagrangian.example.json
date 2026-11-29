@@ -9,7 +9,7 @@
         "tools/flow-reader/flow_reader/server/**",
         "tools/flow-reader/web/**"
       ],
-      "require_any_paths": [
+      "require_all_paths": [
         "openspec/changes/**",
         "docs/tinymist/dev/reader-architecture.typ",
         "tools/flow-reader/AGENTS.md"

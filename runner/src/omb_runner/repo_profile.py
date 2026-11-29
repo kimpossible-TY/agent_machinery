@@ -192,11 +192,15 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
                 not isinstance(p, str) or not p.strip() for p in when_paths
             ):
                 raise ValueError(f"companion_path_rules[{idx}].when_paths must be a non-empty list of strings: {source}")
-            req_paths = rule.get("require_any_paths")
-            if not isinstance(req_paths, list) or not req_paths or any(
-                not isinstance(p, str) or not p.strip() for p in req_paths
-            ):
-                raise ValueError(f"companion_path_rules[{idx}].require_any_paths must be a non-empty list of strings: {source}")
+            if not any(key in rule for key in ("require_any_paths", "require_all_paths")):
+                raise ValueError(f"companion_path_rules[{idx}] requires companion path patterns: {source}")
+            for key in ("require_any_paths", "require_all_paths"):
+                if key in rule:
+                    patterns = rule[key]
+                    if not isinstance(patterns, list) or not patterns or any(
+                        not isinstance(p, str) or not p.strip() for p in patterns
+                    ):
+                        raise ValueError(f"companion_path_rules[{idx}].{key} must be a non-empty list of strings: {source}")
             if "min_changed_files" in rule:
                 mcf = rule["min_changed_files"]
                 if type(mcf) is not int or mcf < 1:
@@ -398,13 +402,21 @@ def evaluate_companion_path_rules(
             continue
         when_paths = rule.get("when_paths") or []
         req_paths = rule.get("require_any_paths") or []
+        all_paths = rule.get("require_all_paths") or []
         min_files = rule.get("min_changed_files", 1)
-        if not when_paths or not req_paths:
+        if not when_paths or not (req_paths or all_paths):
             continue
         triggered = [p for p in cleaned_paths if match_posix_glob(p, when_paths)]
         if len(triggered) < min_files:
             continue
-        satisfied_by = [p for p in cleaned_paths if match_posix_glob(p, req_paths)]
+        any_ok = not req_paths or any(match_posix_glob(p, req_paths) for p in cleaned_paths)
+        missing = [pat for pat in all_paths if not any(match_posix_glob(p, [pat]) for p in cleaned_paths)]
+        satisfied_by = [p for p in cleaned_paths if match_posix_glob(p, req_paths + all_paths)]
+        requirements = []
+        if not any_ok:
+            requirements.append(f"at least one of {req_paths}")
+        if missing:
+            requirements.append(f"each of {missing}")
         results.append({
             "rule": rule["name"],
             "scope": rule_scope,
@@ -414,9 +426,11 @@ def evaluate_companion_path_rules(
             "matched_trigger_paths": triggered[:20],
             "require_any_paths": list(req_paths),
             "satisfied_by": satisfied_by[:20],
-            "passed": bool(satisfied_by),
+            "require_all_paths": all_paths,
+            "missing_all_paths": missing,
+            "passed": any_ok and not missing,
             "message": rule.get("message") or (
-                f"changes matching {when_paths} ({len(triggered)} file(s)) require at least one companion change matching {req_paths}"
+                "missing companion changes matching " + " and ".join(requirements) if requirements else "companion paths satisfied"
             ),
         })
     return results

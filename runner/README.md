@@ -209,3 +209,8 @@ failures in the `warnings` array of verify-push JSON and the gating summary.
 Warnings alone allow verification to pass. Review the affected paths and command
 output, correct outstanding findings, then change that rule to `"block"`.
 Omitting enforcement preserves the default blocking behavior.
+
+A companion rule can specify `require_all_paths` to require a changed file
+matching each pattern. If `require_any_paths` is also set, at least one of those
+patterns must match as well. The reader example uses server/web paths as a
+conservative trigger for contract changes.

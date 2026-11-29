@@ -83,7 +83,7 @@ class ReaderInvariants(unittest.TestCase):
         self.assertNotIn("archived", errors)
         self.assertIn("archived", self.check("check-task-evidence.py", "--all", ok=False))
 
-    def test_reader_documentation_companions(self):
+    def test_pr44_sf3_requires_all_reader_documentation_companions(self):
         from omb_runner.repo_profile import evaluate_companion_path_rules
         profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
         for scope in ("gating", "push"):
@@ -91,9 +91,12 @@ class ReaderInvariants(unittest.TestCase):
                 def passed(paths):
                     return evaluate_companion_path_rules(profile, paths, scope=scope)[0]["passed"]
                 self.assertFalse(passed([source, "docs/other.md"]))
-                for doc in ("openspec/changes/new/design.md", "docs/tinymist/dev/reader-architecture.typ",
-                            "tools/flow-reader/AGENTS.md"):
-                    self.assertTrue(passed([source, doc]))
+                docs = ["openspec/changes/new/design.md", "docs/tinymist/dev/reader-architecture.typ",
+                        "tools/flow-reader/AGENTS.md"]
+                self.assertFalse(passed([source, docs[0]]))  # PR #44 SF-3
+                for omitted in docs:
+                    self.assertFalse(passed([source, *(d for d in docs if d != omitted)]))
+                self.assertTrue(passed([source, *docs]))
         self.assertTrue(profile["require_branch_review_on_push"])
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
