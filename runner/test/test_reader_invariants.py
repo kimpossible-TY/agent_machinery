@@ -110,7 +110,7 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
-            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn",
+            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn",
         })
 
     def test_agents_workstation_scope(self):
@@ -142,6 +142,14 @@ class ReaderInvariants(unittest.TestCase):
         test.parent.mkdir(parents=True)
         test.write_text("def test_cases():\n    cases = ['120000', 'absent=True', '160000', 'cat-file missing']\n    assert str(error) == 'owner source must be one regular tracked file'\n    integrated_sources()\n    assert process.poll() is not None\n")
         self.check("check-delivery-parser-tests.py", ok=True)
+
+    def test_sse_event_lifetime(self):
+        path = self.repo / "tools/flow-reader/web/features/session/recovery.js"
+        path.parent.mkdir(parents=True)
+        path.write_text("source.onopen = () => { this.eventsOpen = true; }; source.onerror = () => this.failEvents(); this.eventsFailures++; ")
+        self.assertIn("SSE lifetime must not count rotation", self.check("check-sse-lifetime.py", ok=False))
+        path.write_text("source.onopen = () => { this.eventsFailures = 0; this.eventsRetryAt = 0; }; source.onerror = () => this.failEvents(); this.eventsFailures++; source.addEventListener?.('rotate', () => this.rotateEvents()); rotateEvents() { this.connectEvents(); }")
+        self.check("check-sse-lifetime.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"

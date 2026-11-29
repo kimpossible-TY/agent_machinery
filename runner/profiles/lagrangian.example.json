@@ -157,6 +157,18 @@
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery-parser-tests.py"
       ],
       "enforcement": "warn"
+    },
+    {
+      "name": "sse_event_lifetime",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/web/features/session/**",
+        "tools/flow-reader/tests/test_web_reader_perf.mjs"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-sse-lifetime.py"
+      ],
+      "enforcement": "warn"
     }
   ]
 }
