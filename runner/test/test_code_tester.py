@@ -7,8 +7,15 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 from omb_runner import cli as runner_cli
+from omb_runner.verifiers import (
+    DEFAULT_TEST_PATHS,
+    _is_allowed_test_path,
+    normalize_verification_specs,
+    resolve_effective_test_paths,
+)
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -58,6 +65,146 @@ class CodeTestIsolatedTests(unittest.TestCase):
         with redirect_stdout(buf):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
+
+    def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
+        for sub in ("test", "tests", "__tests__"):
+            with self.subTest(sub=sub):
+                spec = normalize_verification_specs(verify_code_test=True)[0]
+                self.assertFalse(spec["test_paths_explicit"])
+                task = {"read_paths": [f"tools/pkg/{sub}/test_app.py"]}
+                self.assertEqual(resolve_effective_test_paths(spec, task), [
+                    *DEFAULT_TEST_PATHS, f"tools/pkg/{sub}/**",
+                ])
+        for source_dir in ("src", "web", "lib", "app"):
+            with self.subTest(source_dir=source_dir):
+                task = {"write_paths": [f"tools/pkg/{source_dir}/app.js"],
+                        "read_paths": ["tools/pkg/tests/test_app.py"]}
+                paths = resolve_effective_test_paths({}, task)
+                self.assertEqual(paths, [*DEFAULT_TEST_PATHS, "tools/pkg/test/**",
+                                         "tools/pkg/tests/**", "tools/pkg/__tests__/**"])
+                self.assertEqual(len(paths), len(set(paths)))
+                self.assertFalse(_is_allowed_test_path(f"tools/pkg/{source_dir}/app.js", paths))
+                self.assertFalse(_is_allowed_test_path("src/app.py", paths))
+
+    def test_effective_test_paths_discovers_existing_ancestor_test_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path in ("tools/pkg/tests", "tools/__tests__"):
+                (root / path).mkdir(parents=True)
+            task = {"write_paths": ["tools/pkg/scripts/build.py"]}
+            self.assertEqual(resolve_effective_test_paths({}, task, root), [
+                *DEFAULT_TEST_PATHS, "tools/__tests__/**", "tools/pkg/tests/**",
+            ])
+            self.assertEqual(resolve_effective_test_paths({}, task), DEFAULT_TEST_PATHS)
+
+    def test_verify_spec_explicit_paths_override_inference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec_file = root / "verify-spec.json"
+            task = {"write_paths": ["tools/pkg/web/app.js"],
+                    "read_paths": ["tools/pkg/tests/test_app.py"]}
+            for explicit in (False, True):
+                item = {"role": "code-tester", "strategy": "code-test-isolated"}
+                if explicit:
+                    item["test_paths"] = ["tools/pkg/tests/**", "tools/pkg/tests/**"]
+                spec_file.write_text(json.dumps([item]), encoding="utf-8")
+                spec = normalize_verification_specs(verify_spec_path=str(spec_file))[0]
+                self.assertEqual(spec["test_paths_explicit"], explicit)
+                paths = resolve_effective_test_paths(spec, task, root)
+                if explicit:
+                    self.assertEqual(paths, item["test_paths"])
+                    self.assertIsNot(paths, spec["test_paths"])
+                    self.assertFalse(_is_allowed_test_path("test/test_root.py", paths))
+                else:
+                    self.assertIn("tools/pkg/tests/**", paths)
+                    self.assertIn("test/**", paths)
+
+    def test_nested_package_tests_pass_but_source_changes_and_explicit_restrictions_block(self):
+        cases = ((False, None), (True, None), (False, ["test/**"]))
+        for tamper, explicit_paths in cases:
+            with self.subTest(tamper=tamper, explicit_paths=explicit_paths), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / "repo"
+                _init_git_repo(repo)
+                source = "tools/pkg/web/app.js"
+                test_path = "tools/pkg/tests/test_app.py"
+                (repo / source).parent.mkdir(parents=True)
+                (repo / source).write_text("export const answer = 0;\n", encoding="utf-8")
+                subprocess.run(["git", "add", source], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "add package"], cwd=repo, check=True)
+                rpath = _seed_readiness(root, ["agy-neon-high"])
+                plan_path = root / "plan.json"
+                command = "/opt/homebrew/bin/python3 -B -m unittest discover -s tools/pkg/tests -v"
+                plan_path.write_text(json.dumps({
+                    "schema_version": 1, "plan_id": "nested", "project_root": str(repo),
+                    "goal": "Expose the answer", "tasks": [{
+                        "task_id": "t1", "title": "Expose answer", "goal": "Expose answer 42",
+                        "depends_on": [], "acceptance": ["answer equals 42"],
+                        # Only the isolated tester creates tests; the main repo stays unchanged.
+                        "verification": ["true"], "write_paths": [source], "read_paths": [],
+                        "resources": [], "required_tools": ["repository", "shell"],
+                        "environment": "local", "requested_profile": "agy-neon-high", "role": "worker",
+                    }],
+                }), encoding="utf-8")
+                test_text = (
+                    "import unittest\nfrom pathlib import Path\nclass AnswerTests(unittest.TestCase):\n"
+                    "    def test_answer(self):\n"
+                    "        self.assertEqual(Path('tools/pkg/web/app.js').read_text().strip(), 'export const answer = 42;')\n"
+                    "    @unittest.skip('optional environment integration')\n"
+                    "    def test_optional(self):\n        pass\n"
+                )
+                mock_agy = _write_exec(root / "mock-agy", f'''
+import json, sys
+from pathlib import Path
+prompt = next((a[len("--print="):] for a in sys.argv[1:] if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    Path({test_path!r}).parent.mkdir(parents=True, exist_ok=True)
+    Path({test_path!r}).write_text({test_text!r}, encoding="utf-8")
+    if {tamper!r}:
+        Path({source!r}).write_text("export const answer = 43;\\n", encoding="utf-8")
+    out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None,
+           "evidence": ["target regression passed"], "unverified_items": ["optional environment integration skipped", "GUI out of scope"], "next_action": None}}
+else:
+    Path({source!r}).write_text("export const answer = 42;\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": [{source!r}], "commit_sha": None,
+           "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "nested", "structured_output": out}}))
+''')
+                verify_args = ["--verify-code-test", "--test-cmd", command]
+                if explicit_paths is not None:
+                    spec_file = root / "verify-spec.json"
+                    spec_file.write_text(json.dumps([{
+                        "role": "code-tester", "strategy": "code-test-isolated",
+                        "test_paths": explicit_paths, "test_commands": [command],
+                    }]), encoding="utf-8")
+                    verify_args = ["--verify-spec", str(spec_file)]
+                with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
+                    code, result = self._run_cli([
+                        "--db", str(root / "runner.sqlite3"), "--state-dir", str(root / "state"),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "selector.sqlite3"),
+                        *verify_args, "--authorize", "--max-retries", "0", "--run-id", "nested",
+                    ])
+                vr = result["verification_results"]["code-tester"]
+                if tamper or explicit_paths is not None:
+                    self.assertEqual(code, 1, msg=result)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(vr["verdict"], "unverified")
+                    rejected = source if tamper else test_path
+                    self.assertIn(f"tester_modified_product_source: {rejected}", vr["findings"])
+                else:
+                    self.assertEqual(code, 0, msg=result)
+                    self.assertEqual(result["state"], "DONE")
+                    self.assertEqual(vr["verdict"], "pass")
+                    self.assertEqual(result["gate_summary"]["advisory_unverified"], {
+                        "code-tester": vr["unverified_items"],
+                    })
+                    patch_path = root / "state/runs/nested/reports/code-tester-tests.patch"
+                    self.assertIn(test_path, patch_path.read_text(encoding="utf-8"))
+                    check = subprocess.run(["git", "apply", "--check", str(patch_path)], cwd=repo, capture_output=True)
+                    self.assertEqual(check.returncode, 0, msg=check.stderr)
+                self.assertFalse((repo / test_path).exists())
+                self.assertEqual((repo / source).read_text(encoding="utf-8"), "export const answer = 42;\n")
 
     def test_code_test_isolated_runs_in_worktree_exports_patch_and_leaves_main_repo_clean(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -316,6 +463,12 @@ print(json.dumps({{"conversation_id": "conv-fix", "structured_output": out}}))
                     os.environ["OMB_AGY_BIN"] = old_agy
 
     def test_code_test_isolated_blocks_all_skipped_unittest_as_unverified(self):
+        self._assert_unittest_log_unverified()
+
+    def test_code_test_isolated_blocks_zero_tests_as_unverified(self):
+        self._assert_unittest_log_unverified(zero_tests=True)
+
+    def _assert_unittest_log_unverified(self, *, zero_tests=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -369,12 +522,18 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
             os.environ["OMB_AGY_BIN"] = mock_agy
             try:
                 sdir = root / "rstate"
+                # Exercise a zero-exit, zero-test log even on Python versions where discovery exits 5.
+                test_command = (
+                    "/opt/homebrew/bin/python3 -B -c 'import unittest; unittest.TextTestRunner().run(unittest.TestSuite())'"
+                    if zero_tests else
+                    "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_lazy.py -v"
+                )
                 code, res = self._run_cli([
                     "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
                     "--verify-code-test",
-                    "--test-cmd", "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_lazy.py -v",
+                    "--test-cmd", test_command,
                     "--authorize", "--max-retries", "0", "--run-id", "run-ct-skip",
                 ])
                 self.assertEqual(code, 1, msg=res)
@@ -597,6 +756,167 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                     os.environ.pop("OMB_AGY_BIN", None)
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_code_test_isolated_removes_stale_patch_on_retry_without_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "ct-stale-patch",
+                "project_root": str(repo),
+                "goal": "Fix add and clean stale tester patch on retry",
+                "tasks": [{
+                    "task_id": "t1",
+                    "title": "Fix add",
+                    "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["add(2, 3) == 5"],
+                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "write_paths": ["src/app.py"],
+                    "read_paths": ["test/test_basic.py"],
+                    "resources": [],
+                    "required_tools": ["repository", "shell"],
+                    "environment": "local",
+                    "requested_profile": "agy-neon-high",
+                    "role": "worker",
+                }],
+            }), encoding="utf-8")
+
+            marker = root / "retry-marker"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+marker = Path({str(marker)!r})
+if "독립 코드 테스터" in prompt:
+    if not marker.exists():
+        marker.write_text("1", encoding="utf-8")
+        Path("test/test_extra.py").write_text(
+            "import unittest\\nclass Extra(unittest.TestCase):\\n    def test_fail(self):\\n        self.assertEqual(1, 2)\\n",
+            encoding="utf-8",
+        )
+        out = {{"role": "code-tester", "verdict": "fail", "findings": ["extra failed"], "checked_sha": None, "evidence": ["ran"], "unverified_items": [], "next_action": "fix"}}
+    else:
+        out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ran"], "unverified_items": [], "next_action": None}}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-stale", "structured_output": out}}))
+""",
+            )
+            with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-code-test", "--authorize", "--max-retries", "1", "--run-id", "run-stale-patch",
+                ])
+            self.assertEqual(code, 0, msg=res)
+            self.assertEqual(res["state"], "DONE")
+            self.assertEqual(res["retry_count"], 1)
+            reports_dir = sdir / "runs" / "run-stale-patch" / "reports"
+            report_text = (reports_dir / "code-test-report.md").read_text(encoding="utf-8")
+            self.assertIn("test_patch_path=none", report_text)
+            self.assertFalse((reports_dir / "code-tester-tests.patch").exists())
+
+    def test_code_test_isolated_enforces_vitest_and_node_test_logs(self):
+        cases = [
+            (
+                "vitest",
+                " Test Files  0 passed (0)\n      Tests  0 passed (0)\n   Start at  21:08:41\n   Duration  10ms\n",
+                " Test Files  1 passed (1)\n      Tests  4 passed (4)\n   Start at  21:08:41\n   Duration  120ms\n",
+            ),
+            (
+                "node-test",
+                "ℹ tests 0\nℹ suites 0\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n",
+                "ℹ tests 4\nℹ suites 1\nℹ pass 4\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 10.0\n",
+            ),
+        ]
+        for fmt, bad_output, good_output in cases:
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / "repo"
+                _init_git_repo(repo)
+                rpath = _seed_readiness(root, ["agy-neon-high"])
+
+                flag = root / "good"
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                if fmt == "vitest":
+                    _write_exec(fake_bin / "vitest", f'import pathlib, sys\nsys.stdout.write({good_output!r} if pathlib.Path({str(flag)!r}).exists() else {bad_output!r})\n')
+                    test_cmd = f"{fake_bin / 'vitest'} run"
+                else:
+                    _write_exec(fake_bin / "node", f'import pathlib, sys\nsys.stdout.write({good_output!r} if pathlib.Path({str(flag)!r}).exists() else {bad_output!r})\n')
+                    test_cmd = f"{fake_bin / 'node'} --test test/test_sample.mjs"
+
+                plan_path = root / "plan.json"
+                plan_path.write_text(json.dumps({
+                    "schema_version": 1,
+                    "plan_id": f"ct-{fmt}",
+                    "project_root": str(repo),
+                    "goal": f"Test {fmt} log gate",
+                    "tasks": [{
+                        "task_id": "t1",
+                        "title": "Fix add",
+                        "goal": "Fix add",
+                        "depends_on": [],
+                        "acceptance": ["ok"],
+                        "verification": [test_cmd],
+                        "write_paths": ["src/app.py"],
+                        "read_paths": [],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "requested_profile": "agy-neon-high",
+                        "role": "worker",
+                    }],
+                }), encoding="utf-8")
+
+                mock_agy = _write_exec(
+                    root / "mock-agy",
+                    """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
+""",
+                )
+                with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
+                    c_bad, r_bad = self._run_cli([
+                        "--db", str(root / "runner.sqlite3"), "--state-dir", str(root / "rstate"),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", f"run-{fmt}-bad",
+                    ])
+                    self.assertEqual(c_bad, 1, msg=r_bad)
+                    self.assertEqual(r_bad["state"], "BLOCKED")
+                    self.assertEqual(r_bad["verification_results"]["code-tester"]["verdict"], "unverified")
+
+                    flag.write_text("1", encoding="utf-8")
+                    c_ok, r_ok = self._run_cli([
+                        "--db", str(root / "runner.sqlite3"), "--state-dir", str(root / "rstate"),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", f"run-{fmt}-ok",
+                    ])
+                    self.assertEqual(c_ok, 0, msg=r_ok)
+                    self.assertEqual(r_ok["state"], "DONE")
+                    self.assertEqual(r_ok["gate_summary"]["checks"]["verification"][0]["test_log"]["result"]["format"], fmt)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 """Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-external`)."""
 from concurrent.futures import ThreadPoolExecutor
 import difflib
-import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -14,6 +14,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
+from . import repo_profile
 from . import store
 
 VALID_STRATEGIES = frozenset({"standard", "code-review-deep", "code-test-isolated", "egm-docs", "gui-external"})
@@ -183,6 +184,7 @@ def normalize_verification_specs(
             if type(export_patch) is not bool:
                 raise VerifierSpecError("code_test_isolated_export_test_patch_must_be_bool")
             normalized["test_paths"] = [p.strip() for p in tpaths]
+            normalized["test_paths_explicit"] = "test_paths" in item
             normalized["test_commands"] = [c.strip() for c in tcmds] if tcmds else None
             normalized["copy_ignored_paths"] = [p.strip() for p in cignored]
             normalized["export_test_patch"] = export_patch
@@ -207,6 +209,39 @@ def normalize_verification_specs(
 
         specs.append(normalized)
     return specs
+
+
+def resolve_effective_test_paths(spec: dict, task: dict, worktree_dir: Path | None = None) -> list[str]:
+    """Infer package test directories unless the caller explicitly restricted them."""
+    if spec.get("test_paths_explicit") is True:
+        return list(spec["test_paths"])
+
+    paths = list(spec.get("test_paths") or DEFAULT_TEST_PATHS)
+    test_dirs = ("test", "tests", "__tests__")
+
+    def append_pattern(prefix: tuple[str, ...], sub: str) -> None:
+        pattern = "/".join((*prefix, sub, "**"))
+        if pattern not in paths:
+            paths.append(pattern)
+
+    for task_path in [*task.get("write_paths", []), *task.get("read_paths", [])]:
+        path = PurePosixPath(task_path)
+        if path.is_absolute() or ".." in path.parts:
+            continue
+        parts = path.parts
+        for index, part in enumerate(parts):
+            if part in test_dirs:
+                append_pattern(parts[:index], part)
+        for index in range(len(parts)):
+            prefix = parts[:index]
+            if worktree_dir is not None:
+                for sub in test_dirs:
+                    if worktree_dir.joinpath(*prefix, sub).is_dir():
+                        append_pattern(prefix, sub)
+            if parts[index] in ("src", "web", "lib", "app"):
+                for sub in test_dirs:
+                    append_pattern(prefix, sub)
+    return paths
 
 
 def _verifier_schema_hint() -> str:
@@ -366,6 +401,32 @@ def _run_code_review_deep(
 
     diff_path, jscpd_summary = _capture_diff_and_jscpd(config, run, spec, run_dir)
     diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
+    try:
+        profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+    except (ValueError, OSError) as exc:
+        report_path.write_text(
+            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
+            f"repo_profile_error={exc}\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": [f"invalid_repo_profile: {exc}"],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(report_path)],
+            "unverified_items": [f"{role}:repo_profile"],
+            "next_action": "fix invalid or symlink repository profile and re-run review",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+    review_context = repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
+    review_context_block = (
+        "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
+        "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말 것:\n"
+        f"{review_context}"
+    ) if review_context else None
 
     pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
     attempt_records: list[store.AttemptRecord] = []
@@ -375,27 +436,38 @@ def _run_code_review_deep(
         if cand is None:
             return attempt_records, "no_candidate", None
 
+        finder1_lines = [
+            f"역할: 독립 코드 리뷰어 Finder 1 (정확성·회귀 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+            f"원래 목표: {task['goal']}",
+            f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
+            f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+        ]
+        finder2_lines = [
+            f"역할: 독립 코드 리뷰어 Finder 2 (재사용·설계 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+            f"원래 목표: {task['goal']}",
+            f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+            f"jscpd 중복 보고(참고용, 차단 근거 아님): {jscpd_summary or 'none'}",
+        ]
+        if review_context_block:
+            finder1_lines.append(review_context_block)
+            finder2_lines.append(review_context_block)
+        finder1_lines.extend([
+            "검토 범위: 정확성, 경계 조건, 오류/복구 경로, 회귀 위험, 누락된 테스트만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+            "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
+            f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+        ])
+        finder2_lines.extend([
+            "검토 범위: 기존 코드/유틸 재사용성, 중복 로직, SOLID/의존 경계, YAGNI만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+            "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
+            f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
+        ])
         prompts = {
-            "finder1": "\n".join([
-                f"역할: 독립 코드 리뷰어 Finder 1 (정확성·회귀 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
-                f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
-                f"원래 목표: {task['goal']}",
-                f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-                f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-                f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
-                "검토 범위: 정확성, 경계 조건, 오류/복구 경로, 회귀 위험, 누락된 테스트만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
-                f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
-            ]),
-            "finder2": "\n".join([
-                f"역할: 독립 코드 리뷰어 Finder 2 (재사용·설계 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
-                f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
-                f"원래 목표: {task['goal']}",
-                f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-                f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
-                f"jscpd 중복 보고(참고용, 차단 근거 아님): {jscpd_summary or 'none'}",
-                "검토 범위: 기존 코드/유틸 재사용성, 중복 로직, SOLID/의존 경계, YAGNI만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
-                f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
-            ]),
+            "finder1": "\n".join(finder1_lines),
+            "finder2": "\n".join(finder2_lines),
         }
 
         jobs = []
@@ -456,16 +528,21 @@ def _run_code_review_deep(
         return attempt_records, "no_candidate", None
 
     synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:synth")
-    synth_prompt = "\n".join([
+    synth_lines = [
         f"역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
         f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
         f"원래 목표: {task['goal']}",
         f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
         f"Finder 1 (정확성·회귀): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
         f"Finder 2 (재사용·설계): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
-        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 unverified_items가 비어 있으면 verdict='pass'. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. 파일은 수정하지 말 것.",
+    ]
+    if review_context_block:
+        synth_lines.append(review_context_block)
+    synth_lines.extend([
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
     ])
+    synth_prompt = "\n".join(synth_lines)
     st, fn, res = _run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
     attempt_records.append(_make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res))
 
@@ -864,20 +941,7 @@ def _run_gui_external(
 
 
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
-    norm = PurePosixPath(rel_posix).as_posix().lstrip("./")
-    for raw in patterns:
-        pat = raw.strip().lstrip("./")
-        if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
-            if norm == prefix or norm.startswith(prefix + "/"):
-                return True
-        elif pat.endswith("/"):
-            prefix = pat.rstrip("/")
-            if norm == prefix or norm.startswith(prefix + "/"):
-                return True
-        if fnmatch.fnmatch(norm, pat):
-            return True
-    return False
+    return repo_profile.match_posix_glob(rel_posix, patterns)
 
 
 def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
@@ -997,6 +1061,7 @@ def _create_isolated_worktree(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
         capture_output=True,
         text=True,
+        env=repo_profile.clean_git_env(),
         timeout=60,
         check=False,
     )
@@ -1007,10 +1072,12 @@ def _create_isolated_worktree(
 
 
 def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
+    git_env = repo_profile.clean_git_env()
     subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
         capture_output=True,
         text=True,
+        env=git_env,
         timeout=30,
         check=False,
     )
@@ -1020,6 +1087,7 @@ def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "prune"],
         capture_output=True,
         text=True,
+        env=git_env,
         timeout=30,
         check=False,
     )
@@ -1052,6 +1120,7 @@ def _export_unified_test_patch(
                 body += "\n\\ No newline at end of file\n"
             chunks.append(body)
     if not chunks:
+        patch_path.unlink(missing_ok=True)
         return False
     patch_path.write_text("".join(chunks), encoding="utf-8")
     return True
@@ -1121,7 +1190,6 @@ def _run_code_test_isolated(
 
     diff_path, _ = _capture_diff_and_jscpd(config, run, {"use_jscpd": False}, run_dir)
     diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
-    test_paths = list(spec.get("test_paths") or DEFAULT_TEST_PATHS)
     configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
 
     att = next_attempt_fn(conn, run_id, f"verify:{role}:isolated")
@@ -1135,6 +1203,7 @@ def _run_code_test_isolated(
             run["current_sha"],
             copy_ignored_paths=spec.get("copy_ignored_paths") or [],
         )
+        test_paths = resolve_effective_test_paths(spec, task, worktree_dir)
         before_snap = _snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}
         for rel in before_snap:
@@ -1156,7 +1225,7 @@ def _run_code_test_isolated(
             "1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라.",
             "2. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
             "3. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
-            "4. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. 테스트를 건너뛰거나 0건만 실행했다면 verdict='unverified'로 보고하라.",
+            "4. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라.",
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
         ])
 
@@ -1180,6 +1249,7 @@ def _run_code_test_isolated(
 
         # Physical product-source immutability gate
         if illegal_product_changes:
+            patch_path.unlink(missing_ok=True)
             report_path.write_text(
                 "\n".join([
                     "# Code Test Isolated Report",
@@ -1207,6 +1277,7 @@ def _run_code_test_isolated(
             return attempt_records, "done", None
 
         if res.status != "ok":
+            patch_path.unlink(missing_ok=True)
             err = res.error_detail or res.status
             report_path.write_text(
                 "\n".join([
@@ -1235,6 +1306,8 @@ def _run_code_test_isolated(
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
             patch_written = _export_unified_test_patch(before_test_texts, worktree_dir, tester_test_changes, patch_path)
+        if not patch_written:
+            patch_path.unlink(missing_ok=True)
 
         # Build deterministic re-execution command list
         commands_to_run = list(configured_cmds)
@@ -1243,10 +1316,10 @@ def _run_code_test_isolated(
             if p.endswith(".py") and (PurePosixPath(p).name.startswith("test") or PurePosixPath(p).name.endswith("_test.py"))
         ]
         if touched_py_tests and not any(("unittest" in c or "pytest" in c) for c in commands_to_run):
-            top_dirs = sorted({PurePosixPath(p).parts[0] for p in touched_py_tests if PurePosixPath(p).parts})
+            test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
             py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
-            for tdir in top_dirs:
-                commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {tdir} -v")
+            for tdir in test_dirs:
+                commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {shlex.quote(tdir)} -v")
 
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []
@@ -1289,13 +1362,17 @@ def _run_code_test_isolated(
             if c_code != 0 or timed_out:
                 tail_excerpt = c_out.strip()[-400:] if c_out.strip() else f"exit_code={c_code}"
                 det_failures.append(f"deterministic_test_failed ({cmd}, exit={c_code}): {tail_excerpt}")
-            elif "unittest" in cmd or ctx.get("strict_unittest_log"):
-                rc_tl, tl_out, _ = integrations.test_log_unittest(config, str(cmd_log_path), c_code)
-                rec["test_log"] = tl_out
-                tl_test_status = (tl_out.get("result") or {}).get("test_status") if isinstance(tl_out, dict) else None
-                if rc_tl != 0 or not tl_out or tl_out.get("status") != "ok" or tl_test_status != "passed":
-                    det_unverified.append(f"{role}:unittest_log_unverified:{idx}")
-                    det_failures.append(f"unittest_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
+            else:
+                log_fmt = integrations.detect_test_log_format(
+                    cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))
+                )
+                if log_fmt:
+                    rc_tl, tl_out, _ = integrations.test_log(config, str(cmd_log_path), c_code, fmt=log_fmt)
+                    rec["test_log"] = tl_out
+                    tl_test_status = (tl_out.get("result") or {}).get("test_status") if isinstance(tl_out, dict) else None
+                    if rc_tl != 0 or not tl_out or tl_out.get("status") != "ok" or tl_test_status != "passed":
+                        det_unverified.append(f"{role}:{log_fmt}_log_unverified:{idx}")
+                        det_failures.append(f"{log_fmt}_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
             cmd_results.append(rec)
 
         if not commands_to_run:

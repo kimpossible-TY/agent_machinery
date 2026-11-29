@@ -1,14 +1,18 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from omb_runner import state_machine, store
 from omb_runner.cli import main as runner_main
+from omb_runner.config import RunnerConfig
 
-MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
+MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -68,6 +72,66 @@ class StateMachineIntegrationTests(unittest.TestCase):
         with redirect_stdout(buf):
             code = runner_main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
+
+    def _gate_verifier_result(self, root, result, *, verification=None):
+        config = RunnerConfig(state_dir=root / "state")
+        conn = store.connect(root / "db" / "runner.sqlite3")
+        self.addCleanup(conn.close)
+        run = store.create_run(
+            conn, run_id="gate-test", plan_id="plan", task_id="task",
+            repo_root=str(root), base_sha="a" * 40, max_retries=0,
+            context={
+                "task_snapshot": {"write_paths": [], "verification": verification or []},
+                "verification_specs": [{"role": "code-tester", "required": True}],
+                "verification_results": {} if result is None else {"code-tester": result},
+            }, now=1000,
+        )
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+            run = store.commit_step(conn, run["run_id"], next_state=state, reason="fixture", context=run["context"], now=1000)
+        with patch.object(state_machine.integrations, "repo_status", return_value=(
+            0, {"status": "ok", "result": {"head": run["current_sha"], "dirty": False, "changes": []}}, "",
+        )):
+            state_machine._handle_gating(conn, config, run, lambda: 1000)
+        return state_machine.build_summary(conn, run["run_id"])
+
+    def test_pass_with_unverified_items_is_advisory_and_reaches_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            items = ["optional environment tests skipped", "external GUI out of scope"]
+            summary = self._gate_verifier_result(Path(directory), {
+                "verdict": "pass", "unverified_items": items,
+            })
+            expected = {"code-tester": items}
+            self.assertEqual(summary["state"], "DONE")
+            self.assertTrue(summary["gate_summary"]["passed"])
+            self.assertEqual(summary["gate_summary"]["failures"], [])
+            self.assertEqual(summary["gate_summary"]["checks"]["advisory_unverified"], expected)
+            self.assertEqual(summary["gate_summary"]["advisory_unverified"], expected)
+            self.assertEqual(summary["advisory_unverified"], expected)
+
+    def test_required_non_pass_or_missing_verifier_still_blocks(self):
+        results = [None, {}, {"verdict": "fail"}, {"verdict": "unverified"}, {"verdict": "blocked"}]
+        for reason in ("unittest_log_unverified", "tester_modified_product_source",
+                       "review_status=incomplete", "egm:comprehension:not_run"):
+            results.append({"verdict": "unverified", "unverified_items": [reason]})
+        for result in results:
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as directory:
+                summary = self._gate_verifier_result(Path(directory), result)
+                self.assertEqual(summary["state"], "BLOCKED")
+                self.assertFalse(summary["gate_summary"]["passed"])
+                self.assertEqual(summary["gate_summary"]["failures"][0]["gate"], "verifying")
+                self.assertNotIn("advisory_unverified", summary)
+
+    def test_advisory_does_not_bypass_deterministic_unittest_gate(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            state_machine.integrations, "run_verification_command", return_value=(0, False),
+        ), patch.object(state_machine.integrations, "test_log_unittest", return_value=(
+            1, {"status": "unverified", "result": {"test_status": "unverified"}}, "",
+        )):
+            summary = self._gate_verifier_result(Path(directory), {
+                "verdict": "pass", "unverified_items": ["GUI out of scope"],
+            }, verification=["python -m unittest"])
+            self.assertEqual(summary["state"], "BLOCKED")
+            self.assertEqual(summary["gate_summary"]["failures"][0]["reason"], "unittest_log_unverified")
 
     def test_unapproved_pause_then_approve_to_done_and_simulation_gate(self):
         with tempfile.TemporaryDirectory() as directory:

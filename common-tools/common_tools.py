@@ -214,9 +214,23 @@ def json_check(args):
             'note': 'Field observation/equality only; not proof of successful work or provenance.'}, all(c['matches'] for c in checks)
 
 
+def _strip_ansi(text):
+    return re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
+
+
+def _only_trailing_node_warnings(tail):
+    for line in tail.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not (re.match(r'^\(node:\d+\)\s+.*Warning:', stripped)
+                or re.match(r'^\(Use `node --trace-', stripped)):
+            return False
+    return True
+
+
 def unittest_log(args):
-    text = read_bytes(args.file).decode('utf-8', errors='replace')
-    text = re.sub(r'\x1b\[[0-9;]*m', '', text)
+    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
     # Require terminal summary, not a stray OK from an individual test or earlier run.
     pattern = r'^Ran (\d+) tests? in ([0-9.]+)s\r?\n\s*\r?\n(OK(?: \([^\r\n]*\))?|FAILED(?: \([^\r\n]*\))?)\s*$'
     match = re.search(pattern, text, re.M)
@@ -238,6 +252,101 @@ def unittest_log(args):
             'test_status': evidence, 'exit_code': args.exit_code,
             'tests': int(match.group(1)) if terminal else None, 'counts': counts,
             'note': 'One complete unittest run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
+
+
+def node_test_log(args):
+    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
+    pattern = (
+        r'^(?:ℹ|#) tests (\d+)\r?\n'
+        r'(?:ℹ|#) suites (\d+)\r?\n'
+        r'(?:ℹ|#) pass (\d+)\r?\n'
+        r'(?:ℹ|#) fail (\d+)\r?\n'
+        r'(?:ℹ|#) cancelled (\d+)\r?\n'
+        r'(?:ℹ|#) skipped (\d+)\r?\n'
+        r'(?:ℹ|#) todo (\d+)\r?\n'
+        r'(?:ℹ|#) duration_ms ([0-9.]+)[ \t]*$'
+    )
+    match = re.search(pattern, text, re.M)
+    all_runs = list(re.finditer(r'^(?:ℹ|#) tests (\d+)[ \t]*$', text, re.M))
+    terminal = bool(match) and len(all_runs) == 1 and _only_trailing_node_warnings(text[match.end():])
+    evidence = 'unverified'
+    counts = {}
+    total_tests = None
+    if terminal:
+        total_tests = int(match.group(1))
+        counts = {
+            'suites': int(match.group(2)),
+            'pass': int(match.group(3)),
+            'fail': int(match.group(4)),
+            'cancelled': int(match.group(5)),
+            'skipped': int(match.group(6)),
+            'todo': int(match.group(7)),
+        }
+        if counts['fail'] > 0 or counts['cancelled'] > 0 or args.exit_code not in (None, 0):
+            evidence = 'failed'
+        elif (args.exit_code == 0 and total_tests > 0 and counts['pass'] > 0
+              and total_tests > counts['skipped'] + counts['todo']):
+            evidence = 'passed'
+    elif args.exit_code not in (None, 0):
+        evidence = 'failed'
+    return {'file': str(Path(args.file).resolve()), 'format': 'node-test',
+            'test_status': evidence, 'exit_code': args.exit_code,
+            'tests': total_tests, 'counts': counts,
+            'note': 'One complete node --test run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
+
+
+def vitest_log(args):
+    text = _strip_ansi(read_bytes(args.file).decode('utf-8', errors='replace'))
+    pattern = (
+        r'^[ \t]*Test Files[ \t]+([^\r\n]+)\r?\n'
+        r'[ \t]*Tests[ \t]+([^\r\n]+)\r?\n'
+        r'(?:[ \t]*Errors[ \t]+([^\r\n]+)\r?\n)?'
+        r'[ \t]*Start at[ \t]+[^\r\n]+\r?\n'
+        r'[ \t]*Duration[ \t]+[^\r\n]+'
+    )
+    match = re.search(pattern, text, re.M)
+    all_runs = list(re.finditer(r'^[ \t]*Test Files[ \t]+', text, re.M))
+    terminal = bool(match) and len(all_runs) == 1 and _only_trailing_node_warnings(text[match.end():])
+    evidence = 'unverified'
+    counts = {}
+    total_tests = None
+    if terminal:
+        files_line, tests_line, errors_line = match.group(1), match.group(2), match.group(3) or ''
+        counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo|errors)', tests_line)}
+        total_match = re.search(r'\((\d+)\)\s*$', tests_line)
+        total_tests = int(total_match.group(1)) if total_match else None
+        file_counts = {k: int(v) for v, k in re.findall(r'(\d+)\s+(passed|failed|skipped|todo)', files_line)}
+        err_match = re.search(r'(\d+)\s+error', errors_line)
+        errors_count = int(err_match.group(1)) if err_match else 0
+        if file_counts.get('failed', 0):
+            counts['files_failed'] = file_counts['failed']
+        if errors_count:
+            counts['errors'] = counts.get('errors', 0) + errors_count
+        has_failures = (counts.get('failed', 0) > 0 or counts.get('errors', 0) > 0
+                        or file_counts.get('failed', 0) > 0 or errors_count > 0)
+        if has_failures or args.exit_code not in (None, 0):
+            evidence = 'failed'
+        elif (args.exit_code == 0 and total_tests is not None and total_tests > 0
+              and counts.get('passed', 0) > 0
+              and total_tests > counts.get('skipped', 0) + counts.get('todo', 0)):
+            evidence = 'passed'
+    elif args.exit_code not in (None, 0):
+        evidence = 'failed'
+    return {'file': str(Path(args.file).resolve()), 'format': 'vitest',
+            'test_status': evidence, 'exit_code': args.exit_code,
+            'tests': total_tests, 'counts': counts,
+            'note': 'One complete vitest run required. Supply its actual exit code; absent/truncated/multiple summaries are unverified.'}, evidence == 'passed'
+
+
+def test_log(args):
+    fmt = getattr(args, 'format', 'unittest')
+    if fmt == 'unittest':
+        return unittest_log(args)
+    if fmt == 'vitest':
+        return vitest_log(args)
+    if fmt == 'node-test':
+        return node_test_log(args)
+    raise ToolError('unsupported_test_log_format')
 
 
 def pm_packet(args):
@@ -427,7 +536,7 @@ def parser():
     q = subs.add_parser('repo-status'); q.add_argument('--repo', required=True); q.add_argument('--revision')
     q = subs.add_parser('verify-files'); q.add_argument('--repo', required=True); q.add_argument('--revision', required=True); q.add_argument('--path', action='append', required=True)
     q = subs.add_parser('json-check'); source = q.add_mutually_exclusive_group(required=True); source.add_argument('--file'); source.add_argument('--url'); q.add_argument('--select', action='append', default=[]); q.add_argument('--expect')
-    q = subs.add_parser('test-log'); q.add_argument('--file', required=True); q.add_argument('--format', choices=['unittest'], required=True); q.add_argument('--exit-code', type=int)
+    q = subs.add_parser('test-log'); q.add_argument('--file', required=True); q.add_argument('--format', choices=['unittest', 'vitest', 'node-test'], required=True); q.add_argument('--exit-code', type=int)
     q = subs.add_parser('pm-packet'); q.add_argument('--plan', required=True); q.add_argument('--handoff', required=True); q.add_argument('--results', required=True); q.add_argument('--allow-simulation', action='store_true')
     q = subs.add_parser('acceptance-check', help='Check declared feature coverage and optional final reports without executing work'); q.add_argument('--plan', required=True); q.add_argument('--results')
     return p
@@ -442,7 +551,7 @@ def main(argv=None):
             result, ok = load(ROOT / 'catalog.json'), True
         else:
             fn = {'repo-status': repo_status, 'verify-files': verify_files, 'json-check': json_check,
-                  'test-log': unittest_log, 'pm-packet': pm_packet, 'acceptance-check': acceptance_check}[args.command]
+                  'test-log': test_log, 'pm-packet': pm_packet, 'acceptance-check': acceptance_check}[args.command]
             result, ok = fn(args)
         envelope.update(status='ok' if ok else 'check_failed', result=result)
         code = 0 if ok else 1

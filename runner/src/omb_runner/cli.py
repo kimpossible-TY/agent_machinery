@@ -74,6 +74,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_start.add_argument("--dry-run", action="store_true")
     p_start.add_argument("--max-retries", type=int, default=2)
     p_start.add_argument("--strict-unittest-log", action="store_true")
+    p_start.add_argument("--require-clean-commit", action="store_true")
 
     p_resume = sub.add_parser("resume")
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
@@ -110,6 +111,15 @@ def main(argv=None, *, now_fn=time.time) -> int:
 
     sub.add_parser("gc-leases")
 
+    p_verify_push = sub.add_parser("verify-push")
+    p_verify_push.add_argument("--repo", required=True)
+    p_verify_push.add_argument("--sha")
+    p_verify_push.add_argument("--target-ref")
+
+    p_install_hook = sub.add_parser("install-hook")
+    p_install_hook.add_argument("--repo", required=True)
+    p_install_hook.add_argument("--force", action="store_true")
+
     args = parser.parse_args(argv)
     config = RunnerConfig.from_env(
         state_dir=Path(args.state_dir) if args.state_dir else None,
@@ -135,6 +145,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 once=args.once,
                 now_fn=now_fn,
             )
+
+        if args.command == "install-hook":
+            result = sm.install_pre_push_hook(config, repo_root=args.repo, force=args.force)
+            _emit(result)
+            return 0
 
         if args.command == "resume" and args.due:
             if not config.db_path.exists():
@@ -196,6 +211,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     dry_run=args.dry_run,
                     max_retries=args.max_retries,
                     strict_unittest_log=args.strict_unittest_log,
+                    require_clean_commit=args.require_clean_commit,
                     now_fn=now_fn,
                 )
                 _emit(summary)
@@ -268,6 +284,17 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 removed = store.gc_expired_leases(conn, now=int(now_fn()))
                 _emit({"schema_version": 1, "tool_version": __version__, "removed": removed})
                 return 0
+
+            if args.command == "verify-push":
+                result = sm.verify_push(
+                    conn,
+                    config,
+                    repo_root=args.repo,
+                    sha=args.sha,
+                    target_ref=args.target_ref,
+                )
+                _emit(result)
+                return 0 if result["passed"] else 1
     except (sm.RunnerError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
         _emit({"schema_version": 1, "tool_version": __version__, "status": "error", "error": str(exc)})
         return 2

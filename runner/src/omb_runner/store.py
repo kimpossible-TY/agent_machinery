@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+from .repo_profile import resolve_canonical_repo_root
+
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
 TERMINAL_OR_PAUSED = TERMINAL_STATES | PAUSED_STATES
@@ -201,6 +203,35 @@ def list_runs(conn: sqlite3.Connection, *, state: str | None = None) -> list[dic
     else:
         rows = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC").fetchall()
     return [_row_to_run(r) for r in rows]
+
+
+def list_runs_for_canonical_repo(
+    conn: sqlite3.Connection,
+    canonical_repo_root: str,
+    repo_root: str,
+) -> list[dict]:
+    canon_norm = str(Path(canonical_repo_root).resolve())
+    repo_norm = str(Path(repo_root).resolve())
+    direct_matches = {canonical_repo_root, repo_root, canon_norm, repo_norm}
+    resolved_cache: dict[str, str] = {}
+    matched: list[dict] = []
+
+    for run in list_runs(conn):
+        run_repo = run.get("repo_root") or ""
+        if run_repo in direct_matches:
+            matched.append(run)
+            continue
+        ctx_canon = (run.get("context") or {}).get("canonical_repo_root")
+        if isinstance(ctx_canon, str) and ctx_canon.strip():
+            if ctx_canon in (canonical_repo_root, canon_norm) or str(Path(ctx_canon).resolve()) == canon_norm:
+                matched.append(run)
+            continue
+        if run_repo:
+            if run_repo not in resolved_cache:
+                resolved_cache[run_repo] = str(resolve_canonical_repo_root(Path(run_repo)))
+            if resolved_cache[run_repo] == canon_norm:
+                matched.append(run)
+    return matched
 
 
 def list_due_quota_runs(conn: sqlite3.Connection, *, now: int) -> list[dict]:

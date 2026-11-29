@@ -11,8 +11,9 @@ import unittest
 
 from omb_runner import integrations, store
 from omb_runner.cli import main as runner_main
+from omb_runner.config import HUB_ROOT
 
-MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
+MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or HUB_ROOT) / "model-selector"
 
 
 def _write_exec(path: Path, body: str) -> str:

@@ -1,9 +1,11 @@
-# omb-runner 0.4.1
+# omb-runner 0.5.0
 
 `task-planner` · `model-selector` · `omb-common` · 로컬 코딩 CLI(`codex`, `agy`, `opencode`)를 연결하는 **순수 Python 표준 라이브러리 + SQLite WAL 결정론적 실행 상태 머신**입니다.
 
 - **외부 의존성 0개 / 상주 서버 없음**: `/opt/homebrew/bin/python3 -B` 1회성 실행 후 SQLite에 체크포인트를 커밋하고 종료합니다.
 - **거짓 완료 차단**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet` 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
+  - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
+  - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
 ## 기본 사용법
@@ -40,14 +42,67 @@ omb-runner status --run-id <RUN_ID> --history
 omb-runner list --active
 omb-runner list --watch             # 또는 omb-runner watch (목록 → Enter로 상세 드릴다운, a: 진행 중만, q: 종료)
 omb-runner watch --run-id <RUN_ID>  # 특정 실행의 파이프라인·시도·최신 로그 tail 실시간 추적
+
+# 6. Pre-push DONE-SHA 물리 게이트 및 git pre-push 훅 설치
+omb-runner verify-push --repo /abs/repo --sha HEAD --target-ref refs/heads/main
+omb-runner install-hook --repo /abs/repo [--force]
 ```
+
+## 저장소 불변식 프로필 (`.omb-runner.json`) 및 Pre-push 게이트 (0.5.0)
+
+`omb-runner`는 연결된 `git worktree`를 포함해 `git rev-parse --path-format=absolute --git-common-dir` 기반으로 저장소의 정규 루트(`canonical_repo_root`, `repo_key = canonical_root.name`)를 판별합니다.
+
+### 저장소 프로필 탐색 우선순위
+
+1. `<repo_root>/.omb-runner.json`
+2. `<canonical_root>/.omb-runner.json`
+3. `<state_dir>/repo-profiles/<repo_key>.json`
+
+심볼릭 링크는 거부되며 JSON 객체만 허용됩니다.
+
+```json
+{
+  "require_clean_commit": true,
+  "review_context_files": ["docs/ARCHITECTURE.md", "docs/INVARIANTS.md"],
+  "invariant_rules": [
+    {
+      "name": "schema-check",
+      "scope": "both",
+      "when_paths": ["src/**", "schemas/*.json"],
+      "commands": ["python3 -B -m unittest discover -s test -v"]
+    },
+    {
+      "name": "gating-only-lint",
+      "scope": "gating",
+      "when_paths": ["src/**"],
+      "commands": ["./scripts/lint.sh"]
+    },
+    {
+      "name": "push-only-release-check",
+      "scope": "push",
+      "when_paths": ["VERSION", "src/**"],
+      "commands": ["./scripts/verify-release.sh"]
+    }
+  ]
+}
+```
+
+- **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.
+- **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다.
+  - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
+  - `verify-push` 단계에서는 `scope`가 `"push"` 또는 `"both"`인 일치 규칙을 대상 커밋의 임시 detached `git worktree`에서 실행하고 종료 시 worktree를 항상 정리합니다.
+
+### `verify-push` 및 `install-hook`
+
+- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, 매칭되는 `push`/`both` 불변식 규칙을 커밋 스냅샷에서 검증합니다. `BLOCKED`/미완료 SHA, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식 실패 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
+- **`omb-runner install-hook --repo <PATH> [--force]`**: `<git-common-dir>/hooks/pre-push`에 실행 가능한 관리형 훅(`# omb-runner-managed-pre-push`)을 설치해 `git push` 시 각 ref의 `local_sha`(삭제용 all-zero SHA 제외)에 대해 `verify-push`를 물리적으로 강제합니다. 기존 비관리 훅은 `--force` 없이 덮어쓰지 않으며 심볼릭 링크를 거부합니다.
 
 ## 특화 검수 전략 (`VERIFYING` 0.4.0)
 
 `--verify-spec`의 `strategy` 또는 CLI 단축 플래그로 다음 전략을 실행하며, 산출물은 `$STATE_DIR/runs/<run_id>/reports/`에 저장됩니다.
 
 - **`code-review-deep` (`--verify-deep-code`)**: fresh-context 병렬 Finder 2개(`finder1` 정확성·회귀, `finder2` 재사용·설계 + 선택적 참고용 `jscpd`)를 독립 실행한 뒤 부모 `synthesizer`가 중복 제거·최종 판정합니다. 결과를 `reports/code-review-deep.md`(`review_status=complete|incomplete`)에 기록하며, Finder/Synthesizer 누락 시 `pass` 처리하지 않습니다(`unverified` → 실패/차단).
-- **`code-test-isolated` (`--verify-code-test`, 선택적 `--test-cmd`, `--copy-ignored-path`)**: 임시 `git worktree`에 현재 작업 상태(미커밋 변경 및 `--copy-ignored-path`/`copy_ignored_paths`로 지정한 사전 빌드 바이너리 포함)를 복제한 뒤 fresh-context 테스터 CLI로 사용자 기대 결과·경계·회귀 테스트를 `test/**`/`tests/**` 아래에 작성·실행합니다. 실행 전후 SHA-256 스냅샷으로 **제품 소스 및 복사된 바이너리 무변경을 물리적으로 강제**하고(`tester_modified_product_source` 시 즉시 `unverified` 실격), `omb-runner`가 테스트 명령을 독립 재실행(`unittest`는 `omb-common test-log`로 0건·전부 skip·잘림 차단)합니다. 결과는 `reports/code-test-report.md`와 `git apply` 가능한 `reports/code-tester-tests.patch`로 보존하고 worktree는 항상 정리해 본 저장소를 오염시키지 않습니다.
+- **`code-test-isolated` (`--verify-code-test`, 선택적 `--test-cmd`, `--copy-ignored-path`)**: 임시 `git worktree`에 현재 작업 상태(미커밋 변경 및 `--copy-ignored-path`/`copy_ignored_paths`로 지정한 사전 빌드 바이너리 포함)를 복제한 뒤 fresh-context 테스터 CLI로 사용자 기대 결과·경계·회귀 테스트를 `test/**`/`tests/**` 아래에 작성·실행합니다. 실행 전후 SHA-256 스냅샷으로 **제품 소스 및 복사된 바이너리 무변경을 물리적으로 강제**하고(`tester_modified_product_source` 시 즉시 `unverified` 실격), `omb-runner`가 테스트 명령을 독립 재실행(`unittest`/`vitest`/`node --test`는 `omb-common test-log`로 0건·전부 skip·잘림 차단)합니다. 결과는 `reports/code-test-report.md`와 `git apply` 가능한 `reports/code-tester-tests.patch`(새 패치가 없는 재시도 시 이전 패치 제거)로 보존하고 worktree는 항상 정리해 본 저장소를 오염시키지 않습니다.
 - **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1`의 공식 페르소나/표준을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
 - **`gui-external` (`--verify-gui-external`)**: `reports/gui-handoff.json`을 작성하고 `PAUSED_APPROVAL`(`pause_reason="awaiting_external_gui_verification"`)로 정지합니다. 외부 `Dogfood Eater` 검수 후 `omb-runner approve --run-id <RUN_ID> --acceptance-plan <PLAN> --acceptance-results <RESULTS> --run-now`로 결과를 제출하면 `current_sha` 일치 및 `omb-common acceptance-check`를 검증해 `DONE` 또는 수정 루프로 진행합니다.
 
@@ -74,10 +129,10 @@ PYTHONPATH=src /opt/homebrew/bin/python3 -B -m model_selector.cli update-readine
 
 ## 종료 코드
 
-- `0`: `DONE` 도달 또는 조회(`status`/`list`/`gc-leases`/`cancel`/`resume --due`) 성공
+- `0`: `DONE` 도달, `verify-push` 통과, 또는 조회·설치(`status`/`list`/`gc-leases`/`cancel`/`resume --due`/`install-hook`) 성공
 - `10`: `PAUSED_QUOTA` (모든 후보 쿼터 소진 — `resume_after` 이후 재개 필요)
 - `11`: `PAUSED_APPROVAL` (승인 미부여, 리스 경합, 또는 워커 질문 대기)
-- `1`: `BLOCKED` / `FAILED` (게이트 실패, 재시도 상한 초과 등)
+- `1`: `BLOCKED` / `FAILED` 또는 `verify-push` 차단 (게이트 실패, 미검증 SHA, 불변식 위반 등)
 - `2`: 입력·환경·내부 오류
 
 ## 테스트

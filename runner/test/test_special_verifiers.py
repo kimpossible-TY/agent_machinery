@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 import unittest
 
+from omb_runner import state_machine as sm
 from omb_runner import store
 from omb_runner.cli import main as runner_main
 
-MODEL_SELECTOR_ROOT = Path(__file__).resolve().parents[2] / "model-selector"
+MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
 EGM_PLUGIN_ROOT = Path("/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1")
 
 
@@ -121,12 +122,12 @@ mode = args[args.index("--mode") + 1]
 with open({str(calls_log)!r}, "a") as f:
     f.write(json.dumps({{"mode": mode, "has_conv": "--conversation" in args, "head": prompt[:140]}}) + "\\n")
 
-if "Finder 1" in prompt:
+if "종합기(Synthesizer)" in prompt:
+    out = {{"role": "code-reviewer", "verdict": "pass", "findings": ["NIT: add docstring"], "checked_sha": None, "evidence": ["synth ok"], "unverified_items": ["external GUI/browser verification out of scope"], "next_action": None}}
+elif "Finder 1" in prompt:
     out = {{"role": "finder1", "verdict": "pass", "findings": ["NIT: add docstring"], "checked_sha": None, "evidence": ["src/app.py"], "unverified_items": [], "next_action": None}}
 elif "Finder 2" in prompt:
     out = {{"role": "finder2", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["src/app.py"], "unverified_items": [], "next_action": None}}
-elif "종합기(Synthesizer)" in prompt:
-    out = {{"role": "code-reviewer", "verdict": "pass", "findings": ["NIT: add docstring"], "checked_sha": None, "evidence": ["synth ok"], "unverified_items": [], "next_action": None}}
 else:
     Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
     out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
@@ -145,6 +146,10 @@ print(json.dumps({{"conversation_id": "conv-d", "structured_output": out}}))
                 ])
                 self.assertEqual(code, 0, msg=res)
                 self.assertEqual(res["state"], "DONE")
+                self.assertEqual(res["verification_results"]["code-reviewer"]["role"], "code-reviewer")
+                self.assertEqual(res["gate_summary"]["advisory_unverified"], {
+                    "code-reviewer": ["external GUI/browser verification out of scope"],
+                })
 
                 report_path = sdir / "runs" / "run-deep-1" / "reports" / "code-review-deep.md"
                 self.assertTrue(report_path.is_file())
@@ -663,6 +668,97 @@ print(json.dumps({
                 ])
                 self.assertEqual(c_bad, 1, msg=r_bad)
                 self.assertEqual(r_bad["state"], "BLOCKED")
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_readonly_code_reviewer_prompts_forbid_sandbox_test_unverified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["agy-neon-high"], now=1000)
+
+            plan_path = root / "plan.json"
+            task = {
+                "task_id": "t1",
+                "title": "Fix add",
+                "goal": "Fix add",
+                "depends_on": [],
+                "acceptance": ["add returns a+b"],
+                "verification": ["true"],
+                "write_paths": ["src/app.py"],
+                "read_paths": [],
+                "resources": [],
+                "required_tools": ["repository", "shell"],
+                "environment": "local",
+                "requested_profile": "agy-neon-high",
+                "role": "worker",
+            }
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "deep-sandbox-rule",
+                "project_root": str(repo),
+                "goal": "Check read-only sandbox prompt",
+                "tasks": [task],
+            }), encoding="utf-8")
+
+            prompts_log = root / "prompts.jsonl"
+            mock_agy = _write_exec(
+                root / "mock-agy",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+with open({str(prompts_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"prompt": prompt}}, ensure_ascii=False) + "\\n")
+if "종합기(Synthesizer)" in prompt:
+    out = {{"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": ["sandbox EPERM"], "next_action": None}}
+elif "Finder 1" in prompt:
+    out = {{"role": "finder1", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": ["sandbox EPERM"], "next_action": None}}
+elif "Finder 2" in prompt:
+    out = {{"role": "finder2", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-sb", "structured_output": out}}))
+""",
+            )
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(root / "rstate"),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-deep-code", "--authorize", "--run-id", "run-sb-1",
+                ])
+                self.assertEqual(code, 0, msg=res)
+                self.assertEqual(res["state"], "DONE")
+                recorded = [json.loads(l)["prompt"] for l in prompts_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(recorded), 4)
+                for pr in recorded[1:]:
+                    self.assertIn("읽기 전용 샌드박스", pr)
+                    self.assertIn("unverified_items", pr)
+                    self.assertIn("verdict", pr)
+
+                ro_prompt = sm._build_verifier_prompt(
+                    task,
+                    {"role": "code-reviewer", "read_only": True, "resources": []},
+                    worker_result={"status": "completed"},
+                    current_sha="abc",
+                )
+                self.assertIn("읽기 전용 샌드박스", ro_prompt)
+                rw_prompt = sm._build_verifier_prompt(
+                    task,
+                    {"role": "code-tester", "read_only": False, "resources": []},
+                    worker_result={"status": "completed"},
+                    current_sha="abc",
+                )
+                self.assertNotIn("읽기 전용 샌드박스 규칙", rw_prompt)
             finally:
                 if old_agy is None:
                     os.environ.pop("OMB_AGY_BIN", None)

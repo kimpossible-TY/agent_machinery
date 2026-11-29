@@ -1,7 +1,11 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import tempfile
 import time
 
 from . import __version__
@@ -9,6 +13,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
+from . import repo_profile
 from . import store
 from . import verifiers
 
@@ -32,7 +37,13 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
     return False
 
 
-def _build_worker_prompt(task: dict, *, fix_feedback: dict | None = None, human_note: str | None = None) -> str:
+def _build_worker_prompt(
+    task: dict,
+    *,
+    fix_feedback: dict | None = None,
+    human_note: str | None = None,
+    require_clean_commit: bool = False,
+) -> str:
     schema_hint = (
         '{"status":"completed"|"needs_input"|"blocked","changed_files":["..."],'
         '"commit_sha":string|null,"test_summary":"...","remaining_issues":["..."],"question":string|null}'
@@ -45,6 +56,10 @@ def _build_worker_prompt(task: dict, *, fix_feedback: dict | None = None, human_
         f"출력 계약(유일한 최종 응답은 설명 없이 순수 JSON 객체 하나만 출력): {schema_hint}",
         "금지 사항: write_paths 밖의 파일을 수정하거나 삭제하지 말 것. commit_sha는 새 커밋을 생성한 경우에만 채우고 커밋하지 않았으면 null로 둘 것. 결과를 반드시 지정된 JSON 스키마로만 반환할 것.",
     ]
+    if require_clean_commit:
+        lines.append(
+            "커밋 필수 규칙(require_clean_commit): 완료 전 write_paths의 모든 변경 사항을 스테이징하고 git commit하여 작업 트리를 깨끗하게(dirty=false) 만든 뒤, 생성한 새 커밋의 전체 SHA를 commit_sha에 반환할 것."
+        )
     if human_note:
         lines.append(f"사용자 답변/지시: {human_note}")
     if fix_feedback:
@@ -68,6 +83,10 @@ def _build_verifier_prompt(task: dict, spec: dict, *, worker_result: dict | None
         f"출력 계약(유일한 최종 응답은 설명 없이 순수 JSON 객체 하나만 출력): {schema_hint}",
         "규칙: 읽기 전용 검수일 경우 파일을 수정하지 말고, 관찰한 실제 근거와 미확인 항목(unverified_items)을 지정된 JSON 스키마로만 반환할 것.",
     ]
+    if spec.get("read_only"):
+        lines.append(
+            "읽기 전용 샌드박스 규칙: 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기/소켓 바인딩 불가, 선택적 환경 부재)으로 테스트를 직접 실행하지 못한 사실은 unverified_items에만 기록하고, 코드/대상 검토에서 결함이 없으면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것."
+        )
     return "\n".join(lines)
 
 
@@ -102,6 +121,7 @@ def start_run(
     dry_run: bool = False,
     max_retries: int = 2,
     strict_unittest_log: bool = False,
+    require_clean_commit: bool = False,
     now_fn=time.time,
 ) -> dict:
     plan_file = Path(plan_path).resolve()
@@ -140,6 +160,7 @@ def start_run(
 
     context = {
         "schema_version": 1,
+        "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
         "plan_path": str(plan_file),
         "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
         "acceptance_results_path": str(Path(acceptance_results_path).resolve()) if acceptance_results_path else None,
@@ -154,6 +175,7 @@ def start_run(
         "live_selector": bool(live_selector),
         "dry_run": bool(dry_run),
         "strict_unittest_log": bool(strict_unittest_log),
+        "require_clean_commit": bool(require_clean_commit),
         "task_snapshot": task,
         "selector_input": integrations.build_selector_input(plan, task),
         "candidates": [],
@@ -527,10 +549,18 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     attempt = store.next_attempt_number(conn, run_id, "exec")
+    effective_require_clean_commit = bool(ctx.get("require_clean_commit"))
+    if not effective_require_clean_commit:
+        try:
+            exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+        except (ValueError, OSError):
+            exec_profile = None
+        effective_require_clean_commit = bool((exec_profile or {}).get("require_clean_commit"))
     prompt = _build_worker_prompt(
         task,
         fix_feedback=ctx.get("fix_feedback"),
         human_note=ctx.get("human_note"),
+        require_clean_commit=effective_require_clean_commit,
     )
     resume_sid = ctx.get("resume_sessions", {}).get(cand["id"])
     started_at = now
@@ -1170,6 +1200,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     failures = []
     gate_checks = {}
+    advisory_unverified = {}
 
     # 0. Check independent verifier results when verification specs are configured
     specs = ctx.get("verification_specs") or []
@@ -1180,9 +1211,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             role = spec["role"]
             vr = v_results.get(role)
             v_summary[role] = vr
+            if vr is not None and vr.get("verdict") == "pass" and vr.get("unverified_items"):
+                advisory_unverified[role] = list(vr["unverified_items"])
             if not spec.get("required", True):
                 continue
-            if vr is None or vr.get("verdict") != "pass" or vr.get("unverified_items"):
+            if vr is None or vr.get("verdict") != "pass":
                 failures.append({
                     "gate": "verifying",
                     "role": role,
@@ -1192,8 +1225,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     "unverified_items": vr.get("unverified_items", []) if vr else [role],
                 })
         gate_checks["verifying"] = v_summary
+    gate_checks["advisory_unverified"] = advisory_unverified
 
     # 1. Check repo status & enforce write_paths scope
+    status_changes: list[dict] = []
     rc_st, st_out, err_st = integrations.repo_status(config, run["repo_root"])
     if rc_st != 0 or not st_out or st_out.get("status") != "ok":
         failures.append({"gate": "repo_status", "reason": "repo_status_failed", "detail": err_st[:300]})
@@ -1201,8 +1236,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     else:
         res_st = st_out["result"]
         cur_sha = res_st["head"]
+        status_changes = list(res_st.get("changes", []))
         unexpected = []
-        for entry in res_st.get("changes", []):
+        for entry in status_changes:
             p = entry.get("path")
             if p and not _path_in_allowed_writes(p, task["write_paths"]):
                 unexpected.append(p)
@@ -1213,15 +1249,64 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if unexpected:
             failures.append({"gate": "write_scope", "reason": "unexpected_modified_paths", "paths": sorted(set(unexpected))})
 
-    # 2. If worker reported a new commit_sha (or clean repo), verify committed write_paths bytes match working tree
+    # 2. Check clean commit requirement & verify committed write_paths bytes match working tree
+    profile = None
+    profile_error: Exception | None = None
+    try:
+        profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+    except (ValueError, OSError) as exc:
+        profile_error = exc
+    require_clean_commit = bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit"))
+
     worker_out = ctx.get("last_worker_result") or {}
     commit_sha = worker_out.get("commit_sha")
     dirty = bool(gate_checks.get("repo_status", {}).get("dirty"))
-    if isinstance(commit_sha, str) and commit_sha.strip() and task["write_paths"] and (commit_sha.strip() != run["base_sha"] or not dirty):
-        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], commit_sha.strip(), task["write_paths"])
+    if require_clean_commit and "repo_status" in gate_checks:
+        clean_commit_ok = (not dirty) and (cur_sha != run["base_sha"])
+        gate_checks["clean_commit"] = {
+            "required": True,
+            "dirty": dirty,
+            "base_sha": run["base_sha"],
+            "head": cur_sha,
+            "passed": clean_commit_ok,
+        }
+        if dirty:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "working_tree_dirty",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+        if cur_sha == run["base_sha"]:
+            failures.append({
+                "gate": "clean_commit",
+                "reason": "no_new_commit_created",
+                "head": cur_sha,
+                "base_sha": run["base_sha"],
+            })
+
+    verify_rev = None
+    if isinstance(commit_sha, str) and commit_sha.strip() and (commit_sha.strip() != run["base_sha"] or not dirty):
+        verify_rev = commit_sha.strip()
+    elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
+        verify_rev = cur_sha
+
+    if verify_rev and task["write_paths"]:
+        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, task["write_paths"])
         gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
         if rc_vf != 0:
-            failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": commit_sha})
+            failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
+        elif require_clean_commit:
+            resolved_rev = (vf_out or {}).get("result", {}).get("revision")
+            if resolved_rev and resolved_rev != cur_sha:
+                failures.append({
+                    "gate": "clean_commit",
+                    "reason": "commit_sha_mismatch_head",
+                    "commit_sha": verify_rev,
+                    "head": cur_sha,
+                })
+                if "clean_commit" in gate_checks:
+                    gate_checks["clean_commit"]["passed"] = False
 
     # 3. Run verification commands declared in plan
     verify_results = []
@@ -1236,11 +1321,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         v_rec = {"command": cmd, "exit_code": v_code, "timed_out": v_timeout, "log_path": str(log_path)}
         if v_timeout or v_code != 0:
             failures.append({"gate": "verification", "reason": "verification_command_failed", **v_rec})
-        elif "unittest" in cmd or ctx.get("strict_unittest_log"):
-            rc_tl, tl_out, _ = integrations.test_log_unittest(config, str(log_path), v_code)
-            v_rec["test_log"] = tl_out
-            if rc_tl != 0:
-                failures.append({"gate": "test_log", "reason": "unittest_log_unverified", **v_rec})
+        else:
+            log_fmt = integrations.detect_test_log_format(
+                cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))
+            )
+            if log_fmt:
+                rc_tl, tl_out, _ = integrations.test_log(config, str(log_path), v_code, fmt=log_fmt)
+                v_rec["test_log"] = tl_out
+                if rc_tl != 0:
+                    failures.append({"gate": "test_log", "reason": f"{log_fmt}_log_unverified", **v_rec})
         verify_results.append(v_rec)
     gate_checks["verification"] = verify_results
 
@@ -1268,7 +1357,66 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if rc_pm != 0:
             failures.append({"gate": "pm_packet", "reason": "pm_packet_failed"})
 
-    ctx["gate_summary"] = {"passed": not failures, "checks": gate_checks, "failures": failures}
+    # 6. Run repository invariant rules matched in gating scope
+    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
+    for entry in status_changes:
+        p = entry.get("path")
+        if isinstance(p, str) and p.strip():
+            touched_paths_set.add(p.strip())
+        orig = entry.get("original_path")
+        if isinstance(orig, str) and orig.strip():
+            touched_paths_set.add(orig.strip())
+    for wp in task.get("write_paths", []):
+        if isinstance(wp, str) and wp.strip():
+            touched_paths_set.add(wp.strip())
+
+    invariant_results = []
+    if profile_error is not None:
+        gate_checks["repo_invariants"] = [{"error": str(profile_error)}]
+        failures.append({
+            "gate": "repo_invariants",
+            "rule": "repo_profile",
+            "reason": "invalid_repo_profile",
+            "error": str(profile_error),
+        })
+    else:
+        matched_invariants = repo_profile.match_invariant_rules(profile, sorted(touched_paths_set), scope="gating")
+        inv_idx = 0
+        for rule in matched_invariants:
+            for cmd in rule.get("commands", []):
+                log_path = rdir / "logs" / f"gate-attempt-{attempt}-invariant-{inv_idx}.log"
+                code, timed_out = integrations.run_verification_command(
+                    cmd,
+                    repo_root=run["repo_root"],
+                    log_path=log_path,
+                    timeout_sec=config.default_gate_timeout_sec,
+                )
+                inv_rec = {
+                    "rule": rule["name"],
+                    "command": cmd,
+                    "exit_code": code,
+                    "timed_out": timed_out,
+                    "log_path": str(log_path),
+                }
+                invariant_results.append(inv_rec)
+                if timed_out or code != 0:
+                    failures.append({
+                        "gate": "repo_invariants",
+                        "rule": rule["name"],
+                        "command": cmd,
+                        "exit_code": code,
+                        "timed_out": timed_out,
+                        "log_path": str(log_path),
+                    })
+                inv_idx += 1
+        gate_checks["repo_invariants"] = invariant_results
+
+    ctx["gate_summary"] = {
+        "passed": not failures,
+        "checks": gate_checks,
+        "failures": failures,
+        "advisory_unverified": advisory_unverified,
+    }
     finished_at = int(now_fn())
     attempt_rec = store.AttemptRecord(
         step_name="gate",
@@ -1495,6 +1643,7 @@ def build_summary(conn, run_id: str) -> dict:
     attempts = store.list_step_attempts(conn, run_id)
     last_attempt = attempts[-1] if attempts else None
     worker_out = ctx.get("last_worker_result")
+    advisory_unverified = (ctx.get("gate_summary") or {}).get("advisory_unverified")
     return {
         "schema_version": 1,
         "tool_version": __version__,
@@ -1522,5 +1671,244 @@ def build_summary(conn, run_id: str) -> dict:
         "worker_result": worker_out,
         "verification_results": ctx.get("verification_results") or {},
         "gate_summary": ctx.get("gate_summary"),
+        **({"advisory_unverified": advisory_unverified} if advisory_unverified else {}),
         "updated_at": run["updated_at"],
+    }
+
+
+def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str]:
+    """Run a NUL-delimited, unquoted git `--name-only -z` query and return repo-relative paths."""
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo_root), *git_args],
+        capture_output=True,
+        text=True,
+        env=repo_profile.clean_git_env(),
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return [entry for entry in proc.stdout.split("\0") if entry]
+
+
+def _sh_double_quote(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
+def verify_push(
+    conn,
+    config: RunnerConfig,
+    *,
+    repo_root: str,
+    sha: str | None = None,
+    target_ref: str | None = None,
+) -> dict:
+    repo_path = Path(repo_root).resolve()
+    if not repo_path.is_dir():
+        raise RunnerError(f"invalid_repo_root:{repo_root}")
+
+    git_env = repo_profile.clean_git_env()
+    rev_spec = f"{sha or 'HEAD'}^{{commit}}"
+    rev_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse", "--verify", rev_spec],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=15,
+        check=False,
+    )
+    resolved_sha = (rev_proc.stdout or "").strip()
+    if rev_proc.returncode != 0 or not resolved_sha:
+        raise RunnerError(f"invalid_git_revision:{sha or 'HEAD'}")
+
+    canonical_root = repo_profile.resolve_canonical_repo_root(repo_path)
+    base_payload = {
+        "schema_version": 1,
+        "tool_version": __version__,
+        "sha": resolved_sha,
+        "canonical_repo_root": str(canonical_root),
+        "target_ref": target_ref,
+    }
+
+    runs = store.list_runs_for_canonical_repo(conn, str(canonical_root), str(repo_path))
+    done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
+    if not done_runs:
+        other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
+        reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"
+        return {
+            **base_payload,
+            "status": "blocked",
+            "passed": False,
+            "matched_done_run_id": None,
+            "reason": reason,
+            "invariant_results": [],
+        }
+
+    done_run = done_runs[0]
+    matched_done_run_id = done_run["run_id"]
+
+    touched_paths_set: set[str] = set()
+    done_base_sha = done_run.get("base_sha")
+    if done_base_sha:
+        touched_paths_set.update(_git_name_only_paths(repo_path, ["diff", "--name-only", "-z", done_base_sha, resolved_sha]))
+    touched_paths_set.update(
+        _git_name_only_paths(repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
+    )
+
+    profile = repo_profile.load_repo_profile(config, repo_path)
+    matched_rules = repo_profile.match_invariant_rules(profile, sorted(touched_paths_set), scope="push")
+    invariant_results: list[dict] = []
+    failed_rule_name: str | None = None
+
+    if matched_rules:
+        unset_prefix = f"unset {' '.join(repo_profile.GIT_REPO_ENV_VARS)}; "
+        with tempfile.TemporaryDirectory(prefix="omb-verify-push-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            wt_dir = tmp_root / "worktree"
+            logs_dir = tmp_root / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+            add_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo_path), "worktree", "add", "--detach", str(wt_dir), resolved_sha],
+                capture_output=True,
+                text=True,
+                env=git_env,
+                timeout=60,
+                check=False,
+            )
+            if add_proc.returncode != 0:
+                raise RunnerError(f"verify_push_worktree_add_failed:{(add_proc.stderr or add_proc.stdout).strip()[:300]}")
+
+            try:
+                inv_idx = 0
+                for rule in matched_rules:
+                    for cmd in rule.get("commands", []):
+                        log_path = logs_dir / f"push-invariant-{inv_idx}.log"
+                        code, timed_out = integrations.run_verification_command(
+                            unset_prefix + cmd,
+                            repo_root=str(wt_dir),
+                            log_path=log_path,
+                            timeout_sec=config.default_gate_timeout_sec,
+                        )
+                        output_tail = ""
+                        if log_path.is_file():
+                            output_tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
+                        invariant_results.append({
+                            "rule": rule["name"],
+                            "command": cmd,
+                            "exit_code": code,
+                            "timed_out": timed_out,
+                            "output_tail": output_tail,
+                        })
+                        inv_idx += 1
+                        if (timed_out or code != 0) and failed_rule_name is None:
+                            failed_rule_name = rule["name"]
+            finally:
+                verifiers._cleanup_isolated_worktree(repo_path, wt_dir)
+
+    if failed_rule_name is not None:
+        return {
+            **base_payload,
+            "status": "blocked",
+            "passed": False,
+            "matched_done_run_id": matched_done_run_id,
+            "reason": f"repo_invariant_failed:{failed_rule_name}",
+            "invariant_results": invariant_results,
+        }
+
+    return {
+        **base_payload,
+        "status": "ok",
+        "passed": True,
+        "matched_done_run_id": matched_done_run_id,
+        "reason": "verified",
+        "invariant_results": invariant_results,
+    }
+
+
+def install_pre_push_hook(
+    config: RunnerConfig,
+    *,
+    repo_root: str,
+    force: bool = False,
+) -> dict:
+    repo_path = Path(repo_root).resolve()
+    if not repo_path.is_dir():
+        raise RunnerError(f"invalid_repo_root:{repo_root}")
+
+    git_common_dir = repo_profile.resolve_git_common_dir(repo_path)
+    if git_common_dir is None:
+        raise RunnerError(f"not_a_git_repository:{repo_root}")
+
+    canonical_root = git_common_dir.parent.resolve() if git_common_dir.name == ".git" else git_common_dir.resolve()
+    hooks_dir = git_common_dir / "hooks"
+    if hooks_dir.is_symlink():
+        raise RunnerError(f"refusing_symlink_hooks_dir:{hooks_dir}")
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+
+    hook_path = hooks_dir / "pre-push"
+    if hook_path.is_symlink():
+        raise RunnerError(f"refusing_symlink_pre_push_hook:{hook_path}")
+
+    marker = "# omb-runner-managed-pre-push"
+    existed = hook_path.exists()
+    if existed:
+        if not hook_path.is_file():
+            raise RunnerError(f"pre_push_hook_not_regular_file:{hook_path}")
+        existing_text = hook_path.read_text(encoding="utf-8", errors="replace")
+        if not force and marker not in existing_text:
+            raise RunnerError(f"existing_pre_push_hook_refused_without_force:{hook_path}")
+
+    local_bin = (config.runner_root / "bin" / "omb-runner").resolve()
+    runner_bin = str(local_bin) if local_bin.is_file() else (shutil.which("omb-runner") or str(local_bin))
+    state_dir_str = str(config.state_dir.resolve())
+    db_path_str = str(config.db_path.resolve())
+    unset_vars = " ".join(repo_profile.GIT_REPO_ENV_VARS)
+
+    script = (
+        "#!/bin/sh\n"
+        f"{marker}\n"
+        "set -eu\n"
+        f"unset {unset_vars}\n"
+        "\n"
+        'ZERO_SHA="0000000000000000000000000000000000000000"\n'
+        'ZERO_SHA256="0000000000000000000000000000000000000000000000000000000000000000"\n'
+        "\n"
+        'while IFS=\' \' read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do\n'
+        '  [ -z "${local_sha:-}" ] && continue\n'
+        '  if [ "$local_sha" = "$ZERO_SHA" ] || [ "$local_sha" = "$ZERO_SHA256" ]; then\n'
+        "    continue\n"
+        "  fi\n"
+        f"  {_sh_double_quote(runner_bin)} --state-dir {_sh_double_quote(state_dir_str)} --db {_sh_double_quote(db_path_str)} "
+        'verify-push --repo "$(pwd)" --sha "$local_sha" --target-ref "$remote_ref"\n'
+        "done\n"
+    )
+
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(hook_path, flags, 0o755)
+    try:
+        stream = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with stream:
+        stream.write(script)
+    os.chmod(hook_path, 0o755)
+
+    return {
+        "schema_version": 1,
+        "tool_version": __version__,
+        "status": "ok",
+        "hook_path": str(hook_path),
+        "canonical_repo_root": str(canonical_root),
+        "runner_bin": runner_bin,
+        "state_dir": state_dir_str,
+        "db_path": db_path_str,
+        "overwritten": existed,
     }

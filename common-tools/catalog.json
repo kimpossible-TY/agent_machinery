@@ -5,7 +5,7 @@
     "repo-status": "Read HEAD, branch, dirty state; optionally match expected revision",
     "verify-files": "Compare explicit worktree files against an immutable resolved git commit",
     "json-check": "Select JSON pointers and/or compare exact expected values; file or loopback status GET",
-    "test-log": "Conservatively summarize one unittest run with actual exit code",
+    "test-log": "Conservatively summarize one unittest, vitest, or node-test run with actual exit code",
     "pm-packet": "Delegate unchanged to existing task-planner pm-packet",
     "acceptance-check": "Check declared feature/mode coverage, owners, immutable build identity, reports and unresolved paths; no execution or evidence certification"
   },

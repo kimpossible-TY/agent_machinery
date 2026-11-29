@@ -159,5 +159,108 @@ class CommonTests(unittest.TestCase):
             self.assertEqual(code,1); self.assertEqual(r['result']['exit_code'],2)
             self.assertEqual(mocked.call_args.args[0],[str(m.PLANNER),'pm-packet','--plan','p','--handoff','h','--results','r'])
 
+    def test_vitest_log_parsing(self):
+        good = (
+            '\x1b[32m RUN \x1b[39m v3.2.4 /tmp/repo\n\n'
+            ' ✓ src/a.test.ts (12 tests) 5ms\n\n'
+            ' Test Files  1 passed (1)\n'
+            '      Tests  12 passed (12)\n'
+            '   Start at  21:08:41\n'
+            '   Duration  817ms (transform 10ms)\n'
+        )
+        p = self.put('vitest.log', good)
+        self.assertEqual(self.call('test-log', '--file', p, '--format', 'vitest')[1]['result']['test_status'], 'unverified')
+        code, r = self.call('test-log', '--file', p, '--format', 'vitest', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+        self.assertEqual(r['result']['tests'], 12)
+        self.assertEqual(r['result']['counts'], {'passed': 12})
+
+        with_warn = self.put(
+            'vitest-warn.log',
+            good + '\n(node:12234) [DEP0205] DeprecationWarning: `module.register()` is deprecated.\n'
+            '(Use `node --trace-deprecation ...` to show where the warning was created)\n',
+        )
+        code, r = self.call('test-log', '--file', with_warn, '--format', 'vitest', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+
+        failed = (
+            ' Test Files  1 failed (1)\n'
+            '      Tests  1 failed | 2 passed (3)\n'
+            '   Start at  21:08:41\n'
+            '   Duration  500ms\n'
+        )
+        pf = self.put('vitest-fail.log', failed)
+        code, r = self.call('test-log', '--file', pf, '--format', 'vitest', '--exit-code', '1')
+        self.assertEqual(code, 1)
+        self.assertEqual(r['result']['test_status'], 'failed')
+
+        for bad_text in [
+            ' Test Files  0 passed (0)\n      Tests  0 passed (0)\n   Start at  21:08:41\n   Duration  10ms\n',
+            ' Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n   Start at  21:08:41\n   Duration  10ms\n',
+            good + 'unexpected trailing output\n',
+            good + '\n' + good,
+        ]:
+            pb = self.put('vitest-bad.log', bad_text)
+            code, r = self.call('test-log', '--file', pb, '--format', 'vitest', '--exit-code', '0')
+            self.assertNotEqual(code, 0)
+            self.assertEqual(r['result']['test_status'], 'unverified')
+
+    def test_node_test_log_parsing(self):
+        spec_ok = (
+            '✔ works (0.5ms)\n'
+            'ℹ tests 5\n'
+            'ℹ suites 1\n'
+            'ℹ pass 4\n'
+            'ℹ fail 0\n'
+            'ℹ cancelled 0\n'
+            'ℹ skipped 1\n'
+            'ℹ todo 0\n'
+            'ℹ duration_ms 12.34\n'
+        )
+        p = self.put('node.log', spec_ok)
+        self.assertEqual(self.call('test-log', '--file', p, '--format', 'node-test')[1]['result']['test_status'], 'unverified')
+        code, r = self.call('test-log', '--file', p, '--format', 'node-test', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+        self.assertEqual(r['result']['tests'], 5)
+        self.assertEqual(r['result']['counts']['skipped'], 1)
+
+        tap_ok = (
+            'TAP version 13\n'
+            '# tests 2\n'
+            '# suites 0\n'
+            '# pass 2\n'
+            '# fail 0\n'
+            '# cancelled 0\n'
+            '# skipped 0\n'
+            '# todo 0\n'
+            '# duration_ms 8.1\n'
+        )
+        pt = self.put('node-tap.log', tap_ok)
+        code, r = self.call('test-log', '--file', pt, '--format', 'node-test', '--exit-code', '0')
+        self.assertEqual(code, 0)
+        self.assertEqual(r['result']['test_status'], 'passed')
+
+        for bad_fail, ec in [
+            (spec_ok.replace('ℹ fail 0', 'ℹ fail 1').replace('ℹ pass 4', 'ℹ pass 3'), '1'),
+            (spec_ok.replace('ℹ cancelled 0', 'ℹ cancelled 1').replace('ℹ pass 4', 'ℹ pass 3'), '1'),
+        ]:
+            pf = self.put('node-fail.log', bad_fail)
+            code, r = self.call('test-log', '--file', pf, '--format', 'node-test', '--exit-code', ec)
+            self.assertEqual(code, 1)
+            self.assertEqual(r['result']['test_status'], 'failed')
+
+        for bad_unverified in [
+            spec_ok.replace('ℹ tests 5', 'ℹ tests 0').replace('ℹ pass 4', 'ℹ pass 0').replace('ℹ skipped 1', 'ℹ skipped 0'),
+            spec_ok.replace('ℹ tests 5', 'ℹ tests 2').replace('ℹ pass 4', 'ℹ pass 0').replace('ℹ skipped 1', 'ℹ skipped 2'),
+            spec_ok + '\n' + spec_ok,
+        ]:
+            pu = self.put('node-unv.log', bad_unverified)
+            code, r = self.call('test-log', '--file', pu, '--format', 'node-test', '--exit-code', '0')
+            self.assertNotEqual(code, 0)
+            self.assertEqual(r['result']['test_status'], 'unverified')
+
 
 if __name__=='__main__': unittest.main()

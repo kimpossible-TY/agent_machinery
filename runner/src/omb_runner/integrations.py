@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 
@@ -92,17 +93,41 @@ def verify_files(config: RunnerConfig, repo_root: str, revision: str, paths: lis
     return _run_json_tool(argv)
 
 
-def test_log_unittest(config: RunnerConfig, log_path: str, exit_code: int) -> tuple[int, dict | None, str]:
+def test_log(config: RunnerConfig, log_path: str, exit_code: int, *, fmt: str = "unittest") -> tuple[int, dict | None, str]:
     return _run_json_tool([
         config.omb_common_bin,
         "test-log",
         "--format",
-        "unittest",
+        fmt,
         "--file",
         log_path,
         "--exit-code",
         str(exit_code),
     ])
+
+
+def test_log_unittest(config: RunnerConfig, log_path: str, exit_code: int) -> tuple[int, dict | None, str]:
+    return test_log(config, log_path, exit_code, fmt="unittest")
+
+
+_VITEST_SEG_RE = re.compile(r"(?:^|[\s/])vitest(?:\s|$)")
+_NODE_TEST_SEG_RE = re.compile(r"(?:^|[\s/])node\b[^\n]*\s--test(?:\s|=|$)")
+
+
+def detect_test_log_format(cmd: str, *, strict_unittest_log: bool = False) -> str | None:
+    if "unittest" in cmd:
+        return "unittest"
+    segments = [seg.strip() for seg in re.split(r"(?:&&|\|\||[;\n|])", cmd) if seg.strip()]
+    if segments:
+        vitest_count = sum(1 for seg in segments if _VITEST_SEG_RE.search(seg))
+        node_test_count = sum(1 for seg in segments if _NODE_TEST_SEG_RE.search(seg))
+        if _VITEST_SEG_RE.search(segments[-1]) and vitest_count == 1 and node_test_count == 0:
+            return "vitest"
+        if _NODE_TEST_SEG_RE.search(segments[-1]) and node_test_count == 1 and vitest_count == 0:
+            return "node-test"
+    if strict_unittest_log:
+        return "unittest"
+    return None
 
 
 def acceptance_check(config: RunnerConfig, plan_path: str, results_path: str | None = None) -> tuple[int, dict | None, str]:
