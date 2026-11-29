@@ -1,6 +1,6 @@
 {
   "branch_base_ref": "origin/main",
-  "require_branch_review_on_push": true,
+  "missing_ledger": "warn",
   "companion_path_rules": [
     {
       "name": "reader_documentation",
@@ -13,7 +13,8 @@
         "openspec/changes/**",
         "docs/tinymist/dev/reader-architecture.typ",
         "tools/flow-reader/AGENTS.md"
-      ]
+      ],
+      "enforcement": "warn"
     }
   ],
   "review_context_files": [
@@ -75,7 +76,8 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery.py"
-      ]
+      ],
+      "enforcement": "block"
     },
     {
       "name": "reviewer_findings",
@@ -85,7 +87,8 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-findings.py"
-      ]
+      ],
+      "enforcement": "warn"
     },
     {
       "name": "openspec_task_evidence",
@@ -95,7 +98,8 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-task-evidence.py"
-      ]
+      ],
+      "enforcement": "warn"
     },
     {
       "name": "workflow_contract",
@@ -105,7 +109,8 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-workflows.py"
-      ]
+      ],
+      "enforcement": "warn"
     },
     {
       "name": "reader_contracts",
@@ -116,7 +121,8 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-reader-contracts.py"
-      ]
+      ],
+      "enforcement": "block"
     }
   ]
 }

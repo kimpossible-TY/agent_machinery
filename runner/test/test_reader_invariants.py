@@ -97,7 +97,20 @@ class ReaderInvariants(unittest.TestCase):
                 for omitted in docs:
                     self.assertFalse(passed([source, *(d for d in docs if d != omitted)]))
                 self.assertTrue(passed([source, *docs]))
-        self.assertTrue(profile["require_branch_review_on_push"])
+
+
+    def test_example_stage_one_enforcement(self):
+        profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
+        self.assertNotIn("require_branch_review_on_push", profile)
+        self.assertEqual(profile["missing_ledger"], "warn")
+        modes = {rule["name"]: rule["enforcement"]
+                 for rule in profile["invariant_rules"] + profile["companion_path_rules"]
+                 if "enforcement" in rule}
+        self.assertEqual(modes, {
+            "delivery_inventory": "block", "reader_contracts": "block",
+            "reviewer_findings": "warn", "openspec_task_evidence": "warn",
+            "workflow_contract": "warn", "reader_documentation": "warn",
+        })
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"
