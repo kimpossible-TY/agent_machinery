@@ -168,3 +168,15 @@ PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v
 ```
 
 작업자 실행 직전마다 Selector의 `check-candidates`로 현재 카탈로그와 설정된 readiness를 다시 읽고, 원래 추천 순서에서 여전히 적격인 후보만 사용한다. 로컬 작업자 어댑터는 `environment: local` 프로필만 실행한다. Selector v3의 `assessment`는 실행 기록에 보존되어 PM이 명세 평가 여부와 독립 검수 권고를 확인할 수 있다.
+
+### Lagrangian review findings
+
+The example profile requires a tracked `.omb/open-findings.json` on every push.
+Initialize it with `{"findings":[]}` when the reviewer has no open assertions.
+Each finding has a stable ID, repo-relative tracked text path, Python multiline
+regular expression and one built-in command, `require-match` or `forbid-match`.
+See `schemas/open-findings.schema.json`. A resolved entry requires its full
+fix commit in the pushed history. Its check continues to run. Entries in the
+merge base cannot disappear or change their assertions. For historical replay,
+`check-findings.py --ledger /absolute/reviewer-export.json` reads the supplied
+snapshot and still checks the checkout's HEAD blobs.

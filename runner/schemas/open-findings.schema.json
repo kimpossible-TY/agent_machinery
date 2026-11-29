@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "required": ["findings"], "additionalProperties": false,
+  "properties": {"findings": {"type": "array", "items": {
+    "type": "object", "additionalProperties": false,
+    "required": ["id", "status", "path", "pattern", "command"],
+    "properties": {
+      "id": {"type": "string", "minLength": 1},
+      "status": {"enum": ["open", "resolved"]},
+      "path": {"type": "string", "minLength": 1},
+      "pattern": {"type": "string", "minLength": 1},
+      "command": {"enum": ["require-match", "forbid-match"]},
+      "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+    },
+    "if": {"properties": {"status": {"const": "resolved"}}},
+    "then": {"required": ["commit"]}, "else": {"not": {"required": ["commit"]}}
+  }}}
+}

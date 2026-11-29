@@ -60,6 +60,16 @@
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery.py"
       ]
+    },
+    {
+      "name": "reviewer_findings",
+      "scope": "push",
+      "when_paths": [
+        "**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-findings.py"
+      ]
     }
   ]
 }
