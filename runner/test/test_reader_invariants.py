@@ -148,7 +148,7 @@ class ReaderInvariants(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text("source.onopen = () => { this.eventsOpen = true; }; source.onerror = () => this.failEvents(); this.eventsFailures++; ")
         self.assertIn("SSE lifetime must not count rotation", self.check("check-sse-lifetime.py", ok=False))
-        path.write_text("source.onopen = () => { this.eventsFailures = 0; this.eventsRetryAt = 0; }; source.onerror = () => this.failEvents(); this.eventsFailures++; source.addEventListener?.('rotate', () => this.rotateEvents()); rotateEvents() { this.connectEvents(); }")
+        path.write_text("source.onopen = () => { this.eventsFailures = 0; this.eventsRetryAt = 0; }; source.onerror = () => this.failEvents(); this.eventsFailures++; source.addEventListener?.('rotate', () => { if (this.available()) this.rotateEvents(); }); rotateEvents() { this.connectEvents(); }")
         self.check("check-sse-lifetime.py", ok=True)
 
     def test_compiler_guard_before_body(self):
