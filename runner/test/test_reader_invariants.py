@@ -110,7 +110,7 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
-            "agents_workstation_scope": "warn",
+            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn",
         })
 
     def test_agents_workstation_scope(self):
@@ -122,6 +122,16 @@ class ReaderInvariants(unittest.TestCase):
         (self.repo / "docs").mkdir()
         (self.repo / "docs/dev-guide.md").write_text("Use omb-runner.")
         self.check("check-agents-scope.py", ok=True)
+
+    def test_delivery_tree_cache_bound(self):
+        path = self.repo / "scripts/stage-native-reader-delivery.py"
+        path.parent.mkdir()
+        path.write_text("def blob(rev):\n    trees[rev] = git('ls-tree', '-r', '-t', rev)\n")
+        self.assertIn("bound and eviction", self.check("check-delivery-cache.py", ok=False))
+        path.write_text("def blob(rev, name):\n    trees[rev] = git('ls-tree', '-r', rev, '--', name)\n")
+        self.check("check-delivery-cache.py", ok=True)
+        path.write_text("def blob(rev):\n    if len(trees) >= 5: trees.pop(next(iter(trees)))\n    trees[rev] = git('ls-tree', '-r', rev)\n")
+        self.check("check-delivery-cache.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"
