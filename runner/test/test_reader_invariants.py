@@ -161,3 +161,19 @@ jobs:
         output = self.check("check-reader-contracts.py", ok=False)
         for problem in ("poll signature", "mtime=0", "duplicated EMA"):
             self.assertIn(problem, output)
+
+    def test_typescript_ema_and_connection_header_ownership(self):
+        server = self.repo / "tools/flow-reader/flow_reader/server"
+        server.mkdir(parents=True)
+        header = 'handler.send_header("Connection", "close")'
+        (server / "preview_proxy.py").write_text(header)
+        preview = self.repo / "tools/typst-preview-frontend/src/features/session"
+        preview.mkdir(parents=True)
+        expr = "this.rttMs = 0.35 * sample + 0.65 * this.rttMs;"
+        (preview / "preview-connection.ts").write_text(expr)
+        self.check("check-reader-contracts.py", ok=True)
+        (preview / "duplicate.tsx").write_text(expr)
+        (server / "routing.py").write_text('headers = [("Connection", "keep-alive")]')
+        errors = self.check("check-reader-contracts.py", ok=False)
+        for diagnostic in ("preview-connection.ts", "duplicate.tsx", "routing.py", "Connection header policy"):
+            self.assertIn(diagnostic, errors)

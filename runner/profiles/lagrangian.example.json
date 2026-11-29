@@ -111,7 +111,8 @@
       "name": "reader_contracts",
       "scope": "both",
       "when_paths": [
-        "tools/flow-reader/**"
+        "tools/flow-reader/**",
+        "tools/typst-preview-frontend/src/**"
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-reader-contracts.py"

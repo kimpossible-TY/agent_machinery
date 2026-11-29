@@ -7,12 +7,34 @@ import subprocess
 import sys
 
 
-ROOT = "tools/flow-reader/"
+ROOTS = ("tools/flow-reader/", "tools/typst-preview-frontend/src/")
+SERVER = Path("tools/flow-reader/flow_reader/server")
+HEADER_OWNER = SERVER / "preview_proxy.py"
 EMA = re.compile(r"(?<![\w.])0?\.35\s*\*\s*[\w.]+\s*\+\s*0?\.65\s*\*\s*[\w.]+\b")
+
+
+def connection_header(node):
+    pairs = []
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "send_header":
+        pairs = [node.args]
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        pairs = [node.elts]
+    elif isinstance(node, ast.Dict):
+        pairs = zip(node.keys, node.values)
+    for pair in pairs:
+        if len(pair) != 2:
+            continue
+        key, value = pair
+        if all(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in pair):
+            if key.value.lower() == "connection" and value.value.lower() in ("keep-alive", "close"):
+                return True
+    return False
 
 
 def python_errors(path, source):
     for node in ast.walk(ast.parse(source, filename=str(path))):
+        if SERVER in path.parents and path != HEADER_OWNER and connection_header(node):
+            yield f"{path}:{node.lineno}: Connection header policy outside {HEADER_OWNER.name}"
         if not isinstance(node, ast.Call):
             continue
         func = ast.unparse(node.func)
@@ -25,12 +47,12 @@ def python_errors(path, source):
 
 
 def main():
-    names = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", ROOT])
+    names = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", *ROOTS])
     weights = defaultdict(list)
     errors = []
     for name in sorted(set(names.decode().split("\0")) - {""}):
         path = Path(name)
-        if path.suffix not in {".js", ".mjs", ".py"} or {"tests", "test", "vendor", "node_modules"} & set(path.parts):
+        if path.suffix not in {".js", ".mjs", ".ts", ".tsx", ".py"} or {"tests", "test", "vendor", "node_modules"} & set(path.parts):
             continue
         if path.resolve() != Path.cwd() / path:
             sys.exit(f"refusing symlink: {path}")
