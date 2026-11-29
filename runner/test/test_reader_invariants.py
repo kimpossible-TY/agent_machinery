@@ -110,7 +110,7 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
-            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn",
+            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn", "compiler_result_guard": "warn",
         })
 
     def test_agents_workstation_scope(self):
@@ -150,6 +150,17 @@ class ReaderInvariants(unittest.TestCase):
         self.assertIn("SSE lifetime must not count rotation", self.check("check-sse-lifetime.py", ok=False))
         path.write_text("source.onopen = () => { this.eventsFailures = 0; this.eventsRetryAt = 0; }; source.onerror = () => this.failEvents(); this.eventsFailures++; source.addEventListener?.('rotate', () => this.rotateEvents()); rotateEvents() { this.connectEvents(); }")
         self.check("check-sse-lifetime.py", ok=True)
+
+    def test_compiler_guard_before_body(self):
+        path = self.repo / "tools/flow-reader/flow_reader/server/http.py"
+        path.parent.mkdir(parents=True)
+        pre = 'def do_POST(self):\n    path = "/api/compiler/result"\n'
+        read = '    request = read_json_body(self.rfile)\n'
+        guard = '    if path in compiler_actions and not compiler_pool:\n        return self.respond("disabled", "text", 503)\n'
+        path.write_text(pre + read + guard)
+        self.assertIn("compiler_pool must be checked", self.check("check-compiler-result-guard.py", ok=False))
+        path.write_text(pre + guard + '    def nested():\n        return 3\n    if unrelated:\n        return 4\n' + read)
+        self.check("check-compiler-result-guard.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"

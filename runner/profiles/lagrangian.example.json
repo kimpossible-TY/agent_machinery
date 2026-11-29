@@ -169,6 +169,18 @@
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-sse-lifetime.py"
       ],
       "enforcement": "warn"
+    },
+    {
+      "name": "compiler_result_guard",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/flow_reader/server/http.py",
+        "tools/flow-reader/tests/test_server_transport_perf.py"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-compiler-result-guard.py"
+      ],
+      "enforcement": "warn"
     }
   ]
 }
