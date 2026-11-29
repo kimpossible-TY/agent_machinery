@@ -106,6 +106,16 @@
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-workflows.py"
       ]
+    },
+    {
+      "name": "reader_contracts",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-reader-contracts.py"
+      ]
     }
   ]
 }

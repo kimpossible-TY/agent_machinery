@@ -93,3 +93,17 @@ jobs:
             self.assertIn("PR guard", self.check("check-workflows.py", ok=False))
         write(guard, "")
         self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False))
+
+    def test_reader_contracts_detect_three_independent_regressions(self):
+        root = self.repo / "tools/flow-reader"
+        root.mkdir(parents=True)
+        py = root / "server.py"
+        py.write_text("blob = gzip.compress(data, mtime=0)\nworker.poll(value)")
+        expr = "rtt = 0.35 * sample + 0.65 * rtt;"
+        (root / "reader.js").write_text(expr)
+        self.check("check-reader-contracts.py", ok=True)
+        py.write_text("inspect.signature(worker.poll)\ngzip.compress(data)")
+        (root / "terminal.mjs").write_text(expr)
+        output = self.check("check-reader-contracts.py", ok=False)
+        for problem in ("poll signature", "mtime=0", "duplicated EMA"):
+            self.assertIn(problem, output)
