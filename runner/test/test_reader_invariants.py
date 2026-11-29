@@ -110,7 +110,18 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
+            "agents_workstation_scope": "warn",
         })
+
+    def test_agents_workstation_scope(self):
+        path = self.repo / "AGENTS.md"
+        path.write_text("- Use lagrangian-builder, automatically enforced by omb-runner.\n")
+        self.assertIn("workstation tooling", self.check("check-agents-scope.py", ok=False))
+        path.write_text("- On the workstation, lagrangian-builder is optional; Cloud is the default.\n")
+        self.check("check-agents-scope.py", ok=True)
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/dev-guide.md").write_text("Use omb-runner.")
+        self.check("check-agents-scope.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"

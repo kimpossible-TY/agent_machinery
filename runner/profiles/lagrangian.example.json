@@ -123,6 +123,17 @@
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-reader-contracts.py"
       ],
       "enforcement": "warn"
+    },
+    {
+      "name": "agents_workstation_scope",
+      "scope": "both",
+      "when_paths": [
+        "AGENTS.md"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-agents-scope.py"
+      ],
+      "enforcement": "warn"
     }
   ]
 }
