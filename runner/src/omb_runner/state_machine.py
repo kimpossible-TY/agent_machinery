@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path, PurePosixPath
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -1612,7 +1613,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for cmd in rule.get("commands", []):
                 log_path = rdir / "logs" / f"gate-attempt-{attempt}-invariant-{inv_idx}.log"
                 code, timed_out = integrations.run_verification_command(
-                    f"export OMB_MISSING_LEDGER={ledger_policy}; " + cmd,
+                    f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(touched_base_sha)}; " + cmd,
                     repo_root=run["repo_root"],
                     log_path=log_path,
                     timeout_sec=config.default_gate_timeout_sec,
@@ -2098,6 +2099,8 @@ def verify_push(
     if matched_rules:
         ledger_policy = (profile or {}).get("missing_ledger", "warn")
         unset_prefix = f"unset {' '.join(repo_profile.GIT_REPO_ENV_VARS)}; export OMB_MISSING_LEDGER={ledger_policy}; "
+        diff_base = branch_merge_base or done_base_sha or resolved_sha
+        unset_prefix += f"export OMB_DIFF_BASE={shlex.quote(diff_base)}; "
         with tempfile.TemporaryDirectory(prefix="omb-verify-push-") as tmpdir:
             tmp_root = Path(tmpdir)
             wt_dir = tmp_root / "worktree"

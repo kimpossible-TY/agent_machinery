@@ -187,9 +187,11 @@ snapshot and still checks the checkout's HEAD blobs.
 
 ### Checked OpenSpec tasks
 
-On OpenSpec changes the example profile audits **all** checked items under
-`openspec/changes/**/tasks.md`, including old change records. Backfill existing
-records before enabling the example. Put the following comment at the end of
+The default audit examines newly checked tasks in changed
+`openspec/changes/<id>/**/tasks.md` files against the gate's diff base
+(standalone default `origin/main`, override with `--base REF`). Previously
+checked numbered tasks retain their identity when edited or moved within the
+file. Use `--all` for the complete backlog. Put the following comment at the end of
 each checked task line (unchecked tasks and fenced code examples are ignored).
 
 ```md

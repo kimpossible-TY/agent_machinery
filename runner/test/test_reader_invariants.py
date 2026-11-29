@@ -68,6 +68,21 @@ class ReaderInvariants(unittest.TestCase):
                 task.write_text("- [x] 2.3 done " + broken)
                 self.assertIn("2.3", self.check("check-task-evidence.py", ok=False))
 
+    def test_task_diff_ignores_old_checks_and_audits_new_checks(self):
+        path = "openspec/changes/active/tasks.md"
+        _commit_file(self.repo, "openspec/changes/old/tasks.md", "- [x] archived")
+        _commit_file(self.repo, path, "- [x] 1.1 existing\n- [ ] 2.3 pending\n")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(self.repo, path, "- [x] 1.1 edited wording\n- [ ] 2.3 pending\n")
+        self.check("check-task-evidence.py", ok=True)
+        _commit_file(self.repo, path, "- [x] 1.1 edited wording\n- [x] 2.3 completed\n")
+        errors = self.check("check-task-evidence.py", ok=False)
+        self.assertIn("2.3 completed", errors)
+        self.assertNotIn("1.1 existing", errors)
+        self.assertNotIn("1.1 edited", errors)
+        self.assertNotIn("archived", errors)
+        self.assertIn("archived", self.check("check-task-evidence.py", "--all", ok=False))
+
     def test_reader_documentation_companions(self):
         from omb_runner.repo_profile import evaluate_companion_path_rules
         profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
