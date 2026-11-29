@@ -70,6 +70,16 @@
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-findings.py"
       ]
+    },
+    {
+      "name": "openspec_task_evidence",
+      "scope": "both",
+      "when_paths": [
+        "openspec/changes/**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-task-evidence.py"
+      ]
     }
   ]
 }

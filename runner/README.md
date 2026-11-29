@@ -180,3 +180,18 @@ fix commit in the pushed history. Its check continues to run. Entries in the
 merge base cannot disappear or change their assertions. For historical replay,
 `check-findings.py --ledger /absolute/reviewer-export.json` reads the supplied
 snapshot and still checks the checkout's HEAD blobs.
+
+### Checked OpenSpec tasks
+
+On OpenSpec changes the example profile audits **all** checked items under
+`openspec/changes/**/tasks.md`, including old change records. Backfill existing
+records before enabling the example. Put the following comment at the end of
+each checked task line (unchecked tasks and fenced code examples are ignored).
+
+```md
+- [x] 2.3 Share transport headers. <!-- evidence: file=src/http.py test=tests/test_http.py#test_shared_headers commit=0123abc -->
+```
+
+Both paths must be existing repo-relative regular files. The test name must
+occur in the test file and the implementation commit must resolve to an ancestor
+of HEAD. The audit checks references. The tests themselves run in their normal gate.

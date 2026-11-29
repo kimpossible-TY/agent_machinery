@@ -44,3 +44,16 @@ class ReaderInvariants(unittest.TestCase):
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         ledger.write_text('{"findings":[]}')
         self.assertIn("removed", self.check("check-findings.py", ok=False))
+
+    def test_checked_tasks_validate_each_reference(self):
+        task = self.repo / "openspec/changes/change/tasks.md"
+        task.parent.mkdir(parents=True)
+        evidence = f"<!-- evidence: file=src/app.py test=tests/app.py#test_value commit={self.base} -->"
+        _commit_file(self.repo, "tests/app.py", "def test_value(): pass")
+        task.write_text("- [ ] pending\n```md\n- [x] sample\n```\n- [x] 2.3 done " + evidence)
+        self.check("check-task-evidence.py", ok=True)
+        for broken in ("", evidence.replace("src/app", "src/missing"),
+                       evidence.replace("#test_value", "#missing"), evidence.replace(self.base, "deadbeef")):
+            with self.subTest(broken=broken):
+                task.write_text("- [x] 2.3 done " + broken)
+                self.assertIn("2.3", self.check("check-task-evidence.py", ok=False))
