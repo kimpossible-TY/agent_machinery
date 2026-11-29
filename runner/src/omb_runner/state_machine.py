@@ -1607,11 +1607,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         sorted_touched = sorted(touched_paths_set)
         matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
         inv_idx = 0
+        ledger_policy = (profile or {}).get("missing_ledger", "warn")
         for rule in matched_invariants:
             for cmd in rule.get("commands", []):
                 log_path = rdir / "logs" / f"gate-attempt-{attempt}-invariant-{inv_idx}.log"
                 code, timed_out = integrations.run_verification_command(
-                    cmd,
+                    f"export OMB_MISSING_LEDGER={ledger_policy}; " + cmd,
                     repo_root=run["repo_root"],
                     log_path=log_path,
                     timeout_sec=config.default_gate_timeout_sec,
@@ -1627,6 +1628,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 if timed_out or code != 0:
                     issues = warnings if rule.get("enforcement") == "warn" else failures
                     issues.append({"gate": "repo_invariants", **inv_rec})
+                elif log_path.is_file() and "OMB_WARNING: missing findings ledger:" in log_path.read_text(errors="replace"):
+                    warnings.append({"gate": "repo_invariants", "reason": "missing_findings_ledger", **inv_rec})
                 inv_idx += 1
         gate_checks["repo_invariants"] = invariant_results
 
@@ -2093,7 +2096,8 @@ def verify_push(
     failed_rule_name: str | None = None
 
     if matched_rules:
-        unset_prefix = f"unset {' '.join(repo_profile.GIT_REPO_ENV_VARS)}; "
+        ledger_policy = (profile or {}).get("missing_ledger", "warn")
+        unset_prefix = f"unset {' '.join(repo_profile.GIT_REPO_ENV_VARS)}; export OMB_MISSING_LEDGER={ledger_policy}; "
         with tempfile.TemporaryDirectory(prefix="omb-verify-push-") as tmpdir:
             tmp_root = Path(tmpdir)
             wt_dir = tmp_root / "worktree"
@@ -2138,6 +2142,8 @@ def verify_push(
                                 warnings.append(invariant_results[-1])
                             elif failed_rule_name is None:
                                 failed_rule_name = rule["name"]
+                        elif "OMB_WARNING: missing findings ledger:" in output_tail:
+                            warnings.append({"reason": "missing_findings_ledger", **invariant_results[-1]})
             finally:
                 verifiers._cleanup_isolated_worktree(repo_path, wt_dir)
 

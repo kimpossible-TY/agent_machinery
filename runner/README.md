@@ -171,7 +171,11 @@ PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v
 
 ### Lagrangian review findings
 
-The example profile requires a tracked `.omb/open-findings.json` on every push.
+The push invariant reads the tracked `.omb/open-findings.json`. A missing file
+produces a diagnostic. Set the top-level `missing_ledger` profile option to
+`"pass"`, `"warn"` (default, recorded in warnings), or `"block"` (rule failure).
+Rule enforcement determines whether a failure blocks the push. An explicitly
+requested historical ledger must exist.
 Initialize it with `{"findings":[]}` when the reviewer has no open assertions.
 Each finding has a stable ID, repo-relative tracked text path, Python multiline
 regular expression and one built-in command, `require-match` or `forbid-match`.

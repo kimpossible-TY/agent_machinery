@@ -143,6 +143,9 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
         ):
             raise ValueError(f"review_context_files must be a list of non-empty strings: {source}")
 
+    if data.get("missing_ledger", "warn") not in ("pass", "warn", "block"):
+        raise ValueError(f"missing_ledger must be pass, warn or block: {source}")
+
     rules = data.get("invariant_rules")
     if rules is not None:
         if not isinstance(rules, list):

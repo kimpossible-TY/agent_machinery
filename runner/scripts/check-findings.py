@@ -1,6 +1,7 @@
 """Recheck review assertions against tracked text in the pushed checkout."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -33,7 +34,18 @@ def main():
     ledger = args.ledger or Path(relative)
     if not args.ledger and ledger.resolve() != Path.cwd() / relative:
         raise ValueError("symlinked findings ledger")
-    current = findings(json.loads(ledger.read_text()))
+    try:
+        contents = ledger.read_text()
+    except FileNotFoundError:
+        policy = os.environ.get("OMB_MISSING_LEDGER", "warn")
+        message = f"missing findings ledger: {ledger}"
+        if policy == "block" or args.ledger:
+            sys.exit(message)
+        if policy not in ("warn", "pass"):
+            sys.exit(f"invalid missing_ledger policy: {policy}")
+        print(("OMB_WARNING: " if policy == "warn" else "") + message, file=sys.stderr)
+        return
+    current = findings(json.loads(contents))
     errors = []
     if not args.ledger:
         base = subprocess.check_output(["git", "merge-base", args.base, "HEAD"], text=True).strip()

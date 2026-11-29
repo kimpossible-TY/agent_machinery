@@ -1,4 +1,6 @@
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import sys
@@ -44,6 +46,14 @@ class ReaderInvariants(unittest.TestCase):
         _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         ledger.write_text('{"findings":[]}')
         self.assertIn("removed", self.check("check-findings.py", ok=False))
+
+    def test_missing_findings_ledger_policy(self):
+        for policy, ok in (("warn", True), ("pass", True), ("block", False)):
+            with patch.dict(os.environ, {"OMB_MISSING_LEDGER": policy}):
+                message = self.check("check-findings.py", ok=ok)
+                self.assertIn("missing findings ledger: .omb/open-findings.json", message)
+                self.assertEqual("OMB_WARNING" in message, policy == "warn")
+                self.assertNotIn("Traceback", message)
 
     def test_checked_tasks_validate_each_reference(self):
         task = self.repo / "openspec/changes/change/tasks.md"
