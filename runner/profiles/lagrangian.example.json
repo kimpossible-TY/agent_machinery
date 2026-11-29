@@ -96,6 +96,16 @@
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-task-evidence.py"
       ]
+    },
+    {
+      "name": "workflow_contract",
+      "scope": "both",
+      "when_paths": [
+        ".github/workflows/**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-workflows.py"
+      ]
     }
   ]
 }

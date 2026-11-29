@@ -70,3 +70,26 @@ class ReaderInvariants(unittest.TestCase):
                             "tools/flow-reader/AGENTS.md"):
                     self.assertTrue(passed([source, doc]))
         self.assertTrue(profile["require_branch_review_on_push"])
+
+    def test_workflow_checks_job_guard_and_effective_rust_env(self):
+        path = self.repo / ".github/workflows/build.yml"
+        path.parent.mkdir(parents=True)
+        guard = "github.event.pull_request.head.repo.full_name == github.repository"
+        def write(condition, wrapper):
+            path.write_text(f"""on: pull_request
+env: {{RUSTC_WRAPPER: '{wrapper}'}}
+jobs:
+  build:
+    runs-on: [self-hosted, linux]
+    if: >-
+      {condition}
+    steps:
+      - run: cargo test
+""")
+        write(f"({guard}) && success()", "sccache")
+        self.check("check-workflows.py", ok=True)
+        for condition in ("true", f"{guard} || success()", f"contains('{guard}', 'github')"):
+            write(condition, "sccache")
+            self.assertIn("PR guard", self.check("check-workflows.py", ok=False))
+        write(guard, "")
+        self.assertIn("RUSTC_WRAPPER", self.check("check-workflows.py", ok=False))
