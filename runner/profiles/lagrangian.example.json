@@ -145,6 +145,18 @@
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery-cache.py"
       ],
       "enforcement": "warn"
+    },
+    {
+      "name": "delivery_parser_tests",
+      "scope": "both",
+      "when_paths": [
+        "scripts/stage-native-reader-delivery.py",
+        "tests/flow-app/test_native_source_binding.py"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-delivery-parser-tests.py"
+      ],
+      "enforcement": "warn"
     }
   ]
 }

@@ -110,7 +110,7 @@ class ReaderInvariants(unittest.TestCase):
             "delivery_inventory": "block", "reader_contracts": "warn",
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
-            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn",
+            "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn",
         })
 
     def test_agents_workstation_scope(self):
@@ -132,6 +132,16 @@ class ReaderInvariants(unittest.TestCase):
         self.check("check-delivery-cache.py", ok=True)
         path.write_text("def blob(rev):\n    if len(trees) >= 5: trees.pop(next(iter(trees)))\n    trees[rev] = git('ls-tree', '-r', rev)\n")
         self.check("check-delivery-cache.py", ok=True)
+
+    def test_delivery_parser_test_coverage(self):
+        source = self.repo / "scripts/stage-native-reader-delivery.py"
+        source.parent.mkdir()
+        source.write_text("def blob(): pass\n")
+        self.assertIn("symlink", self.check("check-delivery-parser-tests.py", ok=False))
+        test = self.repo / "tests/flow-app/test_native_source_binding.py"
+        test.parent.mkdir(parents=True)
+        test.write_text("def test_cases():\n    cases = ['120000', 'absent=True', '160000', 'cat-file missing']\n    assert str(error) == 'owner source must be one regular tracked file'\n    integrated_sources()\n    assert process.poll() is not None\n")
+        self.check("check-delivery-parser-tests.py", ok=True)
 
     def test_workflow_checks_job_guard_and_effective_rust_env(self):
         path = self.repo / ".github/workflows/build.yml"
