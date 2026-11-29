@@ -1,0 +1,631 @@
+from contextlib import closing, redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from omb_runner import cli as runner_cli
+from omb_runner import repo_profile, state_machine, store, verifiers
+from omb_runner.adapters import CliResult
+from omb_runner.config import RunnerConfig
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "--no-optional-locks", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _commit_file(repo: Path, rel: str, content: str, message: str = "update") -> str:
+    target = repo / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    _git(repo, "add", rel)
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
+    rpath = root / "readiness.local.json"
+    rpath.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "updated_at": now,
+            "profiles": {
+                pid: {"availability": "available", "verified_by": "operator", "verified_at": now}
+                for pid in profiles
+            },
+            "quota_groups": {},
+        }),
+        encoding="utf-8",
+    )
+    rpath.chmod(0o600)
+    return rpath
+
+
+class BranchReviewAndHardeningTests(unittest.TestCase):
+    def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = runner_cli.main(argv, now_fn=lambda: now_val)
+        return code, json.loads(buf.getvalue())
+
+    def test_diff_bundle_preserves_over_64kib_includes_untracked_and_emits_truncation_banner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.sqlite3")
+            repo = root / "large-diff-repo"
+            base_sha = _init_git_repo(repo)
+
+            # Create >70 KiB tracked diff + an untracked new regular file
+            big_payload = "".join(f"LINE_{i:04d} = '{'x' * 70}'\n" for i in range(900))
+            cur_sha = _commit_file(repo, "src/big_module.py", big_payload, "add large module")
+            (repo / "src" / "new_untracked.py").write_text("NEW_UNTRACKED_SENTINEL = True\n", encoding="utf-8")
+
+            run = {
+                "run_id": "diff-big",
+                "repo_root": str(repo),
+                "base_sha": base_sha,
+                "current_sha": cur_sha,
+                "context": {"task_snapshot": {"write_paths": ["src/big_module.py"]}},
+            }
+            run_dir = state_dir / "runs" / "diff-big"
+            bundle = verifiers._capture_diff_bundle(
+                config,
+                run,
+                {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False},
+                run_dir,
+            )
+
+            patch_path = Path(bundle["diff_path"])
+            self.assertTrue(patch_path.is_file())
+            patch_text = patch_path.read_text(encoding="utf-8")
+            # Must NOT silently truncate at 64 KiB!
+            self.assertGreater(len(patch_text), 70 * 1024)
+            # Untracked new file must be included alongside tracked diffs
+            self.assertIn("src/big_module.py", bundle["changed_files"])
+            self.assertIn("src/new_untracked.py", bundle["changed_files"])
+            self.assertIn("NEW_UNTRACKED_SENTINEL = True", patch_text)
+            self.assertIn("src/big_module.py", bundle["diff_stat"])
+            # Explicit truncation banner emitted for >24 KiB inline excerpt
+            self.assertTrue(bundle["inline_truncated"])
+            self.assertIn("INLINE DIFF TRUNCATED", bundle["truncation_banner"])
+            self.assertIn(str(patch_path), bundle["truncation_banner"])
+            self.assertLessEqual(len(bundle["inline_excerpt"]), verifiers.MAX_INLINE_DIFF_BYTES)
+
+    def test_code_review_deep_branch_review_base_and_s1_s5_prompt_checklists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.sqlite3")
+            repo = root / "branch-repo"
+            main_sha = _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/multi-slice")
+
+            # Slice 1: server change (>30 KiB so truncation banner triggers)
+            big_server = "def handle_sse():\n    pass\n" + "".join(
+                f"SERVER_ROW_{i:04d} = '{'s' * 60}'\n" for i in range(450)
+            )
+            c1 = _commit_file(repo, "src/server.py", big_server, "slice 1 server")
+            # Slice 2: client change
+            c2 = _commit_file(repo, "src/client.js", "export function onEof() { return 'reconnect'; }\n", "slice 2 client")
+            # Slice 3: small test commit (run base_sha = c2, review_base = main)
+            c3 = _commit_file(repo, "tests/test_e2e.py", "def test_smoke():\n    assert True\n", "slice 3 test")
+
+            conn = store.connect(config.db_path)
+            self.addCleanup(conn.close)
+            run = store.create_run(
+                conn,
+                run_id="rev-branch",
+                plan_id="p1",
+                task_id="t3",
+                repo_root=str(repo),
+                base_sha=c2,
+                context={
+                    "review_base_ref": "main",
+                    "review_base_sha": main_sha,
+                    "task_snapshot": {
+                        "goal": "Finalize multi-slice branch",
+                        "acceptance": ["all slices consistent"],
+                        "write_paths": ["tests/test_e2e.py"],
+                    },
+                    "verifier_substeps": {},
+                    "verification_results": {},
+                },
+                now=1000,
+            )
+            run["current_sha"] = c3
+
+            captured_prompts: dict[str, str] = {}
+
+            def fake_run_cli(req, cfg):
+                captured_prompts[req.step_name] = req.prompt
+                return CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    stdout_log_path=None,
+                    stderr_log_path=None,
+                    error_detail=None,
+                    retry_after_sec=None,
+                    structured_output={
+                        "role": "code-reviewer",
+                        "verdict": "pass",
+                        "findings": [],
+                        "checked_sha": c3,
+                        "evidence": ["audited full branch patch"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                )
+
+            cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
+            spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
+            ctx = dict(run["context"])
+            with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                _, outcome, _ = verifiers._run_code_review_deep(
+                    conn,
+                    config,
+                    run,
+                    ctx,
+                    spec,
+                    pick_candidate_fn=lambda c, s: cand,
+                    next_attempt_fn=store.next_attempt_number,
+                    now_fn=lambda: 1000,
+                )
+
+            self.assertEqual(outcome, "done")
+            vr = ctx["verification_results"]["code-reviewer"]
+            self.assertEqual(vr["verdict"], "pass")
+            self.assertEqual(vr["review_base_sha"], main_sha)
+            self.assertEqual(vr["changed_files_count"], 3)
+
+            expected_patch = str(state_dir / "runs" / "rev-branch" / "logs" / "code-review-diff.patch")
+            for step in ("verify:code-reviewer:finder1", "verify:code-reviewer:finder2", "verify:code-reviewer:synth"):
+                prompt = captured_prompts[step]
+                self.assertIn(f"{main_sha}..{c3}", prompt)
+                self.assertIn(expected_patch, prompt)
+                self.assertIn("src/server.py", prompt)
+                self.assertIn("src/client.js", prompt)
+                self.assertIn("tests/test_e2e.py", prompt)
+                self.assertIn("INLINE DIFF TRUNCATED", prompt)
+
+            # Check S1–S5 specific audit directives
+            self.assertIn("503", captured_prompts["verify:code-reviewer:finder1"])
+            self.assertIn("SSE", captured_prompts["verify:code-reviewer:finder1"])
+            self.assertIn("OpenSpec", captured_prompts["verify:code-reviewer:finder1"])
+            self.assertIn("중복", captured_prompts["verify:code-reviewer:finder2"])
+            self.assertIn("OpenSpec", captured_prompts["verify:code-reviewer:finder2"])
+
+            report = (state_dir / "runs" / "rev-branch" / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+            self.assertIn(f"review_revision={main_sha}..{c3}", report)
+            self.assertIn("changed_files_count=3", report)
+
+            # Invalid explicit review_base returns unverified cleanly
+            bad_ctx = dict(run["context"])
+            bad_ctx["verifier_substeps"] = {}
+            bad_ctx["verification_results"] = {}
+            bad_spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False, "review_base": "refs/does/not/exist"}
+            _, bad_outcome, _ = verifiers._run_code_review_deep(
+                conn,
+                config,
+                run,
+                bad_ctx,
+                bad_spec,
+                pick_candidate_fn=lambda c, s: cand,
+                next_attempt_fn=store.next_attempt_number,
+                now_fn=lambda: 1001,
+            )
+            self.assertEqual(bad_outcome, "done")
+            self.assertEqual(bad_ctx["verification_results"]["code-reviewer"]["verdict"], "unverified")
+            self.assertIn("invalid_review_base:refs/does/not/exist", bad_ctx["verification_results"]["code-reviewer"]["findings"][0])
+
+    def test_code_test_isolated_with_review_base_infers_changed_package_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.sqlite3")
+            repo = root / "branch-test-repo"
+            main_sha = _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/pkg")
+            _commit_file(repo, "packages/alpha/src/server.py", "def ready():\n    return True\n", "add alpha server")
+            head_sha = _commit_file(repo, "README.md", "# Alpha\n", "docs")
+
+            conn = store.connect(config.db_path)
+            self.addCleanup(conn.close)
+            run = store.create_run(
+                conn,
+                run_id="ct-branch",
+                plan_id="review-only",
+                task_id="review",
+                repo_root=str(repo),
+                base_sha=main_sha,
+                context={
+                    "review_only": True,
+                    "review_base_ref": "main",
+                    "review_base_sha": main_sha,
+                    "task_snapshot": {
+                        "goal": "Branch-wide review",
+                        "acceptance": ["boundary tests pass"],
+                        "write_paths": [],
+                        "read_paths": [],
+                        "verification": [],
+                    },
+                    "verification_results": {},
+                },
+                now=1000,
+            )
+            run["current_sha"] = head_sha
+
+            captured_prompt = ""
+
+            def fake_tester_cli(req, cfg):
+                nonlocal captured_prompt
+                captured_prompt = req.prompt
+                wt = Path(req.repo_root)
+                tfile = wt / "packages" / "alpha" / "tests" / "test_alpha_boundary.py"
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    "import unittest\n\nclass AlphaTests(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                )
+                return CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    stdout_log_path=None,
+                    stderr_log_path=None,
+                    error_detail=None,
+                    retry_after_sec=None,
+                    structured_output={
+                        "role": "code-tester",
+                        "verdict": "pass",
+                        "findings": [],
+                        "checked_sha": head_sha,
+                        "evidence": ["ran alpha boundary test"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                )
+
+            cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
+            spec = verifiers.normalize_verification_specs(verify_code_test=True)[0]
+            ctx = dict(run["context"])
+            with patch.object(verifiers, "run_cli", side_effect=fake_tester_cli):
+                _, outcome, _ = verifiers._run_code_test_isolated(
+                    conn,
+                    config,
+                    run,
+                    ctx,
+                    spec,
+                    pick_candidate_fn=lambda c, s: cand,
+                    next_attempt_fn=store.next_attempt_number,
+                    now_fn=lambda: 1000,
+                )
+
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["verification_results"]["code-tester"]["verdict"], "pass")
+            self.assertEqual(ctx["verification_results"]["code-tester"]["review_base_sha"], main_sha)
+            self.assertIn("packages/alpha/src/server.py", captured_prompt)
+            self.assertIn("조기 차단", captured_prompt)
+            self.assertIn("EOF", captured_prompt)
+
+    def test_companion_path_rules_in_gating_and_push_scopes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "companion-repo"
+            main_sha = _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/openspec-test")
+
+            c1 = _commit_file(repo, "src/a.py", "A = 1\n", "c1")
+            c2 = _commit_file(repo, "src/b.py", "B = 2\n", "c2")
+
+            profile_path = repo / ".omb-runner.json"
+            profile_path.write_text(
+                json.dumps({
+                    "branch_base_ref": "main",
+                    "companion_path_rules": [
+                        {
+                            "name": "require-openspec",
+                            "scope": "both",
+                            "when_paths": ["src/**"],
+                            "require_any_paths": ["openspec/changes/**"],
+                            "min_changed_files": 2,
+                            "message": "2개 이상 소스 변경에는 OpenSpec 변경 문서가 필요합니다.",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            # Unit evaluation check: 1 file under threshold passes, 2 files fails
+            loaded = repo_profile.load_repo_profile(config, repo)
+            eval_1 = repo_profile.evaluate_companion_path_rules(loaded, ["src/a.py"], scope="gating")
+            self.assertEqual(eval_1, [])
+            eval_2 = repo_profile.evaluate_companion_path_rules(loaded, ["src/a.py", "src/b.py"], scope="gating")
+            self.assertEqual(len(eval_2), 1)
+            self.assertFalse(eval_2[0]["passed"])
+            self.assertEqual(eval_2[0]["rule"], "require-openspec")
+
+            with closing(store.connect(db_path)) as conn:
+                # 1. GATING blocks when 2 src files changed without openspec/changes/**
+                run = store.create_run(
+                    conn,
+                    run_id="comp-gate-fail",
+                    plan_id="p1",
+                    task_id="t1",
+                    repo_root=str(repo),
+                    base_sha=c1,
+                    context={
+                        "review_base_sha": main_sha,
+                        "task_snapshot": {"write_paths": ["src/b.py"], "verification": []},
+                        "verification_specs": [],
+                        "verification_results": {},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+                    run = store.commit_step(conn, run["run_id"], next_state=st, reason="fixture", context=run["context"], current_sha=c2, now=1000)
+
+                with patch.object(
+                    state_machine.integrations,
+                    "repo_status",
+                    return_value=(0, {"status": "ok", "result": {"head": c2, "dirty": False, "changes": []}}, ""),
+                ):
+                    gated = state_machine._handle_gating(conn, config, run, lambda: 1001)
+
+                self.assertEqual(gated["state"], "BLOCKED")
+                comp_fails = [f for f in gated["context"]["gate_summary"]["failures"] if f.get("gate") == "companion_paths"]
+                self.assertEqual(len(comp_fails), 1)
+                self.assertEqual(comp_fails[0]["rule"], "require-openspec")
+
+                # 2. verify-push also blocks across full branch (main..c2) even if DONE run only had base_sha=c1
+                done_c2 = store.create_run(
+                    conn,
+                    run_id="comp-done-c2",
+                    plan_id="p1",
+                    task_id="t2",
+                    repo_root=str(repo),
+                    base_sha=c1,
+                    context={
+                        "canonical_repo_root": str(repo.resolve()),
+                        "task_snapshot": {"write_paths": ["src/b.py"], "verification": []},
+                        "verification_specs": [],
+                        "verification_results": {},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING", "DONE"):
+                    done_c2 = store.commit_step(conn, done_c2["run_id"], next_state=st, reason="fixture", context=done_c2["context"], current_sha=c2, now=1000)
+
+                vp_fail = state_machine.verify_push(conn, config, repo_root=str(repo), sha=c2)
+                self.assertFalse(vp_fail["passed"])
+                self.assertEqual(vp_fail["reason"], "companion_path_rule_failed:require-openspec")
+
+                # 3. Adding openspec/changes/opt/proposal.md satisfies companion rule in verify-push!
+                c3 = _commit_file(repo, "openspec/changes/opt/proposal.md", "# Proposal\n", "add openspec")
+                done_c3 = store.create_run(
+                    conn,
+                    run_id="comp-done-c3",
+                    plan_id="p1",
+                    task_id="t3",
+                    repo_root=str(repo),
+                    base_sha=c2,
+                    context={
+                        "canonical_repo_root": str(repo.resolve()),
+                        "task_snapshot": {"write_paths": ["openspec/changes/opt/proposal.md"], "verification": []},
+                        "verification_specs": [],
+                        "verification_results": {},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING", "DONE"):
+                    done_c3 = store.commit_step(conn, done_c3["run_id"], next_state=st, reason="fixture", context=done_c3["context"], current_sha=c3, now=1000)
+
+                vp_ok = state_machine.verify_push(conn, config, repo_root=str(repo), sha=c3)
+                self.assertTrue(vp_ok["passed"])
+                self.assertEqual(vp_ok["reason"], "verified")
+
+    def test_cli_review_command_and_verify_push_branch_wide_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            readiness = _seed_readiness(root, ["p-rev"])
+            repo = root / "full-branch-repo"
+            main_sha = _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/swarm")
+
+            # Commit 1 modifies src/core.py; Commit 2 only modifies README.md
+            c1 = _commit_file(repo, "src/core.py", "CORE_OK = True\n", "slice 1 core")
+            c2 = _commit_file(repo, "README.md", "# Docs\n", "slice 2 docs")
+
+            # Repo profile in state_dir/repo-profiles (keeps working tree clean!)
+            profiles_dir = state_dir / "repo-profiles"
+            profiles_dir.mkdir(parents=True, exist_ok=True)
+            profile_path = profiles_dir / "full-branch-repo.json"
+            profile_path.write_text(
+                json.dumps({
+                    "branch_base_ref": "main",
+                    "require_branch_review_on_push": True,
+                    "invariant_rules": [
+                        {
+                            "name": "core-push-check",
+                            "scope": "push",
+                            "when_paths": ["src/**"],
+                            "commands": ["grep -q 'CORE_OK = True' src/core.py"],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            # Seed a single-commit DONE run at c2 (base_sha=c1, review only covered c1..c2)
+            with closing(store.connect(db_path)) as conn:
+                single_run = store.create_run(
+                    conn,
+                    run_id="slice-2-only",
+                    plan_id="p-swarm",
+                    task_id="slice-2",
+                    repo_root=str(repo),
+                    base_sha=c1,
+                    context={
+                        "canonical_repo_root": str(repo.resolve()),
+                        "task_snapshot": {"write_paths": ["README.md"], "verification": []},
+                        "verification_specs": [{"role": "code-reviewer", "strategy": "code-review-deep"}],
+                        "verification_results": {
+                            "code-reviewer": {"verdict": "pass", "review_base_sha": c1, "findings": []},
+                        },
+                        "gate_summary": {"checks": {"repo_status": {"head": c2, "dirty": False}}},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING", "DONE"):
+                    single_run = store.commit_step(
+                        conn, single_run["run_id"], next_state=st, reason="fixture",
+                        context=single_run["context"], current_sha=c2, now=1000,
+                    )
+
+            # 1. verify-push blocks because slice-2-only only reviewed c1..c2, NOT main..c2!
+            code, out = self._run_cli([
+                "--state-dir", str(state_dir), "--db", str(db_path),
+                "verify-push", "--repo", str(repo), "--sha", c2,
+            ])
+            self.assertEqual(code, 1)
+            self.assertFalse(out["passed"])
+            self.assertEqual(out["reason"], "missing_branch_wide_code_review")
+            self.assertIn("omb-runner review", out["next_action"])
+
+            # Fake selector + fake reviewer CLI for standalone `omb-runner review`
+            fake_cand = {
+                "id": "p-rev",
+                "executor": "codex",
+                "model": "m1",
+                "effort": "low",
+                "quota_group": "g1",
+                "environment": "local",
+            }
+            fake_sel = {
+                "status": "assigned",
+                "simulation": False,
+                "selection": fake_cand,
+                "fallbacks": [],
+                "assessment": {"mode": "review_only"},
+            }
+
+            def fake_run_cli(req, cfg):
+                return CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    stdout_log_path=None,
+                    stderr_log_path=None,
+                    error_detail=None,
+                    retry_after_sec=None,
+                    structured_output={
+                        "role": "code-reviewer",
+                        "verdict": "pass",
+                        "findings": [],
+                        "checked_sha": c2,
+                        "evidence": ["full branch ok"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                )
+
+            # 2. Dirty working tree `omb-runner review` completes DONE locally, but MUST NOT satisfy verify-push!
+            (repo / "README.md").write_text("# Dirty\n", encoding="utf-8")
+            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
+                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
+                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                rc_dirty, out_dirty = self._run_cli([
+                    "--state-dir", str(state_dir), "--db", str(db_path),
+                    "review", "--repo", str(repo), "--base", "main",
+                    "--readiness", str(readiness), "--run-id", "branch-rev-dirty",
+                ])
+            self.assertEqual(rc_dirty, 0)
+            self.assertEqual(out_dirty["state"], "DONE")
+            self.assertTrue(out_dirty["gate_summary"]["checks"]["repo_status"]["dirty"])
+
+            code, out = self._run_cli([
+                "--state-dir", str(state_dir), "--db", str(db_path),
+                "verify-push", "--repo", str(repo), "--sha", c2,
+            ])
+            self.assertEqual(code, 1)
+            self.assertEqual(out["reason"], "missing_branch_wide_code_review")
+
+            # 3. Clean working tree `omb-runner review --base main` (no plan.json, defaults to code-review-deep)
+            (repo / "README.md").write_text("# Docs\n", encoding="utf-8")
+            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
+                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
+                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                rc_clean, out_clean = self._run_cli([
+                    "--state-dir", str(state_dir), "--db", str(db_path),
+                    "review", "--repo", str(repo), "--base", "main",
+                    "--readiness", str(readiness), "--run-id", "branch-rev-clean",
+                ])
+            self.assertEqual(rc_clean, 0)
+            self.assertEqual(out_clean["state"], "DONE")
+            self.assertEqual(out_clean["base_sha"], main_sha)
+            self.assertEqual(out_clean["current_sha"], c2)
+            self.assertEqual(out_clean["verification_results"]["code-reviewer"]["review_base_sha"], main_sha)
+
+            # 4. Now verify-push passes AND executes the branch-wide `core-push-check` invariant (from commit 1!)
+            code, out = self._run_cli([
+                "--state-dir", str(state_dir), "--db", str(db_path),
+                "verify-push", "--repo", str(repo), "--sha", c2,
+            ])
+            self.assertEqual(code, 0, msg=json.dumps(out))
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["matched_done_run_id"], "branch-rev-clean")
+            self.assertEqual([r["rule"] for r in out["invariant_results"]], ["core-push-check"])
+
+            # 5. Also verify that if a repo ONLY has a dirty review_only DONE run, verify-push blocks with review_only_run_was_dirty
+            c3 = _commit_file(repo, "README.md", "# Docs v3\n", "slice 3 docs")
+            (repo / "README.md").write_text("# Docs v3 dirty\n", encoding="utf-8")
+            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
+                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
+                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                rc_only_dirty, _ = self._run_cli([
+                    "--state-dir", str(state_dir), "--db", str(db_path),
+                    "review", "--repo", str(repo), "--base", "main",
+                    "--readiness", str(readiness), "--run-id", "only-dirty-c3",
+                ])
+            self.assertEqual(rc_only_dirty, 0)
+            code, out = self._run_cli([
+                "--state-dir", str(state_dir), "--db", str(db_path),
+                "verify-push", "--repo", str(repo), "--sha", c3,
+            ])
+            self.assertEqual(code, 1)
+            self.assertEqual(out["reason"], "review_only_run_was_dirty")
+
+
+if __name__ == "__main__":
+    unittest.main()

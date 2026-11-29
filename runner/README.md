@@ -1,4 +1,4 @@
-# omb-runner 0.5.0
+# omb-runner 0.6.0
 
 `task-planner` · `model-selector` · `omb-common` · 로컬 코딩 CLI(`codex`, `agy`, `opencode`)를 연결하는 **순수 Python 표준 라이브러리 + SQLite WAL 결정론적 실행 상태 머신**입니다.
 
@@ -6,6 +6,10 @@
 - **거짓 완료 차단**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet` 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
   - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
+- **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
+  - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
+  - `logs/code-review-diff.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
+  - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
 ## 기본 사용법
@@ -43,12 +47,17 @@ omb-runner list --active
 omb-runner list --watch             # 또는 omb-runner watch (목록 → Enter로 상세 드릴다운, a: 진행 중만, q: 종료)
 omb-runner watch --run-id <RUN_ID>  # 특정 실행의 파이프라인·시도·최신 로그 tail 실시간 추적
 
-# 6. Pre-push DONE-SHA 물리 게이트 및 git pre-push 훅 설치
-omb-runner verify-push --repo /abs/repo --sha HEAD --target-ref refs/heads/main
+# 6. plan.json 없이 브랜치 전체 누적 diff 읽기 전용 통합 검수 (0.6.0)
+omb-runner review --repo /abs/repo --base origin/main \
+  --verify-deep-code --verify-code-test \
+  --live-selector
+
+# 7. Pre-push DONE-SHA 물리 게이트 및 git pre-push 훅 설치
+omb-runner verify-push --repo /abs/repo --sha HEAD --target-ref refs/heads/main [--base-ref origin/main]
 omb-runner install-hook --repo /abs/repo [--force]
 ```
 
-## 저장소 불변식 프로필 (`.omb-runner.json`) 및 Pre-push 게이트 (0.5.0)
+## 저장소 불변식 프로필 (`.omb-runner.json`) 및 Pre-push 게이트 (0.5.0 / 0.6.0)
 
 `omb-runner`는 연결된 `git worktree`를 포함해 `git rev-parse --path-format=absolute --git-common-dir` 기반으로 저장소의 정규 루트(`canonical_repo_root`, `repo_key = canonical_root.name`)를 판별합니다.
 
@@ -63,7 +72,19 @@ omb-runner install-hook --repo /abs/repo [--force]
 ```json
 {
   "require_clean_commit": true,
-  "review_context_files": ["docs/ARCHITECTURE.md", "docs/INVARIANTS.md"],
+  "branch_base_ref": "origin/main",
+  "require_branch_review_on_push": false,
+  "review_context_files": ["docs/ARCHITECTURE.md", "docs/INVARIANTS.md", "openspec/config.yaml"],
+  "companion_path_rules": [
+    {
+      "name": "require-openspec-on-multi-file-feature",
+      "scope": "push",
+      "when_paths": ["src/**", "tools/**"],
+      "require_any_paths": ["openspec/changes/**", "openspec/specs/**"],
+      "min_changed_files": 4,
+      "message": "멀티 파일 기능 변경에는 OpenSpec 문서가 동반되어야 합니다."
+    }
+  ],
   "invariant_rules": [
     {
       "name": "schema-check",
@@ -87,14 +108,18 @@ omb-runner install-hook --repo /abs/repo [--force]
 }
 ```
 
+- **`branch_base_ref` / `require_branch_review_on_push` (0.6.0)**:
+  - `branch_base_ref`(예: `"origin/main"`)를 설정하면 `omb-runner review`의 기본 diff 기준 및 `verify-push`의 브랜치 변경 경로 합집합(`merge-base..HEAD`) 기준으로 사용됩니다. 마지막 커밋이 작더라도 브랜치 앞선 커밋에서 건드린 경로의 `push` 불변식과 동반 경로 규칙을 놓치지 않습니다.
+  - `require_branch_review_on_push: true`를 켜면, `merge-base != HEAD`인 브랜치를 푸시할 때 `HEAD` 기준 clean 워킹트리에서 `merge-base..HEAD` 전체를 대상으로 `code-review-deep`가 통과한 `DONE` 실행이 있어야 `verify-push`를 통과합니다(단일 슬라이스 커밋 리뷰만으로는 차단되며 `omb-runner review` 안내를 반환).
+- **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
 - **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.
 - **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다.
-  - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
+  - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <review_base_sha|base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
   - `verify-push` 단계에서는 `scope`가 `"push"` 또는 `"both"`인 일치 규칙을 대상 커밋의 임시 detached `git worktree`에서 실행하고 종료 시 worktree를 항상 정리합니다.
 
 ### `verify-push` 및 `install-hook`
 
-- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, 매칭되는 `push`/`both` 불변식 규칙을 커밋 스냅샷에서 검증합니다. `BLOCKED`/미완료 SHA, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식 실패 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
+- **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
 - **`omb-runner install-hook --repo <PATH> [--force]`**: `<git-common-dir>/hooks/pre-push`에 실행 가능한 관리형 훅(`# omb-runner-managed-pre-push`)을 설치해 `git push` 시 각 ref의 `local_sha`(삭제용 all-zero SHA 제외)에 대해 `verify-push`를 물리적으로 강제합니다. 기존 비관리 훅은 `--force` 없이 덮어쓰지 않으며 심볼릭 링크를 거부합니다.
 
 ## 특화 검수 전략 (`VERIFYING` 0.4.0)

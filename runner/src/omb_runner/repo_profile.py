@@ -70,6 +70,41 @@ def resolve_canonical_repo_root(repo_root: Path) -> Path:
     return root.resolve()
 
 
+def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -> str | None:
+    """Resolve the merge-base commit between `base_ref` and `head_sha`, falling back to `base_ref^{commit}`."""
+    if not isinstance(base_ref, str) or not base_ref.strip():
+        return None
+    ref = base_ref.strip()
+    root = Path(repo_root)
+    env = clean_git_env()
+    try:
+        mb = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "merge-base", ref, head_sha],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        out = (mb.stdout or "").strip()
+        if mb.returncode == 0 and out:
+            return out
+        rp = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        out2 = (rp.stdout or "").strip()
+        if rp.returncode == 0 and out2:
+            return out2
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def _read_regular_file_nofollow(path: Path) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
@@ -92,6 +127,14 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
 
     if "require_clean_commit" in data and type(data["require_clean_commit"]) is not bool:
         raise ValueError(f"require_clean_commit must be a boolean: {source}")
+
+    if "branch_base_ref" in data:
+        bref = data["branch_base_ref"]
+        if bref is not None and (not isinstance(bref, str) or not bref.strip()):
+            raise ValueError(f"branch_base_ref must be a non-empty string or null: {source}")
+
+    if "require_branch_review_on_push" in data and type(data["require_branch_review_on_push"]) is not bool:
+        raise ValueError(f"require_branch_review_on_push must be a boolean: {source}")
 
     review_files = data.get("review_context_files")
     if review_files is not None:
@@ -123,6 +166,36 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
                 not isinstance(c, str) or not c.strip() for c in commands
             ):
                 raise ValueError(f"invariant_rules[{idx}].commands must be a list of non-empty strings: {source}")
+
+    companion_rules = data.get("companion_path_rules")
+    if companion_rules is not None:
+        if not isinstance(companion_rules, list):
+            raise ValueError(f"companion_path_rules must be a list of objects: {source}")
+        for idx, rule in enumerate(companion_rules):
+            if not isinstance(rule, dict):
+                raise ValueError(f"companion_path_rules[{idx}] must be an object: {source}")
+            name = rule.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"companion_path_rules[{idx}].name must be a non-empty string: {source}")
+            scope = rule.get("scope", "both")
+            if not isinstance(scope, str) or scope not in VALID_RULE_SCOPES:
+                raise ValueError(f"companion_path_rules[{idx}].scope must be one of both|gating|push: {source}")
+            when_paths = rule.get("when_paths")
+            if not isinstance(when_paths, list) or not when_paths or any(
+                not isinstance(p, str) or not p.strip() for p in when_paths
+            ):
+                raise ValueError(f"companion_path_rules[{idx}].when_paths must be a non-empty list of strings: {source}")
+            req_paths = rule.get("require_any_paths")
+            if not isinstance(req_paths, list) or not req_paths or any(
+                not isinstance(p, str) or not p.strip() for p in req_paths
+            ):
+                raise ValueError(f"companion_path_rules[{idx}].require_any_paths must be a non-empty list of strings: {source}")
+            if "min_changed_files" in rule:
+                mcf = rule["min_changed_files"]
+                if type(mcf) is not int or mcf < 1:
+                    raise ValueError(f"companion_path_rules[{idx}].min_changed_files must be a positive integer: {source}")
+            if "message" in rule and rule["message"] is not None and not isinstance(rule["message"], str):
+                raise ValueError(f"companion_path_rules[{idx}].message must be a string: {source}")
 
     return data
 
@@ -287,3 +360,55 @@ def match_invariant_rules(
             normalized["scope"] = rule_scope
             matched.append(normalized)
     return matched
+
+
+def evaluate_companion_path_rules(
+    profile: dict | None,
+    touched_paths: list[str],
+    *,
+    scope: str,
+) -> list[dict]:
+    """Evaluate declarative `companion_path_rules` in `scope` (`gating` or `push`)."""
+    if scope not in VALID_MATCH_SCOPES:
+        raise ValueError(f"invalid companion rule match scope: {scope}")
+    if not profile or not touched_paths:
+        return []
+    rules = profile.get("companion_path_rules") or []
+    if not isinstance(rules, list):
+        return []
+
+    allowed_scopes = {"both", scope}
+    cleaned_paths = sorted({p.strip() for p in touched_paths if isinstance(p, str) and p.strip()})
+    if not cleaned_paths:
+        return []
+
+    results: list[dict] = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        rule_scope = rule.get("scope", "both")
+        if rule_scope not in allowed_scopes:
+            continue
+        when_paths = rule.get("when_paths") or []
+        req_paths = rule.get("require_any_paths") or []
+        min_files = rule.get("min_changed_files", 1)
+        if not when_paths or not req_paths:
+            continue
+        triggered = [p for p in cleaned_paths if match_posix_glob(p, when_paths)]
+        if len(triggered) < min_files:
+            continue
+        satisfied_by = [p for p in cleaned_paths if match_posix_glob(p, req_paths)]
+        results.append({
+            "rule": rule["name"],
+            "scope": rule_scope,
+            "triggered_count": len(triggered),
+            "min_changed_files": min_files,
+            "matched_trigger_paths": triggered[:20],
+            "require_any_paths": list(req_paths),
+            "satisfied_by": satisfied_by[:20],
+            "passed": bool(satisfied_by),
+            "message": rule.get("message") or (
+                f"changes matching {when_paths} ({len(triggered)} file(s)) require at least one companion change matching {req_paths}"
+            ),
+        })
+    return results

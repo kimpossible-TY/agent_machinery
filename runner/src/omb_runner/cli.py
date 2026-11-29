@@ -75,6 +75,28 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_start.add_argument("--max-retries", type=int, default=2)
     p_start.add_argument("--strict-unittest-log", action="store_true")
     p_start.add_argument("--require-clean-commit", action="store_true")
+    p_start.add_argument("--review-base", help="Git ref/SHA for branch-wide code-review-deep / code-test-isolated diff base")
+
+    p_review = sub.add_parser("review")
+    p_review.add_argument("--repo", required=True)
+    p_review.add_argument("--base", help="Base ref/SHA for branch-wide diff (defaults to repo profile branch_base_ref)")
+    p_review.add_argument("--goal", help="Optional review goal summary")
+    p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
+    p_review.add_argument("--run-id")
+    p_review.add_argument("--catalog")
+    p_review.add_argument("--readiness")
+    p_review.add_argument("--selector-state")
+    p_review.add_argument("--verify-role", action="append", dest="verify_roles")
+    p_review.add_argument("--verify-spec")
+    p_review.add_argument("--verify-deep-code", action="store_true")
+    p_review.add_argument("--verify-code-test", action="store_true")
+    p_review.add_argument("--test-cmd", action="append", dest="test_commands")
+    p_review.add_argument("--copy-ignored-path", action="append", dest="copy_ignored_paths")
+    p_review.add_argument("--verify-egm-docs", action="append", dest="verify_egm_docs")
+    p_review.add_argument("--egm-preset", choices=["light", "feature_spec", "implementation", "full"], default="light")
+    p_review.add_argument("--decision-file")
+    p_review.add_argument("--live-selector", action="store_true")
+    p_review.add_argument("--strict-unittest-log", action="store_true")
 
     p_resume = sub.add_parser("resume")
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
@@ -115,6 +137,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_verify_push.add_argument("--repo", required=True)
     p_verify_push.add_argument("--sha")
     p_verify_push.add_argument("--target-ref")
+    p_verify_push.add_argument("--base-ref", help="Optional branch base ref/SHA for branch-wide push invariant & review checks")
 
     p_install_hook = sub.add_parser("install-hook")
     p_install_hook.add_argument("--repo", required=True)
@@ -212,6 +235,36 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     max_retries=args.max_retries,
                     strict_unittest_log=args.strict_unittest_log,
                     require_clean_commit=args.require_clean_commit,
+                    review_base=args.review_base,
+                    now_fn=now_fn,
+                )
+                _emit(summary)
+                return _exit_code_for_state(summary["state"])
+
+            if args.command == "review":
+                run_id = args.run_id or _default_run_id("REVIEW")
+                summary = sm.start_review_run(
+                    conn,
+                    config,
+                    run_id=run_id,
+                    repo_root=args.repo,
+                    base_ref=args.base,
+                    goal=args.goal,
+                    requested_profile=args.requested_profile,
+                    catalog_path=args.catalog,
+                    readiness_path=args.readiness,
+                    selector_state_path=args.selector_state,
+                    verify_roles=args.verify_roles,
+                    verify_spec_path=args.verify_spec,
+                    verify_deep_code=args.verify_deep_code,
+                    verify_code_test=args.verify_code_test,
+                    test_commands=args.test_commands,
+                    copy_ignored_paths=args.copy_ignored_paths,
+                    verify_egm_docs=args.verify_egm_docs,
+                    egm_preset=args.egm_preset,
+                    decision_file=args.decision_file,
+                    live_selector=args.live_selector,
+                    strict_unittest_log=args.strict_unittest_log,
                     now_fn=now_fn,
                 )
                 _emit(summary)
@@ -292,6 +345,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     repo_root=args.repo,
                     sha=args.sha,
                     target_ref=args.target_ref,
+                    base_ref=args.base_ref,
                 )
                 _emit(result)
                 return 0 if result["passed"] else 1

@@ -131,9 +131,9 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
-    def test_version_is_0_5_0(self):
-        self.assertEqual(omb_runner.__version__, "0.5.0")
-        self.assertEqual((RUNNER_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "0.5.0")
+    def test_version_is_0_6_0(self):
+        self.assertEqual(omb_runner.__version__, "0.6.0")
+        self.assertEqual((RUNNER_ROOT / "VERSION").read_text(encoding="utf-8").strip(), "0.6.0")
 
     def test_resolve_canonical_repo_root_across_worktrees_bare_and_non_git(self):
         with tempfile.TemporaryDirectory() as directory:

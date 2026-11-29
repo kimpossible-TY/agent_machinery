@@ -19,6 +19,9 @@ from . import store
 
 VALID_STRATEGIES = frozenset({"standard", "code-review-deep", "code-test-isolated", "egm-docs", "gui-external"})
 DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
+MAX_FULL_DIFF_BYTES = 2 * 1024 * 1024
+MAX_INLINE_DIFF_BYTES = 24 * 1024
+MAX_UNTRACKED_FILE_BYTES = 64 * 1024
 
 EGM_PRESETS: dict[str, list[str]] = {
     "light": ["comprehension", "codebase-details"],
@@ -69,6 +72,7 @@ def normalize_verification_specs(
     verify_egm_docs: list[str] | None = None,
     egm_preset: str = "light",
     verify_gui_external: bool = False,
+    review_base: str | None = None,
 ) -> list[dict]:
     raw_items: list[dict] = []
     if verify_spec_path:
@@ -164,8 +168,12 @@ def normalize_verification_specs(
             verify_uncertain = item.get("verify_uncertain", False)
             if type(use_jscpd) is not bool or type(verify_uncertain) is not bool:
                 raise VerifierSpecError("code_review_deep_flags_must_be_bool")
+            spec_review_base = item.get("review_base", review_base)
+            if spec_review_base is not None and (not isinstance(spec_review_base, str) or not spec_review_base.strip()):
+                raise VerifierSpecError("code_review_deep_invalid_review_base")
             normalized["use_jscpd"] = use_jscpd
             normalized["verify_uncertain"] = verify_uncertain
+            normalized["review_base"] = spec_review_base.strip() if spec_review_base else None
         elif strategy == "code-test-isolated":
             tpaths = item.get("test_paths", list(DEFAULT_TEST_PATHS))
             if not isinstance(tpaths, list) or not tpaths or any(not isinstance(p, str) or not p.strip() for p in tpaths):
@@ -183,11 +191,15 @@ def normalize_verification_specs(
             export_patch = item.get("export_test_patch", True)
             if type(export_patch) is not bool:
                 raise VerifierSpecError("code_test_isolated_export_test_patch_must_be_bool")
+            spec_review_base = item.get("review_base", review_base)
+            if spec_review_base is not None and (not isinstance(spec_review_base, str) or not spec_review_base.strip()):
+                raise VerifierSpecError("code_test_isolated_invalid_review_base")
             normalized["test_paths"] = [p.strip() for p in tpaths]
             normalized["test_paths_explicit"] = "test_paths" in item
             normalized["test_commands"] = [c.strip() for c in tcmds] if tcmds else None
             normalized["copy_ignored_paths"] = [p.strip() for p in cignored]
             normalized["export_test_patch"] = export_patch
+            normalized["review_base"] = spec_review_base.strip() if spec_review_base else None
         elif strategy == "egm-docs":
             targets = item.get("target_files")
             if not isinstance(targets, list) or not targets or any(not isinstance(t, str) or not t.strip() for t in targets):
@@ -211,7 +223,13 @@ def normalize_verification_specs(
     return specs
 
 
-def resolve_effective_test_paths(spec: dict, task: dict, worktree_dir: Path | None = None) -> list[str]:
+def resolve_effective_test_paths(
+    spec: dict,
+    task: dict,
+    worktree_dir: Path | None = None,
+    *,
+    extra_paths: list[str] | None = None,
+) -> list[str]:
     """Infer package test directories unless the caller explicitly restricted them."""
     if spec.get("test_paths_explicit") is True:
         return list(spec["test_paths"])
@@ -224,7 +242,7 @@ def resolve_effective_test_paths(spec: dict, task: dict, worktree_dir: Path | No
         if pattern not in paths:
             paths.append(pattern)
 
-    for task_path in [*task.get("write_paths", []), *task.get("read_paths", [])]:
+    for task_path in [*task.get("write_paths", []), *task.get("read_paths", []), *(extra_paths or [])]:
         path = PurePosixPath(task_path)
         if path.is_absolute() or ".." in path.parts:
             continue
@@ -251,32 +269,169 @@ def _verifier_schema_hint() -> str:
     )
 
 
-def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:
+def _resolve_effective_review_base(
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    profile: dict | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(effective_base_sha, review_base_ref, error)` for diff capture."""
+    explicit_ref = spec.get("review_base") or ctx.get("review_base_ref")
+    if not explicit_ref and ctx.get("review_only"):
+        explicit_ref = (profile or {}).get("branch_base_ref")
+    if not explicit_ref:
+        return run["base_sha"], None, None
+
+    head_ref = run.get("current_sha") or "HEAD"
+    resolved = repo_profile.resolve_merge_base(Path(run["repo_root"]), explicit_ref, head_ref)
+    if not resolved:
+        return None, explicit_ref, f"invalid_review_base:{explicit_ref}"
+    return resolved, explicit_ref, None
+
+
+def _collect_untracked_files(repo: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=True,
+        env=repo_profile.clean_git_env(),
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    out: list[str] = []
+    entries = proc.stdout.split("\0")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        if not entry or len(entry) < 4:
+            idx += 1
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        if "R" in xy or "C" in xy:
+            idx += 2
+            continue
+        idx += 1
+        if xy == "??":
+            out.append(rel)
+    return out
+
+
+def _capture_diff_bundle(
+    config: RunnerConfig,
+    run: dict,
+    spec: dict,
+    run_dir: Path,
+    *,
+    diff_base_sha: str | None = None,
+) -> dict:
     repo = Path(run["repo_root"])
+    effective_base = diff_base_sha or run["base_sha"]
     log_dir = run_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     diff_path = log_dir / "code-review-diff.patch"
+    git_env = repo_profile.clean_git_env()
+
+    stat_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--stat", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    diff_stat = (stat_proc.stdout or "").strip()
+
+    names_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--name-only", "-z", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    changed_files: list[str] = (
+        [p for p in (names_proc.stdout or "").split("\0") if p]
+        if names_proc.returncode == 0 and names_proc.stdout
+        else []
+    )
 
     proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo), "diff", run["base_sha"]],
-        capture_output=True, text=True, timeout=30, check=False,
+        ["git", "--no-optional-locks", "-C", str(repo), "diff", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
     )
     diff_text = proc.stdout or ""
-    if not diff_text.strip():
-        # Include working tree contents of write_paths if changes are untracked
+
+    untracked_rels = _collect_untracked_files(repo)
+    untracked_parts: list[str] = []
+    repo_resolved = repo.resolve()
+    seen_files = set(changed_files)
+    for rel in untracked_rels:
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        fp = repo / rel_posix
+        if fp.is_symlink() or not fp.is_file():
+            continue
+        try:
+            if not fp.resolve().is_relative_to(repo_resolved):
+                continue
+            raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if rel not in seen_files:
+            changed_files.append(rel)
+            seen_files.add(rel)
+        body = raw_text[:MAX_UNTRACKED_FILE_BYTES]
+        trunc_note = f"\n... [untracked file truncated at {MAX_UNTRACKED_FILE_BYTES} chars of {len(raw_text)}]" if len(raw_text) > MAX_UNTRACKED_FILE_BYTES else ""
+        untracked_parts.append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
+
+    if untracked_parts:
+        prefix = diff_text + ("\n\n" if diff_text.strip() else "")
+        diff_text = prefix + "\n\n".join(untracked_parts)
+    elif not diff_text.strip():
         parts = []
         for rel in run["context"]["task_snapshot"].get("write_paths", []):
             fp = repo / rel
-            if fp.is_file():
-                parts.append(f"=== {rel} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:8192])
+            if fp.is_file() and not fp.is_symlink():
+                if rel not in seen_files:
+                    changed_files.append(rel)
+                    seen_files.add(rel)
+                parts.append(f"=== {rel} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:MAX_UNTRACKED_FILE_BYTES])
         diff_text = "\n".join(parts)
-    diff_path.write_text(diff_text[:65536], encoding="utf-8")
+
+    total_chars = len(diff_text)
+    file_truncated = total_chars > MAX_FULL_DIFF_BYTES
+    written_text = diff_text[:MAX_FULL_DIFF_BYTES]
+    if file_truncated:
+        written_text += f"\n\n... [DIFF FILE TRUNCATED AT {MAX_FULL_DIFF_BYTES} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
+    diff_path.write_text(written_text, encoding="utf-8")
+
+    inline_truncated = total_chars > MAX_INLINE_DIFF_BYTES
+    inline_excerpt = diff_text[:MAX_INLINE_DIFF_BYTES]
+    changed_files = sorted(set(changed_files))
+
+    if inline_truncated:
+        truncation_banner = (
+            f"[WARNING: INLINE DIFF TRUNCATED — showing {len(inline_excerpt)} / {total_chars} chars across {len(changed_files)} changed file(s). "
+            f"Full diff file: {diff_path} (file_truncated={file_truncated}). "
+            f"You MUST read {diff_path} and inspect EVERY file in changed_files directly before returning verdict='pass'.]"
+        )
+    else:
+        truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
 
     jscpd_summary = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
         jscpd_out = log_dir / "jscpd"
         jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
-        targets = [str(repo / rel) for rel in run["context"]["task_snapshot"].get("write_paths", []) if (repo / rel).exists()]
+        candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
+        targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
         if not targets:
             targets = [str(repo)]
         subprocess.run(
@@ -292,7 +447,24 @@ def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir
                 jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
             except ValueError:
                 jscpd_summary = None
-    return diff_path, jscpd_summary
+
+    return {
+        "diff_base_sha": effective_base,
+        "diff_path": diff_path,
+        "diff_stat": diff_stat or "(no git diff --stat)",
+        "changed_files": changed_files,
+        "inline_excerpt": inline_excerpt,
+        "inline_truncated": inline_truncated,
+        "file_truncated": file_truncated,
+        "total_chars": total_chars,
+        "truncation_banner": truncation_banner,
+        "jscpd_summary": jscpd_summary,
+    }
+
+
+def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:
+    bundle = _capture_diff_bundle(config, run, spec, run_dir)
+    return bundle["diff_path"], bundle["jscpd_summary"]
 
 
 def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: int, finished_at: int, res) -> store.AttemptRecord:
@@ -399,8 +571,6 @@ def _run_code_review_deep(
     sub = dict(substeps.get(role) or {"finders": {}})
     finders_done = dict(sub.get("finders") or {})
 
-    diff_path, jscpd_summary = _capture_diff_and_jscpd(config, run, spec, run_dir)
-    diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
     try:
         profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
     except (ValueError, OSError) as exc:
@@ -421,10 +591,41 @@ def _run_code_review_deep(
         }
         ctx["verification_results"] = results
         return [], "done", None
+
+    effective_base_sha, review_base_ref, review_base_err = _resolve_effective_review_base(run, ctx, spec, profile)
+    if review_base_err or not effective_base_sha:
+        report_path.write_text(
+            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
+            f"review_base_error={review_base_err}\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": [review_base_err or "invalid_review_base"],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(report_path)],
+            "unverified_items": [f"{role}:review_base"],
+            "next_action": "specify a valid --review-base ref/SHA and re-run review",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+
+    ctx["review_base_sha"] = effective_base_sha
+    diff_bundle = _capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
+    diff_path = diff_bundle["diff_path"]
+    diff_excerpt = diff_bundle["inline_excerpt"]
+    jscpd_summary = diff_bundle["jscpd_summary"]
+    changed_files = diff_bundle["changed_files"]
+    diff_stat = diff_bundle["diff_stat"]
+    truncation_banner = diff_bundle["truncation_banner"]
+    review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
+
     review_context = repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
     review_context_block = (
         "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
-        "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말 것:\n"
+        "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말고, 반대로 변경 사항이 이 문서의 필수 규칙(예: OpenSpec 변경, 계약/보안 경계)을 빠뜨렸는지는 반드시 점검할 것:\n"
         f"{review_context}"
     ) if review_context else None
 
@@ -436,32 +637,44 @@ def _run_code_review_deep(
         if cand is None:
             return attempt_records, "no_candidate", None
 
-        finder1_lines = [
-            f"역할: 독립 코드 리뷰어 Finder 1 (정확성·회귀 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
-            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+        shared_diff_lines = [
+            f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}"
+            + (f" (review_base={review_base_ref})" if review_base_ref else ""),
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-            f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+            f"변경 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
+            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"diff 요약(git diff --stat):\n{diff_stat}",
+            f"전체 diff 스냅샷 파일: {diff_path}",
+            truncation_banner,
+            f"--- DIFF EXCERPT ---\n{diff_excerpt}",
+        ]
+        finder1_lines = [
+            "역할: 독립 코드 리뷰어 Finder 1 (정확성·회귀·보안·교차경계 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+            *shared_diff_lines,
         ]
         finder2_lines = [
-            f"역할: 독립 코드 리뷰어 Finder 2 (재사용·설계 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
-            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
-            f"원래 목표: {task['goal']}",
-            f"변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+            "역할: 독립 코드 리뷰어 Finder 2 (재사용·설계·중복·명세 전담). 다른 리뷰어의 결과를 보지 않는 fresh-context 검증자다.",
+            *shared_diff_lines,
             f"jscpd 중복 보고(참고용, 차단 근거 아님): {jscpd_summary or 'none'}",
         ]
         if review_context_block:
             finder1_lines.append(review_context_block)
             finder2_lines.append(review_context_block)
         finder1_lines.extend([
-            "검토 범위: 정확성, 경계 조건, 오류/복구 경로, 회귀 위험, 누락된 테스트만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+            "필수 검토 체크리스트(파일 수정 금지):",
+            "1. 전체 변경 열람: 인라인 diff가 잘린 경우 반드시 전체 diff 파일과 changed_files의 모든 파일을 직접 읽은 뒤 판정하고, 실제 검토한 파일들을 evidence에 기재하라.",
+            "2. 삭제된 가드·실행 순서 회귀 감사: diff에서 삭제(`-`)되거나 이동된 조건문·기능 비활성화 가드(`if not <service>:` / `and <pool>`), 요청 크기 상한, 인증/Origin 검사, 락 순서를 빠짐없이 대조하라. 특히 비활성화된 기능이나 거부될 요청이 대용량 본문을 먼저 읽거나 압축 해제한 뒤에야 503/403/413을 반환하는 순서 회귀(DoS)는 반드시 BLOCKER 또는 SHOULD_FIX로 보고하라.",
+            "3. 교차 경계 수명주기·계약 대조: 서버 엔드포인트, 스트림(SSE/WebSocket/HTTP), 캐시 헤더, 입력 검증 규칙을 변경했다면 반드시 반대편 클라이언트·호출자·하위 서비스 파일까지 직접 열어 확인하라. (a) 서버의 정상적 주기적 스트림 종료(EOF/timeout)를 클라이언트가 오류로 카운트해 재연결을 포기하거나 폴링으로 영구 강등시키는지, (b) HTTP 계층과 서비스/풀 계층의 입력 검증 규칙(길이·정규식·타입)이 불일치하는지, (c) 서버 캐시 헤더(Cache-Control/ETag/304)와 클라이언트/SW 캐시가 충돌하는지 검증하라.",
+            "4. 저장소 정책·명세(OpenSpec 등) 준수: review_context에 명시된 필수 계약(예: observable behavior/contract 변경 시 OpenSpec 문서 추가)이 명시적 면제 없이 누락되었으면 SHOULD_FIX로 보고하라.",
             "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
         ])
         finder2_lines.extend([
-            "검토 범위: 기존 코드/유틸 재사용성, 중복 로직, SOLID/의존 경계, YAGNI만 엄격히 검토하고 파일은 절대 수정하지 말 것.",
+            "필수 검토 체크리스트(파일 수정 금지):",
+            "1. 전체 변경 열람: 인라인 diff가 잘린 경우 반드시 전체 diff 파일과 changed_files의 모든 파일을 직접 읽은 뒤 판정하고, 실제 검토한 파일들을 evidence에 기재하라.",
+            "2. 교차 파일 정책 중복 감사: changed_files 전체와 형제 핸들러/모듈 간에 전송·캐싱·압축·프레이밍·입력검증 정책이 중복 구현되거나 서로 다른 기준으로 분산되지 않았는지 대조하고, 단일 소유자(single owner)로 통합해야 할 중복이나 불일치는 SHOULD_FIX로 보고하라.",
+            "3. SOLID·의존 경계·YAGNI 및 명세 정합성: 불필요한 추상화/오버엔지니어링을 지적하되, review_context의 아키텍처 소유권 및 필수 문서/OpenSpec 계약 누락도 함께 점검하라.",
             "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
         ])
@@ -529,17 +742,21 @@ def _run_code_review_deep(
 
     synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:synth")
     synth_lines = [
-        f"역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
-        f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+        "역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
+        f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}",
         f"원래 목표: {task['goal']}",
         f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"Finder 1 (정확성·회귀): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
-        f"Finder 2 (재사용·설계): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
+        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+        f"diff 요약(git diff --stat):\n{diff_stat}",
+        f"전체 diff 스냅샷 파일: {diff_path}",
+        truncation_banner,
+        f"Finder 1 (정확성·회귀·교차경계): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
+        f"Finder 2 (재사용·설계·중복): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
     ]
     if review_context_block:
         synth_lines.append(review_context_block)
     synth_lines.extend([
-        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
     ])
     synth_prompt = "\n".join(synth_lines)
@@ -576,6 +793,9 @@ def _run_code_review_deep(
         f"review_status=complete\n"
         f"task_id={run['task_id']}\n"
         f"revision={run['base_sha']}..{run['current_sha']}\n"
+        f"review_revision={review_rev_str}\n"
+        f"diff_chars={diff_bundle['total_chars']}\n"
+        f"changed_files_count={len(changed_files)}\n"
         f"finder1=completed\n"
         f"finder2=completed\n"
         f"verdict={synth_out['verdict']}\n\n"
@@ -587,6 +807,8 @@ def _run_code_review_deep(
         ev.append(str(report_path))
     synth_out["evidence"] = ev
     synth_out["role"] = role
+    synth_out["review_base_sha"] = effective_base_sha
+    synth_out["changed_files_count"] = len(changed_files)
     results[role] = synth_out
     ctx["verification_results"] = results
     return attempt_records, "done", None
@@ -1188,8 +1410,32 @@ def _run_code_test_isolated(
     if cand is None:
         return [], "no_candidate", None
 
-    diff_path, _ = _capture_diff_and_jscpd(config, run, {"use_jscpd": False}, run_dir)
-    diff_excerpt = diff_path.read_text(encoding="utf-8", errors="replace")[:16384]
+    try:
+        profile = repo_profile.load_repo_profile(config, repo_root)
+    except (ValueError, OSError):
+        profile = None
+    effective_base_sha, review_base_ref, review_base_err = _resolve_effective_review_base(run, ctx, spec, profile)
+    if review_base_err or not effective_base_sha:
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "unverified",
+            "findings": [review_base_err or "invalid_review_base"],
+            "checked_sha": run["current_sha"],
+            "evidence": [],
+            "unverified_items": [f"{role}:review_base"],
+            "next_action": "specify a valid --review-base ref/SHA and re-run code-tester",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+
+    diff_bundle = _capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    diff_path = diff_bundle["diff_path"]
+    diff_excerpt = diff_bundle["inline_excerpt"]
+    changed_files = diff_bundle["changed_files"]
+    diff_stat = diff_bundle["diff_stat"]
+    truncation_banner = diff_bundle["truncation_banner"]
+    review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
     configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
 
     att = next_attempt_fn(conn, run_id, f"verify:{role}:isolated")
@@ -1203,7 +1449,7 @@ def _run_code_test_isolated(
             run["current_sha"],
             copy_ignored_paths=spec.get("copy_ignored_paths") or [],
         )
-        test_paths = resolve_effective_test_paths(spec, task, worktree_dir)
+        test_paths = resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}
         for rel in before_snap:
@@ -1214,18 +1460,24 @@ def _run_code_test_isolated(
 
         prompt = "\n".join([
             "역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.",
-            f"task_id={run['task_id']}, revision={run['base_sha']}..{run['current_sha']}",
+            f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}"
+            + (f" (review_base={review_base_ref})" if review_base_ref else ""),
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
             f"워커 변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
+            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
             f"허용된 테스트 작성 경로(이 경로 밖은 절대 수정 금지): {json.dumps(test_paths, ensure_ascii=False)}",
             f"기준 검증 명령: {json.dumps(configured_cmds, ensure_ascii=False)}",
-            f"diff 스냅샷 파일: {diff_path}\n--- DIFF ---\n{diff_excerpt}",
+            f"diff 요약(git diff --stat):\n{diff_stat}",
+            f"전체 diff 스냅샷 파일: {diff_path}",
+            truncation_banner,
+            f"--- DIFF EXCERPT ---\n{diff_excerpt}",
             "규칙:",
-            "1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라.",
-            "2. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
-            "3. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
-            "4. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라.",
+            "1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라. 인라인 diff가 잘린 경우 전체 diff 파일과 changed_files를 직접 확인하라.",
+            "2. 비활성화된 기능·권한/Origin/크기 거부 경로가 대용량 본문을 먼저 소비하지 않고 조기 차단하는지(보안/DoS 회귀), 그리고 서버의 정상 스트림 종료(EOF/timeout) 시 클라이언트가 오류로 오인해 영구 폴백하지 않고 정상 재연결하는지(교차 경계 수명주기) 등 음성·수명주기 테스트를 반드시 포함하라.",
+            "3. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
+            "4. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
+            "5. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라.",
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
         ])
 
@@ -1408,6 +1660,9 @@ def _run_code_test_isolated(
             "product_source_immutability=verified",
             f"task_id={run['task_id']}",
             f"revision={run['base_sha']}..{run['current_sha']}",
+            f"review_revision={review_rev_str}",
+            f"diff_chars={diff_bundle['total_chars']}",
+            f"changed_files_count={len(changed_files)}",
             f"verdict={final_verdict}",
             f"tester_test_files={json.dumps(tester_test_changes, ensure_ascii=False)}",
             f"test_patch_path={str(patch_path) if patch_written else 'none'}",
@@ -1436,6 +1691,8 @@ def _run_code_test_isolated(
             "evidence": evidence,
             "unverified_items": unverified_items,
             "next_action": out.get("next_action") or ("fix failing tests and re-run" if final_verdict != "pass" else None),
+            "review_base_sha": effective_base_sha,
+            "changed_files_count": len(changed_files),
         }
         ctx["verification_results"] = results
         return attempt_records, "done", None

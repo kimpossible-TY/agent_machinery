@@ -122,6 +122,7 @@ def start_run(
     max_retries: int = 2,
     strict_unittest_log: bool = False,
     require_clean_commit: bool = False,
+    review_base: str | None = None,
     now_fn=time.time,
 ) -> dict:
     plan_file = Path(plan_path).resolve()
@@ -156,12 +157,25 @@ def start_run(
         verify_egm_docs=verify_egm_docs,
         egm_preset=egm_preset,
         verify_gui_external=verify_gui_external,
+        review_base=review_base,
     )
+
+    clean_review_base = review_base.strip() if isinstance(review_base, str) and review_base.strip() else None
+    resolved_review_base_sha = (
+        repo_profile.resolve_merge_base(Path(target_repo), clean_review_base, base_sha)
+        if clean_review_base
+        else None
+    )
+    if clean_review_base and not resolved_review_base_sha:
+        raise RunnerError(f"invalid_review_base:{clean_review_base}")
 
     context = {
         "schema_version": 1,
         "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
         "plan_path": str(plan_file),
+        "review_only": False,
+        "review_base_ref": clean_review_base,
+        "review_base_sha": resolved_review_base_sha,
         "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
         "acceptance_results_path": str(Path(acceptance_results_path).resolve()) if acceptance_results_path else None,
         "handoff_path": str(Path(handoff_path).resolve()) if handoff_path else None,
@@ -208,6 +222,174 @@ def start_run(
         context=context,
         authorized=authorized,
         max_retries=max_retries,
+        now=int(now_fn()),
+    )
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
+def start_review_run(
+    conn,
+    config: RunnerConfig,
+    *,
+    run_id: str,
+    repo_root: str,
+    base_ref: str | None = None,
+    goal: str | None = None,
+    requested_profile: str | None = None,
+    catalog_path: str | None = None,
+    readiness_path: str | None = None,
+    selector_state_path: str | None = None,
+    verify_roles: list[str] | None = None,
+    verify_spec_path: str | None = None,
+    verify_deep_code: bool = False,
+    verify_code_test: bool = False,
+    test_commands: list[str] | None = None,
+    copy_ignored_paths: list[str] | None = None,
+    verify_egm_docs: list[str] | None = None,
+    egm_preset: str = "light",
+    decision_file: str | None = None,
+    live_selector: bool = False,
+    strict_unittest_log: bool = False,
+    now_fn=time.time,
+) -> dict:
+    """Start a read-only branch-wide verification run (no worker execution or repo mutations)."""
+    target_repo = str(Path(repo_root).resolve())
+    if not Path(target_repo).is_dir():
+        raise RunnerError(f"invalid_repo_root:{repo_root}")
+
+    rc, status_out, _ = integrations.repo_status(config, target_repo)
+    if rc != 0 or not status_out or status_out.get("status") != "ok":
+        raise RunnerError("repo_status_failed_at_start")
+    head_sha = status_out["result"]["head"]
+
+    profile = repo_profile.load_repo_profile(config, Path(target_repo))
+    effective_base_ref = (
+        base_ref.strip()
+        if isinstance(base_ref, str) and base_ref.strip()
+        else ((profile or {}).get("branch_base_ref") or None)
+    )
+    if not effective_base_ref:
+        raise RunnerError("review_base_required")
+
+    review_base_sha = repo_profile.resolve_merge_base(Path(target_repo), effective_base_ref, head_sha)
+    if not review_base_sha:
+        raise RunnerError(f"invalid_review_base:{effective_base_ref}")
+
+    if not any([verify_roles, verify_spec_path, verify_deep_code, verify_code_test, verify_egm_docs]):
+        verify_deep_code = True
+
+    verification_specs = verifiers.normalize_verification_specs(
+        verify_roles,
+        verify_spec_path,
+        verify_deep_code=verify_deep_code,
+        verify_code_test=verify_code_test,
+        test_commands=test_commands,
+        copy_ignored_paths=copy_ignored_paths,
+        verify_egm_docs=verify_egm_docs,
+        egm_preset=egm_preset,
+        review_base=effective_base_ref,
+    )
+
+    resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
+    resolved_readiness = (
+        str(Path(readiness_path).resolve())
+        if readiness_path
+        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+    )
+    resolved_sel_state = str(Path(selector_state_path).resolve()) if selector_state_path else str(config.default_selector_state)
+
+    branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+    changed_summary = (
+        ", ".join(branch_changed[:15]) + (f" (+{len(branch_changed) - 15} more)" if len(branch_changed) > 15 else "")
+        if branch_changed
+        else "working tree / HEAD snapshot"
+    )
+    review_goal = (
+        goal.strip()
+        if isinstance(goal, str) and goal.strip()
+        else f"Headless branch-wide code verification for {effective_base_ref}..{head_sha[:8]} ({len(branch_changed)} changed file(s): {changed_summary})"
+    )
+    synthetic_task = {
+        "task_id": "BRANCH-REVIEW",
+        "title": "Branch-wide verification",
+        "goal": review_goal,
+        "depends_on": [],
+        "acceptance": [
+            f"Audit the full branch diff ({effective_base_ref}..{head_sha[:8]}, {len(branch_changed)} changed file(s): {changed_summary}) and confirm zero BLOCKER or SHOULD_FIX findings.",
+            "Headless CLI-only code review and automated test verification (no GUI or browser interaction required).",
+            "All configured verifiers and repository invariants pass cleanly.",
+        ],
+        "verification": list(test_commands or []),
+        "write_paths": [],
+        "read_paths": list(branch_changed[:40]),
+        "resources": [],
+        "required_tools": ["repository", "shell"],
+        "environment": "local",
+        "preference": "balanced",
+        "role": "code-reviewer",
+    }
+    if isinstance(requested_profile, str) and requested_profile.strip():
+        synthetic_task["requested_profile"] = requested_profile.strip()
+    synthetic_plan = {
+        "plan_id": f"branch-review-{head_sha[:8]}",
+        "project_root": target_repo,
+        "goal": review_goal,
+        "tasks": [synthetic_task],
+    }
+
+    context = {
+        "schema_version": 1,
+        "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
+        "plan_path": None,
+        "review_only": True,
+        "review_base_ref": effective_base_ref,
+        "review_base_sha": review_base_sha,
+        "acceptance_plan_path": None,
+        "acceptance_results_path": None,
+        "handoff_path": None,
+        "selector_results_path": None,
+        "allow_simulation_packet": False,
+        "catalog_path": resolved_cat,
+        "resolved_catalog_path": None,
+        "readiness_path": resolved_readiness,
+        "selector_state_path": resolved_sel_state,
+        "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
+        "live_selector": bool(live_selector),
+        "dry_run": False,
+        "strict_unittest_log": bool(strict_unittest_log),
+        "require_clean_commit": False,
+        "task_snapshot": synthetic_task,
+        "selector_input": integrations.build_selector_input(synthetic_plan, synthetic_task),
+        "candidates": [],
+        "active_candidate_idx": 0,
+        "blocked_quota_groups": [],
+        "disabled_profiles": [],
+        "quota_resets": [],
+        "resume_sessions": {},
+        "fix_feedback": None,
+        "human_note": None,
+        "pending_approval_step": None,
+        "paused_from_state": None,
+        "question": None,
+        "last_worker_result": None,
+        "gate_summary": None,
+        "verification_specs": verification_specs,
+        "verification_roles": [s["role"] for s in verification_specs],
+        "verification_results": {},
+        "verifier_substeps": {},
+        "gui_results_submitted": False,
+    }
+
+    store.create_run(
+        conn,
+        run_id=run_id,
+        plan_id=synthetic_plan["plan_id"],
+        task_id=synthetic_task["task_id"],
+        repo_root=target_repo,
+        base_sha=review_base_sha,
+        context=context,
+        authorized=True,
+        max_retries=0,
         now=int(now_fn()),
     )
     return drive(conn, config, run_id, now_fn=now_fn)
@@ -265,6 +447,26 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         effective_catalog_path = str(resolved_out_path)
         ctx["resolved_catalog_path"] = effective_catalog_path
         resolved_sha = integrations.sha256_file(resolved_out_path)
+
+    if ctx.get("review_only"):
+        review_base_sha = ctx.get("review_base_sha") or run["base_sha"]
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="PLAN_VALIDATED",
+            reason="review_init_validated",
+            context=ctx,
+            base_sha=review_base_sha,
+            current_sha=base_sha,
+            resolved_catalog_sha=resolved_sha,
+            attempt_record=store.AttemptRecord(
+                step_name="init", attempt=attempt, executor="omb-common",
+                status="ok", exit_code=0, started_at=now, finished_at=now,
+                result_json={"review_only": True, "review_base_sha": review_base_sha, "head": base_sha},
+                evidence_sha256=resolved_sha,
+            ),
+            now=now,
+        )
 
     rc_val, val_out, err_val = integrations.validate_plan(
         config,
@@ -433,6 +635,16 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     run_id = run["run_id"]
     ctx = dict(run["context"])
     task = ctx["task_snapshot"]
+
+    if ctx.get("review_only"):
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="VERIFYING",
+            reason="review_only_entering_verifying",
+            context=ctx,
+            now=now,
+        )
 
     if ctx.get("dry_run"):
         ctx["pending_approval_step"] = "MODEL_SELECTED"
@@ -1227,6 +1439,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         gate_checks["verifying"] = v_summary
     gate_checks["advisory_unverified"] = advisory_unverified
 
+    review_only = bool(ctx.get("review_only"))
+
     # 1. Check repo status & enforce write_paths scope
     status_changes: list[dict] = []
     rc_st, st_out, err_st = integrations.repo_status(config, run["repo_root"])
@@ -1238,13 +1452,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         cur_sha = res_st["head"]
         status_changes = list(res_st.get("changes", []))
         unexpected = []
-        for entry in status_changes:
-            p = entry.get("path")
-            if p and not _path_in_allowed_writes(p, task["write_paths"]):
-                unexpected.append(p)
-            orig = entry.get("original_path")
-            if orig and not _path_in_allowed_writes(orig, task["write_paths"]):
-                unexpected.append(orig)
+        if not review_only:
+            for entry in status_changes:
+                p = entry.get("path")
+                if p and not _path_in_allowed_writes(p, task["write_paths"]):
+                    unexpected.append(p)
+                orig = entry.get("original_path")
+                if orig and not _path_in_allowed_writes(orig, task["write_paths"]):
+                    unexpected.append(orig)
         gate_checks["repo_status"] = {"head": cur_sha, "dirty": res_st.get("dirty"), "unexpected_paths": unexpected}
         if unexpected:
             failures.append({"gate": "write_scope", "reason": "unexpected_modified_paths", "paths": sorted(set(unexpected))})
@@ -1256,7 +1471,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
     except (ValueError, OSError) as exc:
         profile_error = exc
-    require_clean_commit = bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit"))
+    require_clean_commit = (
+        False
+        if review_only
+        else (bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit")))
+    )
 
     worker_out = ctx.get("last_worker_result") or {}
     commit_sha = worker_out.get("commit_sha")
@@ -1357,8 +1576,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if rc_pm != 0:
             failures.append({"gate": "pm_packet", "reason": "pm_packet_failed"})
 
-    # 6. Run repository invariant rules matched in gating scope
-    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
+    # 6. Run repository invariant rules & companion path rules matched in gating scope
+    touched_base_sha = ctx.get("review_base_sha") or run["base_sha"]
+    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
+    if touched_base_sha != run["base_sha"]:
+        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
     for entry in status_changes:
         p = entry.get("path")
         if isinstance(p, str) and p.strip():
@@ -1371,6 +1593,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             touched_paths_set.add(wp.strip())
 
     invariant_results = []
+    companion_results = []
     if profile_error is not None:
         gate_checks["repo_invariants"] = [{"error": str(profile_error)}]
         failures.append({
@@ -1380,7 +1603,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             "error": str(profile_error),
         })
     else:
-        matched_invariants = repo_profile.match_invariant_rules(profile, sorted(touched_paths_set), scope="gating")
+        sorted_touched = sorted(touched_paths_set)
+        matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
         inv_idx = 0
         for rule in matched_invariants:
             for cmd in rule.get("commands", []):
@@ -1410,6 +1634,20 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     })
                 inv_idx += 1
         gate_checks["repo_invariants"] = invariant_results
+
+        companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="gating")
+        for crec in companion_results:
+            if not crec["passed"]:
+                failures.append({
+                    "gate": "companion_paths",
+                    "rule": crec["rule"],
+                    "reason": "missing_required_companion_path",
+                    "message": crec["message"],
+                    "matched_trigger_paths": crec["matched_trigger_paths"],
+                    "require_any_paths": crec["require_any_paths"],
+                })
+        if companion_results:
+            gate_checks["companion_paths"] = companion_results
 
     ctx["gate_summary"] = {
         "passed": not failures,
@@ -1701,6 +1939,33 @@ def _sh_double_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _is_dirty_review_only_run(run: dict) -> bool:
+    ctx = run.get("context") or {}
+    if not ctx.get("review_only"):
+        return False
+    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
+    return gate_repo.get("dirty") is True
+
+
+def _has_passing_branch_deep_review(done_run: dict, branch_merge_base: str) -> bool:
+    ctx = done_run.get("context") or {}
+    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
+    if gate_repo.get("dirty") is True:
+        return False
+    specs = ctx.get("verification_specs") or []
+    results = ctx.get("verification_results") or {}
+    for spec in specs:
+        if spec.get("strategy") != "code-review-deep":
+            continue
+        vr = results.get(spec["role"])
+        if not isinstance(vr, dict) or vr.get("verdict") != "pass":
+            continue
+        covered_base = vr.get("review_base_sha") or ctx.get("review_base_sha") or done_run.get("base_sha")
+        if covered_base == branch_merge_base:
+            return True
+    return False
+
+
 def verify_push(
     conn,
     config: RunnerConfig,
@@ -1708,6 +1973,7 @@ def verify_push(
     repo_root: str,
     sha: str | None = None,
     target_ref: str | None = None,
+    base_ref: str | None = None,
 ) -> dict:
     repo_path = Path(repo_root).resolve()
     if not repo_path.is_dir():
@@ -1737,10 +2003,14 @@ def verify_push(
     }
 
     runs = store.list_runs_for_canonical_repo(conn, str(canonical_root), str(repo_path))
-    done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
+    all_done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
+    done_runs = [r for r in all_done_runs if not _is_dirty_review_only_run(r)]
     if not done_runs:
-        other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
-        reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"
+        if all_done_runs:
+            reason = "review_only_run_was_dirty"
+        else:
+            other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
+            reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"
         return {
             **base_payload,
             "status": "blocked",
@@ -1752,17 +2022,73 @@ def verify_push(
 
     done_run = done_runs[0]
     matched_done_run_id = done_run["run_id"]
+    profile = repo_profile.load_repo_profile(config, repo_path)
+
+    effective_branch_base_ref = (
+        base_ref.strip()
+        if isinstance(base_ref, str) and base_ref.strip()
+        else ((profile or {}).get("branch_base_ref") or None)
+    )
+    branch_merge_base = (
+        repo_profile.resolve_merge_base(repo_path, effective_branch_base_ref, resolved_sha)
+        if effective_branch_base_ref
+        else None
+    )
 
     touched_paths_set: set[str] = set()
     done_base_sha = done_run.get("base_sha")
     if done_base_sha:
         touched_paths_set.update(_git_name_only_paths(repo_path, ["diff", "--name-only", "-z", done_base_sha, resolved_sha]))
+    if branch_merge_base and branch_merge_base != resolved_sha:
+        touched_paths_set.update(_git_name_only_paths(repo_path, ["diff", "--name-only", "-z", branch_merge_base, resolved_sha]))
     touched_paths_set.update(
         _git_name_only_paths(repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
     )
 
-    profile = repo_profile.load_repo_profile(config, repo_path)
-    matched_rules = repo_profile.match_invariant_rules(profile, sorted(touched_paths_set), scope="push")
+    if (profile or {}).get("require_branch_review_on_push") is True:
+        if not effective_branch_base_ref or not branch_merge_base:
+            return {
+                **base_payload,
+                "status": "blocked",
+                "passed": False,
+                "matched_done_run_id": matched_done_run_id,
+                "reason": "branch_base_ref_unresolved_for_branch_review",
+                "invariant_results": [],
+            }
+        if branch_merge_base != resolved_sha:
+            branch_review_run = next(
+                (r for r in done_runs if _has_passing_branch_deep_review(r, branch_merge_base)),
+                None,
+            )
+            if branch_review_run is None:
+                return {
+                    **base_payload,
+                    "status": "blocked",
+                    "passed": False,
+                    "matched_done_run_id": matched_done_run_id,
+                    "branch_base_ref": effective_branch_base_ref,
+                    "branch_merge_base": branch_merge_base,
+                    "reason": "missing_branch_wide_code_review",
+                    "next_action": f"omb-runner review --repo {repo_path} --base {effective_branch_base_ref} --verify-deep-code --live-selector",
+                    "invariant_results": [],
+                }
+            matched_done_run_id = branch_review_run["run_id"]
+
+    sorted_touched = sorted(touched_paths_set)
+    companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="push")
+    failed_companion = next((c for c in companion_results if not c["passed"]), None)
+    if failed_companion is not None:
+        return {
+            **base_payload,
+            "status": "blocked",
+            "passed": False,
+            "matched_done_run_id": matched_done_run_id,
+            "reason": f"companion_path_rule_failed:{failed_companion['rule']}",
+            "companion_path_results": companion_results,
+            "invariant_results": [],
+        }
+
+    matched_rules = repo_profile.match_invariant_rules(profile, sorted_touched, scope="push")
     invariant_results: list[dict] = []
     failed_rule_name: str | None = None
 
@@ -1828,6 +2154,7 @@ def verify_push(
         "passed": True,
         "matched_done_run_id": matched_done_run_id,
         "reason": "verified",
+        **({"companion_path_results": companion_results} if companion_results else {}),
         "invariant_results": invariant_results,
     }
 
