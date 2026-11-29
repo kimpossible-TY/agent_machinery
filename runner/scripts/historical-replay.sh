@@ -7,7 +7,7 @@ case "$#:${1:-}" in
     *) echo "Usage: $0 [--keep]" >&2; exit 2 ;;
 esac
 gates=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/omb-replay.XXXXXX")
 cleanup() {
     if [ "$keep" = 0 ]; then
         rm -r -- "$tmp"
