@@ -177,3 +177,18 @@ jobs:
         errors = self.check("check-reader-contracts.py", ok=False)
         for diagnostic in ("preview-connection.ts", "duplicate.tsx", "routing.py", "Connection header policy"):
             self.assertIn(diagnostic, errors)
+
+    def test_historical_replay_cleanup_and_keep_on_clone_error(self):
+        fake_bin = self.repo / "bin"
+        fake_bin.mkdir()
+        git = fake_bin / "git"
+        git.write_text("#!/bin/sh\nexit 23\n")
+        git.chmod(0o755)
+        env = {**os.environ, "TMPDIR": str(self.repo), "PATH": str(fake_bin) + ":" + os.environ["PATH"]}
+        for args in ([], ["--keep"]):
+            result = subprocess.run([RUNNER_ROOT / "scripts/historical-replay.sh", *args],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 23)
+            directory = Path(result.stdout.strip().removeprefix("Replay directory: "))
+            self.assertEqual(directory.resolve().parent, self.repo.resolve())
+            self.assertEqual(directory.exists(), bool(args))
