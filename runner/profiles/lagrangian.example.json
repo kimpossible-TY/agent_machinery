@@ -1,5 +1,21 @@
 {
   "branch_base_ref": "origin/main",
+  "require_branch_review_on_push": true,
+  "companion_path_rules": [
+    {
+      "name": "reader_documentation",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/flow_reader/server/**",
+        "tools/flow-reader/web/**"
+      ],
+      "require_any_paths": [
+        "openspec/changes/**",
+        "docs/tinymist/dev/reader-architecture.typ",
+        "tools/flow-reader/AGENTS.md"
+      ]
+    }
+  ],
   "review_context_files": [
     "AGENTS.md",
     "tools/flow-reader/AGENTS.md",

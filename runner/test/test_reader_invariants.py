@@ -57,3 +57,16 @@ class ReaderInvariants(unittest.TestCase):
             with self.subTest(broken=broken):
                 task.write_text("- [x] 2.3 done " + broken)
                 self.assertIn("2.3", self.check("check-task-evidence.py", ok=False))
+
+    def test_reader_documentation_companions(self):
+        from omb_runner.repo_profile import evaluate_companion_path_rules
+        profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
+        for scope in ("gating", "push"):
+            for source in ("tools/flow-reader/flow_reader/server/http.py", "tools/flow-reader/web/main.js"):
+                def passed(paths):
+                    return evaluate_companion_path_rules(profile, paths, scope=scope)[0]["passed"]
+                self.assertFalse(passed([source, "docs/other.md"]))
+                for doc in ("openspec/changes/new/design.md", "docs/tinymist/dev/reader-architecture.typ",
+                            "tools/flow-reader/AGENTS.md"):
+                    self.assertTrue(passed([source, doc]))
+        self.assertTrue(profile["require_branch_review_on_push"])
