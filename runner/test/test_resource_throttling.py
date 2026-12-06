@@ -407,6 +407,11 @@ class GlobalRunSlotThrottlingTests(unittest.TestCase):
                     state_machine.drive(conn, cfg, "run-sym", now_fn=lambda: 1001)
             self.assertEqual(called, [])
 
+            # Quota-group queue lock also refuses the symlinked locks directory uniformly.
+            with self.assertRaises(OSError):
+                with cli_runner._quota_group_queue_lock(cfg, "aws-bedrock"):
+                    pass
+
     def test_drive_returns_immediately_for_terminal_and_paused_runs_while_slot_held(self):
         with closing(store.connect(self.db_path)) as conn:
             self._seed_active_run(conn, "run-done")
@@ -697,7 +702,7 @@ args = sys.argv[1:]
 stdin_text = sys.stdin.read()
 out_path = Path(args[args.index("-o") + 1])
 rec = {{
-    "nice": os.nice(0),
+    "nice": os.getpriority(os.PRIO_PROCESS, 0),
     "cwd": str(Path.cwd()),
     "stdin": stdin_text,
     "no_color": os.environ.get("NO_COLOR"),
@@ -726,7 +731,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             read_only=False,
             attempt=1,
         )
-        parent_nice = os.nice(0)
+        parent_nice = os.getpriority(os.PRIO_PROCESS, 0)
 
         # 1. Default subprocess_nice=10 wraps with /usr/bin/nice -n 10 and elevates child nice.
         cfg_nice = RunnerConfig(
@@ -781,6 +786,28 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             self.assertEqual(Path(p["cwd"]).resolve(), self.root.resolve())
             self.assertEqual(p["stdin"], "check-nice-prompt")
             self.assertEqual(p["no_color"], "1")
+
+    def test_subprocess_nice_test_passes_under_elevated_parent_nice_10(self):
+        # Guard against macOS os.nice(0) PermissionError at PRIO_MAX (20) when run under nice -n 10.
+        if not (os.path.isfile("/usr/bin/nice") and os.access("/usr/bin/nice", os.X_OK)):
+            self.skipTest("/usr/bin/nice not available")
+        runner_root = Path(__file__).resolve().parents[1]
+        env = {
+            **os.environ,
+            "PYTHONPATH": f"{runner_root / 'src'}{os.pathsep}{runner_root / 'test'}",
+        }
+        cmd = [
+            "/usr/bin/nice",
+            "-n",
+            "10",
+            sys.executable,
+            "-B",
+            "-m",
+            "unittest",
+            "test_resource_throttling.SubprocessNicePriorityTests.test_subprocess_nice_positive_applies_elevated_niceness_and_zero_executes_directly",
+        ]
+        proc = subprocess.run(cmd, cwd=runner_root, env=env, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

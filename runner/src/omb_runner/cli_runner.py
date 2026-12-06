@@ -168,12 +168,15 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
         yield
         return
     locks_dir = config.state_dir / "locks"
+    if locks_dir.is_symlink():
+        raise OSError(f"refusing symlink locks directory: {locks_dir}")
     locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_qg = re.sub(r"[^A-Za-z0-9_.-]+", "_", quota_group)
     lock_path = locks_dir / f"qg-{safe_qg}.lock"
     if lock_path.is_symlink():
         raise OSError(f"refusing symlink quota-group lock: {lock_path}")
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_path, flags, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:

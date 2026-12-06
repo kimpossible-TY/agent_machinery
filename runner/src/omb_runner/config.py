@@ -22,34 +22,33 @@ def _resolve_task_planner(hub: Path) -> str:
     return shutil.which("task-planner") or str(sibling)
 
 
+def _int_range_env(
+    name: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    if min_value == 1 and max_value is None:
+        expected = "a positive integer"
+    elif max_value is not None:
+        expected = f"an integer between {min_value} and {max_value}"
+    else:
+        expected = f"an integer >= {min_value}"
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be {expected}, got {raw!r}") from exc
+    if value < min_value or (max_value is not None and value > max_value):
+        raise ValueError(f"{name} must be {expected}, got {raw!r}")
+    return value
+
+
 def _positive_int_env(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
-    return value
-
-
-def _int_range_env(name: str, default: int, *, min_value: int, max_value: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError as exc:
-        raise ValueError(
-            f"{name} must be an integer between {min_value} and {max_value}, got {raw!r}"
-        ) from exc
-    if value < min_value or value > max_value:
-        raise ValueError(
-            f"{name} must be an integer between {min_value} and {max_value}, got {raw!r}"
-        )
-    return value
+    return _int_range_env(name, default, min_value=1)
 
 
 def _csv_tuple_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
