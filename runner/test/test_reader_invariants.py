@@ -435,6 +435,22 @@ def handler_for_legacy():
                 self.assertIn("Connection header policy", self.check("check-reader-contracts.py", ok=False))
                 path.unlink()
 
+    def test_framing_owners_require_literal_close(self):
+        server = self.repo / "tools/flow-reader/flow_reader/server"
+        server.mkdir(parents=True)
+        cases = {
+            "http.py": 'def send_transport_headers(h):\n    h.send_header("Connection", policy)',
+            "preview_proxy.py": 'headers = [("Connection", "keep-alive, close")]',
+            "routing.py": 'def redirect(h):\n    h.send_header("Connection", "upgrade")',
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                path = server / name
+                path.write_text(source)
+                self.assertIn("Connection header policy",
+                              self.check("check-reader-contracts.py", ok=False))
+                path.unlink()
+
     def test_ema_duplicates_within_and_between_runtime_owners(self):
         expr = "rtt = 0.35 * sample + 0.65 * rtt;\n"
         cases = [

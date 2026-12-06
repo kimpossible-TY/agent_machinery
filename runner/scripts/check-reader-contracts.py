@@ -52,7 +52,7 @@ def python_errors(path, source):
         if SERVER in path.parents:
             owners = FRAMING_OWNERS.get(path.name, set()) if path.parent == SERVER else set()
             for value in connection_header(node):
-                if value == "keep-alive" or scope not in owners:
+                if value != "close" or scope not in owners:
                     yield f"{path}:{node.lineno}: Connection header policy outside designated framing owners"
         if not isinstance(node, ast.Call):
             continue
