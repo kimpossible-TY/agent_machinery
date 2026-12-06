@@ -319,7 +319,7 @@ first_line = prompt.splitlines()[0] if prompt else ""
 if "독립 코드 리뷰어 Finder 1" in first_line:
     raise AssertionError("Finder 1 already completed on codex and must NOT re-run on fallback!")
 elif "독립 코드 리뷰어 Finder 2" in first_line:
-    out = {{"role": "finder2", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
+    out = {{"role": "finder2", "verdict": "pass", "findings": ["NIT: minor"], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
 elif "종합기(Synthesizer)" in first_line:
     out = {{"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
 else:

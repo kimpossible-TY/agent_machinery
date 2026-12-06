@@ -1,0 +1,177 @@
+"""Tests for parallel specialized verifiers, clean-pass synthesizer skip, and scoped unittest reruns."""
+from contextlib import closing
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from omb_runner import state_machine, store, verifiers
+from omb_runner.adapters.base import CliResult
+from omb_runner.config import RunnerConfig
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def _init_repo(repo: Path) -> tuple[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "init")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "touch")
+    head = _git(repo, "rev-parse", "HEAD")
+    return base, head
+
+
+class VerifierSpeedupTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_parallel_specialized_verifiers_run_concurrently_and_merge_results(self):
+        repo = self.root / "repo"
+        base, head = _init_repo(repo)
+        db_path = self.root / "state" / "runner.sqlite3"
+        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path)
+        barrier = threading.Barrier(2, timeout=5)
+        ran_roles: list[str] = []
+
+        def fake_specialized(_conn, _cfg, _run, local_ctx, spec, **_kwargs):
+            role = spec["role"]
+            # Both specs must enter concurrently to pass the barrier.
+            barrier.wait()
+            ran_roles.append(role)
+            vmap = dict(local_ctx.get("verification_results") or {})
+            vmap[role] = {"role": role, "verdict": "pass", "findings": [], "checked_sha": head}
+            local_ctx["verification_results"] = vmap
+            return [], "done", None
+
+        with closing(store.connect(db_path)) as conn:
+            run = store.create_run(
+                conn,
+                run_id="par-spec-1",
+                plan_id="p",
+                task_id="t",
+                repo_root=str(repo),
+                base_sha=base,
+                max_retries=1,
+                context={
+                    "task_snapshot": {"goal": "g", "write_paths": ["app.py"], "acceptance": ["ok"], "verification": []},
+                    "candidates": [{"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}],
+                    "verification_specs": [
+                        {"role": "code-reviewer", "strategy": "code-review-deep", "read_only": True, "resources": [], "required": True},
+                        {"role": "code-tester", "strategy": "code-test-isolated", "read_only": False, "resources": [], "required": True},
+                    ],
+                },
+                now=1000,
+            )
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                run = store.commit_step(conn, run["run_id"], next_state=st, reason="fixture", context=run["context"], current_sha=head, now=1000)
+
+            with patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+                after = state_machine._handle_verifying(conn, cfg, run, lambda: 1001)
+
+            self.assertEqual(after["state"], "GATING")
+            self.assertEqual(set(ran_roles), {"code-reviewer", "code-tester"})
+            self.assertEqual(set(after["context"]["verification_results"].keys()), {"code-reviewer", "code-tester"})
+
+    def test_clean_unanimous_pass_skips_synthesizer_but_findings_invokes_it(self):
+        repo = self.root / "repo-synth"
+        base, head = _init_repo(repo)
+        db_path = self.root / "state" / "runner.sqlite3"
+        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path)
+        cand = {"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
+
+        def run_case(run_id: str, f1_findings: list[str]) -> tuple[list[str], dict]:
+            seen_steps: list[str] = []
+
+            def fake_cli(_cfg, _run, step_name, _cand, _prompt, _att, _now):
+                seen_steps.append(step_name)
+                findings = f1_findings if step_name.endswith(":finder1") else []
+                return 1000, 1001, CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    structured_output={
+                        "role": "code-reviewer",
+                        "verdict": "pass",
+                        "findings": findings,
+                        "checked_sha": head,
+                        "evidence": [f"checked:{step_name}"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                    stdout_log_path="",
+                    stderr_log_path="",
+                    error_detail=None,
+                    retry_after_sec=None,
+                )
+
+            with closing(store.connect(db_path)) as conn:
+                run = store.create_run(
+                    conn,
+                    run_id=run_id,
+                    plan_id="p",
+                    task_id="t",
+                    repo_root=str(repo),
+                    base_sha=base,
+                    max_retries=1,
+                    context={"task_snapshot": {"goal": "g", "write_paths": ["app.py"], "acceptance": ["ok"], "verification": []}},
+                    now=1000,
+                )
+                run = store.commit_step(conn, run_id, next_state="PLAN_VALIDATED", reason="f", context=run["context"], current_sha=head, now=1000)
+                ctx = dict(run["context"])
+                with patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_cli):
+                    _, outcome, _ = verifiers._run_code_review_deep(
+                        conn, cfg, run, ctx, spec,
+                        pick_candidate_fn=lambda _c, _s: cand,
+                        next_attempt_fn=store.next_attempt_number,
+                        now_fn=lambda: 1000,
+                    )
+                self.assertEqual(outcome, "done")
+                return seen_steps, ctx["verification_results"]["code-reviewer"]
+
+        # Clean pass -> synth skipped
+        steps_clean, res_clean = run_case("clean-pass", [])
+        self.assertEqual(set(steps_clean), {"verify:code-reviewer:finder1", "verify:code-reviewer:finder2"})
+        self.assertEqual(res_clean["verdict"], "pass")
+        self.assertTrue(res_clean.get("synthesizer_skipped"))
+
+        # Any finding (even NIT) -> synth still runs
+        steps_nit, res_nit = run_case("nit-pass", ["NIT: minor style"])
+        self.assertIn("verify:code-reviewer:synth", steps_nit)
+        self.assertNotIn("synthesizer_skipped", res_nit)
+
+    def test_scope_unittest_discover_commands(self):
+        cmd = "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"
+        self.assertEqual(
+            verifiers._scope_unittest_discover_commands(cmd, ["test/test_new.py", "test/test_extra.py"]),
+            [
+                "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_new.py -v",
+                "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_extra.py -v",
+            ],
+        )
+        # Explicit -p filter is left untouched.
+        filtered = "PYTHONPATH=src python3 -B -m unittest discover -s test -p test_lazy.py -v"
+        self.assertEqual(verifiers._scope_unittest_discover_commands(filtered, ["test/test_new.py"]), [filtered])
+        # Unrelated directory is left untouched.
+        self.assertEqual(verifiers._scope_unittest_discover_commands(cmd, ["other/test_x.py"]), [cmd])
+        # Non-unittest commands are left untouched.
+        self.assertEqual(verifiers._scope_unittest_discover_commands("pytest -q", ["test/test_new.py"]), ["pytest -q"])
+
+
+if __name__ == "__main__":
+    unittest.main()

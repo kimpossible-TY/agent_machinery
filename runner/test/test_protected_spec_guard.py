@@ -491,7 +491,7 @@ class ProtectedSpecGuardTests(unittest.TestCase):
                 ctx = dict(run["context"])
                 ctx["task_snapshot"]["goal"] = "Update annotation layout"
                 ctx["task_snapshot"]["acceptance"] = ["Preserve margin-only layout"]
-                spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False, "required": True}
+                spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False, "required": True, "skip_synth_on_clean_pass": False}
                 cand = {"executor": "codex", "id": "mock-prof", "model": "mock-model", "quota_group": "mock-qg"}
 
                 with patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_run_cli):

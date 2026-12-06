@@ -790,7 +790,60 @@ def _run_code_review_deep(
             ctx["verification_results"] = results
             return attempt_records, "done", None
 
-    # Both Finders completed -> run Parent Synthesizer
+    # Both Finders completed -> skip Parent Synthesizer on unanimous clean pass when inline diff was not truncated.
+    f1 = finders_done["finder1"]
+    f2 = finders_done["finder2"]
+    unanimous_clean_pass = (
+        bool(spec.get("skip_synth_on_clean_pass", True))
+        and not diff_bundle.get("inline_truncated")
+        and not diff_bundle.get("file_truncated")
+        and f1.get("verdict") == "pass"
+        and f2.get("verdict") == "pass"
+        and not (f1.get("findings") or [])
+        and not (f2.get("findings") or [])
+        and not (f1.get("unverified_items") or [])
+        and not (f2.get("unverified_items") or [])
+    )
+    if unanimous_clean_pass:
+        merged_ev: list[str] = []
+        for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), str(report_path)]:
+            if isinstance(item, str) and item and item not in merged_ev:
+                merged_ev.append(item)
+        merged_unverified: list[str] = []
+        for item in [*(f1.get("unverified_items") or []), *(f2.get("unverified_items") or [])]:
+            if isinstance(item, str) and item and item not in merged_unverified:
+                merged_unverified.append(item)
+        report_path.write_text(
+            f"review_status=complete\n"
+            f"task_id={run['task_id']}\n"
+            f"revision={run['base_sha']}..{run['current_sha']}\n"
+            f"review_revision={review_rev_str}\n"
+            f"diff_chars={diff_bundle['total_chars']}\n"
+            f"changed_files_count={len(changed_files)}\n"
+            f"finder1=completed\n"
+            f"finder2=completed\n"
+            f"synthesizer=skipped_unanimous_clean_pass\n"
+            f"verdict=pass\n\n"
+            f"## Findings\n- (none)\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": run["current_sha"],
+            "evidence": merged_ev,
+            "unverified_items": merged_unverified,
+            "next_action": None,
+            "review_base_sha": effective_base_sha,
+            "changed_files_count": len(changed_files),
+            "synthesizer_skipped": True,
+        }
+        ctx["verification_results"] = results
+        return attempt_records, "done", None
+
+    # Otherwise run Parent Synthesizer
     cand = pick_candidate_fn(ctx, spec)
     if cand is None:
         return attempt_records, "no_candidate", None
@@ -1449,6 +1502,30 @@ def _run_isolated_tester_cli(
     return started_at, finished_at, res
 
 
+def _scope_unittest_discover_commands(cmd: str, touched_py_tests: list[str]) -> list[str]:
+    """Narrow a full `unittest discover -s <dir>` command to touched Python test files via `-p <filename>`."""
+    m = re.search(r"(?<!\S)(-m\s+unittest\s+)discover\s+-s\s+([^\s]+)(.*)$", cmd)
+    if not m:
+        return [cmd]
+    rest = m.group(3)
+    # Preserve commands that already specify an explicit pattern (-p / --pattern) or top-level (-t).
+    if re.search(r"(?:^|\s)(?:-p|--pattern|-t|--top-level-directory)(?:\s|=)", rest):
+        return [cmd]
+    raw_dir = m.group(2).strip("'\"")
+    discover_dir = PurePosixPath(raw_dir)
+    matching = [
+        PurePosixPath(p) for p in touched_py_tests
+        if PurePosixPath(p).is_relative_to(discover_dir)
+    ]
+    if not matching or len(matching) > 4:
+        return [cmd]
+    prefix = cmd[: m.start()] + m.group(1)
+    return [
+        f"{prefix}discover -s {shlex.quote(p.parent.as_posix())} -p {shlex.quote(p.name)}{rest}"
+        for p in matching
+    ]
+
+
 def _run_code_test_isolated(
     conn,
     config: RunnerConfig,
@@ -1633,6 +1710,15 @@ def _run_code_test_isolated(
             p for p in tester_test_changes
             if p.endswith(".py") and (PurePosixPath(p).name.startswith("test") or PurePosixPath(p).name.endswith("_test.py"))
         ]
+        if (
+            touched_py_tests
+            and not ctx.get("review_only")
+            and bool(spec.get("scope_deterministic_tests", True))
+        ):
+            scoped_cmds: list[str] = []
+            for cmd in commands_to_run:
+                scoped_cmds.extend(_scope_unittest_discover_commands(cmd, touched_py_tests))
+            commands_to_run = scoped_cmds
         if touched_py_tests and not any(("unittest" in c or "pytest" in c) for c in commands_to_run):
             test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
             py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""

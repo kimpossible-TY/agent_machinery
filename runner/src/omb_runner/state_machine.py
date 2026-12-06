@@ -1,5 +1,6 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 from . import __version__
@@ -1580,6 +1582,130 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     if specialized_specs:
+        parallel_specialized_strategies = frozenset({"code-review-deep", "code-test-isolated", "egm-docs"})
+        parallel_specialized = [
+            s for s in specialized_specs
+            if s.get("strategy") in parallel_specialized_strategies and not s.get("resources")
+        ]
+        if len(parallel_specialized) >= 2:
+            # Pre-read max attempt counters on the main thread so worker threads never touch sqlite3.Connection.
+            attempt_counts: dict[str, int] = {
+                row["step_name"]: int(row["max_attempt"] or 0)
+                for row in conn.execute(
+                    "SELECT step_name, MAX(attempt) AS max_attempt FROM step_attempts WHERE run_id = ? GROUP BY step_name",
+                    (run_id,),
+                ).fetchall()
+            }
+            attempt_lock = threading.Lock()
+
+            def _thread_safe_next_attempt(_conn, _rid: str, step_name: str) -> int:
+                with attempt_lock:
+                    nxt = attempt_counts.get(step_name, 0) + 1
+                    attempt_counts[step_name] = nxt
+                    return nxt
+
+            def _run_spec_isolated(spec_item: dict):
+                local_ctx = copy.deepcopy(ctx)
+                recs, okind, preason = verifiers.run_specialized_verifier(
+                    None,
+                    config,
+                    run,
+                    local_ctx,
+                    spec_item,
+                    pick_candidate_fn=_pick_verifier_candidate,
+                    next_attempt_fn=_thread_safe_next_attempt,
+                    now_fn=now_fn,
+                )
+                return spec_item, local_ctx, recs, okind, preason
+
+            with ThreadPoolExecutor(max_workers=min(3, len(parallel_specialized))) as pool:
+                futs = [pool.submit(_run_spec_isolated, s) for s in parallel_specialized]
+                par_results = [fut.result() for fut in futs]
+
+            attempt_records: list[store.AttemptRecord] = []
+            results_map = dict(ctx.get("verification_results") or {})
+            substeps_map = dict(ctx.get("verifier_substeps") or {})
+            blocked_groups = list(ctx.get("blocked_quota_groups") or [])
+            disabled_profiles = list(ctx.get("disabled_profiles") or [])
+            quota_resets = list(ctx.get("quota_resets") or [])
+            retry_specs: list[dict] = []
+            no_cand_specs: list[dict] = []
+
+            for spec_item, local_ctx, recs, okind, _preason in par_results:
+                role = spec_item["role"]
+                attempt_records.extend(recs)
+                if role in (local_ctx.get("verification_results") or {}):
+                    results_map[role] = local_ctx["verification_results"][role]
+                if role in (local_ctx.get("verifier_substeps") or {}):
+                    substeps_map[role] = local_ctx["verifier_substeps"][role]
+                for g in local_ctx.get("blocked_quota_groups") or []:
+                    if g not in blocked_groups:
+                        blocked_groups.append(g)
+                for p in local_ctx.get("disabled_profiles") or []:
+                    if p not in disabled_profiles:
+                        disabled_profiles.append(p)
+                for rts in local_ctx.get("quota_resets") or []:
+                    if rts not in quota_resets:
+                        quota_resets.append(rts)
+                if okind == "retry":
+                    retry_specs.append(spec_item)
+                elif okind == "no_candidate":
+                    no_cand_specs.append(spec_item)
+
+            ctx["verification_results"] = results_map
+            ctx["verifier_substeps"] = substeps_map
+            ctx["blocked_quota_groups"] = blocked_groups
+            ctx["disabled_profiles"] = disabled_profiles
+            ctx["quota_resets"] = quota_resets
+
+            end_now = int(now_fn())
+            if retry_specs or no_cand_specs:
+                if retry_specs and all(_pick_verifier_candidate(ctx, s) is not None for s in retry_specs):
+                    return store.commit_step(
+                        conn,
+                        run_id,
+                        next_state="VERIFYING",
+                        reason="verifying_substep_retry",
+                        context=ctx,
+                        attempt_records=attempt_records,
+                        now=end_now,
+                    )
+                resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > end_now]
+                if resets:
+                    ctx["paused_from_state"] = "VERIFYING"
+                    return store.commit_step(
+                        conn,
+                        run_id,
+                        next_state="PAUSED_QUOTA",
+                        reason="verifying_quota_exhausted",
+                        context=ctx,
+                        pause_reason="quota_exhausted",
+                        resume_after=min(resets),
+                        attempt_records=attempt_records,
+                        now=end_now,
+                    )
+                return store.commit_step(
+                    conn,
+                    run_id,
+                    next_state="BLOCKED",
+                    reason="verifying_no_unblocked_candidates",
+                    context=ctx,
+                    attempt_records=attempt_records,
+                    now=end_now,
+                )
+
+            remaining_after = [s for s in specs if s["role"] not in ctx["verification_results"]]
+            next_state = "GATING" if not remaining_after else "VERIFYING"
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state=next_state,
+                reason="verifying_complete" if not remaining_after else "specialized_verifiers_parallel_completed",
+                context=ctx,
+                attempt_records=attempt_records,
+                now=end_now,
+            )
+
         spec = specialized_specs[0]
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", []))
         if res_keys:

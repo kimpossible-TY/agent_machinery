@@ -335,7 +335,7 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
                 )
 
             cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
-            spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
+            spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False, "skip_synth_on_clean_pass": False}
             with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 _, outcome, _ = verifiers._run_code_review_deep(
                     conn,
