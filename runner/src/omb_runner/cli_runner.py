@@ -1,5 +1,7 @@
 """Process-isolated CLI runner with timeout group kill, 429/auth classification, and output validation."""
+from contextlib import contextmanager
 from datetime import datetime
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -20,6 +22,10 @@ QUOTA_429_RE = re.compile(
 )
 AUTH_ERR_RE = re.compile(
     r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired token|authentication failed|auth(?:entication)? required)",
+    re.IGNORECASE,
+)
+TRANSIENT_ERR_RE = re.compile(
+    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b.*(?:bad gateway|service unavailable|gateway timeout))",
     re.IGNORECASE,
 )
 RETRY_DURATION_RE = re.compile(
@@ -148,6 +154,29 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+@contextmanager
+def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
+    """Serialize concurrent CLI invocations for rate-limited quota groups via an OS flock queue."""
+    if not quota_group or quota_group not in config.serialized_quota_groups:
+        yield
+        return
+    locks_dir = config.state_dir / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    safe_qg = re.sub(r"[^A-Za-z0-9_.-]+", "_", quota_group)
+    lock_path = locks_dir / f"qg-{safe_qg}.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"refusing symlink quota-group lock: {lock_path}")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
@@ -188,6 +217,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         log_dir=str(log_dir),
         attempt=req.attempt,
         result_kind=req.result_kind,
+        quota_group=req.quota_group,
     )
     cmd = adapter.build_command(req_with_schema, config, str(last_msg_path))
 
@@ -199,42 +229,43 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     exit_code: int | None = None
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
 
-    with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
-        try:
-            proc = subprocess.Popen(
-                cmd.argv,
-                cwd=cmd.cwd,
-                stdin=subprocess.PIPE if cmd.stdin_text is not None else subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            err_f.write((str(exc) + "\n").encode("utf-8", errors="replace"))
-            return CliResult(
-                status="nonzero_exit",
-                exit_code=127,
-                session_id=None,
-                structured_output=None,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail=f"spawn_failed:{exc.errno}",
-                retry_after_sec=None,
-            )
+    with _quota_group_queue_lock(config, req.quota_group):
+        with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
+            try:
+                proc = subprocess.Popen(
+                    cmd.argv,
+                    cwd=cmd.cwd,
+                    stdin=subprocess.PIPE if cmd.stdin_text is not None else subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                err_f.write((str(exc) + "\n").encode("utf-8", errors="replace"))
+                return CliResult(
+                    status="nonzero_exit",
+                    exit_code=127,
+                    session_id=None,
+                    structured_output=None,
+                    stdout_log_path=str(stdout_path),
+                    stderr_log_path=str(stderr_path),
+                    error_detail=f"spawn_failed:{exc.errno}",
+                    retry_after_sec=None,
+                )
 
-        try:
-            if cmd.stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-            exit_code = proc.wait(timeout=req.timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process_group(proc)
-            exit_code = proc.returncode
+            try:
+                if cmd.stdin_text is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                exit_code = proc.wait(timeout=req.timeout_sec)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(proc)
+                exit_code = proc.returncode
 
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
@@ -282,6 +313,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 stdout_log_path=str(stdout_path),
                 stderr_log_path=str(stderr_path),
                 error_detail="authentication_error_detected",
+                retry_after_sec=None,
+            )
+
+        if TRANSIENT_ERR_RE.search(combined_tail):
+            return CliResult(
+                status="transient_error",
+                exit_code=exit_code,
+                session_id=session_id,
+                structured_output=structured,
+                stdout_log_path=str(stdout_path),
+                stderr_log_path=str(stderr_path),
+                error_detail="transient_transport_error",
                 retry_after_sec=None,
             )
 

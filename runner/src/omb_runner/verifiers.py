@@ -581,6 +581,7 @@ def _run_fresh_verifier_cli(config: RunnerConfig, run: dict, step_name: str, can
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
+            quota_group=cand.get("quota_group"),
         ),
         config,
     )
@@ -1440,6 +1441,7 @@ def _run_isolated_tester_cli(
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
+            quota_group=cand.get("quota_group"),
         ),
         config,
     )

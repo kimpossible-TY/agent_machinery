@@ -1046,6 +1046,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             read_only=False,
             log_dir=str(rdir / "logs"),
             attempt=attempt,
+            quota_group=cand.get("quota_group"),
         ),
         config,
     )
@@ -1168,6 +1169,43 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             run_id,
             next_state="BLOCKED",
             reason="all_candidates_auth_error",
+            context=ctx,
+            attempt_record=attempt_rec,
+            now=finished_at,
+        )
+
+    if res.status == "transient_error":
+        transient_retries = dict(ctx.get("transient_retries", {}))
+        prev_retries = int(transient_retries.get(cand["id"], 0))
+        if prev_retries < 1:
+            transient_retries[cand["id"]] = prev_retries + 1
+            ctx["transient_retries"] = transient_retries
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="EXECUTING",
+                reason=f"transient_error_retry_{cand['id']}",
+                context=ctx,
+                attempt_record=attempt_rec,
+                now=finished_at,
+            )
+        ctx["active_candidate_idx"] = idx + 1
+        next_idx, _ = _pick_next_candidate(ctx)
+        if next_idx is not None:
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="EXECUTING",
+                reason=f"transient_error_fallback_from_{cand['id']}",
+                context=ctx,
+                attempt_record=attempt_rec,
+                now=finished_at,
+            )
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="transient_error_all_candidates_exhausted",
             context=ctx,
             attempt_record=attempt_rec,
             now=finished_at,
@@ -1327,6 +1365,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
             log_dir=str(rdir / "logs"),
             attempt=attempt_num,
             result_kind="verifier",
+            quota_group=cand.get("quota_group"),
         ),
         config,
     )
@@ -1393,6 +1432,17 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 )
             if cand["id"] not in disabled_profiles:
                 disabled_profiles.append(cand["id"])
+            needs_retry = True
+        elif res.status == "transient_error":
+            transient_retries = dict(ctx.get("verifier_transient_retries", {}))
+            key = f"{role}:{cand['id']}"
+            prev_retries = int(transient_retries.get(key, 0))
+            if prev_retries < 1:
+                transient_retries[key] = prev_retries + 1
+                ctx["verifier_transient_retries"] = transient_retries
+            else:
+                if cand["id"] not in disabled_profiles:
+                    disabled_profiles.append(cand["id"])
             needs_retry = True
         else:
             results_map[role] = {

@@ -35,6 +35,13 @@ def _positive_int_env(name: str, default: int) -> int:
     return value
 
 
+def _csv_tuple_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     runner_root: Path = RUNNER_ROOT
@@ -59,6 +66,7 @@ class RunnerConfig:
     default_cli_timeout_sec: int = 900
     default_gate_timeout_sec: int = 600
     default_lease_ttl_sec: int = 1800
+    serialized_quota_groups: tuple[str, ...] = ("aws-bedrock",)
 
     @classmethod
     def from_env(cls, *, state_dir: Path | None = None, db_path: Path | None = None) -> "RunnerConfig":
@@ -86,5 +94,9 @@ class RunnerConfig:
             default_gate_timeout_sec=_positive_int_env(
                 "OMB_RUNNER_GATE_TIMEOUT_SEC",
                 cls.default_gate_timeout_sec,
+            ),
+            serialized_quota_groups=_csv_tuple_env(
+                "OMB_SERIALIZED_QUOTA_GROUPS",
+                cls.serialized_quota_groups,
             ),
         )

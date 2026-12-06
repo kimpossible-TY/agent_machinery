@@ -1,0 +1,199 @@
+"""Per-quota-group flock queue serialization and transient transport error retry/fallback tests."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from omb_runner import cli_runner, state_machine, store
+from omb_runner.adapters.base import CliRequest, CliResult
+from omb_runner.config import RunnerConfig
+
+
+def _write_exec_script(path: Path, body: str) -> Path:
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+class QuotaGroupQueueAndTransientTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_serialized_quota_group_queues_concurrent_runs(self):
+        events_file = self.root / "events.log"
+        # Fake opencode script that logs start/end timestamps and emits valid worker JSON.
+        script = _write_exec_script(
+            self.root / "fake-opencode",
+            f"""
+python3 - "$*" <<'PY'
+import json, pathlib, sys, time
+events = pathlib.Path({str(events_file)!r})
+tag = sys.argv[1][-12:]
+with events.open("a", encoding="utf-8") as f:
+    f.write(f"START {{time.monotonic():.6f}} {{tag}}\\n")
+time.sleep(0.15)
+with events.open("a", encoding="utf-8") as f:
+    f.write(f"END {{time.monotonic():.6f}} {{tag}}\\n")
+print(json.dumps({{
+    "type": "text",
+    "sessionID": "ses_q",
+    "part": {{"text": json.dumps({{
+        "status": "completed",
+        "changed_files": [],
+        "commit_sha": None,
+        "test_summary": "ok",
+        "remaining_issues": [],
+        "question": None,
+    }})}}
+}}))
+PY
+""",
+        )
+        cfg = RunnerConfig(
+            state_dir=self.root / "state",
+            opencode_bin=str(script),
+            serialized_quota_groups=("aws-bedrock",),
+        )
+
+        def invoke(idx: int):
+            req = CliRequest(
+                run_id=f"q-{idx}",
+                step_name="exec",
+                repo_root=str(self.root),
+                executor="opencode",
+                model="amazon-bedrock/global.amazon.ergo-1.0",
+                effort="default",
+                prompt=f"prompt-run-{idx}",
+                quota_group="aws-bedrock",
+            )
+            return cli_runner.run_cli(req, cfg)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1, r2 = list(pool.map(invoke, (1, 2)))
+
+        self.assertEqual(r1.status, "ok")
+        self.assertEqual(r2.status, "ok")
+        lines = [ln.split() for ln in events_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 4)
+        # Strictly non-overlapping: first run must END before second run STARTs.
+        self.assertEqual([ln[0] for ln in lines], ["START", "END", "START", "END"])
+        self.assertLessEqual(float(lines[1][1]), float(lines[2][1]))
+        self.assertTrue((self.root / "state" / "locks" / "qg-aws-bedrock.lock").exists())
+
+    def test_econnreset_classified_as_transient_error_but_429_wins_when_both_present(self):
+        script_reset = _write_exec_script(
+            self.root / "fake-reset",
+            """printf '%s\\n' '{"type":"error","error":{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly"}}'
+exit 1""",
+        )
+        script_429_and_reset = _write_exec_script(
+            self.root / "fake-429-reset",
+            """printf '%s\\n' '{"type":"retry","error":{"type":"provider.rate-limit","message":"Too many requests","status":429}}'
+printf '%s\\n' '{"type":"error","error":{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly"}}'
+exit 1""",
+        )
+        req = CliRequest(
+            run_id="r-trans",
+            step_name="exec",
+            repo_root=str(self.root),
+            executor="opencode",
+            model="amazon-bedrock/global.amazon.ergo-1.0",
+            effort="default",
+            prompt="hello",
+            quota_group="aws-bedrock",
+        )
+        res_reset = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "s1", opencode_bin=str(script_reset)))
+        self.assertEqual(res_reset.status, "transient_error")
+        self.assertEqual(res_reset.error_detail, "transient_transport_error")
+
+        res_429 = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "s2", opencode_bin=str(script_429_and_reset)))
+        self.assertEqual(res_429.status, "quota_429")
+
+    def test_executing_transient_error_retries_once_then_falls_back_without_readiness_block(self):
+        conn = store.connect(self.root / "runner.sqlite3")
+        self.addCleanup(conn.close)
+        cands = [
+            {
+                "id": "opencode-ergo",
+                "executor": "opencode",
+                "model": "amazon-bedrock/global.amazon.ergo-1.0",
+                "effort": "default",
+                "environment": "local",
+                "quota_group": "aws-bedrock",
+            },
+            {
+                "id": "agy-neon-high",
+                "executor": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "environment": "local",
+                "quota_group": "google-primary",
+            },
+        ]
+        run = store.create_run(
+            conn,
+            run_id="run-transient",
+            plan_id="p",
+            task_id="t",
+            repo_root=str(self.root),
+            base_sha="a" * 40,
+            max_retries=2,
+            context={
+                "task_snapshot": {"goal": "g", "write_paths": ["a.py"], "acceptance": ["ok"], "verification": []},
+                "selector_input": {"goal": "g", "acceptance": ["ok"], "required_tools": ["repository", "shell"]},
+                "catalog_path": str(self.root / "catalog.json"),
+                "candidates": cands,
+                "active_candidate_idx": 0,
+                "readiness_path": str(self.root / "readiness.json"),
+            },
+            now=1000,
+        )
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            run = store.commit_step(conn, run["run_id"], next_state=st, reason="fixture", context=run["context"], now=1000)
+
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        transient_res = CliResult(
+            status="transient_error",
+            exit_code=1,
+            session_id="ses_ergo_1",
+            structured_output=None,
+            stdout_log_path="",
+            stderr_log_path="",
+            error_detail="transient_transport_error",
+            retry_after_sec=None,
+        )
+        with patch.object(state_machine, "run_cli", return_value=transient_res), \
+             patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+             patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
+            # 1st transient error -> retries same candidate (active_candidate_idx stays 0, session preserved).
+            after1 = state_machine._handle_executing(conn, cfg, run, lambda: 1001)
+            self.assertEqual(after1["state"], "EXECUTING")
+            self.assertEqual(after1["context"]["active_candidate_idx"], 0)
+            self.assertEqual(after1["context"]["transient_retries"], {"opencode-ergo": 1})
+            self.assertEqual(after1["context"]["resume_sessions"], {"opencode-ergo": "ses_ergo_1"})
+            mock_readiness.assert_not_called()
+
+            # 2nd transient error on same candidate -> falls back to next candidate without blocking readiness.
+            after2 = state_machine._handle_executing(conn, cfg, after1, lambda: 1002)
+            self.assertEqual(after2["state"], "EXECUTING")
+            self.assertEqual(after2["context"]["active_candidate_idx"], 1)
+            self.assertEqual(after2["context"].get("blocked_quota_groups", []), [])
+            mock_readiness.assert_not_called()
+
+    def test_config_from_env_parses_serialized_quota_groups(self):
+        with patch.dict(os.environ, {"OMB_SERIALIZED_QUOTA_GROUPS": "aws-bedrock, custom-api"}):
+            cfg = RunnerConfig.from_env(state_dir=self.root / "state")
+            self.assertEqual(cfg.serialized_quota_groups, ("aws-bedrock", "custom-api"))
+        with patch.dict(os.environ, {"OMB_SERIALIZED_QUOTA_GROUPS": ""}):
+            cfg = RunnerConfig.from_env(state_dir=self.root / "state")
+            self.assertEqual(cfg.serialized_quota_groups, ())
+
+
+if __name__ == "__main__":
+    unittest.main()

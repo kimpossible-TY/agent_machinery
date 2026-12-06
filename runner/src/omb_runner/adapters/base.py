@@ -22,11 +22,12 @@ class CliRequest:
     log_dir: str = ""
     attempt: int = 1
     result_kind: str = "worker"  # "worker" | "verifier"
+    quota_group: str | None = None
 
 
 @dataclass(frozen=True)
 class CliResult:
-    status: str  # ok | quota_429 | auth_error | timed_out | nonzero_exit | invalid_output | needs_input
+    status: str  # ok | quota_429 | auth_error | transient_error | timed_out | nonzero_exit | invalid_output | needs_input
     exit_code: int | None
     session_id: str | None
     structured_output: dict | None
