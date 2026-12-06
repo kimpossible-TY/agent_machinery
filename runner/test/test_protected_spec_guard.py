@@ -129,10 +129,11 @@ class ProtectedSpecGuardTests(unittest.TestCase):
                 ],
             )
 
-        for profile_path in (
-            RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json",
-            RUNNER_ROOT / "profiles" / "lagrangian.example.json",
-        ):
+        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
+        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
+        if local_lagrangian.is_file():
+            profile_paths.insert(0, local_lagrangian)
+        for profile_path in profile_paths:
             data = json.loads(profile_path.read_text(encoding="utf-8"))
             validated = repo_profile._validate_profile_dict(data, profile_path)
             self.assertEqual(
@@ -415,10 +416,11 @@ class ProtectedSpecGuardTests(unittest.TestCase):
             self.assertIn("openspec/specs/b/spec.md", excerpt)
             self.assertNotIn("SECRET", excerpt)
 
-        for profile_path in (
-            RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json",
-            RUNNER_ROOT / "profiles" / "lagrangian.example.json",
-        ):
+        profile_paths = [RUNNER_ROOT / "profiles" / "lagrangian.example.json"]
+        local_lagrangian = RUNNER_ROOT / "state" / "repo-profiles" / "lagrangian.json"
+        if local_lagrangian.is_file():
+            profile_paths.insert(0, local_lagrangian)
+        for profile_path in profile_paths:
             data = json.loads(profile_path.read_text(encoding="utf-8"))
             validated = repo_profile._validate_profile_dict(data, profile_path)
             rules = validated.get("review_spec_context_rules") or []

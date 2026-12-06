@@ -36,10 +36,10 @@ import json, pathlib, sys, time
 events = pathlib.Path({str(events_file)!r})
 tag = sys.argv[1][-12:]
 with events.open("a", encoding="utf-8") as f:
-    f.write(f"START {{time.monotonic():.6f}} {{tag}}\\n")
+    f.write(f"START {{time.time():.6f}} {{tag}}\\n")
 time.sleep(0.15)
 with events.open("a", encoding="utf-8") as f:
-    f.write(f"END {{time.monotonic():.6f}} {{tag}}\\n")
+    f.write(f"END {{time.time():.6f}} {{tag}}\\n")
 print(json.dumps({{
     "type": "text",
     "sessionID": "ses_q",
@@ -81,8 +81,11 @@ PY
         self.assertEqual(r2.status, "ok")
         lines = [ln.split() for ln in events_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(lines), 4)
-        # Strictly non-overlapping: first run must END before second run STARTs.
+        # Strictly non-overlapping: first run must END before second run STARTs, with matching tags.
         self.assertEqual([ln[0] for ln in lines], ["START", "END", "START", "END"])
+        self.assertEqual(lines[0][2], lines[1][2])
+        self.assertEqual(lines[2][2], lines[3][2])
+        self.assertNotEqual(lines[0][2], lines[2][2])
         self.assertLessEqual(float(lines[1][1]), float(lines[2][1]))
         self.assertTrue((self.root / "state" / "locks" / "qg-aws-bedrock.lock").exists())
 
