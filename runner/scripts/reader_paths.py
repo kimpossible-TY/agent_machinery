@@ -17,9 +17,10 @@ def verify_repo_path(rel_path, repo_root=None):
         raise ValueError(f"refusing symlink: {name}")
 
     def safe_relative(value):
+        parts = value.split("/")
         return (bool(value) and not posixpath.isabs(value)
                 and not any(c in value for c in "\0\n\r\\")
-                and not {".", "..", ".git"} & set(value.split("/")))
+                and not any(part in {".", ".."} or part.lower() == ".git" for part in parts))
 
     if not safe_relative(name):
         refuse()
@@ -41,9 +42,17 @@ def verify_repo_path(rel_path, repo_root=None):
     def internal_target(candidate):
         target = candidate.resolve(strict=True)
         relative = target.relative_to(root)
-        if target == root or ".git" in relative.parts:
+        if target == root or any(part.lower() == ".git" for part in relative.parts):
             refuse()
         return target
+
+    def has_symlink_component(relative):
+        current = root
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return False
 
     validated = {}
     visiting = set()
@@ -89,9 +98,9 @@ def verify_repo_path(rel_path, repo_root=None):
 
     try:
         # Most scan entries need no Git queries at all, including deleted files.
-        if full.resolve() == full and not full.is_symlink():
+        if full.resolve() == full and not has_symlink_component(path):
             return path
-        validate_components(name)
+        validate_components(path.as_posix())
         internal_target(full)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         refuse()

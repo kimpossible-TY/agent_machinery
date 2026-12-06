@@ -551,6 +551,23 @@ def handler_for_legacy():
         with patch.object(paths.subprocess, "check_output", side_effect=AssertionError("unexpected Git query")):
             self.assertEqual(paths.verify_repo_path("src/app.py"), Path("src/app.py"))
             self.assertEqual(paths.verify_repo_path("src/deleted.py"), Path("src/deleted.py"))
+            self.assertEqual(paths.verify_repo_path(".github/workflows/ci.yml"), Path(".github/workflows/ci.yml"))
+            self.assertEqual(paths.verify_repo_path(".gitignore"), Path(".gitignore"))
+
+    def test_repo_path_rejects_git_case_variants_invalid_chars_and_symlink_loops(self):
+        paths = self.reader_paths()
+        for name in ("", ".GIT", ".GIT/config", ".Git/HEAD", "src/.gIt/config",
+                     "src/app.py\0", "src/app.py\n", "src/app.py\r", "src\\app.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "refusing symlink:"):
+                paths.verify_repo_path(name)
+        (self.repo / "src/loop").symlink_to("loop")
+        (self.repo / "src/a").symlink_to("b")
+        (self.repo / "src/b").symlink_to("a")
+        for name in ("src/loop", "src/loop/child.py", "src/a/child.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "refusing symlink:"):
+                paths.verify_repo_path(name)
+        self.commit_link("tools/flow-reader/git-case.txt", "../../.GIT/config")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
 
     def test_directory_symlink_descendants_validate_physical_git_paths(self):
         _commit_file(self.repo, "src/shared/value.py", "value = True")
