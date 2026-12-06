@@ -27,6 +27,8 @@ class OpencodeAdapter:
             "json",
             "--model",
             req.model,
+            "--agent",
+            "plan" if req.read_only else "build",
             "--archived",
         ]
         if not req.read_only:

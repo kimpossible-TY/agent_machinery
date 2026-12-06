@@ -186,6 +186,30 @@ print(json.dumps({
             self.assertEqual(ok.session_id, "ses-oc-1")
             self.assertEqual(ok.structured_output["question"], "Which branch?")
 
+            from omb_runner.adapters.opencode import OpencodeAdapter
+            adapter = OpencodeAdapter()
+            write_cmd = adapter.build_command(
+                CliRequest(
+                    run_id="r3", step_name="exec", repo_root=str(root),
+                    executor="opencode", model="amazon-bedrock/global.amazon.ergo-1.0", effort="default",
+                    prompt="go", read_only=False,
+                ),
+                cfg,
+                str(root / "last.json"),
+            )
+            self.assertIn("--agent", write_cmd.argv)
+            self.assertEqual(write_cmd.argv[write_cmd.argv.index("--agent") + 1], "build")
+            ro_cmd = adapter.build_command(
+                CliRequest(
+                    run_id="r3", step_name="verify:code-reviewer", repo_root=str(root),
+                    executor="opencode", model="amazon-bedrock/global.amazon.ergo-1.0", effort="default",
+                    prompt="go", read_only=True,
+                ),
+                cfg,
+                str(root / "last.json"),
+            )
+            self.assertEqual(ro_cmd.argv[ro_cmd.argv.index("--agent") + 1], "plan")
+
     def test_timeout_kills_entire_process_group(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
