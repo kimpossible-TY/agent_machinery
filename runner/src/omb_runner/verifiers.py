@@ -317,7 +317,7 @@ def normalize_verification_specs(
                 if not isinstance(artifact_p, str) or not artifact_p.strip():
                     raise VerifierSpecError("gui_invalid_artifact_path")
                 ap_posix = PurePosixPath(artifact_p.strip())
-                if ap_posix.is_absolute() or ".." in ap_posix.parts:
+                if ".." in ap_posix.parts:
                     raise VerifierSpecError("gui_invalid_artifact_path")
                 artifact_p = artifact_p.strip()
             acc_p = item.get("acceptance_plan_path")
@@ -2362,7 +2362,8 @@ def _run_gui_verify(
     artifact_id: str | None = None
     if artifact_rel:
         try:
-            artifact_id = gui_backends.compute_artifact_id(repo_root / artifact_rel)
+            art_target = Path(artifact_rel) if Path(artifact_rel).is_absolute() else (repo_root / artifact_rel)
+            artifact_id = gui_backends.compute_artifact_id(art_target)
         except (OSError, ValueError) as exc:
             results = dict(ctx.get("verification_results") or {})
             results[role] = {

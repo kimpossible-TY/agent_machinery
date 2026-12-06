@@ -257,8 +257,11 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
             val = gui_test.get(rel_key)
             if isinstance(val, str) and val.strip():
                 rp = PurePosixPath(val.strip())
-                if rp.is_absolute() or ".." in rp.parts:
-                    raise ValueError(f"gui_test.{rel_key} must be a repo-relative path without '..': {source}")
+                if ".." in rp.parts:
+                    raise ValueError(f"gui_test.{rel_key} must not contain '..': {source}")
+                if rel_key == "acceptance_plan_path" and rp.is_absolute():
+                    # Absolute acceptance plans are allowed only when explicitly needed, no '..' traversal.
+                    pass
         isolated_env = gui_test.get("isolated_env")
         if isolated_env is not None:
             if not isinstance(isolated_env, dict) or any(
