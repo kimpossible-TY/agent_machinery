@@ -22,6 +22,23 @@ def _resolve_task_planner(hub: Path) -> str:
     return shutil.which("task-planner") or str(sibling)
 
 
+def _resolve_agent_desktop() -> str:
+    default = Path("/opt/homebrew/bin/agent-desktop")
+    if default.is_file():
+        return str(default)
+    return shutil.which("agent-desktop") or str(default)
+
+
+def _resolve_cua_driver() -> str:
+    standalone = Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
+    if standalone.is_file():
+        return str(standalone)
+    which = shutil.which("cua-driver")
+    if which:
+        return which
+    return str(standalone)
+
+
 def _int_range_env(
     name: str,
     default: int,
@@ -78,8 +95,12 @@ class RunnerConfig:
     verifier_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "verifier-result.schema.json"
     egm_plugin_root: Path = Path("/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1")
     jscpd_bin: str = "/opt/homebrew/bin/jscpd"
+    agent_desktop_bin: str = _resolve_agent_desktop()
+    cua_driver_bin: str = _resolve_cua_driver()
+    cua_driver_socket: str | None = None
     default_quota_cooldown_sec: int = 1800
     default_cli_timeout_sec: int = 900
+    default_gui_timeout_sec: int = 900
     default_gate_timeout_sec: int = 600
     default_lease_ttl_sec: int = 1800
     serialized_quota_groups: tuple[str, ...] = ("aws-bedrock",)
@@ -124,6 +145,13 @@ class RunnerConfig:
             cursor_bin=os.environ.get("OMB_CURSOR_BIN", cls.cursor_bin),
             egm_plugin_root=Path(os.environ.get("OMB_EGM_PLUGIN_ROOT", str(cls.egm_plugin_root))),
             jscpd_bin=os.environ.get("OMB_JSCPD_BIN", cls.jscpd_bin),
+            agent_desktop_bin=os.environ.get("OMB_AGENT_DESKTOP_BIN", _resolve_agent_desktop()),
+            cua_driver_bin=os.environ.get("OMB_CUA_DRIVER_BIN", _resolve_cua_driver()),
+            cua_driver_socket=(os.environ.get("OMB_CUA_DRIVER_SOCKET") or "").strip() or None,
+            default_gui_timeout_sec=_positive_int_env(
+                "OMB_RUNNER_GUI_TIMEOUT_SEC",
+                cls.default_gui_timeout_sec,
+            ),
             default_gate_timeout_sec=_positive_int_env(
                 "OMB_RUNNER_GATE_TIMEOUT_SEC",
                 cls.default_gate_timeout_sec,

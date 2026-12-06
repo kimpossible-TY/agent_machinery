@@ -38,6 +38,13 @@
       "agy-neon-high",
       "opencode-neon-high"
     ],
+    "gui_verification": [
+      "codex-terra",
+      "agy-neon-high",
+      "codex-sol",
+      "agy-hydrogen-high",
+      "opencode-neon-high"
+    ],
     "math": [
       "codex-sol",
       "agy-neon-high",

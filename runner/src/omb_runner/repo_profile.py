@@ -241,6 +241,38 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
             if "message" in rule and rule["message"] is not None and not isinstance(rule["message"], str):
                 raise ValueError(f"companion_path_rules[{idx}].message must be a string: {source}")
 
+    gui_test = data.get("gui_test")
+    if gui_test is not None:
+        if not isinstance(gui_test, dict):
+            raise ValueError(f"gui_test must be an object: {source}")
+        backend = gui_test.get("backend")
+        if backend is not None:
+            if not isinstance(backend, str) or backend not in ("auto", "cua", "agent-desktop"):
+                raise ValueError(f"gui_test.backend must be one of auto|cua|agent-desktop: {source}")
+        for str_key in ("artifact_path", "build_cmd", "launch_cmd", "acceptance_plan_path"):
+            val = gui_test.get(str_key)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(f"gui_test.{str_key} must be a non-empty string or null: {source}")
+        for rel_key in ("artifact_path", "acceptance_plan_path"):
+            val = gui_test.get(rel_key)
+            if isinstance(val, str) and val.strip():
+                rp = PurePosixPath(val.strip())
+                if rp.is_absolute() or ".." in rp.parts:
+                    raise ValueError(f"gui_test.{rel_key} must be a repo-relative path without '..': {source}")
+        isolated_env = gui_test.get("isolated_env")
+        if isolated_env is not None:
+            if not isinstance(isolated_env, dict) or any(
+                not isinstance(k, str) or not k.strip() or not isinstance(v, str)
+                for k, v in isolated_env.items()
+            ):
+                raise ValueError(f"gui_test.isolated_env must be a string-to-string mapping: {source}")
+        resources = gui_test.get("resources")
+        if resources is not None:
+            if not isinstance(resources, list) or any(
+                not isinstance(r, str) or not r.strip() for r in resources
+            ):
+                raise ValueError(f"gui_test.resources must be a list of non-empty strings: {source}")
+
     return data
 
 

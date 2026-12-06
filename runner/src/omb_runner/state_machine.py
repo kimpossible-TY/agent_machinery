@@ -166,6 +166,13 @@ def start_run(
     verify_egm_docs: list[str] | None = None,
     egm_preset: str = "light",
     verify_gui_external: bool = False,
+    verify_gui_background: bool = False,
+    verify_gui_live: bool = False,
+    gui_backend: str = "auto",
+    gui_artifact_path: str | None = None,
+    gui_build_cmd: str | None = None,
+    gui_launch_cmd: str | None = None,
+    authorize_live_gui: bool = False,
     decision_file: str | None = None,
     live_selector: bool = False,
     authorized: bool = False,
@@ -208,6 +215,12 @@ def start_run(
         verify_egm_docs=verify_egm_docs,
         egm_preset=egm_preset,
         verify_gui_external=verify_gui_external,
+        verify_gui_background=verify_gui_background,
+        verify_gui_live=verify_gui_live,
+        gui_backend=gui_backend,
+        gui_artifact_path=gui_artifact_path,
+        gui_build_cmd=gui_build_cmd,
+        gui_launch_cmd=gui_launch_cmd,
         review_base=review_base,
     )
 
@@ -261,6 +274,12 @@ def start_run(
         "verification_results": {},
         "verifier_substeps": {},
         "gui_results_submitted": False,
+        "live_gui_authorized": bool(authorize_live_gui),
+        "gui_background_completed": False,
+        "gui_background_results_path": None,
+        "gui_passed_cases": {},
+        "gui_deferred_cases": [],
+        "gui_built_sha": None,
     }
 
     store.create_run(
@@ -298,6 +317,14 @@ def start_review_run(
     copy_ignored_paths: list[str] | None = None,
     verify_egm_docs: list[str] | None = None,
     egm_preset: str = "light",
+    acceptance_plan_path: str | None = None,
+    verify_gui_background: bool = False,
+    verify_gui_live: bool = False,
+    gui_backend: str = "auto",
+    gui_artifact_path: str | None = None,
+    gui_build_cmd: str | None = None,
+    gui_launch_cmd: str | None = None,
+    authorize_live_gui: bool = False,
     decision_file: str | None = None,
     live_selector: bool = False,
     strict_unittest_log: bool = False,
@@ -326,7 +353,15 @@ def start_review_run(
     if not review_base_sha:
         raise RunnerError(f"invalid_review_base:{effective_base_ref}")
 
-    if not any([verify_roles, verify_spec_path, verify_deep_code, verify_code_test, verify_egm_docs]):
+    if not any([
+        verify_roles,
+        verify_spec_path,
+        verify_deep_code,
+        verify_code_test,
+        verify_egm_docs,
+        verify_gui_background,
+        verify_gui_live,
+    ]):
         verify_deep_code = True
 
     verification_specs = verifiers.normalize_verification_specs(
@@ -338,6 +373,12 @@ def start_review_run(
         copy_ignored_paths=copy_ignored_paths,
         verify_egm_docs=verify_egm_docs,
         egm_preset=egm_preset,
+        verify_gui_background=verify_gui_background,
+        verify_gui_live=verify_gui_live,
+        gui_backend=gui_backend,
+        gui_artifact_path=gui_artifact_path,
+        gui_build_cmd=gui_build_cmd,
+        gui_launch_cmd=gui_launch_cmd,
         review_base=effective_base_ref,
     )
 
@@ -395,7 +436,7 @@ def start_review_run(
         "review_only": True,
         "review_base_ref": effective_base_ref,
         "review_base_sha": review_base_sha,
-        "acceptance_plan_path": None,
+        "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
         "acceptance_results_path": None,
         "handoff_path": None,
         "selector_results_path": None,
@@ -429,6 +470,12 @@ def start_review_run(
         "verification_results": {},
         "verifier_substeps": {},
         "gui_results_submitted": False,
+        "live_gui_authorized": bool(authorize_live_gui),
+        "gui_background_completed": False,
+        "gui_background_results_path": None,
+        "gui_passed_cases": {},
+        "gui_deferred_cases": [],
+        "gui_built_sha": None,
     }
 
     store.create_run(
@@ -1265,8 +1312,13 @@ def _lookup_catalog_profile(ctx: dict, profile_id: str, blocked_groups: set, dis
     return None
 
 
-def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_profiles: set) -> dict | None:
-    """Pick the highest-ranked available local verifier from catalog routing_preferences.review."""
+def _pick_routing_preference_candidate(
+    ctx: dict,
+    pref_key: str,
+    blocked_groups: set,
+    disabled_profiles: set,
+) -> dict | None:
+    """Pick the highest-ranked available local verifier from catalog `routing_preferences.<pref_key>`."""
     cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
     if not cat_path or not Path(cat_path).is_file():
         return None
@@ -1277,8 +1329,8 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
     if not isinstance(cat, dict):
         return None
     routing_prefs = cat.get("routing_preferences")
-    review_order = routing_prefs.get("review") if isinstance(routing_prefs, dict) else None
-    if not isinstance(review_order, list) or not review_order:
+    pref_order = routing_prefs.get(pref_key) if isinstance(routing_prefs, dict) else None
+    if not isinstance(pref_order, list) or not pref_order:
         return None
 
     cand_by_id = {
@@ -1292,7 +1344,7 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
         if isinstance(p, dict) and isinstance(p.get("id"), str)
     }
 
-    for pid in review_order:
+    for pid in pref_order:
         if not isinstance(pid, str) or pid in disabled_profiles:
             continue
         cand = cand_by_id.get(pid)
@@ -1315,6 +1367,11 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
     return None
 
 
+def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_profiles: set) -> dict | None:
+    """Pick the highest-ranked available local verifier from catalog routing_preferences.review."""
+    return _pick_routing_preference_candidate(ctx, "review", blocked_groups, disabled_profiles)
+
+
 def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
@@ -1326,6 +1383,10 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                     return None
                 return cand
         return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
+    if spec.get("strategy") in ("gui-background", "gui-live"):
+        gui_cand = _pick_routing_preference_candidate(ctx, "gui_verification", blocked_groups, disabled_profiles)
+        if gui_cand is not None:
+            return gui_cand
     pinned = ctx.get("verifier_profile_id")
     if pinned:
         # Keep the review bar stable across an exec escalation: reviewers stay on the pre-escalation profile.
@@ -1710,8 +1771,21 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 now=end_now,
             )
 
-        spec = specialized_specs[0]
-        res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", []))
+        non_live = [s for s in specialized_specs if s.get("strategy") != "gui-live"]
+        spec = non_live[0] if non_live else specialized_specs[0]
+        needs_lease = not (
+            spec.get("strategy") == "gui-live"
+            and (
+                not ctx.get("live_gui_authorized")
+                or bool(ctx.get("gui_background_failed"))
+                or (
+                    spec.get("only_unresolved", True)
+                    and ctx.get("gui_background_completed")
+                    and not (ctx.get("gui_deferred_cases") or [])
+                )
+            )
+        )
+        res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
         if res_keys:
             ok, conflicts = store.acquire_leases(
                 conn,
@@ -2286,6 +2360,14 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["verification_results"] = {}
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
+    ctx["gui_background_completed"] = False
+    ctx["gui_background_failed"] = False
+    ctx["gui_background_results_path"] = None
+    ctx["gui_passed_cases"] = {}
+    ctx["gui_deferred_cases"] = []
+    ctx["gui_built_sha"] = None
+    ctx["gui_bound_acceptance_plan_path"] = None
+    ctx["gui_bound_plan_sha"] = None
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     pre_esc_verifier = _pick_verifier_candidate(ctx, {"role": "default"}) if retry_count >= ESCALATE_FROM_RETRY else None
@@ -2447,6 +2529,7 @@ def approve_run(
     note: str | None = None,
     acceptance_plan_path: str | None = None,
     acceptance_results_path: str | None = None,
+    authorize_live_gui: bool = False,
     run_now: bool = False,
     now_fn=time.time,
 ) -> dict:
@@ -2462,6 +2545,8 @@ def approve_run(
     if acceptance_results_path:
         ctx["acceptance_results_path"] = str(Path(acceptance_results_path).resolve())
         ctx["gui_results_submitted"] = True
+    if authorize_live_gui or run.get("pause_reason") == "awaiting_live_gui_authorization":
+        ctx["live_gui_authorized"] = True
     ctx["dry_run"] = False
     pending = ctx.get("pending_approval_step") or "MODEL_SELECTED"
 

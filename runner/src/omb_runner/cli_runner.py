@@ -228,6 +228,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         attempt=req.attempt,
         result_kind=req.result_kind,
         quota_group=req.quota_group,
+        env_overrides=req.env_overrides,
     )
     cmd = adapter.build_command(req_with_schema, config, str(last_msg_path))
 
@@ -237,7 +238,12 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
     timed_out = False
     exit_code: int | None = None
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    env = {**os.environ}
+    if req.env_overrides:
+        for k, v in req.env_overrides:
+            env[str(k)] = str(v)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["NO_COLOR"] = "1"
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     with _quota_group_queue_lock(config, req.quota_group):

@@ -23,6 +23,7 @@ class CliRequest:
     attempt: int = 1
     result_kind: str = "worker"  # "worker" | "verifier"
     quota_group: str | None = None
+    env_overrides: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

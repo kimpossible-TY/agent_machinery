@@ -68,6 +68,13 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_start.add_argument("--verify-egm-docs", action="append", dest="verify_egm_docs")
     p_start.add_argument("--egm-preset", choices=["light", "feature_spec", "implementation", "full"], default="light")
     p_start.add_argument("--verify-gui-external", action="store_true")
+    p_start.add_argument("--verify-gui-background", action="store_true")
+    p_start.add_argument("--verify-gui-live", action="store_true")
+    p_start.add_argument("--gui-backend", choices=["auto", "cua", "agent-desktop"], default="auto")
+    p_start.add_argument("--gui-artifact-path")
+    p_start.add_argument("--gui-build-cmd")
+    p_start.add_argument("--gui-launch-cmd")
+    p_start.add_argument("--authorize-live-gui", action="store_true")
     p_start.add_argument("--decision-file")
     p_start.add_argument("--live-selector", action="store_true")
     p_start.add_argument("--authorize", action="store_true")
@@ -94,6 +101,14 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--copy-ignored-path", action="append", dest="copy_ignored_paths")
     p_review.add_argument("--verify-egm-docs", action="append", dest="verify_egm_docs")
     p_review.add_argument("--egm-preset", choices=["light", "feature_spec", "implementation", "full"], default="light")
+    p_review.add_argument("--acceptance-plan")
+    p_review.add_argument("--verify-gui-background", action="store_true")
+    p_review.add_argument("--verify-gui-live", action="store_true")
+    p_review.add_argument("--gui-backend", choices=["auto", "cua", "agent-desktop"], default="auto")
+    p_review.add_argument("--gui-artifact-path")
+    p_review.add_argument("--gui-build-cmd")
+    p_review.add_argument("--gui-launch-cmd")
+    p_review.add_argument("--authorize-live-gui", action="store_true")
     p_review.add_argument("--decision-file")
     p_review.add_argument("--live-selector", action="store_true")
     p_review.add_argument("--strict-unittest-log", action="store_true")
@@ -108,6 +123,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_approve.add_argument("--note")
     p_approve.add_argument("--acceptance-plan")
     p_approve.add_argument("--acceptance-results")
+    p_approve.add_argument("--authorize-live-gui", action="store_true")
     p_approve.add_argument("--run-now", action="store_true")
 
     p_status = sub.add_parser("status")
@@ -228,6 +244,13 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     verify_egm_docs=args.verify_egm_docs,
                     egm_preset=args.egm_preset,
                     verify_gui_external=args.verify_gui_external,
+                    verify_gui_background=args.verify_gui_background,
+                    verify_gui_live=args.verify_gui_live,
+                    gui_backend=args.gui_backend,
+                    gui_artifact_path=args.gui_artifact_path,
+                    gui_build_cmd=args.gui_build_cmd,
+                    gui_launch_cmd=args.gui_launch_cmd,
+                    authorize_live_gui=args.authorize_live_gui,
                     decision_file=args.decision_file,
                     live_selector=args.live_selector,
                     authorized=args.authorize,
@@ -262,6 +285,14 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     copy_ignored_paths=args.copy_ignored_paths,
                     verify_egm_docs=args.verify_egm_docs,
                     egm_preset=args.egm_preset,
+                    acceptance_plan_path=args.acceptance_plan,
+                    verify_gui_background=args.verify_gui_background,
+                    verify_gui_live=args.verify_gui_live,
+                    gui_backend=args.gui_backend,
+                    gui_artifact_path=args.gui_artifact_path,
+                    gui_build_cmd=args.gui_build_cmd,
+                    gui_launch_cmd=args.gui_launch_cmd,
+                    authorize_live_gui=args.authorize_live_gui,
                     decision_file=args.decision_file,
                     live_selector=args.live_selector,
                     strict_unittest_log=args.strict_unittest_log,
@@ -283,6 +314,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     note=args.note,
                     acceptance_plan_path=args.acceptance_plan,
                     acceptance_results_path=args.acceptance_results,
+                    authorize_live_gui=args.authorize_live_gui,
                     run_now=args.run_now,
                     now_fn=now_fn,
                 )
