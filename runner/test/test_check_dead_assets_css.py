@@ -38,6 +38,17 @@ def _commit_file(repo, rel_path, content):
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _commit_symlink(repo, rel_path, target):
+    full = repo / rel_path
+    full.parent.mkdir(parents=True, exist_ok=True)
+    if full.is_symlink() or full.exists():
+        full.unlink()
+    full.symlink_to(target)
+    _git(repo, "add", "--", rel_path)
+    _git(repo, "commit", "-m", f"add symlink {rel_path}")
+    return _git(repo, "rev-parse", "HEAD")
+
+
 class CheckDeadAssetsCssTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -64,6 +75,52 @@ class CheckDeadAssetsCssTest(unittest.TestCase):
             f"expected ok={ok}, got rc={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}",
         )
         return result.stderr
+
+    def install_shared_symlink_web_fixture(self):
+        web = "tools/flow-reader/web"
+        _commit_file(
+            self.repo,
+            "tools/reader-common/icons/shared.svg",
+            "<svg></svg>\n",
+        )
+        _commit_symlink(self.repo, f"{web}/reader-common", "../../reader-common")
+        _commit_file(self.repo, f"{web}/app-icon-192.png", b"\x89PNG\r\n\x1a\n")
+        _commit_file(self.repo, f"{web}/app-icon-512.png", b"\x89PNG\r\n\x1a\n")
+        _commit_file(
+            self.repo,
+            f"{web}/manifest.webmanifest",
+            json.dumps(
+                {
+                    "name": "Reader",
+                    "icons": [
+                        {"src": "app-icon-192.png", "sizes": "192x192"},
+                        {"src": "app-icon-512.png", "sizes": "512x512"},
+                    ],
+                }
+            ),
+        )
+        _commit_file(self.repo, f"{web}/app.css", ".used-cls { color: green; }\n")
+        _commit_file(
+            self.repo,
+            f"{web}/app.js",
+            'document.querySelector(".used-cls");\n'
+            'const sharedIcon = "shared.svg";\n',
+        )
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(
+            self.repo,
+            f"{web}/assets.json",
+            json.dumps(
+                {
+                    "icons": [
+                        "app-icon-192.png",
+                        "app-icon-512.png",
+                        "reader-common/icons/shared.svg",
+                    ]
+                },
+                indent=2,
+            ),
+        )
 
     def test_referenced_svg_and_css_class_pass(self):
         _commit_file(self.repo, "tools/flow-reader/web/icons/play.svg", "<svg></svg>\n")
@@ -216,6 +273,123 @@ a[href$=".pdf"] {
         stderr = self.run_check("--web-root", "web", ok=False, env={"OMB_DIFF_BASE": base_sha})
         self.assertIn("dead CSS class '.new-dead'", stderr)
         self.assertNotIn("old-dead", stderr)
+
+    def test_tracked_internal_shared_symlink_and_webmanifest_pass_diff_and_all(self):
+        self.install_shared_symlink_web_fixture()
+        self.run_check(ok=True)
+        self.run_check("--all", ok=True)
+
+    def test_tracked_internal_shared_symlink_still_reports_dead_css_and_orphan_asset(self):
+        self.install_shared_symlink_web_fixture()
+        web = "tools/flow-reader/web"
+        _commit_file(
+            self.repo,
+            f"{web}/app.css",
+            ".used-cls { color: green; }\n.dead-cls { color: red; }\n",
+        )
+        stderr = self.run_check(ok=False)
+        self.assertIn("dead CSS class '.dead-cls'", stderr)
+
+        _commit_file(self.repo, f"{web}/orphan.svg", "<svg></svg>\n")
+        stderr = self.run_check(ok=False)
+        self.assertIn(f"{web}/orphan.svg: unreferenced web asset", stderr)
+
+        stderr = self.run_check("--all", ok=False)
+        self.assertIn("dead CSS class '.dead-cls'", stderr)
+        self.assertIn(f"{web}/orphan.svg: unreferenced web asset", stderr)
+
+    def test_home_assets_manifest_uses_webmanifest_without_self_reference(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, f"{web}/app-icon-192.png", b"\x89PNG\r\n\x1a\n")
+        _commit_file(self.repo, f"{web}/home-only.png", b"\x89PNG\r\n\x1a\n")
+        _commit_file(
+            self.repo,
+            f"{web}/manifest.webmanifest",
+            json.dumps({"icons": [{"src": "app-icon-192.png", "sizes": "192x192"}]}),
+        )
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(
+            self.repo,
+            f"{web}/home-assets.json",
+            json.dumps({"icons": ["app-icon-192.png", "home-only.png"]}),
+        )
+        stderr = self.run_check(ok=False)
+        self.assertIn("unreferenced asset entry 'home-only.png'", stderr)
+        self.assertNotIn("app-icon-192.png", stderr)
+
+    def test_untracked_internal_directory_and_file_symlinks_fail_closed(self):
+        _commit_file(
+            self.repo,
+            "tools/reader-common/shared.js",
+            "export const shared = true;\n",
+        )
+        _commit_file(self.repo, "tools/flow-reader/web/app.js", "// app\n")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        directory_link = self.repo / "tools/flow-reader/web/alias-dir"
+        directory_link.symlink_to("../../reader-common")
+        for args in ((), ("--all",)):
+            with self.subTest(kind="directory", args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn("refusing symlink:", stderr)
+        directory_link.unlink()
+
+        file_link = self.repo / "tools/flow-reader/web/alias-file.js"
+        file_link.symlink_to("../../reader-common/shared.js")
+        for args in ((), ("--all",)):
+            with self.subTest(kind="file", args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn("refusing symlink:", stderr)
+
+    def test_dirty_retargeted_tracked_symlink_fails_closed(self):
+        _commit_file(self.repo, "tools/reader-common/a.js", "export const a = true;\n")
+        _commit_file(self.repo, "tools/reader-other/b.js", "export const b = true;\n")
+        link_name = "tools/flow-reader/web/reader-common"
+        _commit_symlink(self.repo, link_name, "../../reader-common")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        link = self.repo / link_name
+        link.unlink()
+        link.symlink_to("../../reader-other")
+        for staged in (False, True):
+            if staged:
+                _git(self.repo, "add", "--", link_name)
+            for args in ((), ("--all",)):
+                with self.subTest(staged=staged, args=args):
+                    stderr = self.run_check(*args, ok=False)
+                    self.assertIn(f"refusing symlink: {link_name}", stderr)
+
+    def test_committed_escaping_symlink_fails_closed(self):
+        _commit_file(self.repo, "tools/flow-reader/web/app.js", "// app\n")
+        _commit_symlink(self.repo, "tools/flow-reader/escape", "../../../outside")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(self.repo, "tools/flow-reader/web/app.css", ".used-cls {}\n")
+        _commit_file(
+            self.repo,
+            "tools/flow-reader/web/app.js",
+            'document.querySelector(".used-cls");\n',
+        )
+        for args in ((), ("--all",)):
+            with self.subTest(args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn("refusing symlink: tools/flow-reader/escape", stderr)
+
+    def test_committed_dangling_symlink_fails_closed(self):
+        _commit_file(self.repo, "tools/reader-common/gone.svg", "<svg></svg>\n")
+        link_name = "tools/flow-reader/web/dangling.svg"
+        _commit_symlink(self.repo, link_name, "../../reader-common/gone.svg")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.repo / "tools/reader-common/gone.svg").unlink()
+        _commit_file(self.repo, "tools/flow-reader/web/app.css", ".used-cls {}\n")
+        _commit_file(
+            self.repo,
+            "tools/flow-reader/web/app.js",
+            'document.querySelector(".used-cls");\n',
+        )
+        for args in ((), ("--all",)):
+            with self.subTest(args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn(f"refusing symlink: {link_name}", stderr)
 
 
 if __name__ == "__main__":

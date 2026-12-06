@@ -7,12 +7,13 @@ import re
 import subprocess
 import sys
 
-from reader_paths import changed_files
+from reader_paths import changed_files, git_ls_files, verify_repo_path
 
 ASSET_EXTENSIONS = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff2", ".ico", ".gif", ".woff"}
-ASSET_CORPUS_EXTENSIONS = {".js", ".mjs", ".ts", ".tsx", ".html", ".css", ".py", ".json"}
+ASSET_CORPUS_EXTENSIONS = {".js", ".mjs", ".ts", ".tsx", ".html", ".css", ".py", ".json", ".webmanifest"}
 CSS_CORPUS_EXTENSIONS = {".js", ".mjs", ".ts", ".tsx", ".html", ".py"}
 EXCLUDED_PARTS = {"tests", "test", "vendor", "node_modules"}
+MANIFEST_NAMES = {"assets.json", "home-assets.json"}
 GROUP_AT_RULES = {"media", "supports", "container", "layer", "scope", "document", "starting-style"}
 
 CSS_COMMENT_OR_STRING = re.compile(
@@ -28,21 +29,19 @@ DYNAMIC_PREFIX_PATTERNS = (
 )
 
 
-def _check_not_symlink(path):
-    if path.resolve() != Path.cwd().resolve() / path:
-        sys.exit(f"refusing symlink: {path}")
+def _repo_files(*prefixes):
+    try:
+        return list(git_ls_files(*prefixes))
+    except ValueError as exc:
+        sys.exit(str(exc))
 
 
-def _git_ls_files(*prefixes):
-    cmd = ["git", "ls-files", "-co", "--exclude-standard", "-z"]
-    if prefixes:
-        cmd.extend(["--", *prefixes])
-    output = subprocess.check_output(cmd)
-    for name in sorted(set(os.fsdecode(output).split("\0")) - {""}):
-        path = Path(name)
-        _check_not_symlink(path)
-        if path.is_file():
-            yield path
+def _manifest_candidate_is_file(candidate):
+    try:
+        verify_repo_path(candidate)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    return candidate.is_file()
 
 
 def _strip_preserve_newlines(match):
@@ -120,14 +119,14 @@ def _collect_asset_manifest_entries(data):
 def _load_corpora():
     asset_chunks = []
     css_chunks = []
-    for path in _git_ls_files():
+    for path in _repo_files():
         if EXCLUDED_PARTS & set(path.parts):
             continue
         suffix = path.suffix.lower()
         if suffix not in ASSET_CORPUS_EXTENSIONS:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
-        if path.name != "assets.json":
+        if path.name not in MANIFEST_NAMES:
             asset_chunks.append(text)
         if suffix in CSS_CORPUS_EXTENSIONS:
             css_chunks.append(text)
@@ -191,7 +190,7 @@ def main():
 
     merge_base = None
     if args.all:
-        candidates = list(_git_ls_files(web_root_str))
+        candidates = _repo_files(web_root_str)
     else:
         try:
             merge_base = subprocess.check_output(
@@ -200,8 +199,10 @@ def main():
                 stderr=subprocess.PIPE,
             ).strip()
             candidates = list(changed_files(merge_base, web_root_str))
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except subprocess.CalledProcessError as exc:
             sys.exit(f"failed to resolve diff against {args.base}: {exc}")
+        except ValueError as exc:
+            sys.exit(str(exc))
 
     asset_files = []
     manifest_files = []
@@ -212,7 +213,7 @@ def main():
         suffix = path.suffix.lower()
         if suffix in ASSET_EXTENSIONS:
             asset_files.append(path)
-        elif path.name == "assets.json":
+        elif path.name in MANIFEST_NAMES:
             manifest_files.append(path)
         elif suffix == ".css":
             css_files.append(path)
@@ -227,7 +228,6 @@ def main():
         if not _asset_referenced(asset_path.name, asset_corpus):
             errors.append(f"{asset_path.as_posix()}: unreferenced web asset")
 
-    cwd_resolved = Path.cwd().resolve()
     for manifest_path in manifest_files:
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -242,11 +242,9 @@ def main():
             possible = [manifest_path.parent / entry_rel, web_root / entry_rel, entry_rel]
             found = None
             for candidate in possible:
-                if candidate.is_file():
-                    resolved = candidate.resolve()
-                    if resolved == cwd_resolved / candidate or str(resolved).startswith(str(cwd_resolved) + os.sep):
-                        found = candidate
-                        break
+                if _manifest_candidate_is_file(candidate):
+                    found = candidate
+                    break
             if found is None:
                 errors.append(f"{manifest_path.as_posix()}: missing asset entry '{entry}'")
             elif not _asset_referenced(entry_rel.name, asset_corpus):
