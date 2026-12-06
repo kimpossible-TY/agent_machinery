@@ -43,8 +43,8 @@ class GeminiPolicyTests(unittest.TestCase):
 
     def test_local_catalog_structure_inactivity_and_removed_models(self):
         profiles = self.local_catalog["profiles"]
-        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-11-25-v3")
-        self.assertEqual(len(profiles), 15)
+        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-06-v4")
+        self.assertEqual(len(profiles), 16)
         self.assertTrue(all(p["availability"] == "unknown" for p in profiles))
         self.assertTrue(all(not p.get("fallback_only", False) for p in profiles))
 
@@ -60,8 +60,19 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertTrue(removed_ids.isdisjoint(by_id))
         self.assertFalse(any("carbon" in p["model"].lower() or "carbon" in p["id"].lower() for p in profiles))
 
-        non_gemini_ids = {"codex-luna", "codex-terra", "codex-sol", "codex-sol-deep", "opencode-deepseek"}
+        non_gemini_ids = {
+            "codex-luna",
+            "codex-terra",
+            "codex-sol",
+            "codex-sol-deep",
+            "opencode-ergo",
+            "opencode-deepseek",
+        }
         self.assertTrue(non_gemini_ids.issubset(by_id))
+        self.assertEqual(
+            {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-ergo", "executor": "opencode", "model": "amazon-bedrock/global.amazon.ergo-1.0", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "aws-bedrock"},
+        )
         gemini_profiles = [p for p in profiles if p["id"] not in non_gemini_ids]
         self.assertEqual(len(gemini_profiles), 10)
         for p in gemini_profiles:
@@ -95,8 +106,8 @@ class GeminiPolicyTests(unittest.TestCase):
         catalog = self.activated_catalog()
         cases = [
             ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
-            ("implementation", 2, ["codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
-            ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
+            ("implementation", 2, ["opencode-ergo", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
+            ("implementation", 3, ["opencode-ergo", "codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("math", 2, ["codex-sol", "agy-neon-high"]),
             ("analysis", 2, ["agy-neon-high", "opencode-neon-high", "codex-terra"]),
@@ -235,7 +246,7 @@ class GeminiPolicyTests(unittest.TestCase):
         # Partial / Revmux-filtered catalog keeps routing_preferences while only retaining a subset of profiles
         revmux_partial = {**catalog, "profiles": [p for p in catalog["profiles"] if p["executor"] == "opencode"]}
         partial_res = route({**self.base_task, "routing_intent": "implementation"}, revmux_partial, decision_for_tier(2))
-        self.assertEqual(partial_res["selection"]["id"], "opencode-hydrogen-high")
+        self.assertEqual(partial_res["selection"]["id"], "opencode-ergo")
 
         partial_deep = route({**self.base_task, "routing_intent": "deep_reasoning"}, revmux_partial, decision_for_tier(3))
         self.assertEqual(partial_deep["selection"]["id"], "opencode-neon-xhigh")
@@ -256,7 +267,7 @@ class GeminiPolicyTests(unittest.TestCase):
             first = recommend(task, catalog, fixture, state)
             self.assertEqual(first["status"], "assigned")
             self.assertEqual(first["task_id"], task["task_id"])
-            self.assertEqual(first["selection"]["id"], "codex-terra")
+            self.assertEqual(first["selection"]["id"], "opencode-ergo")
             self.assertTrue(first["simulation"])
             self.assertFalse(first["execution_authorized"])
 
@@ -273,7 +284,7 @@ class GeminiPolicyTests(unittest.TestCase):
 
             # Previously selected profile becomes unavailable -> needs_review
             for p in catalog["profiles"]:
-                if p["id"] == "codex-terra":
+                if p["id"] == "opencode-ergo":
                     p["availability"] = "unavailable"
             with patch("model_selector.cli.read_api_key") as read_key, \
                  patch("model_selector.cli.evaluate") as api:

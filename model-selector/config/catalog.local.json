@@ -1,6 +1,6 @@
 {
-  "version": "local-candidates-2026-11-25-v3",
-  "readiness_note": "Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy. Execution readiness remains unknown on all profiles.",
+  "version": "local-candidates-2026-12-06-v4",
+  "readiness_note": "Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon and 2026-12-06 for Amazon Ergo 1.0 on Bedrock via OpenCode; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy. Execution readiness remains unknown on all profiles in the static catalog (see .state/readiness.local.json for verified runtime readiness).",
   "routing_preferences": {
     "routine": [
       "codex-luna",
@@ -11,6 +11,7 @@
       "opencode-hydrogen-medium"
     ],
     "implementation": [
+      "opencode-ergo",
       "codex-terra",
       "agy-hydrogen-high",
       "opencode-deepseek",
@@ -110,6 +111,23 @@
       "usage_rank": 4,
       "latency_rank": 4,
       "priority": 4,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
+      "id": "opencode-ergo",
+      "executor": "opencode",
+      "model": "amazon-bedrock/global.amazon.ergo-1.0",
+      "effort": "default",
+      "quota_group": "aws-bedrock",
+      "capability_tier": 3,
+      "usage_rank": 2,
+      "latency_rank": 1,
+      "priority": 5,
       "environment": "local",
       "tools": [
         "repository",

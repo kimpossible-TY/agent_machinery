@@ -1,8 +1,9 @@
-# Local execution candidates — 2026-11-20
+# Local execution candidates — 2026-12-06
 
-`config/catalog.local.json` defines 15 execution profiles (5 non-Gemini, 6 Gemini
-Hydrogen, and 4 Gemini Neon) whose model IDs were observed against the installed
-tools (updated on 2026-11-20 for the Gemini Hydrogen + Neon scheme).
+`config/catalog.local.json` defines 16 execution profiles (6 non-Gemini including
+`opencode-ergo`, 6 Gemini Hydrogen, and 4 Gemini Neon) whose model IDs were
+observed against the installed tools (updated on 2026-12-06 to add Amazon Ergo
+1.0 via OpenCode Bedrock).
 `docs/model-inventory.json` records model-list observations from Codex's local
 cache, `agy models`, and `opencode models`, while execution readiness across all
 listed executors remains `unknown`. Credentials, account identities, cache prompts,
@@ -27,6 +28,7 @@ use `effort: "model-defined"`.
 | `codex-terra` | `codex` / `gpt-6.1-terra` | `high` | 2 | Normal coding | `chatgpt-primary` |
 | `codex-sol` | `codex` / `gpt-6.1-sol` | `high` | 3 | Complex coding, review, math | `chatgpt-primary` |
 | `codex-sol-deep` | `codex` / `gpt-6.1-sol` | `xhigh` | 3 | Deep coding / reasoning | `chatgpt-primary` |
+| `opencode-ergo` | `opencode` / `amazon-bedrock/global.amazon.ergo-1.0` | `default` | 3 | Primary implementation worker (escalates to Sol/Neon) | `aws-bedrock` |
 | `opencode-deepseek` | `opencode` / `opencode/deepseek-v4.1-flash-free` | `default` | 1 | Small documents/configuration | `opencode-free` |
 | `agy-hydrogen-low` | `agy` / `gemini-4-hydrogen-low` | `low` | 1 | Routine / simple tasks | `google-primary` |
 | `opencode-hydrogen-low` | `opencode` / `google/antigravity-gemini-4-hydrogen-low` | `model-defined` | 1 | Routine / simple tasks (OpenCode fallback) | `google-primary` |
@@ -50,7 +52,7 @@ The following profiles and model families are **not** current candidates in
 
 - **Retired Gemini 3.8 Flash (`agy-flash`, `opencode-flash`)**: removed from the
   2026-11-20 candidate catalog; routine tasks route through Hydrogen (`low` /
-  `medium`). None of the 15 active catalog entries set `fallback_only`.
+  `medium`). None of the 16 active catalog entries set `fallback_only`.
 - **Retired Gemini 4 Argon (`agy-argon`, `opencode-gemini`)**: superseded by the
   Gemini 4 Hydrogen + Neon scheme.
 - **Retired Hydrogen `xhigh` (`agy-hydrogen-xhigh`, `opencode-hydrogen-xhigh`)**:
@@ -67,7 +69,7 @@ is optional. These are the v3 preferences after hard eligibility and tier filter
 | Intent | Priority order |
 | --- | --- |
 | `routine` | `codex-luna` → `agy-hydrogen-low` → `opencode-deepseek` → `opencode-hydrogen-low` → `agy-hydrogen-medium` → `opencode-hydrogen-medium` |
-| `implementation` | `codex-terra` → `agy-hydrogen-high` → `opencode-deepseek` → `opencode-hydrogen-high` → `codex-sol` → `agy-neon-high` → `opencode-neon-high` |
+| `implementation` | `opencode-ergo` → `codex-terra` → `agy-hydrogen-high` → `opencode-deepseek` → `opencode-hydrogen-high` → `codex-sol` → `agy-neon-high` → `opencode-neon-high` |
 | `deep_reasoning` | `agy-neon-xhigh` → `opencode-neon-xhigh` → `agy-neon-high` → `opencode-neon-high` |
 | `analysis` | `agy-neon-high` → `opencode-neon-high` → `codex-terra` → `agy-neon-xhigh` → `opencode-neon-xhigh` |
 | `review` | `codex-sol` → `agy-neon-high` → `opencode-neon-high` |
@@ -86,7 +88,7 @@ Omitted or unmapped `routing_intent` values and catalogs lacking
 `quality`, or `economy`). When a catalog configures `"fallback_only": true` on a
 profile, `core.py` sorts it behind all other eligible candidates under every
 `preference` and `routing_intent` (selected automatically only when fallback-only
-profiles alone qualify, or explicitly via `requested_profile`). None of the 15
+profiles alone qualify, or explicitly via `requested_profile`). None of the 16
 profiles in `config/catalog.local.json` use `fallback_only`.
 
 ## Readiness, shared Google quota, and verification boundary
@@ -101,7 +103,7 @@ All 10 `agy` and `opencode` Gemini profiles (6 Hydrogen and 4 Neon) share
 `quota_group: "google-primary"`. After a 429, PM submits a revised request with
 a new `task_id` and records `google-primary` in `blocked_quota_groups`,
 excluding all Gemini profiles across both `agy` and `opencode` from selection
-and fallbacks. When no independent profile (`chatgpt-primary` or `opencode-free`)
+and fallbacks. When no independent profile (`chatgpt-primary`, `aws-bedrock`, or `opencode-free`)
 qualifies, routing returns `unavailable`.
 
 Effort `model-defined` and `default` indicate omitting a separate effort flag
