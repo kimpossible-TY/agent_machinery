@@ -36,12 +36,39 @@ def _repo_files(*prefixes):
         sys.exit(str(exc))
 
 
-def _manifest_candidate_is_file(candidate):
+def _verify_repo_path(path):
     try:
-        verify_repo_path(candidate)
+        verify_repo_path(path)
     except ValueError as exc:
         sys.exit(str(exc))
-    return candidate.is_file()
+
+
+def _manifest_candidate_is_file(candidate):
+    path = Path(candidate)
+    if path.exists() or path.is_symlink():
+        _verify_repo_path(path)
+        return path.is_file()
+
+    # A missing final component must not hide an invalid symlink prefix. Validate
+    # every symlink prefix (including dangling links), then validate the resolved
+    # path so .git/backslash/traversal components still fail closed.
+    has_symlink_prefix = False
+    current = Path()
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            has_symlink_prefix = True
+            _verify_repo_path(current)
+    if not has_symlink_prefix:
+        _verify_repo_path(path)
+        return False
+    try:
+        resolved = path.resolve(strict=False).relative_to(Path.cwd().resolve())
+    except (OSError, RuntimeError, ValueError):
+        _verify_repo_path(path)
+        return False
+    _verify_repo_path(resolved)
+    return False
 
 
 def _strip_preserve_newlines(match):
@@ -232,7 +259,7 @@ def main():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"{manifest_path.as_posix()}: invalid assets.json: {exc}")
+            errors.append(f"{manifest_path.as_posix()}: invalid {manifest_path.name}: {exc}")
             continue
         for entry in _collect_asset_manifest_entries(data):
             entry_rel = Path(entry.lstrip("/"))

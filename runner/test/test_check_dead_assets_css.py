@@ -391,6 +391,147 @@ a[href$=".pdf"] {
                 stderr = self.run_check(*args, ok=False)
                 self.assertIn(f"refusing symlink: {link_name}", stderr)
 
+    def test_missing_manifest_entry_through_tracked_symlink_reports_missing(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, "tools/reader-common/icons/shared.svg", "<svg></svg>\n")
+        _commit_symlink(self.repo, f"{web}/reader-common", "../../reader-common")
+        _commit_file(self.repo, f"{web}/app.js", 'const icon = "shared.svg";\n')
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(
+            self.repo,
+            f"{web}/assets.json",
+            json.dumps(
+                {
+                    "icons": [
+                        "reader-common/icons/shared.svg",
+                        "reader-common/icons/missing.svg",
+                    ]
+                }
+            ),
+        )
+        _commit_file(self.repo, f"{web}/app.css", ".dead-cls { color: red; }\n")
 
-if __name__ == "__main__":
-    unittest.main()
+        for args in ((), ("--all",)):
+            with self.subTest(args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn(
+                    f"{web}/assets.json: missing asset entry 'reader-common/icons/missing.svg'",
+                    stderr,
+                )
+                self.assertIn("dead CSS class '.dead-cls'", stderr)
+                self.assertNotIn("refusing symlink:", stderr)
+
+    def test_manifest_candidate_fallback_past_valid_tracked_symlink_succeeds(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, "tools/reader-common/icons/shared.svg", "<svg></svg>\n")
+        _commit_file(self.repo, f"{web}/icons/play.svg", "<svg></svg>\n")
+        _commit_symlink(self.repo, f"{web}/sub/icons", "../../../reader-common/icons")
+        _commit_file(self.repo, f"{web}/app.js", 'const icon = "play.svg";\n')
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        # manifest_path.parent / entry_rel probes a missing target under a valid
+        # tracked symlink first; web_root / entry_rel must still be considered.
+        _commit_file(
+            self.repo,
+            f"{web}/sub/assets.json",
+            json.dumps({"icons": ["icons/play.svg"]}),
+        )
+        self.run_check(ok=True)
+        self.run_check("--all", ok=True)
+
+    def test_manifest_repo_root_fallback_past_valid_tracked_symlink_succeeds(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, "tools/reader-common/icons/shared.svg", "<svg></svg>\n")
+        _commit_symlink(self.repo, f"{web}/reader-common", "../../reader-common")
+        _commit_file(self.repo, "reader-common/icons/root-only.svg", "<svg></svg>\n")
+        _commit_file(self.repo, f"{web}/app.js", 'const icon = "root-only.svg";\n')
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(
+            self.repo,
+            f"{web}/assets.json",
+            json.dumps({"icons": ["reader-common/icons/root-only.svg"]}),
+        )
+        self.run_check(ok=True)
+        self.run_check("--all", ok=True)
+
+    def test_manifest_gitignored_untracked_escaping_and_dangling_symlinks_fail_closed(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, "tools/reader-common/icons/shared.svg", "<svg></svg>\n")
+        _commit_file(
+            self.repo,
+            ".gitignore",
+            "ignored-link\nignored-escape\nignored-dangling.svg\n",
+        )
+        _commit_file(
+            self.repo,
+            f"{web}/app.js",
+            'const a = "shared.svg"; const b = "secret.png"; '
+            'const c = "ignored-dangling.svg";\n',
+        )
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        ignored_internal = self.repo / f"{web}/ignored-link"
+        ignored_internal.symlink_to("../../reader-common")
+        _commit_file(
+            self.repo,
+            f"{web}/assets.json",
+            json.dumps({"icons": ["ignored-link/icons/shared.svg"]}),
+        )
+        for args in ((), ("--all",)):
+            with self.subTest(kind="ignored-internal", args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn("refusing symlink:", stderr)
+        ignored_internal.unlink()
+
+        with tempfile.TemporaryDirectory() as outside:
+            (Path(outside) / "secret.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            ignored_escape = self.repo / f"{web}/ignored-escape"
+            ignored_escape.symlink_to(outside)
+            _commit_file(
+                self.repo,
+                f"{web}/assets.json",
+                json.dumps({"icons": ["ignored-escape/secret.png"]}),
+            )
+            for args in ((), ("--all",)):
+                with self.subTest(kind="ignored-escape", args=args):
+                    stderr = self.run_check(*args, ok=False)
+                    self.assertIn("refusing symlink:", stderr)
+            ignored_escape.unlink()
+
+        ignored_dangling = self.repo / f"{web}/ignored-dangling.svg"
+        ignored_dangling.symlink_to("../../reader-common/nope.svg")
+        _commit_file(
+            self.repo,
+            f"{web}/assets.json",
+            json.dumps({"icons": ["ignored-dangling.svg"]}),
+        )
+        for args in ((), ("--all",)):
+            with self.subTest(kind="ignored-dangling", args=args):
+                stderr = self.run_check(*args, ok=False)
+                self.assertIn("refusing symlink:", stderr)
+
+    def test_manifest_invalid_path_components_under_tracked_symlink_fail_closed(self):
+        web = "tools/flow-reader/web"
+        _commit_file(self.repo, "tools/reader-common/icons/shared.svg", "<svg></svg>\n")
+        _commit_symlink(self.repo, f"{web}/reader-common", "../../reader-common")
+        _commit_file(self.repo, f"{web}/app.js", 'const icon = "shared.svg";\n')
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        for entry in ("reader-common/.git/config.png", "reader-common/bad\\name.png"):
+            with self.subTest(entry=entry):
+                _commit_file(
+                    self.repo,
+                    f"{web}/assets.json",
+                    json.dumps({"icons": [entry]}),
+                )
+                for args in ((), ("--all",)):
+                    stderr = self.run_check(*args, ok=False)
+                    self.assertIn("refusing symlink:", stderr)
+
+    def test_home_assets_invalid_json_message_uses_manifest_name(self):
+        web = "tools/flow-reader/web"
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(self.repo, f"{web}/home-assets.json", "{not json")
+        stderr = self.run_check(ok=False)
+        self.assertIn(f"{web}/home-assets.json: invalid home-assets.json:", stderr)
+        self.assertNotIn("invalid assets.json:", stderr)
