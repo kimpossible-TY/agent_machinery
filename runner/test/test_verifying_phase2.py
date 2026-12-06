@@ -133,7 +133,11 @@ else:
 """,
             )
             old_agy = os.environ.get("OMB_AGY_BIN")
+            old_max_par = os.environ.get("OMB_MAX_PARALLEL_VERIFIERS")
+            old_ser_qg = os.environ.get("OMB_SERIALIZED_QUOTA_GROUPS")
             os.environ["OMB_AGY_BIN"] = mock_agy
+            os.environ["OMB_MAX_PARALLEL_VERIFIERS"] = "3"
+            os.environ["OMB_SERIALIZED_QUOTA_GROUPS"] = ""
             try:
                 t_start = time.monotonic()
                 code, res = self._run_cli([
@@ -161,6 +165,14 @@ else:
                     os.environ.pop("OMB_AGY_BIN", None)
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
+                if old_max_par is None:
+                    os.environ.pop("OMB_MAX_PARALLEL_VERIFIERS", None)
+                else:
+                    os.environ["OMB_MAX_PARALLEL_VERIFIERS"] = old_max_par
+                if old_ser_qg is None:
+                    os.environ.pop("OMB_SERIALIZED_QUOTA_GROUPS", None)
+                else:
+                    os.environ["OMB_SERIALIZED_QUOTA_GROUPS"] = old_ser_qg
 
     def test_resource_scoped_verifier_conflict_preserves_passed_verifiers(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -35,6 +35,23 @@ def _positive_int_env(name: str, default: int) -> int:
     return value
 
 
+def _int_range_env(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be an integer between {min_value} and {max_value}, got {raw!r}"
+        ) from exc
+    if value < min_value or value > max_value:
+        raise ValueError(
+            f"{name} must be an integer between {min_value} and {max_value}, got {raw!r}"
+        )
+    return value
+
+
 def _csv_tuple_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     raw = os.environ.get(name)
     if raw is None:
@@ -67,6 +84,23 @@ class RunnerConfig:
     default_gate_timeout_sec: int = 600
     default_lease_ttl_sec: int = 1800
     serialized_quota_groups: tuple[str, ...] = ("aws-bedrock",)
+    max_concurrent_runs: int = 1
+    max_parallel_verifiers: int = 1
+    subprocess_nice: int = 10
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrent_runs) is not int or self.max_concurrent_runs < 1:
+            raise ValueError(
+                f"max_concurrent_runs must be a positive integer >= 1, got {self.max_concurrent_runs!r}"
+            )
+        if type(self.max_parallel_verifiers) is not int or self.max_parallel_verifiers < 1:
+            raise ValueError(
+                f"max_parallel_verifiers must be a positive integer >= 1, got {self.max_parallel_verifiers!r}"
+            )
+        if type(self.subprocess_nice) is not int or not (0 <= self.subprocess_nice <= 20):
+            raise ValueError(
+                f"subprocess_nice must be an integer between 0 and 20, got {self.subprocess_nice!r}"
+            )
 
     @classmethod
     def from_env(cls, *, state_dir: Path | None = None, db_path: Path | None = None) -> "RunnerConfig":
@@ -98,5 +132,19 @@ class RunnerConfig:
             serialized_quota_groups=_csv_tuple_env(
                 "OMB_SERIALIZED_QUOTA_GROUPS",
                 cls.serialized_quota_groups,
+            ),
+            max_concurrent_runs=_positive_int_env(
+                "OMB_MAX_CONCURRENT_RUNS",
+                cls.max_concurrent_runs,
+            ),
+            max_parallel_verifiers=_positive_int_env(
+                "OMB_MAX_PARALLEL_VERIFIERS",
+                cls.max_parallel_verifiers,
+            ),
+            subprocess_nice=_int_range_env(
+                "OMB_SUBPROCESS_NICE",
+                cls.subprocess_nice,
+                min_value=0,
+                max_value=20,
             ),
         )

@@ -1,6 +1,8 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -1524,7 +1526,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             attempt_num = store.next_attempt_number(conn, run_id, f"verify:{spec['role']}")
             assignments.append((spec, cand, attempt_num))
 
-        with ThreadPoolExecutor(max_workers=min(3, len(assignments))) as pool:
+        max_workers = max(1, min(config.max_parallel_verifiers, len(assignments)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [
                 pool.submit(_run_verifier_once, config, run, ctx, spec, cand, attempt_num, now_fn)
                 for spec, cand, attempt_num in assignments
@@ -2313,13 +2316,76 @@ HANDLERS = {
 }
 
 
+def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
+    lock_path = locks_dir / f"run-slot-{idx}.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"refusing symlink run-slot lock: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(lock_path, flags, 0o600)
+
+
+@contextmanager
+def _acquire_run_slot_lock(config: RunnerConfig):
+    """Acquire a global OS flock slot under <state_dir>/locks/run-slot-{idx}.lock."""
+    slots = config.max_concurrent_runs
+    if slots < 1:
+        raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
+    locks_dir = config.state_dir / "locks"
+    if locks_dir.is_symlink():
+        raise OSError(f"refusing symlink locks directory: {locks_dir}")
+    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    if slots == 1:
+        lock_fd = _open_run_slot_lock(locks_dir, 0)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+        return
+
+    acquired_fd: int | None = None
+    backoff = 0.02
+    max_backoff = 0.25
+    while acquired_fd is None:
+        for idx in range(slots):
+            fd = _open_run_slot_lock(locks_dir, idx)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired_fd = fd
+                break
+            except BlockingIOError:
+                os.close(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+        if acquired_fd is None:
+            time.sleep(backoff)
+            backoff = min(backoff * 1.5, max_backoff)
+
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(acquired_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(acquired_fd)
+
+
 def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
-    while True:
-        run = store.load_run(conn, run_id)
-        if run["state"] in store.TERMINAL_OR_PAUSED:
-            return build_summary(conn, run_id)
-        handler = HANDLERS[run["state"]]
-        handler(conn, config, run, now_fn)
+    run = store.load_run(conn, run_id)
+    if run["state"] in store.TERMINAL_OR_PAUSED:
+        return build_summary(conn, run_id)
+    with _acquire_run_slot_lock(config):
+        while True:
+            run = store.load_run(conn, run_id)
+            if run["state"] in store.TERMINAL_OR_PAUSED:
+                return build_summary(conn, run_id)
+            handler = HANDLERS[run["state"]]
+            handler(conn, config, run, now_fn)
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:

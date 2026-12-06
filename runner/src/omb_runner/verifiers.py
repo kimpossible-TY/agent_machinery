@@ -743,7 +743,8 @@ def _run_code_review_deep(
             att = next_attempt_fn(conn, run_id, f"verify:{role}:{fkey}")
             jobs.append((fkey, att, prompts[fkey]))
 
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
                 (fkey, att, pool.submit(_run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
                 for fkey, att, pr in jobs
@@ -1073,7 +1074,8 @@ def _run_egm_docs(
             att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:{lens}")
             jobs.append((lens, att, prompt))
 
-        with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+        max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
                 (lens, att, pool.submit(_run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn))
                 for lens, att, pr in jobs

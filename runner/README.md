@@ -131,6 +131,18 @@ omb-runner install-hook --repo /abs/repo [--force]
 - **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1`의 공식 페르소나/표준을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
 - **`gui-external` (`--verify-gui-external`)**: `reports/gui-handoff.json`을 작성하고 `PAUSED_APPROVAL`(`pause_reason="awaiting_external_gui_verification"`)로 정지합니다. 외부 `Dogfood Eater` 검수 후 `omb-runner approve --run-id <RUN_ID> --acceptance-plan <PLAN> --acceptance-results <RESULTS> --run-now`로 결과를 제출하면 `current_sha` 일치 및 `omb-common acceptance-check`를 검증해 `DONE` 또는 수정 루프로 진행합니다.
 
+## 자원 스로틀링 및 동시 실행 제어
+
+메모리가 제한된 Mac 환경(예: 16~24 GB 통합 메모리)에서 여러 `omb-runner` 프로세스와 내부 병렬 검수 CLI가 동시에 기동해 메모리 압박·스왑 폭주를 일으키는 것을 방지하기 위해, 기본값은 **단일 슬롯 직렬화(single-slot serialization)**로 동작합니다.
+
+| 환경변수 | 기본값 | 허용 범위 | 설명 |
+| --- | --- | --- | --- |
+| `OMB_MAX_CONCURRENT_RUNS` | `1` | 양의 정수 (`>= 1`) | `<state_dir>/locks/run-slot-{idx}.lock` OS `flock` 슬롯 락(`O_NOFOLLOW`, `0o600`)으로 전역 동시 실행 런 수를 제한합니다. 기본값 `1`에서는 `run-slot-0.lock` 블로킹 `LOCK_EX`로 모든 활성 런을 순차 직렬화하며, `2` 이상에서는 슬롯별 non-blocking 획득 + 짧은 backoff 대기를 사용합니다. 이미 종료·일시정지 상태(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`, `PAUSED_*`)인 런은 슬롯 락을 기다리지 않고 즉시 요약을 반환합니다. |
+| `OMB_MAX_PARALLEL_VERIFIERS` | `1` | 양의 정수 (`>= 1`) | 단일 런 내부의 표준 읽기 전용 검수자, `code-review-deep` Finder(`finder1`/`finder2`), `egm-docs` Goldfish 렌즈의 `ThreadPoolExecutor` 동시 워커 상한입니다. 기본값 `1`에서는 순차 실행되며, 메모리 여유가 충분할 때 `2` 또는 `3` 등으로 병렬 실행을 opt-in 할 수 있습니다. |
+| `OMB_SUBPROCESS_NICE` | `10` | 정수 `0..20` | `cli_runner.run_cli()`가 스폰하는 CLI 서브프로세스를 `/usr/bin/nice -n <값>`으로 감싸 낮은 CPU 우선순위로 실행해 대화형 작업 응답성을 보호합니다(`cwd`/`stdin`/`env`/`start_new_session=True` 및 타임아웃 프로세스 그룹 종료 유지). `0`으로 설정하면 `nice` 래핑을 비활성화하고 명령을 직접 실행합니다. |
+
+잘못된 형식이나 허용 범위를 벗어난 값은 시작 시 즉시 `ValueError`를 발생시킵니다.
+
 ## Readiness 운영자 시드 (초기 1회 및 프로필 추가 시)
 
 `catalog.local.json`의 기본값은 `"unknown"`이므로 사용할 프로필은 운영자가 명시적으로 등록합니다.

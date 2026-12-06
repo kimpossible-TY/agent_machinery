@@ -13,6 +13,7 @@ from .adapters import CliRequest, CliResult, get_adapter
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
+NICE_BIN = "/usr/bin/nice"
 WORKER_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
 VERIFIER_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
 
@@ -154,6 +155,12 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
+def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
+    if nice_level > 0 and os.path.isfile(NICE_BIN) and os.access(NICE_BIN, os.X_OK):
+        return [NICE_BIN, "-n", str(nice_level), *argv]
+    return list(argv)
+
+
 @contextmanager
 def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
     """Serialize concurrent CLI invocations for rate-limited quota groups via an OS flock queue."""
@@ -228,12 +235,13 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     timed_out = False
     exit_code: int | None = None
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     with _quota_group_queue_lock(config, req.quota_group):
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
             try:
                 proc = subprocess.Popen(
-                    cmd.argv,
+                    spawn_argv,
                     cwd=cmd.cwd,
                     stdin=subprocess.PIPE if cmd.stdin_text is not None else subprocess.DEVNULL,
                     stdout=out_f,
