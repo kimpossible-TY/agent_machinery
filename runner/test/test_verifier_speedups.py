@@ -44,7 +44,7 @@ class VerifierSpeedupTests(unittest.TestCase):
         repo = self.root / "repo"
         base, head = _init_repo(repo)
         db_path = self.root / "state" / "runner.sqlite3"
-        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path)
+        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path, max_parallel_verifiers=2)
         barrier = threading.Barrier(2, timeout=5)
         ran_roles: list[str] = []
 
@@ -87,11 +87,56 @@ class VerifierSpeedupTests(unittest.TestCase):
             self.assertEqual(set(ran_roles), {"code-reviewer", "code-tester"})
             self.assertEqual(set(after["context"]["verification_results"].keys()), {"code-reviewer", "code-tester"})
 
+    def test_specialized_verifiers_run_serially_when_max_parallel_verifiers_is_one(self):
+        repo = self.root / "repo-serial"
+        base, head = _init_repo(repo)
+        db_path = self.root / "state-serial" / "runner.sqlite3"
+        cfg = RunnerConfig(state_dir=self.root / "state-serial", db_path=db_path, max_parallel_verifiers=1)
+        ran_roles: list[str] = []
+
+        def fake_specialized(_conn, _cfg, _run, local_ctx, spec, **_kwargs):
+            role = spec["role"]
+            ran_roles.append(role)
+            vmap = dict(local_ctx.get("verification_results") or {})
+            vmap[role] = {"role": role, "verdict": "pass", "findings": [], "checked_sha": head}
+            local_ctx["verification_results"] = vmap
+            return [], "done", None
+
+        with closing(store.connect(db_path)) as conn:
+            run = store.create_run(
+                conn,
+                run_id="ser-spec-1",
+                plan_id="p",
+                task_id="t",
+                repo_root=str(repo),
+                base_sha=base,
+                max_retries=1,
+                context={
+                    "task_snapshot": {"goal": "g", "write_paths": ["app.py"], "acceptance": ["ok"], "verification": []},
+                    "candidates": [{"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}],
+                    "verification_specs": [
+                        {"role": "code-reviewer", "strategy": "code-review-deep", "read_only": True, "resources": [], "required": True},
+                        {"role": "code-tester", "strategy": "code-test-isolated", "read_only": False, "resources": [], "required": True},
+                    ],
+                },
+                now=1000,
+            )
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                run = store.commit_step(conn, run["run_id"], next_state=st, reason="fixture", context=run["context"], current_sha=head, now=1000)
+
+            with patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
+                after1 = state_machine._handle_verifying(conn, cfg, run, lambda: 1001)
+                self.assertEqual(after1["state"], "VERIFYING")
+                self.assertEqual(ran_roles, ["code-reviewer"])
+                after2 = state_machine._handle_verifying(conn, cfg, after1, lambda: 1002)
+                self.assertEqual(after2["state"], "GATING")
+                self.assertEqual(ran_roles, ["code-reviewer", "code-tester"])
+
     def test_clean_unanimous_pass_skips_synthesizer_but_findings_invokes_it(self):
         repo = self.root / "repo-synth"
         base, head = _init_repo(repo)
         db_path = self.root / "state" / "runner.sqlite3"
-        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path)
+        cfg = RunnerConfig(state_dir=self.root / "state", db_path=db_path, max_parallel_verifiers=2)
         cand = {"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}
         spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
 

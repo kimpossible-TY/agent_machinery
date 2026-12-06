@@ -1590,7 +1590,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             s for s in specialized_specs
             if s.get("strategy") in parallel_specialized_strategies and not s.get("resources")
         ]
-        if len(parallel_specialized) >= 2:
+        if len(parallel_specialized) >= 2 and config.max_parallel_verifiers > 1:
             # Pre-read max attempt counters on the main thread so worker threads never touch sqlite3.Connection.
             attempt_counts: dict[str, int] = {
                 row["step_name"]: int(row["max_attempt"] or 0)
@@ -1621,7 +1621,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 )
                 return spec_item, local_ctx, recs, okind, preason
 
-            with ThreadPoolExecutor(max_workers=min(3, len(parallel_specialized))) as pool:
+            max_workers = max(1, min(3, config.max_parallel_verifiers, len(parallel_specialized)))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = [pool.submit(_run_spec_isolated, s) for s in parallel_specialized]
                 par_results = [fut.result() for fut in futs]
 
