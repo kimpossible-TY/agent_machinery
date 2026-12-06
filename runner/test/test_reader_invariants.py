@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 from unittest.mock import patch
@@ -326,6 +327,239 @@ jobs:
         errors = self.check("check-reader-contracts.py", ok=False)
         for diagnostic in ("preview-connection.ts", "duplicate.tsx", "routing.py", "Connection header policy"):
             self.assertIn(diagnostic, errors)
+
+    def reader_paths(self):
+        spec = importlib.util.spec_from_file_location("reader_paths", RUNNER_ROOT / "scripts/reader_paths.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.REPO_ROOT = self.repo.resolve()
+        return module
+
+    def commit_link(self, name, target):
+        link = self.repo / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        _git(self.repo, "add", "--", name)
+        _git(self.repo, "commit", "-qm", "track link")
+        return link
+
+    def test_baseline_runtime_layout_and_tracked_directory_symlink(self):
+        server = "tools/flow-reader/flow_reader/server/"
+        sources = {
+            "preview_proxy.py": '''HEADERS = {"Connection": "close"}
+class PreviewProxy:
+    def reply(self):
+        self.send_header("Connection", "close")
+    def http(self):
+        headers = [("Connection", "close")]
+''',
+            "http.py": '''def send_transport_headers(handler):
+    handler.send_header("Connection", "close")
+def handler_for():
+    class Handler:
+        def event_headers(self):
+            return (("Connection", "close"),)
+''',
+            "routing.py": '''def redirect(handler):
+    handler.send_header("Connection", "close")
+def handler_for_legacy():
+    class Handler:
+        def reply(self):
+            return {"Connection": "close"}
+''',
+            "home.py": 'blob = gzip.compress(data, mtime=0)\nworker.poll(value)\n',
+        }
+        for name, source in sources.items():
+            _commit_file(self.repo, server + name, source)
+        expr = "rtt = 0.35 * sample + 0.65 * rtt;"
+        for name in ("tools/flow-reader/web/transport.js", "tools/flow-reader/terminal/host.mjs",
+                     "tools/typst-preview-frontend/src/connection.ts"):
+            _commit_file(self.repo, name, expr)
+        _commit_file(self.repo, "tools/reader-common/shared.js", "export const shared = true;")
+        directory = "tools/flow-reader/web/reader-common"
+        self.commit_link(directory, "../../reader-common")
+        self.check("check-reader-contracts.py", ok=True)
+        paths = self.reader_paths()
+        listed = list(paths.git_ls_files("tools/"))
+        self.assertNotIn(Path(directory), listed)
+        self.assertIn(Path("tools/reader-common/shared.js"), listed)
+        self.assertNotIn(Path(directory), list(paths.changed_files(self.base, "tools/")))
+        self.assertEqual(paths.verify_repo_path(directory + "/shared.js"),
+                         Path(directory + "/shared.js"))
+
+    def test_connection_headers_require_exact_framing_scope(self):
+        server = self.repo / "tools/flow-reader/flow_reader/server"
+        server.mkdir(parents=True)
+        header = 'self.send_header("Connection", "close")'
+        cases = [
+            ("home.py", header),
+            ("native_reader.py", header),
+            ("native_pages.py", header),
+            ("state.py", header),
+            ("http.py", header),
+            ("routing.py", header),
+            ("preview_proxy.py", "class PreviewProxy:\n    def other(self):\n        " + header),
+            ("http.py", "def send_transport_headers(h):\n    def nested():\n        " + header),
+            ("http.py", "class Handler:\n    def event_headers(self):\n        " + header),
+            ("home.py", 'headers = {"Connection": "upgrade"}'),
+            ("http.py", 'def do_POST(self):\n    self.send_header("Connection", policy)'),
+        ]
+        for method in ("do_GET", "do_POST", "respond", "native_events"):
+            cases.append(("http.py", f"def handler_for():\n    class Handler:\n        def {method}(self):\n            {header}"))
+        for function in ("handler_for_reader", "dispatch"):
+            cases.append(("routing.py", f"def {function}():\n    {header}"))
+        for method in ("serve", "websocket"):
+            cases.append(("preview_proxy.py", f"class PreviewProxy:\n    def {method}(self):\n        {header}"))
+        cases.append(("preview_proxy.py", f"class PreviewHTML:\n    def http(self):\n        {header}"))
+        for name, source in cases:
+            with self.subTest(name=name, source=source):
+                path = server / name
+                path.write_text(source)
+                errors = self.check("check-reader-contracts.py", ok=False)
+                self.assertIn(f"{name}:", errors)
+                self.assertIn("Connection header policy outside designated framing owners", errors)
+                path.unlink()
+
+    def test_keep_alive_is_forbidden_even_in_framing_owners(self):
+        server = self.repo / "tools/flow-reader/flow_reader/server"
+        server.mkdir(parents=True)
+        cases = {
+            "http.py": 'def send_transport_headers(h):\n    h.send_header("Connection", "keep-alive")',
+            "routing.py": 'def redirect(h):\n    headers = {"Connection": "keep-alive"}',
+            "preview_proxy.py": 'headers = [("CONNECTION", "KEEP-ALIVE")]',
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                path = server / name
+                path.write_text(source)
+                self.assertIn("Connection header policy", self.check("check-reader-contracts.py", ok=False))
+                path.unlink()
+
+    def test_ema_duplicates_within_and_between_runtime_owners(self):
+        expr = "rtt = 0.35 * sample + 0.65 * rtt;\n"
+        cases = [
+            ("tools/flow-reader/web/a.js", "tools/flow-reader/web/b.js"),
+            ("tools/flow-reader/terminal/a.mjs", "tools/flow-reader/terminal/b.mjs"),
+            ("tools/typst-preview-frontend/src/a.ts", "tools/typst-preview-frontend/src/b.tsx"),
+            ("tools/reader-common/a.js", "tools/flow-reader/web/b.js"),
+            ("tools/reader-common/a.js", "tools/flow-reader/terminal/b.mjs"),
+            ("tools/reader-common/a.js", "tools/typst-preview-frontend/src/b.ts"),
+            ("tools/reader-common/a.js", "tools/flow-reader/b.js"),
+            ("tools/flow-reader/a.js", "tools/flow-reader/web/b.js"),
+            ("tools/flow-reader/a.js", "tools/flow-reader/terminal/b.mjs"),
+            ("tools/flow-reader/web/a.js", "tools/flow-reader/web/a.js"),
+        ]
+        for first, second in cases:
+            with self.subTest(first=first, second=second):
+                for name in (first, second):
+                    path = self.repo / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("a") as output:
+                        output.write(expr)
+                errors = self.check("check-reader-contracts.py", ok=False)
+                self.assertIn("duplicated EMA weights 0.35/0.65:", errors)
+                self.assertIn(first, errors)
+                self.assertIn(second, errors)
+                for name in {first, second}:
+                    (self.repo / name).unlink()
+
+    def test_untracked_symlink_is_rejected_before_suffix_filter(self):
+        link = self.repo / "tools/flow-reader/linked.txt"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../src/app.py")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+        paths = self.reader_paths()
+        with self.assertRaisesRegex(ValueError, "refusing symlink:"):
+            list(paths.changed_files(self.base, "tools/"))
+        _git(self.repo, "add", ".")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+
+    def test_dirty_retargeted_symlink_is_rejected(self):
+        _commit_file(self.repo, "src/other.py", "other = True")
+        link = self.commit_link("tools/flow-reader/link.py", "../../src/app.py")
+        self.check("check-reader-contracts.py", ok=True)
+        link.unlink()
+        link.symlink_to("../../src/other.py")
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    _git(self.repo, "add", ".")
+                self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+        # Even if the working link matches HEAD, a dirty index must not pass.
+        link.unlink()
+        link.symlink_to("../../src/app.py")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+
+    def test_committed_external_and_dangling_symlinks_are_rejected(self):
+        cases = ("../../../outside.py", str(self.repo / "src/app.py"),
+                 "../../src/missing.py", "../..", "../../.git/config",
+                 "../../src/app.py\n", "..\\..\\src\\app.py")
+        for target in cases:
+            with self.subTest(target=target):
+                name = "tools/flow-reader/link.txt"
+                link = self.commit_link(name, target)
+                self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+                link.unlink()
+                _git(self.repo, "add", "--", name)
+                _git(self.repo, "commit", "-qm", "remove link")
+        _commit_file(self.repo, "src/dangling.py", "value = True")
+        self.commit_link("tools/flow-reader/link.txt", "../../src/dangling.py")
+        (self.repo / "src/dangling.py").unlink()
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+
+    def test_symlink_target_must_be_tracked_and_each_link_must_be_clean(self):
+        target = self.repo / "src/untracked.py"
+        target.write_text("value = True")
+        self.commit_link("tools/flow-reader/link.txt", "../../src/untracked.py")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+        _git(self.repo, "add", "src/untracked.py")
+        _git(self.repo, "commit", "-qm", "track target")
+        self.check("check-reader-contracts.py", ok=True)
+        nested = self.commit_link("src/nested", "app.py")
+        alias = self.repo / "tools/flow-reader/link.txt"
+        alias.unlink()
+        alias.symlink_to("../../src/nested")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-qm", "link through nested target")
+        self.check("check-reader-contracts.py", ok=True)
+        nested.unlink()
+        nested.symlink_to("untracked.py")
+        self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
+
+    def test_repo_path_rejects_traversal_and_ordinary_files_need_no_git(self):
+        paths = self.reader_paths()
+        for name in ("/src/app.py", ".", "..", "./src/app.py", "src/../src/app.py",
+                     ".git/config", "src/.git/config"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "refusing symlink:"):
+                paths.verify_repo_path(name)
+        with patch.object(paths.subprocess, "check_output", side_effect=AssertionError("unexpected Git query")):
+            self.assertEqual(paths.verify_repo_path("src/app.py"), Path("src/app.py"))
+            self.assertEqual(paths.verify_repo_path("src/deleted.py"), Path("src/deleted.py"))
+
+    def test_directory_symlink_descendants_validate_physical_git_paths(self):
+        _commit_file(self.repo, "src/shared/value.py", "value = True")
+        _commit_file(self.repo, "src/shared/other.py", "other = True")
+        nested = self.commit_link("src/shared/alias.py", "value.py")
+        directory = "tools/flow-reader/web/shared"
+        self.commit_link(directory, "../../../src/shared")
+        paths = self.reader_paths()
+        name = directory + "/alias.py"
+        self.assertEqual(paths.verify_repo_path(name, repo_root=self.repo), Path(name))
+        self.assertEqual(list(paths.git_ls_files(directory)), [])
+        nested.unlink()
+        nested.symlink_to("other.py")
+        with self.assertRaisesRegex(ValueError, "refusing symlink:"):
+            paths.verify_repo_path(name, repo_root=self.repo)
+
+    def test_existing_external_target_is_rejected_through_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "external.py"
+            target.write_text("value = True")
+            # A tracked, existing target must still fail the containment check.
+            raw_target = os.path.relpath(outside, self.repo / "src")
+            self.commit_link("src/external", raw_target)
+            self.commit_link("tools/flow-reader/link.txt", "../../src/external")
+            self.assertIn("refusing symlink:", self.check("check-reader-contracts.py", ok=False))
 
     def test_historical_replay_cleanup_and_keep_on_clone_error(self):
         fake_bin = self.repo / "bin"

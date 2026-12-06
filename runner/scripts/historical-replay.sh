@@ -80,12 +80,14 @@ expect_success() {
 }
 git switch --quiet --detach 9c57fb69
 expect_failure 9c57fb69 check-reader-contracts.py 'poll signature'
-for diagnostic in 'mtime=0' 'duplicated EMA' 'Connection header policy'; do
-    grep -F "$diagnostic" "$tmp/9c57fb69-check-reader-contracts.py.log" >/dev/null
-done
+grep -F 'mtime=0' "$tmp/9c57fb69-check-reader-contracts.py.log" >/dev/null
 expect_success 9c57fb69 check-sse-lifetime.py
 expect_success 9c57fb69 check-compiler-result-guard.py
 expect_failure 9c57fb69 check-agents-scope.py 'workstation tooling'
+# 9c57fb69^1: pre-PR #44 S3 still duplicated transport framing in home.py.
+test "$(git rev-parse 9c57fb69^1)" = "$(git rev-parse cecf8ea3)"
+git switch --quiet --detach cecf8ea3
+expect_failure cecf8ea3 check-reader-contracts.py 'Connection header policy'
 git switch --quiet --detach 3bfd4aa
 expect_failure 3bfd4aa check-sse-lifetime.py 'SSE lifetime must not count rotation as eventsFailures'
 expect_failure 3bfd4aa check-compiler-result-guard.py 'compiler_pool must be checked before reading /api/compiler/result body'
