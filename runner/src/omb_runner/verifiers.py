@@ -23,6 +23,27 @@ MAX_FULL_DIFF_BYTES = 2 * 1024 * 1024
 MAX_INLINE_DIFF_BYTES = 24 * 1024
 MAX_UNTRACKED_FILE_BYTES = 64 * 1024
 
+WORKTREE_IGNORED_DIR_NAMES = frozenset({
+    ".git",
+    "__pycache__",
+    ".vite",
+    ".vitest",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+})
+WORKTREE_IGNORED_FILE_NAMES = frozenset({
+    ".DS_Store",
+    ".coverage",
+})
+WORKTREE_IGNORED_COPY_PATTERNS = (
+    *sorted(WORKTREE_IGNORED_DIR_NAMES),
+    *sorted(WORKTREE_IGNORED_FILE_NAMES),
+    "*.pyc",
+    ".coverage.*",
+)
+
 EGM_PRESETS: dict[str, list[str]] = {
     "light": ["comprehension", "codebase-details"],
     "feature_spec": ["zoom-out", "comprehension", "design", "structural", "style"],
@@ -55,6 +76,25 @@ EGM_LENS_MAP: dict[str, tuple[str, str | None]] = {
 }
 
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+# Implementer-facing summary of the review bar in `_run_code_review_deep` (Finder 1/2 checklists)
+# and `code-test-isolated`. The worker sees the same criteria before it is graded by them;
+# update both places together when the reviewer checklist changes.
+IMPLEMENTER_REVIEW_CRITERIA: tuple[str, ...] = (
+    "1. 정확성·회귀: 삭제·이동한 가드(기능 비활성화 조건, 요청 크기 상한, 인증/Origin 검사, 락 순서)가 없는지, "
+    "거부될 요청이 본문을 먼저 읽거나 압축 해제한 뒤에야 거부되는 순서 회귀가 없는지 확인한다.",
+    "2. 교차 경계: 서버 엔드포인트·스트림(SSE/WebSocket/HTTP)·캐시 헤더·입력 검증을 바꿨다면 반대편 클라이언트·호출자·하위 서비스 "
+    "파일까지 열어 수명주기(정상 EOF/timeout/재연결), 검증 규칙(길이·정규식·타입), 캐시 정책이 서로 일치하는지 확인한다.",
+    "3. 오류·취소·자원 경로: 예외·timeout·취소·부분 초기화 실패 시에도 프로세스·FD·pipe·lock·임시 파일이 정리되고 "
+    "오류가 삼켜지지 않는지 확인한다.",
+    "4. 단일 정책 소유자: 형제 모듈에 이미 있는 전송·캐싱·압축·검증·종료 정책을 복제하거나 다른 기준으로 재구현하지 말고 "
+    "기존 구현을 재사용한다.",
+    "5. 명세 정합성: 아래 review_context·OpenSpec 계약을 위반하지 않는다. 관찰 가능한 동작·계약을 바꾸면 review_context가 요구하는 "
+    "OpenSpec/문서 갱신을 함께 한다. 요청하지 않은 기능·리팩터링·fallback 계약 변경은 하지 않는다.",
+    "6. 테스트: 변경한 동작마다 수정 전에는 실패하고 수정 후에는 통과하는 회귀 테스트를 추가한다. 픽스처가 검증 대상 경로를 직접 "
+    "재현해 우회하지 않고 실제 코드 경로를 통과해야 하며, 기존 테스트의 skip·삭제·완화로 통과시키지 않는다. 테스트 파일이 "
+    "write_paths 밖이면 만들지 말고 필요한 테스트를 remaining_issues에 적는다.",
+)
 
 
 class VerifierSpecError(ValueError):
@@ -629,6 +669,17 @@ def _run_code_review_deep(
         f"{review_context}"
     ) if review_context else None
 
+    review_spec_context = repo_profile.load_review_spec_context_excerpt(
+        Path(run["repo_root"]),
+        profile,
+        changed_files,
+    )
+    review_spec_context_block = (
+        "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
+        "승인된 명세 변경 없이 코드 변경이 아래 OpenSpec 계약이나 설계 철학을 위반·모순하는 경우, 단순 참고가 아닌 반드시 BLOCKER로 보고하고 해당 OpenSpec 파일·조항을 근거로 인용할 것:\n"
+        f"{review_spec_context}"
+    ) if review_spec_context else None
+
     pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
     attempt_records: list[store.AttemptRecord] = []
 
@@ -661,12 +712,15 @@ def _run_code_review_deep(
         if review_context_block:
             finder1_lines.append(review_context_block)
             finder2_lines.append(review_context_block)
+        if review_spec_context_block:
+            finder1_lines.append(review_spec_context_block)
+            finder2_lines.append(review_spec_context_block)
         finder1_lines.extend([
             "필수 검토 체크리스트(파일 수정 금지):",
             "1. 전체 변경 열람: 인라인 diff가 잘린 경우 반드시 전체 diff 파일과 changed_files의 모든 파일을 직접 읽은 뒤 판정하고, 실제 검토한 파일들을 evidence에 기재하라.",
             "2. 삭제된 가드·실행 순서 회귀 감사: diff에서 삭제(`-`)되거나 이동된 조건문·기능 비활성화 가드(`if not <service>:` / `and <pool>`), 요청 크기 상한, 인증/Origin 검사, 락 순서를 빠짐없이 대조하라. 특히 비활성화된 기능이나 거부될 요청이 대용량 본문을 먼저 읽거나 압축 해제한 뒤에야 503/403/413을 반환하는 순서 회귀(DoS)는 반드시 BLOCKER 또는 SHOULD_FIX로 보고하라.",
             "3. 교차 경계 수명주기·계약 대조: 서버 엔드포인트, 스트림(SSE/WebSocket/HTTP), 캐시 헤더, 입력 검증 규칙을 변경했다면 반드시 반대편 클라이언트·호출자·하위 서비스 파일까지 직접 열어 확인하라. (a) 서버의 정상적 주기적 스트림 종료(EOF/timeout)를 클라이언트가 오류로 카운트해 재연결을 포기하거나 폴링으로 영구 강등시키는지, (b) HTTP 계층과 서비스/풀 계층의 입력 검증 규칙(길이·정규식·타입)이 불일치하는지, (c) 서버 캐시 헤더(Cache-Control/ETag/304)와 클라이언트/SW 캐시가 충돌하는지 검증하라.",
-            "4. 저장소 정책·명세(OpenSpec 등) 준수: review_context에 명시된 필수 계약(예: observable behavior/contract 변경 시 OpenSpec 문서 추가)이 명시적 면제 없이 누락되었으면 SHOULD_FIX로 보고하라.",
+            "4. 저장소 정책·명세(OpenSpec 등) 준수: review_context에 명시된 필수 계약(예: observable behavior/contract 변경 시 OpenSpec 문서 추가)이 명시적 면제 없이 누락되었으면 SHOULD_FIX로 보고하라. 또한 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 승인된 명세 변경 없이 코드 변경이 위반·모순하는 경우 반드시 BLOCKER로 보고하라.",
             "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
         ])
@@ -755,8 +809,10 @@ def _run_code_review_deep(
     ]
     if review_context_block:
         synth_lines.append(review_context_block)
+    if review_spec_context_block:
+        synth_lines.append(review_spec_context_block)
     synth_lines.extend([
-        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_verifier_schema_hint()}",
     ])
     synth_prompt = "\n".join(synth_lines)
@@ -1166,13 +1222,21 @@ def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return repo_profile.match_posix_glob(rel_posix, patterns)
 
 
+def _is_ignored_worktree_file(fname: str) -> bool:
+    return (
+        fname in WORKTREE_IGNORED_FILE_NAMES
+        or fname.endswith(".pyc")
+        or fname.startswith(".coverage.")
+    )
+
+
 def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
     snap: dict[str, str] = {}
     root_str = str(worktree_dir)
     for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        dirnames[:] = [d for d in dirnames if d not in WORKTREE_IGNORED_DIR_NAMES]
         for fname in filenames:
-            if fname.endswith(".pyc") or fname == ".DS_Store":
+            if _is_ignored_worktree_file(fname):
                 continue
             full = Path(dirpath) / fname
             rel = full.relative_to(worktree_dir).as_posix()
@@ -1265,7 +1329,7 @@ def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: li
                 dst,
                 symlinks=False,
                 dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".DS_Store"),
+                ignore=shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS),
             )
 
 

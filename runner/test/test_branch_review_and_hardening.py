@@ -457,7 +457,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             root = Path(directory)
             state_dir = root / "state"
             db_path = state_dir / "runner.sqlite3"
-            readiness = _seed_readiness(root, ["p-rev"])
+            readiness = _seed_readiness(root, ["codex-sol"])
             repo = root / "full-branch-repo"
             main_sha = _init_git_repo(repo)
             _git(repo, "checkout", "-q", "-b", "feat/swarm")
@@ -523,23 +523,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertEqual(out["reason"], "missing_branch_wide_code_review")
             self.assertIn("omb-runner review", out["next_action"])
 
-            # Fake selector + fake reviewer CLI for standalone `omb-runner review`
-            fake_cand = {
-                "id": "p-rev",
-                "executor": "codex",
-                "model": "m1",
-                "effort": "low",
-                "quota_group": "g1",
-                "environment": "local",
-            }
-            fake_sel = {
-                "status": "assigned",
-                "simulation": False,
-                "selection": fake_cand,
-                "fallbacks": [],
-                "assessment": {"mode": "review_only"},
-            }
-
+            # Fake reviewer CLI for standalone `omb-runner review`
             def fake_run_cli(req, cfg):
                 return CliResult(
                     status="ok",
@@ -562,9 +546,11 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
 
             # 2. Dirty working tree `omb-runner review` completes DONE locally, but MUST NOT satisfy verify-push!
             (repo / "README.md").write_text("# Dirty\n", encoding="utf-8")
-            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
-                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
-                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+            with patch.object(
+                state_machine.integrations,
+                "recommend_model",
+                side_effect=AssertionError("recommend_model must not be called for review_only without requested_profile"),
+            ), patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 rc_dirty, out_dirty = self._run_cli([
                     "--state-dir", str(state_dir), "--db", str(db_path),
                     "review", "--repo", str(repo), "--base", "main",
@@ -583,9 +569,11 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
 
             # 3. Clean working tree `omb-runner review --base main` (no plan.json, defaults to code-review-deep)
             (repo / "README.md").write_text("# Docs\n", encoding="utf-8")
-            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
-                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
-                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+            with patch.object(
+                state_machine.integrations,
+                "recommend_model",
+                side_effect=AssertionError("recommend_model must not be called for review_only without requested_profile"),
+            ), patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 rc_clean, out_clean = self._run_cli([
                     "--state-dir", str(state_dir), "--db", str(db_path),
                     "review", "--repo", str(repo), "--base", "main",
@@ -610,9 +598,11 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             # 5. Also verify that if a repo ONLY has a dirty review_only DONE run, verify-push blocks with review_only_run_was_dirty
             c3 = _commit_file(repo, "README.md", "# Docs v3\n", "slice 3 docs")
             (repo / "README.md").write_text("# Docs v3 dirty\n", encoding="utf-8")
-            with patch.object(state_machine.integrations, "recommend_model", return_value=(0, fake_sel, "")), \
-                 patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"eligible": [fake_cand]}, "")), \
-                 patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+            with patch.object(
+                state_machine.integrations,
+                "recommend_model",
+                side_effect=AssertionError("recommend_model must not be called for review_only without requested_profile"),
+            ), patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 rc_only_dirty, _ = self._run_cli([
                     "--state-dir", str(state_dir), "--db", str(db_path),
                     "review", "--repo", str(repo), "--base", "main",
@@ -625,6 +615,420 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             ])
             self.assertEqual(code, 1)
             self.assertEqual(out["reason"], "review_only_run_was_dirty")
+
+    def _write_test_catalog(self, root: Path, profiles: list[dict], routing_preferences: dict | None = None) -> Path:
+        cat_path = root / "catalog.test.json"
+        payload: dict = {"version": "test-v1", "profiles": profiles}
+        if routing_preferences is not None:
+            payload["routing_preferences"] = routing_preferences
+        cat_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return cat_path
+
+    def test_review_only_without_requested_profile_skips_recommend_model_and_sorts_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "review-sort-repo"
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/review-sort")
+            head_sha = _commit_file(repo, "src/app.py", "def value():\n    return 2\n", "update value")
+
+            catalog_path = self._write_test_catalog(
+                root,
+                profiles=[
+                    {
+                        "id": "p-unavailable",
+                        "executor": "codex",
+                        "model": "m-unavail",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-cloud",
+                        "executor": "codex",
+                        "model": "m-cloud",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "cloud",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-missing-tool",
+                        "executor": "codex",
+                        "model": "m-notool",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-blocked-qg",
+                        "executor": "codex",
+                        "model": "m-blocked",
+                        "effort": "high",
+                        "quota_group": "qg-blocked",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-fallback",
+                        "executor": "codex",
+                        "model": "m-fallback",
+                        "effort": "high",
+                        "quota_group": "g2",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                        "fallback_only": True,
+                    },
+                    {
+                        "id": "p-tier1",
+                        "executor": "codex",
+                        "model": "m-tier1",
+                        "effort": "low",
+                        "quota_group": "g2",
+                        "capability_tier": 1,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-tier2-slow",
+                        "executor": "codex",
+                        "model": "m-tier2-slow",
+                        "effort": "high",
+                        "quota_group": "g2",
+                        "capability_tier": 2,
+                        "usage_rank": 3,
+                        "latency_rank": 3,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-tier2-fast",
+                        "executor": "codex",
+                        "model": "m-tier2-fast",
+                        "effort": "high",
+                        "quota_group": "g2",
+                        "capability_tier": 2,
+                        "usage_rank": 2,
+                        "latency_rank": 2,
+                        "priority": 2,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-review-pref",
+                        "executor": "codex",
+                        "model": "m-review-pref",
+                        "effort": "high",
+                        "quota_group": "g3",
+                        "capability_tier": 3,
+                        "usage_rank": 4,
+                        "latency_rank": 4,
+                        "priority": 5,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                ],
+                routing_preferences={"review": ["p-review-pref"]},
+            )
+            readiness_path = root / "readiness.local.json"
+            readiness_path.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "updated_at": 1000,
+                    "profiles": {
+                        pid: {"availability": "available", "verified_by": "operator", "verified_at": 1000}
+                        for pid in (
+                            "p-cloud",
+                            "p-missing-tool",
+                            "p-blocked-qg",
+                            "p-fallback",
+                            "p-tier1",
+                            "p-tier2-slow",
+                            "p-tier2-fast",
+                            "p-review-pref",
+                        )
+                    },
+                    "quota_groups": {
+                        "qg-blocked": {"blocked_until": 2000, "reason": "quota", "updated_at": 1000},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            readiness_path.chmod(0o600)
+
+            seen_models: list[str] = []
+
+            def fake_run_cli(req, cfg):
+                seen_models.append(req.model)
+                return CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    stdout_log_path=None,
+                    stderr_log_path=None,
+                    error_detail=None,
+                    retry_after_sec=None,
+                    structured_output={
+                        "role": "code-reviewer",
+                        "verdict": "pass",
+                        "findings": [],
+                        "checked_sha": head_sha,
+                        "evidence": ["ok"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                )
+
+            with closing(store.connect(db_path)) as conn:
+                with patch.object(
+                    state_machine.integrations,
+                    "recommend_model",
+                    side_effect=AssertionError("recommend_model must not be called for review_only without requested_profile"),
+                ), patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                    run = state_machine.start_review_run(
+                        conn,
+                        config,
+                        run_id="rev-skip-live",
+                        repo_root=str(repo),
+                        base_ref="main",
+                        catalog_path=str(catalog_path),
+                        readiness_path=str(readiness_path),
+                        live_selector=True,
+                        now_fn=lambda: 1000,
+                    )
+
+                self.assertEqual(run["state"], "DONE")
+                stored = store.load_run(conn, "rev-skip-live")
+                self.assertEqual(
+                    [c["id"] for c in stored["context"]["candidates"]],
+                    ["p-review-pref", "p-tier2-fast", "p-tier2-slow", "p-tier1", "p-fallback"],
+                )
+                self.assertEqual(stored["context"]["active_candidate_idx"], 0)
+                self.assertEqual(
+                    stored["context"]["assessment"],
+                    {"spec_status": "not_evaluated", "review_only": True},
+                )
+                self.assertTrue(seen_models)
+                self.assertTrue(all(m == "m-review-pref" for m in seen_models))
+
+                attempts = store.list_step_attempts(conn, "rev-skip-live")
+                ms_attempts = [a for a in attempts if a["step_name"] == "model_select"]
+                self.assertEqual(len(ms_attempts), 1)
+                self.assertEqual(ms_attempts[0]["status"], "ok")
+                self.assertEqual(ms_attempts[0]["profile_id"], "p-review-pref")
+
+                states = [e["to_state"] for e in store.list_transition_events(conn, "rev-skip-live")]
+                self.assertIn("MODEL_SELECTED", states)
+                self.assertIn("VERIFYING", states)
+                self.assertNotIn("PAUSED_APPROVAL", states)
+
+    def test_review_only_with_requested_profile_honors_recommend_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "review-explicit-repo"
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/review-explicit")
+            head_sha = _commit_file(repo, "src/app.py", "def value():\n    return 3\n", "update value")
+
+            catalog_path = self._write_test_catalog(
+                root,
+                profiles=[
+                    {
+                        "id": "p-default",
+                        "executor": "codex",
+                        "model": "m-default",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-explicit",
+                        "executor": "codex",
+                        "model": "m-explicit",
+                        "effort": "medium",
+                        "quota_group": "g2",
+                        "capability_tier": 2,
+                        "usage_rank": 3,
+                        "latency_rank": 3,
+                        "priority": 5,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                ],
+                routing_preferences={"review": ["p-default"]},
+            )
+            readiness_path = _seed_readiness(root, ["p-default", "p-explicit"], now=1000)
+            selector_state_path = root / "selector-state.sqlite3"
+            seen_models: list[str] = []
+
+            def fake_run_cli(req, cfg):
+                seen_models.append(req.model)
+                return CliResult(
+                    status="ok",
+                    exit_code=0,
+                    session_id=None,
+                    stdout_log_path=None,
+                    stderr_log_path=None,
+                    error_detail=None,
+                    retry_after_sec=None,
+                    structured_output={
+                        "role": "code-reviewer",
+                        "verdict": "pass",
+                        "findings": [],
+                        "checked_sha": head_sha,
+                        "evidence": ["explicit ok"],
+                        "unverified_items": [],
+                        "next_action": None,
+                    },
+                )
+
+            with closing(store.connect(db_path)) as conn:
+                with patch.object(
+                    state_machine.integrations,
+                    "recommend_model",
+                    wraps=state_machine.integrations.recommend_model,
+                ) as spy_recommend, patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                    run = state_machine.start_review_run(
+                        conn,
+                        config,
+                        run_id="rev-explicit-profile",
+                        repo_root=str(repo),
+                        base_ref="main",
+                        requested_profile="p-explicit",
+                        catalog_path=str(catalog_path),
+                        readiness_path=str(readiness_path),
+                        selector_state_path=str(selector_state_path),
+                        live_selector=True,
+                        now_fn=lambda: 1000,
+                    )
+
+                self.assertEqual(spy_recommend.call_count, 1)
+                self.assertEqual(run["state"], "DONE")
+                stored = store.load_run(conn, "rev-explicit-profile")
+                self.assertEqual([c["id"] for c in stored["context"]["candidates"]], ["p-explicit"])
+                self.assertEqual(stored["context"]["assessment"].get("spec_status"), "not_evaluated")
+                self.assertTrue(seen_models)
+                self.assertTrue(all(m == "m-explicit" for m in seen_models))
+
+    def test_review_only_with_no_eligible_local_profiles_transitions_to_blocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "review-no-eligible-repo"
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/review-blocked")
+            _commit_file(repo, "src/app.py", "def value():\n    return 4\n", "update value")
+
+            catalog_path = self._write_test_catalog(
+                root,
+                profiles=[
+                    {
+                        "id": "p-cloud-only",
+                        "executor": "codex",
+                        "model": "m-cloud",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "cloud",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                    {
+                        "id": "p-local-unavail",
+                        "executor": "codex",
+                        "model": "m-local",
+                        "effort": "high",
+                        "quota_group": "g1",
+                        "capability_tier": 3,
+                        "usage_rank": 1,
+                        "latency_rank": 1,
+                        "priority": 1,
+                        "environment": "local",
+                        "tools": ["repository", "shell"],
+                        "availability": "unknown",
+                    },
+                ],
+            )
+            readiness_path = _seed_readiness(root, ["p-cloud-only"], now=1000)
+
+            with closing(store.connect(db_path)) as conn:
+                with patch.object(
+                    state_machine.integrations,
+                    "recommend_model",
+                    side_effect=AssertionError("recommend_model must not be called for review_only without requested_profile"),
+                ):
+                    run = state_machine.start_review_run(
+                        conn,
+                        config,
+                        run_id="rev-no-local",
+                        repo_root=str(repo),
+                        base_ref="main",
+                        catalog_path=str(catalog_path),
+                        readiness_path=str(readiness_path),
+                        live_selector=True,
+                        now_fn=lambda: 1000,
+                    )
+
+                self.assertEqual(run["state"], "BLOCKED")
+                events = store.list_transition_events(conn, "rev-no-local")
+                self.assertEqual(events[-1]["to_state"], "BLOCKED")
+                self.assertEqual(events[-1]["reason"], "no_available_eligible_profile")
+                ms_attempts = [a for a in store.list_step_attempts(conn, "rev-no-local") if a["step_name"] == "model_select"]
+                self.assertEqual(len(ms_attempts), 1)
+                self.assertEqual(ms_attempts[0]["status"], "blocked")
 
 
 if __name__ == "__main__":

@@ -143,6 +143,39 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
         ):
             raise ValueError(f"review_context_files must be a list of non-empty strings: {source}")
 
+    protected_specs = data.get("protected_spec_paths")
+    if protected_specs is not None:
+        if not isinstance(protected_specs, list) or any(
+            not isinstance(item, str) or not item.strip() for item in protected_specs
+        ):
+            raise ValueError(f"protected_spec_paths must be a list of non-empty strings: {source}")
+
+    spec_context_rules = data.get("review_spec_context_rules")
+    if spec_context_rules is not None:
+        if not isinstance(spec_context_rules, list):
+            raise ValueError(f"review_spec_context_rules must be a list of objects: {source}")
+        for idx, rule in enumerate(spec_context_rules):
+            if not isinstance(rule, dict):
+                raise ValueError(f"review_spec_context_rules[{idx}] must be an object: {source}")
+            if "name" in rule and rule["name"] is not None:
+                if not isinstance(rule["name"], str) or not rule["name"].strip():
+                    raise ValueError(f"review_spec_context_rules[{idx}].name must be a non-empty string: {source}")
+            when_paths = rule.get("when_paths")
+            if not isinstance(when_paths, list) or not when_paths or any(
+                not isinstance(p, str) or not p.strip() for p in when_paths
+            ):
+                raise ValueError(f"review_spec_context_rules[{idx}].when_paths must be a non-empty list of strings: {source}")
+            spec_paths = rule.get("spec_paths")
+            if not isinstance(spec_paths, list) or not spec_paths or any(
+                not isinstance(p, str) or not p.strip() for p in spec_paths
+            ):
+                raise ValueError(f"review_spec_context_rules[{idx}].spec_paths must be a non-empty list of strings: {source}")
+            for int_key in ("max_chars_per_file", "max_total_chars"):
+                if int_key in rule and rule[int_key] is not None:
+                    val = rule[int_key]
+                    if type(val) is not int or val < 1:
+                        raise ValueError(f"review_spec_context_rules[{idx}].{int_key} must be a positive integer: {source}")
+
     if data.get("missing_ledger", "warn") not in ("pass", "warn", "block"):
         raise ValueError(f"missing_ledger must be pass, warn or block: {source}")
 
@@ -302,6 +335,197 @@ def load_review_context_excerpt(
     return "\n\n".join(sections)
 
 
+def _has_glob_meta(pattern: str) -> bool:
+    return any(ch in pattern for ch in ("*", "?", "["))
+
+
+def _safe_resolve_repo_rel_file(repo_resolved: Path, rel: str) -> tuple[str, Path] | None:
+    rel_posix = PurePosixPath(rel.strip())
+    if rel_posix.is_absolute() or ".." in rel_posix.parts or not rel_posix.parts or ".git" in rel_posix.parts:
+        return None
+    cur = repo_resolved
+    for part in rel_posix.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.is_file():
+        return None
+    try:
+        resolved = cur.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(repo_resolved):
+        return None
+    return rel_posix.as_posix(), cur
+
+
+def _expand_safe_spec_glob(repo_resolved: Path, pattern: str) -> list[tuple[str, Path]]:
+    pat = pattern.strip()
+    while pat.startswith("./"):
+        pat = pat[2:]
+    if not pat or pat.startswith("/"):
+        return []
+    parts = PurePosixPath(pat).parts
+    if ".." in parts or ".git" in parts:
+        return []
+
+    if not _has_glob_meta(pat):
+        resolved = _safe_resolve_repo_rel_file(repo_resolved, pat)
+        return [resolved] if resolved is not None else []
+
+    # Walk from the deepest non-glob directory prefix without following symlinks.
+    static_parts: list[str] = []
+    for part in parts:
+        if _has_glob_meta(part):
+            break
+        static_parts.append(part)
+
+    walk_root = repo_resolved
+    for part in static_parts:
+        walk_root = walk_root / part
+        if walk_root.is_symlink() or not walk_root.exists():
+            return []
+    if not walk_root.is_dir():
+        return []
+
+    matches: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(walk_root, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d != ".git" and not (cur_dir / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                rel_posix = fpath.relative_to(repo_resolved).as_posix()
+                resolved = fpath.resolve(strict=True)
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_relative_to(repo_resolved):
+                continue
+            if match_posix_glob(rel_posix, [pat]):
+                matches.append((rel_posix, fpath))
+    return matches
+
+
+def load_review_spec_context_excerpt(
+    repo_root: Path,
+    profile: dict | None,
+    touched_paths: list[str],
+    *,
+    max_chars_per_file: int = 4000,
+    max_total_chars: int = 24000,
+) -> str:
+    """Safely load path-scoped OpenSpec excerpts matched by `review_spec_context_rules`."""
+    if not profile or not touched_paths or max_chars_per_file <= 0 or max_total_chars <= 0:
+        return ""
+    rules = profile.get("review_spec_context_rules") or []
+    if not isinstance(rules, list) or not rules:
+        return ""
+
+    cleaned_touched = [p.strip() for p in touched_paths if isinstance(p, str) and p.strip()]
+    if not cleaned_touched:
+        return ""
+
+    repo_resolved = Path(repo_root).resolve()
+    matched_files: list[tuple[str, Path, int]] = []
+    seen: set[str] = set()
+    effective_total_cap = max_total_chars
+
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        when_paths = rule.get("when_paths") or []
+        spec_paths = rule.get("spec_paths") or []
+        if not when_paths or not spec_paths:
+            continue
+        if not any(match_posix_glob(p, when_paths) for p in cleaned_touched):
+            continue
+        per_file_cap = rule.get("max_chars_per_file") or max_chars_per_file
+        if isinstance(rule.get("max_total_chars"), int) and rule["max_total_chars"] > 0:
+            effective_total_cap = min(effective_total_cap, rule["max_total_chars"])
+        for pat in spec_paths:
+            if not isinstance(pat, str) or not pat.strip():
+                continue
+            for rel_posix, fpath in _expand_safe_spec_glob(repo_resolved, pat):
+                if rel_posix in seen:
+                    continue
+                seen.add(rel_posix)
+                matched_files.append((rel_posix, fpath, per_file_cap))
+
+    if not matched_files:
+        return ""
+
+    sections: list[str] = []
+    omitted: list[str] = []
+    used_chars = 0
+
+    for rel_posix, fpath, per_file_cap in matched_files:
+        try:
+            text = _read_regular_file_nofollow(fpath)
+        except (OSError, ValueError):
+            continue
+        if not text.strip():
+            continue
+
+        if len(text) > per_file_cap:
+            omitted_chars = len(text) - per_file_cap
+            body = text[:per_file_cap] + f"\n... [TRUNCATED: {omitted_chars} chars omitted; read {rel_posix} directly if needed]"
+        else:
+            body = text
+        section = f"### {rel_posix}\n{body}"
+
+        if used_chars + len(section) > effective_total_cap:
+            remaining = effective_total_cap - used_chars
+            header = f"### {rel_posix}\n"
+            if remaining >= len(header) + 200:
+                allowance = remaining - len(header)
+                clipped = text[:allowance]
+                sections.append(
+                    f"{header}{clipped}\n... [TRUNCATED: total spec context cap ({effective_total_cap} chars) reached; read {rel_posix} directly if needed]"
+                )
+                used_chars = effective_total_cap
+            else:
+                omitted.append(rel_posix)
+            continue
+
+        sections.append(section)
+        used_chars += len(section) + 2
+
+    if omitted:
+        sections.append(
+            f"[SPEC CONTEXT TRUNCATED: total cap ({effective_total_cap} chars) reached; "
+            f"omitted {len(omitted)} spec file(s): {', '.join(omitted)} — read them directly if relevant]"
+        )
+
+    return "\n\n".join(sections)
+
+
+def _match_single_posix_glob(norm: str, pat: str) -> bool:
+    if pat.endswith("/**"):
+        prefix = pat[:-3].rstrip("/")
+        if not prefix or norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    elif pat.endswith("/"):
+        prefix = pat.rstrip("/")
+        if not prefix or norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    if fnmatch.fnmatch(norm, pat):
+        return True
+    if pat.startswith("**/") and _match_single_posix_glob(norm, pat[3:]):
+        return True
+    idx = pat.find("/**/")
+    while idx != -1:
+        collapsed = pat[:idx] + "/" + pat[idx + 4 :]
+        if _match_single_posix_glob(norm, collapsed):
+            return True
+        idx = pat.find("/**/", idx + 1)
+    return False
+
+
 def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     """Match a repo-relative POSIX path against glob patterns (`_is_allowed_test_path` semantics)."""
     norm = PurePosixPath(rel_posix).as_posix()
@@ -320,19 +544,27 @@ def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
         pat = pat.lstrip("/")
         if not pat:
             continue
-        if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
-            if not prefix or norm == prefix or norm.startswith(prefix + "/"):
-                return True
-        elif pat.endswith("/"):
-            prefix = pat.rstrip("/")
-            if not prefix or norm == prefix or norm.startswith(prefix + "/"):
-                return True
-        if fnmatch.fnmatch(norm, pat):
-            return True
-        if pat.startswith("**/") and fnmatch.fnmatch(norm, pat[3:]):
+        if _match_single_posix_glob(norm, pat):
             return True
     return False
+
+
+def match_protected_spec_paths(
+    profile: dict | None,
+    modified_paths: list[str],
+) -> list[str]:
+    """Return sorted repo-relative paths from `modified_paths` matching `protected_spec_paths`."""
+    if not profile or not modified_paths:
+        return []
+    patterns = profile.get("protected_spec_paths") or []
+    if not isinstance(patterns, list) or not patterns:
+        return []
+    matched = {
+        p.strip()
+        for p in modified_paths
+        if isinstance(p, str) and p.strip() and match_posix_glob(p.strip(), patterns)
+    }
+    return sorted(matched)
 
 
 def match_invariant_rules(

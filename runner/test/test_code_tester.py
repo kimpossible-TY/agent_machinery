@@ -13,6 +13,7 @@ from omb_runner import cli as runner_cli
 from omb_runner.verifiers import (
     DEFAULT_TEST_PATHS,
     _is_allowed_test_path,
+    _snapshot_worktree_files,
     normalize_verification_specs,
     resolve_effective_test_paths,
 )
@@ -917,6 +918,134 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                     self.assertEqual(c_ok, 0, msg=r_ok)
                     self.assertEqual(r_ok["state"], "DONE")
                     self.assertEqual(r_ok["gate_summary"]["checks"]["verification"][0]["test_log"]["result"]["format"], fmt)
+
+    def test_snapshot_worktree_files_ignores_ephemeral_caches_and_tracks_product_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wt = Path(directory)
+            tracked_files = [
+                "src/app.py",
+                "package.json",
+                "package-lock.json",
+                "node_modules/pkg/index.js",
+                "src/coverage_helper.py",
+            ]
+            ignored_files = [
+                ".git/HEAD",
+                "__pycache__/app.cpython-312.pyc",
+                "src/app.pyc",
+                ".DS_Store",
+                "node_modules/.vite/vitest/results.json",
+                ".vite/deps/chunk.js",
+                ".vitest/state.json",
+                ".pytest_cache/v/cache/nodeids",
+                ".mypy_cache/3.12/app.meta.json",
+                ".ruff_cache/0.1/cache",
+                ".cache/tool/data.json",
+                "node_modules/.cache/babel/entry.json",
+                ".coverage",
+                ".coverage.host.12345.67890",
+            ]
+            for rel in [*tracked_files, *ignored_files]:
+                fp = wt / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(f"content:{rel}\n", encoding="utf-8")
+
+            snap = _snapshot_worktree_files(wt)
+            self.assertEqual(sorted(snap.keys()), sorted(tracked_files))
+
+    def test_code_test_isolated_ignores_ephemeral_caches_but_blocks_product_edits(self):
+        for tamper in (False, True):
+            with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / "repo"
+                _init_git_repo(repo)
+                (repo / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+                subprocess.run(["git", "add", "package.json"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "add package.json"], cwd=repo, check=True)
+                rpath = _seed_readiness(root, ["agy-neon-high"])
+
+                plan_path = root / "plan.json"
+                plan_path.write_text(json.dumps({
+                    "schema_version": 1,
+                    "plan_id": "ct-cache",
+                    "project_root": str(repo),
+                    "goal": "Fix add",
+                    "tasks": [{
+                        "task_id": "t1",
+                        "title": "Fix add",
+                        "goal": "Fix add",
+                        "depends_on": [],
+                        "acceptance": ["add(2, 3) == 5"],
+                        "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                        "write_paths": ["src/app.py"],
+                        "read_paths": ["test/test_basic.py"],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "requested_profile": "agy-neon-high",
+                        "role": "worker",
+                    }],
+                }), encoding="utf-8")
+
+                mock_agy = _write_exec(
+                    root / "mock-agy",
+                    f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "독립 코드 테스터" in prompt:
+    cache_files = [
+        "node_modules/.vite/vitest/results.json",
+        ".vitest/state.json",
+        ".pytest_cache/v/cache/nodeids",
+        ".mypy_cache/3.12/app.meta.json",
+        ".ruff_cache/0.1/cache",
+        "node_modules/.cache/babel/entry.json",
+        ".coverage",
+        ".coverage.host.1234",
+    ]
+    for rel in cache_files:
+        fp = Path(rel)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("ephemeral\\n", encoding="utf-8")
+    Path("test/test_cache_ok.py").write_text(
+        "import unittest\\nfrom app import add\\nclass CacheOkTest(unittest.TestCase):\\n"
+        "    def test_sum(self):\\n        self.assertEqual(add(2, 3), 5)\\n",
+        encoding="utf-8",
+    )
+    if {tamper!r}:
+        Path("package.json").write_text('{{"name": "tampered"}}\\n', encoding="utf-8")
+    out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {{"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}}
+print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
+""",
+                )
+                sdir = root / "rstate"
+                run_id = f"run-ct-cache-{'tamper' if tamper else 'clean'}"
+                with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
+                    code, res = self._run_cli([
+                        "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", run_id,
+                    ])
+                report_text = (sdir / "runs" / run_id / "reports" / "code-test-report.md").read_text(encoding="utf-8")
+                vr = res["verification_results"]["code-tester"]
+                if tamper:
+                    self.assertEqual(code, 1, msg=res)
+                    self.assertEqual(res["state"], "BLOCKED")
+                    self.assertEqual(vr["verdict"], "unverified")
+                    self.assertIn("product_source_immutability=VIOLATED", report_text)
+                    self.assertIn('illegal_product_changes=["package.json"]', report_text)
+                    self.assertIn("tester_modified_product_source: package.json", vr["findings"])
+                else:
+                    self.assertEqual(code, 0, msg=res)
+                    self.assertEqual(res["state"], "DONE")
+                    self.assertEqual(vr["verdict"], "pass")
+                    self.assertIn("product_source_immutability=verified", report_text)
 
 
 if __name__ == "__main__":

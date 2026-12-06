@@ -23,6 +23,40 @@
     "docs/dev-guide.md",
     "openspec/config.yaml"
   ],
+  "protected_spec_paths": [
+    "openspec/specs/**",
+    "openspec/changes/**/specs/**/*.md"
+  ],
+  "review_spec_context_rules": [
+    {
+      "name": "reader_specs",
+      "when_paths": [
+        "tools/flow-reader/**",
+        "tools/reader-common/**"
+      ],
+      "spec_paths": [
+        "openspec/changes/add-responsive-reader/specs/**/*.md",
+        "openspec/changes/add-reader-paragraph-chat/specs/**/*.md",
+        "openspec/changes/add-reader-homepage/specs/**/*.md",
+        "openspec/changes/unify-homepage-reader/specs/**/*.md",
+        "openspec/specs/reader-architecture/spec.md",
+        "openspec/specs/reader-bundle/spec.md",
+        "openspec/specs/reader-status-logo/spec.md",
+        "openspec/specs/responsive-interactive-analysis/spec.md",
+        "openspec/specs/shared-flow-preview/spec.md"
+      ]
+    },
+    {
+      "name": "macos_app_specs",
+      "when_paths": [
+        "apps/macos/**"
+      ],
+      "spec_paths": [
+        "openspec/specs/flow-macos-app/spec.md",
+        "openspec/specs/reader-architecture/spec.md"
+      ]
+    }
+  ],
   "invariant_rules": [
     {
       "name": "reader_bundle_contract",
@@ -97,7 +131,7 @@
         "openspec/changes/**"
       ],
       "commands": [
-        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-task-evidence.py"
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-task-evidence.py --fail-on-unchecked"
       ],
       "enforcement": "warn"
     },
@@ -191,6 +225,34 @@
       ],
       "commands": [
         "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-openspec-conflicts.py"
+      ],
+      "enforcement": "warn"
+    },
+    {
+      "name": "test_deletion_guard",
+      "scope": "both",
+      "when_paths": [
+        "**/tests/**",
+        "**/test/**",
+        "**/__tests__/**",
+        "**/*test*.py",
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/*-browser.mjs"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-test-deletions.py"
+      ],
+      "enforcement": "warn"
+    },
+    {
+      "name": "dead_assets_and_css",
+      "scope": "both",
+      "when_paths": [
+        "tools/flow-reader/web/**"
+      ],
+      "commands": [
+        "/opt/homebrew/bin/python3 -B ~/Developer/agent_machinery/runner/scripts/check-dead-assets-css.py"
       ],
       "enforcement": "warn"
     }

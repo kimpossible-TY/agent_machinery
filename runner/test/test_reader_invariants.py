@@ -83,6 +83,73 @@ class ReaderInvariants(unittest.TestCase):
         self.assertNotIn("archived", errors)
         self.assertIn("archived", self.check("check-task-evidence.py", "--all", ok=False))
 
+    def test_fail_on_unchecked_catches_new_and_modified_unchecked_tasks(self):
+        evidence = f"<!-- evidence: file=src/app.py test=tests/app.py#test_value commit={self.base} -->"
+        _commit_file(self.repo, "tests/app.py", "def test_value(): pass")
+        new_path = "openspec/changes/iaf-feature/tasks.md"
+        all_unchecked = (
+            "# Tasks\n"
+            "- [ ] IAF01 first\n"
+            "- [ ] IAF02 second\n"
+            "  - [ ] IAF03 nested\n"
+            "- [ ] IAF04 fourth\n"
+        )
+        # Newly added committed tasks.md where all tasks are unchecked
+        _commit_file(self.repo, new_path, all_unchecked)
+        self.check("check-task-evidence.py", ok=True)
+        errors = self.check("check-task-evidence.py", "--fail-on-unchecked", ok=False)
+        self.assertIn(f"{new_path}: 4 unchecked tasks remain", errors)
+        for line_no, token in ((2, "IAF01"), (3, "IAF02"), (4, "IAF03"), (5, "IAF04")):
+            self.assertIn(f"{new_path}:{line_no}: unchecked task:", errors)
+            self.assertIn(token, errors)
+
+        # Completing all tasks with valid evidence passes
+        all_checked = (
+            "# Tasks\n"
+            f"- [x] IAF01 first {evidence}\n"
+            f"- [x] IAF02 second {evidence}\n"
+            f"  - [x] IAF03 nested {evidence}\n"
+            f"- [x] IAF04 fourth {evidence}\n"
+        )
+        _commit_file(self.repo, new_path, all_checked)
+        self.check("check-task-evidence.py", "--fail-on-unchecked", ok=True)
+
+        # Modified existing tasks.md with one remaining unchecked task fails
+        existing_path = "openspec/changes/existing/tasks.md"
+        _commit_file(self.repo, existing_path, "- [ ] 1.1 first\n- [ ] 1.2 second\n")
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _commit_file(self.repo, existing_path, f"- [x] 1.1 first {evidence}\n- [ ] 1.2 second\n")
+        errors = self.check("check-task-evidence.py", "--fail-on-unchecked", ok=False)
+        self.assertIn(f"{existing_path}: 1 unchecked task remains", errors)
+        self.assertIn(f"{existing_path}:2: unchecked task: - [ ] 1.2 second", errors)
+
+        # --all --fail-on-unchecked also catches untouched files with unchecked tasks
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.check("check-task-evidence.py", "--fail-on-unchecked", ok=True)
+        all_errors = self.check("check-task-evidence.py", "--all", "--fail-on-unchecked", ok=False)
+        self.assertIn(f"{existing_path}: 1 unchecked task remains", all_errors)
+
+    def test_fail_on_unchecked_ignores_fenced_code_blocks(self):
+        evidence = f"<!-- evidence: file=src/app.py test=tests/app.py#test_value commit={self.base} -->"
+        _commit_file(self.repo, "tests/app.py", "def test_value(): pass")
+        task = self.repo / "openspec/changes/fenced/tasks.md"
+        task.parent.mkdir(parents=True)
+        task.write_text(
+            "```md\n"
+            "- [ ] example inside backtick fence\n"
+            "```\n"
+            "~~~\n"
+            "- [ ] example inside tilde fence\n"
+            "~~~\n"
+            f"- [x] 1.1 real task {evidence}\n"
+        )
+        self.check("check-task-evidence.py", "--fail-on-unchecked", ok=True)
+        task.write_text(task.read_text() + "- [ ] 1.2 real unchecked task\n")
+        errors = self.check("check-task-evidence.py", "--fail-on-unchecked", ok=False)
+        self.assertIn("1 unchecked task remains", errors)
+        self.assertIn("openspec/changes/fenced/tasks.md:8: unchecked task: - [ ] 1.2 real unchecked task", errors)
+        self.assertNotIn("example inside", errors)
+
     def test_pr44_sf3_requires_all_reader_documentation_companions(self):
         from omb_runner.repo_profile import evaluate_companion_path_rules
         profile = json.loads((RUNNER_ROOT / "profiles/lagrangian.example.json").read_text())
@@ -111,6 +178,7 @@ class ReaderInvariants(unittest.TestCase):
             "reviewer_findings": "warn", "openspec_task_evidence": "warn",
             "workflow_contract": "warn", "reader_documentation": "warn",
             "agents_workstation_scope": "warn", "delivery_tree_cache_bound": "warn", "delivery_parser_tests": "warn", "sse_event_lifetime": "warn", "compiler_result_guard": "warn", "openspec_active_conflicts": "warn",
+            "test_deletion_guard": "warn", "dead_assets_and_css": "warn",
         })
 
     def test_agents_workstation_scope(self):

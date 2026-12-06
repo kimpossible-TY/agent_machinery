@@ -1,5 +1,6 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -38,12 +39,29 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
     return False
 
 
+ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger exec profile
+
+FIX_RETRY_GUIDANCE = (
+    "재작업 지침:",
+    "1. 각 지적은 증상만 덮지 말고 근본 원인을 수정할 것.",
+    "2. 같은 유형의 결함이 변경 범위의 형제·대칭 경로(다른 핸들러, 오류·취소·timeout 경로, 반대편 클라이언트·호출자)에도 있는지 "
+    "찾아 함께 수정할 것. 재검수는 같은 유형을 다시 찾는다.",
+    "3. 지적된 결함마다 수정 전에는 실패하고 수정 후에는 통과하는 회귀 테스트를 write_paths 안에 추가할 것.",
+    "4. write_paths와 원래 목표 범위를 벗어나는 리팩터링·기능 추가는 하지 말 것.",
+    "5. 완료 전 위 자체 점검 기준을 수정 결과 전체에 다시 적용할 것.",
+)
+
+
 def _build_worker_prompt(
     task: dict,
     *,
     fix_feedback: dict | None = None,
     human_note: str | None = None,
     require_clean_commit: bool = False,
+    review_gate: dict | None = None,
+    review_context: str | None = None,
+    review_spec_context: str | None = None,
+    fresh_session_retry: bool = False,
 ) -> str:
     schema_hint = (
         '{"status":"completed"|"needs_input"|"blocked","changed_files":["..."],'
@@ -61,10 +79,38 @@ def _build_worker_prompt(
         lines.append(
             "커밋 필수 규칙(require_clean_commit): 완료 전 write_paths의 모든 변경 사항을 스테이징하고 git commit하여 작업 트리를 깨끗하게(dirty=false) 만든 뒤, 생성한 새 커밋의 전체 SHA를 commit_sha에 반환할 것."
         )
+    gate = review_gate or {}
+    if gate.get("code_review"):
+        lines.append(
+            "검수 기준: 완료 후 fresh-context 독립 리뷰어가 아래 기준으로 diff를 검토하며, "
+            "BLOCKER 또는 SHOULD_FIX가 1건이라도 있으면 게이트가 실패하고 재작업이 예약된다."
+        )
+    if gate.get("code_test"):
+        lines.append("격리 code-tester가 사용자 기대 결과·경계·회귀 테스트를 별도로 작성·실행해 동작을 검증한다.")
+    lines.append("자체 점검 기준:")
+    lines.extend(verifiers.IMPLEMENTER_REVIEW_CRITERIA)
+    if review_context:
+        lines.append(
+            "저장소 설계·운영 불변식(review_context, 리뷰어에게도 동일하게 제공됨):\n" + review_context
+        )
+    if review_spec_context:
+        lines.append(
+            "관련 OpenSpec 계약(review_spec_context, 리뷰어에게도 동일하게 제공됨). 승인된 명세 변경 없이 위반하면 BLOCKER다:\n"
+            + review_spec_context
+        )
+    lines.append(
+        "완료 보고 전 자체 점검: 작업 시작 시점 대비 전체 변경(커밋했다면 커밋 포함)을 다시 읽고 위 기준 각각을 확인할 것. 위반을 찾으면 고친 뒤 보고하고, "
+        "write_paths 밖이라 고칠 수 없는 항목은 remaining_issues에 적을 것. test_summary에는 추가한 회귀 테스트와 실행 결과를 적을 것."
+    )
     if human_note:
         lines.append(f"사용자 답변/지시: {human_note}")
     if fix_feedback:
-        lines.append(f"이전 게이트 실패 피드백(이 문제만 수정): {json.dumps(fix_feedback, ensure_ascii=False)}")
+        if fresh_session_retry:
+            lines.append(
+                "이 재작업은 이전 시도와 다른 세션에서 실행된다. 먼저 git status·git log·git diff로 현재 작업 트리와 이전 시도의 변경을 확인할 것."
+            )
+        lines.append(f"이전 게이트 실패 피드백: {json.dumps(fix_feedback, ensure_ascii=False)}")
+        lines.extend(FIX_RETRY_GUIDANCE)
     return "\n".join(lines)
 
 
@@ -522,6 +568,90 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _review_preference_key(profile: dict, preference: str) -> tuple:
+    cap = int(profile.get("capability_tier", 0))
+    prio = int(profile.get("priority", 0))
+    lat = int(profile.get("latency_rank", 0))
+    usage = int(profile.get("usage_rank", 0))
+    pid = str(profile.get("id", ""))
+    if preference == "quality":
+        return (-cap, prio, lat, pid)
+    if preference == "economy":
+        return (usage, prio, lat, pid)
+    return (usage + lat, prio, pid)
+
+
+def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dict], str | None]:
+    """Select and deterministically sort eligible local verifier profiles for review_only runs."""
+    catalog_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
+    if not catalog_path or not Path(catalog_path).is_file():
+        return [], "review_catalog_not_found"
+    try:
+        catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"review_catalog_load_failed:{exc}"
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("profiles"), list):
+        return [], "review_catalog_invalid"
+
+    required_tools = set(sel_input.get("required_tools") or [])
+    blocked_groups = set(ctx.get("blocked_quota_groups") or []) | set(sel_input.get("blocked_quota_groups") or [])
+    disabled_profiles = set(ctx.get("disabled_profiles") or [])
+
+    eligible: list[dict] = []
+    for p in catalog["profiles"]:
+        if not isinstance(p, dict):
+            continue
+        if p.get("availability") != "available":
+            continue
+        if p.get("environment") != "local":
+            continue
+        tools = p.get("tools")
+        if not isinstance(tools, list) or not required_tools.issubset(tools):
+            continue
+        if p.get("quota_group") in blocked_groups:
+            continue
+        if p.get("id") in disabled_profiles:
+            continue
+        if not all(
+            isinstance(p.get(k), str) and p.get(k)
+            for k in ("id", "executor", "model", "effort", "environment", "quota_group")
+        ):
+            continue
+        eligible.append(p)
+
+    if not eligible:
+        return [], None
+
+    preference = sel_input.get("preference", "balanced")
+    intent = sel_input.get("routing_intent") or "review"
+    routing_prefs = catalog.get("routing_preferences")
+    preferred_order = (
+        routing_prefs.get(intent, [])
+        if isinstance(routing_prefs, dict) and isinstance(routing_prefs.get(intent), list)
+        else []
+    )
+    rank: dict[str, int] = {}
+    for idx, pid in enumerate(preferred_order):
+        if isinstance(pid, str):
+            rank.setdefault(pid, idx)
+    default_rank = len(preferred_order)
+
+    eligible.sort(
+        key=lambda p: (
+            bool(p.get("fallback_only", False)),
+            rank.get(p["id"], default_rank),
+            int(p.get("capability_tier", 0)) < 2,
+            _review_preference_key(p, preference),
+        )
+    )
+
+    candidates = [
+        {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+        for p in eligible
+    ]
+    return candidates, None
+
+
 def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -532,6 +662,71 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input_path = rdir / "selector-input.json"
     sel_input = dict(ctx["selector_input"])
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if ctx.get("review_only") and not sel_input.get("requested_profile"):
+        candidates, err_reason = _select_review_only_candidates(ctx, sel_input)
+        if err_reason:
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="BLOCKED",
+                reason=err_reason,
+                context=ctx,
+                selector_task_id=sel_input["task_id"],
+                attempt_record=store.AttemptRecord(
+                    step_name="model_select", attempt=attempt, executor="omb-runner",
+                    status="blocked", exit_code=1, started_at=now, finished_at=now,
+                    result_json={"status": "error", "reason": err_reason},
+                ),
+                now=now,
+            )
+        if not candidates:
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="BLOCKED",
+                reason="no_available_eligible_profile",
+                context=ctx,
+                selector_task_id=sel_input["task_id"],
+                attempt_record=store.AttemptRecord(
+                    step_name="model_select", attempt=attempt, executor="omb-runner",
+                    status="blocked", exit_code=1, started_at=now, finished_at=now,
+                    result_json={
+                        "status": "unavailable",
+                        "reason_codes": ["no_available_eligible_profile"],
+                        "catalog_path": ctx.get("resolved_catalog_path") or ctx.get("catalog_path"),
+                    },
+                ),
+                now=now,
+            )
+        selected = candidates[0]
+        ctx["candidates"] = candidates
+        ctx["active_candidate_idx"] = 0
+        ctx["assessment"] = {"spec_status": "not_evaluated", "review_only": True}
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="MODEL_SELECTED",
+            reason="review_only_model_selected",
+            context=ctx,
+            selector_task_id=sel_input["task_id"],
+            attempt_record=store.AttemptRecord(
+                step_name="model_select", attempt=attempt, executor="omb-runner",
+                profile_id=selected["id"],
+                model=selected["model"],
+                quota_group=selected["quota_group"],
+                status="ok", exit_code=0, started_at=now, finished_at=now,
+                result_json={
+                    "status": "assigned",
+                    "reason_codes": ["review_only_local_catalog_selection"],
+                    "catalog_path": ctx.get("resolved_catalog_path") or ctx.get("catalog_path"),
+                    "assessment": ctx["assessment"],
+                    "selection": selected,
+                    "fallbacks": candidates[1:],
+                },
+            ),
+            now=now,
+        )
 
     rc, sel_out, err = integrations.recommend_model(
         config,
@@ -703,6 +898,59 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     )
 
 
+def _review_gate_summary(ctx: dict) -> dict:
+    """Which independent code verifiers will grade this worker's output."""
+    specs = [s for s in (ctx.get("verification_specs") or []) if isinstance(s, dict)]
+    pairs = {(s.get("role"), s.get("strategy")) for s in specs}
+    pairs |= {(r, None) for r in (ctx.get("verification_roles") or [])}
+    return {
+        "code_review": any(r == "code-reviewer" or st == "code-review-deep" for r, st in pairs),
+        "code_test": any(r == "code-tester" or st == "code-test-isolated" for r, st in pairs),
+    }
+
+
+def _profile_strength_map(ctx: dict) -> dict[str, tuple[int, int]]:
+    """Catalog (capability_tier, usage_rank) per profile id; usage_rank orders effort within a tier."""
+    cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
+    try:
+        catalog = json.loads(Path(cat_path).read_text(encoding="utf-8")) if cat_path else {}
+    except (OSError, ValueError):
+        return {}
+    profiles = catalog.get("profiles") if isinstance(catalog, dict) else None
+    strength: dict[str, tuple[int, int]] = {}
+    for p in profiles if isinstance(profiles, list) else []:
+        if not isinstance(p, dict) or not isinstance(p.get("id"), str):
+            continue
+        try:
+            strength[p["id"]] = (int(p.get("capability_tier", 0)), int(p.get("usage_rank", 0)))
+        except (TypeError, ValueError):
+            continue
+    return strength
+
+
+def _escalate_exec_candidates(ctx: dict) -> dict | None:
+    """Move selector candidates stronger than the last exec profile to the front (weakest-stronger first).
+
+    Only reorders the Selector's eligible list, so tools/environment/GUI eligibility and an explicit
+    requested_profile (single candidate) are preserved. Weaker candidates stay as quota fallbacks.
+    """
+    last_id = ctx.get("last_exec_profile_id")
+    candidates = list(ctx.get("candidates") or [])
+    strength = _profile_strength_map(ctx)
+    if not last_id or last_id not in strength:
+        return None
+    base = strength[last_id]
+    stronger = sorted(
+        (c for c in candidates if c.get("id") in strength and strength[c["id"]] > base),
+        key=lambda c: strength[c["id"]],
+    )
+    if not stronger:
+        return None
+    stronger_ids = {c["id"] for c in stronger}
+    ctx["candidates"] = stronger + [c for c in candidates if c.get("id") not in stronger_ids]
+    return {"from_profile": last_id, "to_profile": stronger[0]["id"]}
+
+
 def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[int | None, dict | None]:
     candidates = ctx.get("candidates", [])
     start = ctx.get("active_candidate_idx", 0)
@@ -762,20 +1010,26 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     attempt = store.next_attempt_number(conn, run_id, "exec")
-    effective_require_clean_commit = bool(ctx.get("require_clean_commit"))
-    if not effective_require_clean_commit:
-        try:
-            exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
-        except (ValueError, OSError):
-            exec_profile = None
-        effective_require_clean_commit = bool((exec_profile or {}).get("require_clean_commit"))
+    try:
+        exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+    except (ValueError, OSError):
+        exec_profile = None
+    effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
+        (exec_profile or {}).get("require_clean_commit")
+    )
+    resume_sid = ctx.get("resume_sessions", {}).get(cand["id"])
     prompt = _build_worker_prompt(
         task,
         fix_feedback=ctx.get("fix_feedback"),
         human_note=ctx.get("human_note"),
         require_clean_commit=effective_require_clean_commit,
+        review_gate=_review_gate_summary(ctx),
+        review_context=repo_profile.load_review_context_excerpt(Path(run["repo_root"]), exec_profile),
+        review_spec_context=repo_profile.load_review_spec_context_excerpt(
+            Path(run["repo_root"]), exec_profile, list(task.get("write_paths") or []),
+        ),
+        fresh_session_retry=resume_sid is None,
     )
-    resume_sid = ctx.get("resume_sessions", {}).get(cand["id"])
     started_at = now
     res = run_cli(
         CliRequest(
@@ -821,6 +1075,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if res.status == "ok":
         ctx["last_worker_result"] = res.structured_output
+        ctx["last_exec_profile_id"] = cand["id"]
         ctx["fix_feedback"] = None
         ctx["human_note"] = None
         rc_st, st_out, _ = integrations.repo_status(config, run["repo_root"])
@@ -943,6 +1198,81 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _lookup_catalog_profile(ctx: dict, profile_id: str, blocked_groups: set, disabled_profiles: set) -> dict | None:
+    cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
+    if not cat_path or not Path(cat_path).is_file():
+        return None
+    try:
+        cat = json.loads(Path(cat_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for p in cat.get("profiles", []) if isinstance(cat, dict) else []:
+        if isinstance(p, dict) and p.get("id") == profile_id:
+            if p.get("availability") != "available":
+                return None
+            if p.get("environment") != "local":
+                return None
+            if p.get("quota_group") in blocked_groups or p.get("id") in disabled_profiles:
+                return None
+            if not all(
+                isinstance(p.get(k), str) and p.get(k)
+                for k in ("id", "executor", "model", "effort", "environment", "quota_group")
+            ):
+                return None
+            return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+    return None
+
+
+def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_profiles: set) -> dict | None:
+    """Pick the highest-ranked available local verifier from catalog routing_preferences.review."""
+    cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
+    if not cat_path or not Path(cat_path).is_file():
+        return None
+    try:
+        cat = json.loads(Path(cat_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cat, dict):
+        return None
+    routing_prefs = cat.get("routing_preferences")
+    review_order = routing_prefs.get("review") if isinstance(routing_prefs, dict) else None
+    if not isinstance(review_order, list) or not review_order:
+        return None
+
+    cand_by_id = {
+        c["id"]: c
+        for c in ctx.get("candidates", [])
+        if isinstance(c, dict) and isinstance(c.get("id"), str)
+    }
+    profile_by_id = {
+        p["id"]: p
+        for p in cat.get("profiles", [])
+        if isinstance(p, dict) and isinstance(p.get("id"), str)
+    }
+
+    for pid in review_order:
+        if not isinstance(pid, str) or pid in disabled_profiles:
+            continue
+        cand = cand_by_id.get(pid)
+        if cand is not None:
+            if cand.get("quota_group") not in blocked_groups:
+                return cand
+            continue
+        p = profile_by_id.get(pid)
+        if p is None:
+            continue
+        if p.get("availability") != "available" or p.get("environment") != "local":
+            continue
+        if p.get("quota_group") in blocked_groups:
+            continue
+        if all(
+            isinstance(p.get(k), str) and p.get(k)
+            for k in ("id", "executor", "model", "effort", "environment", "quota_group")
+        ):
+            return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+    return None
+
+
 def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
@@ -953,17 +1283,20 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                 if cand["quota_group"] in blocked_groups or cand["id"] in disabled_profiles:
                     return None
                 return cand
-        cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
-        if cat_path and Path(cat_path).is_file():
-            cat = json.loads(Path(cat_path).read_text(encoding="utf-8"))
-            for p in cat.get("profiles", []):
-                if p.get("id") == explicit_id:
-                    if p.get("availability") != "available":
-                        return None
-                    if p.get("quota_group") in blocked_groups or p.get("id") in disabled_profiles:
-                        return None
-                    return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-        return None
+        return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
+    pinned = ctx.get("verifier_profile_id")
+    if pinned:
+        # Keep the review bar stable across an exec escalation: reviewers stay on the pre-escalation profile.
+        for cand in ctx.get("candidates", []):
+            if cand["id"] == pinned and cand["quota_group"] not in blocked_groups and cand["id"] not in disabled_profiles:
+                return cand
+        pinned_cand = _lookup_catalog_profile(ctx, pinned, blocked_groups, disabled_profiles)
+        if pinned_cand is not None:
+            return pinned_cand
+    if not ctx.get("review_only"):
+        review_cand = _pick_review_preference_candidate(ctx, blocked_groups, disabled_profiles)
+        if review_cand is not None:
+            return review_cand
     _, cand = _pick_next_candidate(ctx)
     return cand
 
@@ -1596,6 +1929,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     invariant_results = []
     companion_results = []
+    modified_protected_specs: list[str] = []
+    spec_fingerprint: str | None = None
+    spec_approved = False
     if profile_error is not None:
         gate_checks["repo_invariants"] = [{"error": str(profile_error)}]
         failures.append({
@@ -1649,8 +1985,40 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if companion_results:
             gate_checks["companion_paths"] = companion_results
 
+        if (profile or {}).get("protected_spec_paths"):
+            spec_diff_bases: list[str] = []
+            for candidate_base in (touched_base_sha, run["base_sha"]):
+                if isinstance(candidate_base, str) and candidate_base.strip() and candidate_base not in spec_diff_bases:
+                    spec_diff_bases.append(candidate_base)
+            branch_base_ref = (profile or {}).get("branch_base_ref")
+            if isinstance(branch_base_ref, str) and branch_base_ref.strip():
+                mb = repo_profile.resolve_merge_base(Path(run["repo_root"]), branch_base_ref, cur_sha or "HEAD")
+                if mb and mb not in spec_diff_bases:
+                    spec_diff_bases.append(mb)
+            modified_existing_set: set[str] = set()
+            for base_rev in spec_diff_bases:
+                modified_existing_set.update(_git_modified_or_deleted_paths(run["repo_root"], base_rev))
+            modified_protected_specs = repo_profile.match_protected_spec_paths(
+                profile, sorted(modified_existing_set)
+            )
+            if modified_protected_specs:
+                spec_fingerprint = _compute_spec_change_fingerprint(run["repo_root"], modified_protected_specs)
+                spec_approved = _has_valid_spec_change_approval(
+                    run,
+                    spec_paths=modified_protected_specs,
+                    fingerprint=spec_fingerprint,
+                    sha=cur_sha,
+                )
+                gate_checks["protected_spec_paths"] = {
+                    "paths": modified_protected_specs,
+                    "fingerprint": spec_fingerprint,
+                    "approved": spec_approved,
+                    "requires_approval": True,
+                }
+
+    needs_spec_approval = (not failures) and bool(modified_protected_specs) and (not spec_approved)
     ctx["gate_summary"] = {
-        "passed": not failures,
+        "passed": (not failures) and (not needs_spec_approval),
         "checks": gate_checks,
         "failures": failures,
         "warnings": warnings,
@@ -1661,14 +2029,40 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         step_name="gate",
         attempt=attempt,
         executor="omb-common",
-        status="ok" if not failures else "failed",
+        status="paused" if needs_spec_approval else ("ok" if not failures else "failed"),
         exit_code=0 if not failures else 1,
         result_json=ctx["gate_summary"],
         started_at=now,
         finished_at=finished_at,
     )
 
+    if needs_spec_approval:
+        paths_text = ", ".join(modified_protected_specs)
+        ctx["pending_approval_step"] = "GATING"
+        ctx["pending_spec_approval"] = {
+            "paths": modified_protected_specs,
+            "fingerprint": spec_fingerprint,
+            "sha": cur_sha,
+        }
+        ctx["question"] = (
+            f"Protected spec file(s) were modified or deleted: {paths_text}. "
+            f"Review the specification/contract change and run "
+            f"`omb-runner approve --run-id {run_id} --run-now` to approve."
+        )
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="PAUSED_APPROVAL",
+            reason="spec_change_requires_approval",
+            context=ctx,
+            current_sha=cur_sha,
+            pause_reason="spec_change_requires_approval",
+            attempt_record=attempt_rec,
+            now=finished_at,
+        )
+
     if not failures:
+        ctx["pending_spec_approval"] = None
         return store.commit_step(
             conn,
             run_id,
@@ -1712,13 +2106,22 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["verification_results"] = {}
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
+    retry_count = run["retry_count"] + 1
+    reason = "retry_with_gate_feedback"
+    pre_esc_verifier = _pick_verifier_candidate(ctx, {"role": "default"}) if retry_count >= ESCALATE_FROM_RETRY else None
+    escalation = _escalate_exec_candidates(ctx) if retry_count >= ESCALATE_FROM_RETRY else None
+    if escalation:
+        pin_id = pre_esc_verifier["id"] if pre_esc_verifier else escalation["from_profile"]
+        ctx.setdefault("verifier_profile_id", pin_id)
+        ctx["escalations"] = [*(ctx.get("escalations") or []), {**escalation, "retry": retry_count}]
+        reason = f"retry_with_gate_feedback_escalated_to_{escalation['to_profile']}"
     return store.commit_step(
         conn,
         run["run_id"],
         next_state="EXECUTING",
-        reason="retry_with_gate_feedback",
+        reason=reason,
         context=ctx,
-        retry_count=run["retry_count"] + 1,
+        retry_count=retry_count,
         now=now,
     )
 
@@ -1821,6 +2224,19 @@ def approve_run(
 
     if pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
+    elif pending == "GATING":
+        pending_spec = ctx.get("pending_spec_approval")
+        if isinstance(pending_spec, dict) and pending_spec.get("paths"):
+            ctx["spec_change_approval"] = {
+                "approved": True,
+                "approved_at": now,
+                "paths": sorted(str(p) for p in pending_spec["paths"]),
+                "fingerprint": pending_spec.get("fingerprint"),
+                "sha": pending_spec.get("sha"),
+                "note": note,
+            }
+            ctx["pending_spec_approval"] = None
+        next_state = "GATING"
     else:
         task = ctx["task_snapshot"]
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
@@ -1928,6 +2344,94 @@ def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str
     if proc.returncode != 0 or not proc.stdout:
         return []
     return [entry for entry in proc.stdout.split("\0") if entry]
+
+
+def _git_modified_or_deleted_paths(
+    repo_root: str | Path,
+    base_sha: str,
+    head_sha: str | None = None,
+) -> list[str]:
+    """Return existing files modified, deleted, or type-changed relative to `base_sha` (excluding brand-new adds)."""
+    if not isinstance(base_sha, str) or not base_sha.strip():
+        return []
+    args = ["diff", "--no-renames", "--name-only", "--diff-filter=MDT", "-z", base_sha.strip()]
+    if isinstance(head_sha, str) and head_sha.strip():
+        args.append(head_sha.strip())
+    return _git_name_only_paths(repo_root, args)
+
+
+def _compute_spec_change_fingerprint(
+    repo_root: str | Path,
+    paths: list[str],
+    *,
+    commit_sha: str | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest over the current/committed state of modified protected spec paths."""
+    h = hashlib.sha256()
+    root = Path(repo_root)
+    git_env = repo_profile.clean_git_env()
+    for rel in sorted(paths):
+        h.update(rel.encode("utf-8") + b"\0")
+        if commit_sha is None:
+            p = root / rel
+            if p.is_symlink():
+                target = os.readlink(p).encode("utf-8", errors="surrogateescape")
+                h.update(b"L\0" + str(len(target)).encode("ascii") + b"\0" + target + b"\0")
+            elif p.is_file():
+                data = p.read_bytes()
+                h.update(b"F\0" + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
+            else:
+                h.update(b"D\0")
+        else:
+            ls_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(root), "ls-tree", "-z", commit_sha, "--", rel],
+                capture_output=True,
+                text=False,
+                env=git_env,
+                timeout=15,
+                check=False,
+            )
+            ls_out = ls_proc.stdout or b""
+            if ls_proc.returncode != 0 or not ls_out:
+                h.update(b"D\0")
+                continue
+            mode = ls_out.split(b" ", 1)[0]
+            cat_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(root), "cat-file", "-p", f"{commit_sha}:{rel}"],
+                capture_output=True,
+                text=False,
+                env=git_env,
+                timeout=15,
+                check=False,
+            )
+            if cat_proc.returncode != 0:
+                h.update(b"D\0")
+                continue
+            data = cat_proc.stdout or b""
+            tag = b"L\0" if mode == b"120000" else b"F\0"
+            h.update(tag + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
+    return h.hexdigest()
+
+
+def _has_valid_spec_change_approval(
+    run: dict,
+    *,
+    spec_paths: list[str],
+    fingerprint: str,
+    sha: str | None,
+) -> bool:
+    ctx = run.get("context") or {}
+    approval = ctx.get("spec_change_approval")
+    if not isinstance(approval, dict) or approval.get("approved") is not True:
+        return False
+    approved_paths = approval.get("paths")
+    if not isinstance(approved_paths, list) or sorted(approved_paths) != sorted(spec_paths):
+        return False
+    if approval.get("fingerprint") != fingerprint:
+        return False
+    if sha and approval.get("sha") != sha:
+        return False
+    return True
 
 
 def _sh_double_quote(value: str) -> str:
@@ -2078,6 +2582,62 @@ def verify_push(
             matched_done_run_id = branch_review_run["run_id"]
 
     sorted_touched = sorted(touched_paths_set)
+    protected_spec_approval_info: dict | None = None
+    if (profile or {}).get("protected_spec_paths"):
+        spec_diff_bases: list[str] = []
+        done_review_base = (done_run.get("context") or {}).get("review_base_sha")
+        for candidate_base in (done_base_sha, done_review_base, branch_merge_base):
+            if (
+                isinstance(candidate_base, str)
+                and candidate_base.strip()
+                and candidate_base != resolved_sha
+                and candidate_base not in spec_diff_bases
+            ):
+                spec_diff_bases.append(candidate_base)
+        modified_existing_set: set[str] = set()
+        for base_rev in spec_diff_bases:
+            modified_existing_set.update(_git_modified_or_deleted_paths(repo_path, base_rev, resolved_sha))
+        modified_protected_specs = repo_profile.match_protected_spec_paths(
+            profile, sorted(modified_existing_set)
+        )
+        if modified_protected_specs:
+            spec_fingerprint = _compute_spec_change_fingerprint(
+                repo_path, modified_protected_specs, commit_sha=resolved_sha
+            )
+            approved_run = next(
+                (
+                    r
+                    for r in done_runs
+                    if _has_valid_spec_change_approval(
+                        r,
+                        spec_paths=modified_protected_specs,
+                        fingerprint=spec_fingerprint,
+                        sha=resolved_sha,
+                    )
+                ),
+                None,
+            )
+            if approved_run is None:
+                return {
+                    **base_payload,
+                    "status": "blocked",
+                    "passed": False,
+                    "matched_done_run_id": matched_done_run_id,
+                    "reason": "protected_spec_change_unapproved",
+                    "protected_spec_paths": modified_protected_specs,
+                    "next_action": (
+                        f"Re-run omb-runner gating/review on {resolved_sha} and approve the protected spec "
+                        f"change via `omb-runner approve --run-id <ID> --run-now`"
+                    ),
+                    "invariant_results": [],
+                }
+            protected_spec_approval_info = {
+                "approved": True,
+                "paths": modified_protected_specs,
+                "fingerprint": spec_fingerprint,
+                "run_id": approved_run["run_id"],
+            }
+
     companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="push")
     warnings.extend(c for c in companion_results if not c["passed"] and c["enforcement"] == "warn")
     failed_companion = next((c for c in companion_results if not c["passed"] and c["enforcement"] == "block"), None)
@@ -2166,6 +2726,7 @@ def verify_push(
         "passed": True,
         "matched_done_run_id": matched_done_run_id,
         "reason": "verified",
+        **({"protected_spec_approval": protected_spec_approval_info} if protected_spec_approval_info else {}),
         **({"companion_path_results": companion_results} if companion_results else {}),
         "invariant_results": invariant_results,
     }
