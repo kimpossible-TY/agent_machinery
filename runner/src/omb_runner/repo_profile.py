@@ -275,6 +275,13 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
                 not isinstance(r, str) or not r.strip() for r in resources
             ):
                 raise ValueError(f"gui_test.resources must be a list of non-empty strings: {source}")
+        design_skills = gui_test.get("design_skills")
+        if design_skills is not None:
+            if not isinstance(design_skills, list) or any(
+                not isinstance(s, str) or not s.strip() or ".." in PurePosixPath(s.strip()).parts
+                for s in design_skills
+            ):
+                raise ValueError(f"gui_test.design_skills must be a list of non-empty strings without '..': {source}")
 
     return data
 

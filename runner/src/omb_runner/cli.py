@@ -70,6 +70,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_start.add_argument("--verify-gui-external", action="store_true")
     p_start.add_argument("--verify-gui-background", action="store_true")
     p_start.add_argument("--verify-gui-live", action="store_true")
+    p_start.add_argument("--verify-gui-design", action="store_true")
+    p_start.add_argument("--gui-design-skill", action="append", dest="gui_design_skills")
     p_start.add_argument("--gui-backend", choices=["auto", "cua", "agent-desktop"], default="auto")
     p_start.add_argument("--gui-artifact-path")
     p_start.add_argument("--gui-build-cmd")
@@ -104,6 +106,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--acceptance-plan")
     p_review.add_argument("--verify-gui-background", action="store_true")
     p_review.add_argument("--verify-gui-live", action="store_true")
+    p_review.add_argument("--verify-gui-design", action="store_true")
+    p_review.add_argument("--gui-design-skill", action="append", dest="gui_design_skills")
     p_review.add_argument("--gui-backend", choices=["auto", "cua", "agent-desktop"], default="auto")
     p_review.add_argument("--gui-artifact-path")
     p_review.add_argument("--gui-build-cmd")
@@ -246,6 +250,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     verify_gui_external=args.verify_gui_external,
                     verify_gui_background=args.verify_gui_background,
                     verify_gui_live=args.verify_gui_live,
+                    verify_gui_design=args.verify_gui_design,
+                    gui_design_skills=args.gui_design_skills,
                     gui_backend=args.gui_backend,
                     gui_artifact_path=args.gui_artifact_path,
                     gui_build_cmd=args.gui_build_cmd,
@@ -288,6 +294,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     acceptance_plan_path=args.acceptance_plan,
                     verify_gui_background=args.verify_gui_background,
                     verify_gui_live=args.verify_gui_live,
+                    verify_gui_design=args.verify_gui_design,
+                    gui_design_skills=args.gui_design_skills,
                     gui_backend=args.gui_backend,
                     gui_artifact_path=args.gui_artifact_path,
                     gui_build_cmd=args.gui_build_cmd,

@@ -1086,6 +1086,166 @@ print(json.dumps({
             self.assertEqual(r_pf["verification_results"]["gui-background"]["verdict"], "fail")
             self.assertEqual(r_pf["verification_results"]["gui-live"]["verdict"], "unverified")
 
+    def test_gui_design_gate_injects_skills_reuses_screenshots_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            skill_dir = repo / ".agents" / "skills" / "demo-design"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# Demo Design\nMaintain >= 4.5:1 text contrast and 8pt spacing.\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add design skill"], cwd=repo, check=True)
+
+            rpath = _seed_readiness(root, ["agy-neon-high"], now=1000)
+            plan_path = _make_plan(root, repo)
+            acc_design = _make_design_acceptance_plan(
+                root,
+                features=[{"id": "f1", "required_modes": ["native_interaction"]}],
+                cases=[{
+                    "id": "c-home",
+                    "task_ref": "t1",
+                    "feature_id": "f1",
+                    "role": "native tester",
+                    "mode": "native_interaction",
+                    "required": True,
+                    "preconditions": ["app ready"],
+                    "steps": ["open home"],
+                    "expected": ["home renders"],
+                }],
+            )
+            mock_ad = _make_mock_agent_desktop(root, granted=True)
+            sdir = root / "rstate"
+            db_path = root / "runner.sqlite3"
+
+            # 1. Combined gui-background + gui-design: gui-design receives injected SKILL.md + reused screenshot -> DONE
+            mock_agy_design = _write_exec(
+                root / "mock-agy-design",
+                """
+import json, os, re, subprocess, sys
+from pathlib import Path
+prompt = ""
+for a in sys.argv[1:]:
+    if a.startswith("--print="):
+        prompt = a[len("--print="):]
+
+if "You are the independent GUI & Visual Design Reviewer" in prompt:
+    assert "Maintain >= 4.5:1 text contrast" in prompt, "design skill not injected!"
+    assert "Reused Screenshots from Earlier GUI Verification" in prompt, "reused screenshots not listed!"
+    assert "c-home.png" in prompt
+    m_sha = re.search(r"Revision SHA: ([0-9a-f]+)", prompt)
+    sha = m_sha.group(1) if m_sha else None
+    print(json.dumps({
+        "conversation_id": "conv-design",
+        "structured_output": {
+            "role": "gui-design-reviewer",
+            "verdict": "pass",
+            "findings": ["NIT: optional spacing polish"],
+            "checked_sha": sha,
+            "evidence": ["reused:c-home.png"],
+            "unverified_items": [],
+            "next_action": None,
+        },
+    }))
+    raise SystemExit(0)
+
+if "You are the independent GUI Verifier" in prompt:
+    m_plan = re.search(r"Bound plan JSON path: `([^`]+)`", prompt)
+    m_out = re.search(r"Write your acceptance results JSON to: `([^`]+)`", prompt)
+    bound_plan = json.loads(Path(m_plan.group(1)).read_text(encoding="utf-8"))
+    contracts = dict(re.findall(r"- `([^`]+)` .*?contract_sha256='([0-9a-f]{64})'", prompt))
+    artifacts_dir = Path(os.environ["OMB_GUI_ARTIFACTS_DIR"])
+    shot = artifacts_dir / "c-home.png"
+    subprocess.run(["agent-desktop", "screenshot", "--app", "Demo", "-o", str(shot)], check=True)
+    case = bound_plan["cases"][0]
+    Path(m_out.group(1)).write_text(json.dumps({
+        "schema_version": 1,
+        "project_id": bound_plan["project_id"],
+        "plan_id": bound_plan["plan_id"],
+        "task_id": bound_plan["task_id"],
+        "revision": bound_plan["revision"],
+        "artifact_id": bound_plan["artifact_id"],
+        "cases": [{
+            "id": case["id"],
+            "owner": case["owner"],
+            "mode": case["mode"],
+            "revision": bound_plan["revision"],
+            "artifact_id": bound_plan["artifact_id"],
+            "status": "passed",
+            "assignment_ref": "a1",
+            "result_ref": "r1",
+            "observed_at": "2026-12-07T19:56:00+09:00",
+            "observed": "home rendered cleanly",
+            "evidence": [str(shot)],
+            "contract_sha256": contracts[case["id"]],
+        }],
+    }), encoding="utf-8")
+    print(json.dumps({
+        "conversation_id": "conv-bg",
+        "structured_output": {
+            "role": "gui-background",
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": bound_plan["revision"],
+            "evidence": [str(shot)],
+            "unverified_items": [],
+            "next_action": None,
+        },
+    }))
+    raise SystemExit(0)
+
+p = Path("src/app.py")
+p.write_text(p.read_text(encoding="utf-8") + "# design rev\\n", encoding="utf-8")
+subprocess.run(["git", "add", "src/app.py"], check=True)
+subprocess.run(["git", "commit", "-q", "-m", "ui update"], check=True)
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+print(json.dumps({
+    "conversation_id": "conv-w",
+    "structured_output": {
+        "status": "completed",
+        "changed_files": ["src/app.py"],
+        "commit_sha": sha,
+        "test_summary": "ok",
+        "remaining_issues": [],
+        "question": None,
+    },
+}))
+""",
+            )
+            with self._with_env({"OMB_AGY_BIN": mock_agy_design, "OMB_AGENT_DESKTOP_BIN": mock_ad}):
+                c_ok, r_ok = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--acceptance-plan", str(acc_design),
+                    "--verify-gui-background", "--verify-gui-design",
+                    "--gui-design-skill", "demo-design",
+                    "--gui-backend", "agent-desktop", "--gui-artifact-path", "app.bin",
+                    "--authorize", "--max-retries", "0", "--run-id", "run-design-ok",
+                ])
+            self.assertEqual(c_ok, 0, msg=r_ok)
+            self.assertEqual(r_ok["state"], "DONE")
+            dr = r_ok["verification_results"]["gui-design-reviewer"]
+            self.assertEqual(dr["verdict"], "pass")
+            self.assertEqual(len(dr["design_skills"]), 1)
+            self.assertEqual(dr["design_skills"][0]["name"], "demo-design")
+            rep = (sdir / "runs" / "run-design-ok" / "reports" / "gui-design-review.md").read_text(encoding="utf-8")
+            self.assertIn("reused_screenshots_count=1", rep)
+
+            # 2. Missing requested design skill -> fails closed (blocked)
+            with self._with_env({"OMB_AGY_BIN": mock_agy_design, "OMB_AGENT_DESKTOP_BIN": mock_ad}):
+                c_miss, r_miss = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-gui-design", "--gui-design-skill", "nonexistent-skill-xyz",
+                    "--gui-backend", "agent-desktop",
+                    "--authorize", "--max-retries", "0", "--run-id", "run-design-missing",
+                ])
+            self.assertEqual(c_miss, 1, msg=r_miss)
+            self.assertEqual(r_miss["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
+            self.assertTrue(any("design_skill_not_found" in f for f in r_miss["verification_results"]["gui-design-reviewer"]["findings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

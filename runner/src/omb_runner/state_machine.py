@@ -168,6 +168,8 @@ def start_run(
     verify_gui_external: bool = False,
     verify_gui_background: bool = False,
     verify_gui_live: bool = False,
+    verify_gui_design: bool = False,
+    gui_design_skills: list[str] | None = None,
     gui_backend: str = "auto",
     gui_artifact_path: str | None = None,
     gui_build_cmd: str | None = None,
@@ -217,6 +219,8 @@ def start_run(
         verify_gui_external=verify_gui_external,
         verify_gui_background=verify_gui_background,
         verify_gui_live=verify_gui_live,
+        verify_gui_design=verify_gui_design,
+        gui_design_skills=gui_design_skills,
         gui_backend=gui_backend,
         gui_artifact_path=gui_artifact_path,
         gui_build_cmd=gui_build_cmd,
@@ -320,6 +324,8 @@ def start_review_run(
     acceptance_plan_path: str | None = None,
     verify_gui_background: bool = False,
     verify_gui_live: bool = False,
+    verify_gui_design: bool = False,
+    gui_design_skills: list[str] | None = None,
     gui_backend: str = "auto",
     gui_artifact_path: str | None = None,
     gui_build_cmd: str | None = None,
@@ -361,6 +367,7 @@ def start_review_run(
         verify_egm_docs,
         verify_gui_background,
         verify_gui_live,
+        verify_gui_design,
     ]):
         verify_deep_code = True
 
@@ -375,6 +382,8 @@ def start_review_run(
         egm_preset=egm_preset,
         verify_gui_background=verify_gui_background,
         verify_gui_live=verify_gui_live,
+        verify_gui_design=verify_gui_design,
+        gui_design_skills=gui_design_skills,
         gui_backend=gui_backend,
         gui_artifact_path=gui_artifact_path,
         gui_build_cmd=gui_build_cmd,
@@ -1383,7 +1392,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                     return None
                 return cand
         return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
-    if spec.get("strategy") in ("gui-background", "gui-live"):
+    if spec.get("strategy") in ("gui-background", "gui-live", "gui-design"):
         gui_cand = _pick_routing_preference_candidate(ctx, "gui_verification", blocked_groups, disabled_profiles)
         if gui_cand is not None:
             return gui_cand
@@ -1771,8 +1780,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 now=end_now,
             )
 
-        non_live = [s for s in specialized_specs if s.get("strategy") != "gui-live"]
-        spec = non_live[0] if non_live else specialized_specs[0]
+        # Order specialized GUI verifiers cleanly: non-GUI/gui-background -> gui-live -> gui-design (so design reuses captured screenshots).
+        first_tier = [s for s in specialized_specs if s.get("strategy") not in ("gui-live", "gui-design")]
+        second_tier = [s for s in specialized_specs if s.get("strategy") == "gui-live"]
+        spec = first_tier[0] if first_tier else (second_tier[0] if second_tier else specialized_specs[0])
         needs_lease = not (
             spec.get("strategy") == "gui-live"
             and (
