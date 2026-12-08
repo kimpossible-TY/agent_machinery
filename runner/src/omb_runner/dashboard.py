@@ -149,6 +149,7 @@ def _build_run_item(config: RunnerConfig, row: sqlite3.Row, attempts: list[dict]
     state = run["state"]
     is_active = state not in store.TERMINAL_STATES
     is_paused = state in store.PAUSED_STATES
+    stalled = store.is_run_stalled(run, now=now)
     end_ts = now if (is_active and not is_paused) else (run["updated_at"] or now)
     elapsed_sec = max(0, int(end_ts) - int(run["created_at"]))
     verifiers = _infer_verifiers(state, ctx, attempts)
@@ -164,6 +165,9 @@ def _build_run_item(config: RunnerConfig, row: sqlite3.Row, attempts: list[dict]
         "state": state,
         "is_active": is_active,
         "is_paused": is_paused,
+        "stalled": stalled,
+        "owner_pid": run.get("owner_pid"),
+        "heartbeat_at": run.get("heartbeat_at"),
         "retry_count": run["retry_count"],
         "max_retries": run["max_retries"],
         "pause_reason": run["pause_reason"],
@@ -335,15 +339,17 @@ def render_list_lines(snapshot: dict, *, active_only: bool = False) -> list[str]
         started = format_timestamp(r["created_at"], now=now)
         elapsed = format_duration(r["elapsed_sec"])
         retry = f"{r['retry_count']}/{r['max_retries']}"
+        stalled_tag = "  [STALLED]" if r.get("stalled") else ""
         lines.append(
-            f"  {icon:2}  {r['run_id'][:28]:28}  {r['state'][:15]:15}  {r['current_step'][:26]:26}  {started:11}  {elapsed:8}  {retry:3}"
+            f"  {icon:2}  {r['run_id'][:28]:28}  {r['state'][:15]:15}  {r['current_step'][:26]:26}  {started:11}  {elapsed:8}  {retry:3}{stalled_tag}"
         )
     return lines
 
 
 def render_detail_lines(item: dict, *, now: int) -> list[str]:
+    stalled_tag = "  [STALLED]" if item.get("stalled") else ""
     lines = [
-        f"Run Detail: {item['run_id']}   [{_status_icon(item['state'])} {item['state']}]",
+        f"Run Detail: {item['run_id']}   [{_status_icon(item['state'])} {item['state']}]{stalled_tag}",
         "-" * 104,
         f"  Task:     {item['task_id']}  (plan: {item['plan_id']})",
         f"  Repo:     {item['repo_root']}",
@@ -396,6 +402,8 @@ def render_detail_lines(item: dict, *, now: int) -> list[str]:
         lines.extend(["", f"  Next:     omb-runner approve --run-id {item['run_id']} --run-now"])
     elif item["state"] == "PAUSED_QUOTA":
         lines.extend(["", f"  Next:     omb-runner resume --run-id {item['run_id']}  (or wait for LaunchAgent)"])
+    elif item.get("stalled"):
+        lines.extend(["", f"  Next:     omb-runner recover --run-id {item['run_id']} --action cancel"])
 
     return lines
 
@@ -484,10 +492,11 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
                         idx = start_row + offset
                         y = 3 + offset
                         icon = _status_icon(r["state"])
+                        stalled_tag = "  [STALLED]" if r.get("stalled") else ""
                         line = (
                             f"  {icon:2}  {r['run_id'][:28]:28}  {r['state'][:15]:15}  "
                             f"{r['current_step'][:26]:26}  {format_timestamp(r['created_at'], now=snapshot['observed_at']):11}  "
-                            f"{format_duration(r['elapsed_sec']):8}  {r['retry_count']}/{r['max_retries']}"
+                            f"{format_duration(r['elapsed_sec']):8}  {r['retry_count']}/{r['max_retries']}{stalled_tag}"
                         )
                         attr = curses.A_NORMAL
                         if has_color:

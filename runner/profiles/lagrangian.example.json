@@ -99,7 +99,7 @@
         "rust-toolchain.toml"
       ],
       "commands": [
-        "/Users/taeyoung/.local/bin/lagrangian-builder rust-check ."
+        "~/.local/bin/lagrangian-builder rust-check ."
       ]
     },
     {

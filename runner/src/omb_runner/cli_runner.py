@@ -1,5 +1,6 @@
 """Process-isolated CLI runner with timeout group kill, 429/auth classification, and output validation."""
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime
 import fcntl
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import time
 
 from .adapters import CliRequest, CliResult, get_adapter
@@ -14,6 +16,9 @@ from .config import RunnerConfig
 
 TAIL_BYTES = 65536
 NICE_BIN = "/usr/bin/nice"
+RSS_POLL_INTERVAL_SEC = 2.0
+RSS_BREACH_STREAK = 2
+MEMORY_PRESSURE_CRITICAL_LEVEL = 4
 WORKER_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
 VERIFIER_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
 
@@ -22,7 +27,7 @@ QUOTA_429_RE = re.compile(
     re.IGNORECASE,
 )
 AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired token|authentication failed|auth(?:entication)? required)",
+    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired[_ ]?(?:token|credentials)|authentication failed|auth(?:entication)? required|provider\.auth|session(?: has)? expired|please reauthenticate|credential chain failed)",
     re.IGNORECASE,
 )
 TRANSIENT_ERR_RE = re.compile(
@@ -161,6 +166,94 @@ def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
     return list(argv)
 
 
+def _host_memory_pressure_level() -> int | None:
+    """Return macOS kernel VM pressure level (1=normal, 2=warn, 4=critical) or None."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        val = ctypes.c_int(0)
+        size = ctypes.c_size_t(ctypes.sizeof(val))
+        rc = libc.sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level",
+            ctypes.byref(val),
+            ctypes.byref(size),
+            None,
+            0,
+        )
+        if rc != 0:
+            return None
+        return int(val.value)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _process_group_rss_mb(pid: int) -> float | None:
+    """Return aggregate resident memory (MB) across the process group of `pid`."""
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return None
+    try:
+        completed = subprocess.run(
+            ["/bin/ps", "-o", "rss=", "-g", str(pgid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if completed.returncode != 0:
+            return None
+        total_kb = 0
+        found = False
+        for line in completed.stdout.splitlines():
+            token = line.strip()
+            if token.isdigit():
+                total_kb += int(token)
+                found = True
+        return (total_kb / 1024.0) if found else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _wait_with_memory_guard(
+    proc: subprocess.Popen,
+    timeout_sec: float,
+    max_rss_mb: int,
+    poll_sec: float = RSS_POLL_INTERVAL_SEC,
+) -> tuple[int | None, str | None, float | None]:
+    """Wait for `proc` while enforcing wall-clock timeout and sustained RSS cap.
+
+    Returns (exit_code, kill_reason, observed_rss_mb) where kill_reason is
+    None, 'timeout', or 'rss_exceeded'.
+    """
+    if max_rss_mb <= 0:
+        try:
+            return proc.wait(timeout=timeout_sec), None, None
+        except subprocess.TimeoutExpired:
+            return None, "timeout", None
+
+    deadline = time.monotonic() + max(float(timeout_sec), 0.0)
+    breach_streak = 0
+    step = max(float(poll_sec), 0.05)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "timeout", None
+        try:
+            return proc.wait(timeout=min(step, remaining)), None, None
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                return None, "timeout", None
+            rss_mb = _process_group_rss_mb(proc.pid)
+            if rss_mb is not None and rss_mb > max_rss_mb:
+                breach_streak += 1
+                if breach_streak >= RSS_BREACH_STREAK:
+                    return None, "rss_exceeded", rss_mb
+            else:
+                breach_streak = 0
+
+
 @contextmanager
 def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
     """Serialize concurrent CLI invocations for rate-limited quota groups via an OS flock queue."""
@@ -237,14 +330,38 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         os.close(fd)
 
     timed_out = False
+    rss_exceeded_mb: float | None = None
     exit_code: int | None = None
     env = {**os.environ}
+    if cmd.env_overrides:
+        for k, v in cmd.env_overrides:
+            env[str(k)] = str(v)
     if req.env_overrides:
         for k, v in req.env_overrides:
             env[str(k)] = str(v)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
+
+    if config.block_on_critical_memory_pressure:
+        pressure = _host_memory_pressure_level()
+        if pressure is not None and pressure >= MEMORY_PRESSURE_CRITICAL_LEVEL:
+            with stderr_path.open("ab") as err_f:
+                err_f.write(
+                    f"[omb-runner] deferring spawn: host memory pressure critical (level={pressure})\n".encode(
+                        "utf-8", errors="replace"
+                    )
+                )
+            return CliResult(
+                status="transient_error",
+                exit_code=None,
+                session_id=None,
+                structured_output=None,
+                stdout_log_path=str(stdout_path),
+                stderr_log_path=str(stderr_path),
+                error_detail="host_memory_pressure_critical",
+                retry_after_sec=60,
+            )
 
     with _quota_group_queue_lock(config, req.quota_group):
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
@@ -271,16 +388,25 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     retry_after_sec=None,
                 )
 
-            try:
-                if cmd.stdin_text is not None and proc.stdin is not None:
-                    try:
-                        proc.stdin.write(cmd.stdin_text.encode("utf-8"))
-                        proc.stdin.close()
-                    except BrokenPipeError:
-                        pass
-                exit_code = proc.wait(timeout=req.timeout_sec)
-            except subprocess.TimeoutExpired:
+            if cmd.stdin_text is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+            exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
+                proc,
+                req.timeout_sec,
+                config.max_subprocess_rss_mb,
+            )
+            if kill_reason is not None:
                 timed_out = True
+                if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
+                    err_f.write(
+                        f"\n[omb-runner] terminating process group: RSS {rss_exceeded_mb:.0f}MB exceeded limit {config.max_subprocess_rss_mb}MB\n".encode(
+                            "utf-8", errors="replace"
+                        )
+                    )
                 _terminate_process_group(proc)
                 exit_code = proc.returncode
 
@@ -290,6 +416,11 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
 
     if timed_out:
+        detail = (
+            f"cli_rss_limit_exceeded:{int(rss_exceeded_mb)}MB>{config.max_subprocess_rss_mb}MB"
+            if rss_exceeded_mb is not None
+            else "cli_timeout_expired"
+        )
         return CliResult(
             status="timed_out",
             exit_code=exit_code,
@@ -297,7 +428,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             structured_output=structured,
             stdout_log_path=str(stdout_path),
             stderr_log_path=str(stderr_path),
-            error_detail="cli_timeout_expired",
+            error_detail=detail,
             retry_after_sec=None,
         )
 

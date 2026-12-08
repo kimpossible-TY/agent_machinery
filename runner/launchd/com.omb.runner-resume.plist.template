@@ -14,14 +14,14 @@
 	<key>ExitTimeOut</key>
 	<integer>20</integer>
 	<key>Label</key>
-	<string>com.taeyoung.omb-runner-resume</string>
+	<string>__LABEL__</string>
 	<key>LowPriorityIO</key>
 	<true/>
 	<key>ProcessType</key>
 	<string>Background</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/opt/homebrew/bin/python3</string>
+		<string>__PYTHON_BIN__</string>
 		<string>-B</string>
 		<string>__RUNNER_ROOT__/bin/omb-runner</string>
 		<string>resume</string>

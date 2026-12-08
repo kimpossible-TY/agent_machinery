@@ -12,15 +12,24 @@ from .repo_profile import resolve_canonical_repo_root
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
 TERMINAL_OR_PAUSED = TERMINAL_STATES | PAUSED_STATES
+ACTIVE_STATES = frozenset({
+    "INIT",
+    "PLAN_VALIDATED",
+    "MODEL_SELECTED",
+    "EXECUTING",
+    "VERIFYING",
+    "GATING",
+    "FIX_LOOP",
+})
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED"},
-    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
-    "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
-    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
-    "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
-    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED"},
-    "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED"},
+    "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
+    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
     "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
     "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
 }
@@ -33,6 +42,7 @@ CREATE TABLE IF NOT EXISTS runs (
   selector_task_id      TEXT,
   bead_id               TEXT,
   repo_root             TEXT NOT NULL,
+  canonical_repo_root   TEXT,
   base_sha              TEXT NOT NULL,
   current_sha           TEXT,
   resolved_catalog_sha  TEXT,
@@ -42,6 +52,8 @@ CREATE TABLE IF NOT EXISTS runs (
   authorized            INTEGER NOT NULL DEFAULT 0,
   pause_reason          TEXT,
   resume_after          INTEGER,
+  owner_pid             INTEGER,
+  heartbeat_at          INTEGER,
   context_json          TEXT NOT NULL,
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
@@ -121,6 +133,62 @@ class AttemptRecord:
     evidence_sha256: str | None = None
 
 
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("canonical_repo_root", "TEXT"),
+    ("owner_pid", "INTEGER"),
+    ("heartbeat_at", "INTEGER"),
+)
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    existing_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+    }
+    missing_cols = [
+        (col_name, col_type)
+        for col_name, col_type in _MIGRATION_COLUMNS
+        if col_name not in existing_cols
+    ]
+    existing_indexes = {
+        row["name"]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'runs'"
+        ).fetchall()
+    }
+    needs_index = (
+        "idx_runs_canon_state_sha" not in existing_indexes
+        or "idx_runs_repo_root" not in existing_indexes
+    )
+    has_null_canon = bool(
+        missing_cols
+        or conn.execute(
+            "SELECT 1 FROM runs WHERE canonical_repo_root IS NULL LIMIT 1"
+        ).fetchone()
+    )
+    if not missing_cols and not needs_index and not has_null_canon:
+        return
+
+    with transaction(conn):
+        for col_name, col_type in missing_cols:
+            conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
+        conn.execute(
+            """
+            UPDATE runs
+               SET canonical_repo_root = json_extract(context_json, '$.canonical_repo_root')
+             WHERE canonical_repo_root IS NULL
+               AND json_valid(context_json)
+               AND typeof(json_extract(context_json, '$.canonical_repo_root')) = 'text'
+               AND length(trim(json_extract(context_json, '$.canonical_repo_root'))) > 0
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_canon_state_sha ON runs(canonical_repo_root, state, current_sha)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_repo_root ON runs(repo_root)"
+        )
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
@@ -138,6 +206,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA_SQL)
+    _migrate_schema(conn)
     return conn
 
 
@@ -160,6 +229,13 @@ def _row_to_run(row: sqlite3.Row) -> dict:
     return data
 
 
+def _resolve_run_canonical_repo_root(repo_root: str, context: dict | None) -> str:
+    ctx_canon = (context or {}).get("canonical_repo_root")
+    if isinstance(ctx_canon, str) and ctx_canon.strip():
+        return ctx_canon.strip()
+    return str(resolve_canonical_repo_root(Path(repo_root)))
+
+
 def create_run(
     conn: sqlite3.Connection,
     *,
@@ -175,17 +251,31 @@ def create_run(
 ) -> dict:
     ts = int(time.time()) if now is None else now
     encoded = json.dumps(context, ensure_ascii=False)
+    canonical_repo_root = _resolve_run_canonical_repo_root(repo_root, context)
     with transaction(conn):
         conn.execute(
             """
             INSERT INTO runs (
               run_id, plan_id, task_id, selector_task_id, bead_id,
-              repo_root, base_sha, current_sha, resolved_catalog_sha,
+              repo_root, canonical_repo_root, base_sha, current_sha, resolved_catalog_sha,
               state, retry_count, max_retries, authorized, pause_reason,
-              resume_after, context_json, created_at, updated_at
-            ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, NULL, 'INIT', 0, ?, ?, NULL, NULL, ?, ?, ?)
+              resume_after, owner_pid, heartbeat_at, context_json, created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, 'INIT', 0, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)
             """,
-            (run_id, plan_id, task_id, repo_root, base_sha, base_sha, max_retries, int(authorized), encoded, ts, ts),
+            (
+                run_id,
+                plan_id,
+                task_id,
+                repo_root,
+                canonical_repo_root,
+                base_sha,
+                base_sha,
+                max_retries,
+                int(authorized),
+                encoded,
+                ts,
+                ts,
+            ),
         )
     return load_run(conn, run_id)
 
@@ -212,25 +302,60 @@ def list_runs_for_canonical_repo(
 ) -> list[dict]:
     canon_norm = str(Path(canonical_repo_root).resolve())
     repo_norm = str(Path(repo_root).resolve())
-    direct_matches = {canonical_repo_root, repo_root, canon_norm, repo_norm}
-    resolved_cache: dict[str, str] = {}
+    canon_matches = sorted({v for v in (canonical_repo_root, canon_norm) if v})
+    repo_matches = sorted({v for v in (canonical_repo_root, repo_root, canon_norm, repo_norm) if v})
+    direct_matches = set(repo_matches)
+
+    seen_ids: set[str] = set()
     matched: list[dict] = []
 
-    for run in list_runs(conn):
+    if canon_matches:
+        c_ph = ",".join("?" for _ in canon_matches)
+        for row in conn.execute(
+            f"SELECT * FROM runs WHERE canonical_repo_root IN ({c_ph}) ORDER BY updated_at DESC",
+            tuple(canon_matches),
+        ).fetchall():
+            run = _row_to_run(row)
+            seen_ids.add(run["run_id"])
+            matched.append(run)
+
+    if repo_matches:
+        r_ph = ",".join("?" for _ in repo_matches)
+        for row in conn.execute(
+            f"SELECT * FROM runs WHERE repo_root IN ({r_ph}) ORDER BY updated_at DESC",
+            tuple(repo_matches),
+        ).fetchall():
+            if row["run_id"] not in seen_ids:
+                run = _row_to_run(row)
+                seen_ids.add(run["run_id"])
+                matched.append(run)
+
+    resolved_cache: dict[str, str] = {}
+    for row in conn.execute(
+        "SELECT * FROM runs WHERE canonical_repo_root IS NULL ORDER BY updated_at DESC"
+    ).fetchall():
+        if row["run_id"] in seen_ids:
+            continue
+        run = _row_to_run(row)
         run_repo = run.get("repo_root") or ""
         if run_repo in direct_matches:
+            seen_ids.add(run["run_id"])
             matched.append(run)
             continue
         ctx_canon = (run.get("context") or {}).get("canonical_repo_root")
         if isinstance(ctx_canon, str) and ctx_canon.strip():
             if ctx_canon in (canonical_repo_root, canon_norm) or str(Path(ctx_canon).resolve()) == canon_norm:
+                seen_ids.add(run["run_id"])
                 matched.append(run)
             continue
         if run_repo:
             if run_repo not in resolved_cache:
                 resolved_cache[run_repo] = str(resolve_canonical_repo_root(Path(run_repo)))
             if resolved_cache[run_repo] == canon_norm:
+                seen_ids.add(run["run_id"])
                 matched.append(run)
+
+    matched.sort(key=lambda r: (-int(r.get("updated_at") or 0), r["run_id"]))
     return matched
 
 
@@ -368,6 +493,9 @@ def commit_step(
         new_pause_reason = (None if next_state not in PAUSED_STATES else row["pause_reason"]) if pause_reason is _UNSET else pause_reason
         new_resume_after = (None if next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
         new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
+        clear_owner = next_state in TERMINAL_OR_PAUSED
+        new_owner_pid = None if clear_owner else row["owner_pid"]
+        new_heartbeat_at = None if clear_owner else row["heartbeat_at"]
 
         conn.execute(
             """
@@ -382,6 +510,8 @@ def commit_step(
               authorized = ?,
               pause_reason = ?,
               resume_after = ?,
+              owner_pid = ?,
+              heartbeat_at = ?,
               context_json = ?,
               updated_at = ?
             WHERE run_id = ?
@@ -397,6 +527,8 @@ def commit_step(
                 new_authorized,
                 new_pause_reason,
                 new_resume_after,
+                new_owner_pid,
+                new_heartbeat_at,
                 encoded_ctx,
                 ts,
                 run_id,
@@ -407,6 +539,81 @@ def commit_step(
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
 
     return load_run(conn, run_id)
+
+
+def claim_run_owner(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    pid: int,
+    now: int | None = None,
+) -> None:
+    ts = int(time.time()) if now is None else int(now)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
+            (int(pid), ts, run_id),
+        )
+
+
+def touch_run_heartbeat(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    pid: int,
+    now: int | None = None,
+) -> None:
+    ts = int(time.time()) if now is None else int(now)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
+            (int(pid), ts, run_id),
+        )
+
+
+def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
+    with transaction(conn):
+        conn.execute(
+            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ?",
+            (run_id,),
+        )
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if pid is None or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def is_run_stalled(run: dict, *, now: int, stale_after_sec: int = 300) -> bool:
+    if run.get("state") not in ACTIVE_STATES:
+        return False
+    owner_pid = run.get("owner_pid")
+    heartbeat_at = run.get("heartbeat_at")
+    updated_at = run.get("updated_at")
+
+    if owner_pid is not None:
+        if not is_pid_alive(owner_pid):
+            return True
+    else:
+        if updated_at is not None and (int(now) - int(updated_at)) >= stale_after_sec:
+            return True
+
+    if (
+        heartbeat_at is not None
+        and (int(now) - int(heartbeat_at)) >= stale_after_sec
+        and not is_pid_alive(owner_pid)
+    ):
+        return True
+    return False
 
 
 def build_resource_keys(repo_root: str, write_paths: list[str], resources: list[str]) -> list[str]:

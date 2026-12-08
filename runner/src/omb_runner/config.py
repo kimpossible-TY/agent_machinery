@@ -3,9 +3,37 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import sys
 
 RUNNER_ROOT = Path(__file__).resolve().parents[2]
 HUB_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or RUNNER_ROOT.parent).resolve()
+
+
+def _resolve_python() -> str:
+    return sys.executable or shutil.which("python3") or "python3"
+
+
+def _resolve_bin(name: str, fallback_paths: tuple[Path, ...] | None = None) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates = (
+        fallback_paths
+        if fallback_paths is not None
+        else (
+            Path.home() / ".local" / "bin" / name,
+            Path("/opt/homebrew/bin") / name,
+            Path("/usr/local/bin") / name,
+        )
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return name
+
+
+def _default_egm_plugin_root() -> Path:
+    return Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1"
 
 
 def _resolve_omb_common(hub: Path) -> str:
@@ -23,10 +51,7 @@ def _resolve_task_planner(hub: Path) -> str:
 
 
 def _resolve_agent_desktop() -> str:
-    default = Path("/opt/homebrew/bin/agent-desktop")
-    if default.is_file():
-        return str(default)
-    return shutil.which("agent-desktop") or str(default)
+    return _resolve_bin("agent-desktop")
 
 
 def _resolve_cua_driver() -> str:
@@ -80,21 +105,21 @@ class RunnerConfig:
     runner_root: Path = RUNNER_ROOT
     state_dir: Path = RUNNER_ROOT / "state"
     db_path: Path = RUNNER_ROOT / "state" / "runner.sqlite3"
-    python_bin: str = "/opt/homebrew/bin/python3"
+    python_bin: str = _resolve_python()
     task_planner_bin: str = _resolve_task_planner(HUB_ROOT)
     model_selector_root: Path = HUB_ROOT / "model-selector"
     default_catalog: Path = HUB_ROOT / "model-selector" / "config" / "catalog.local.json"
     default_readiness: Path = HUB_ROOT / "model-selector" / ".state" / "readiness.local.json"
     default_selector_state: Path = HUB_ROOT / "model-selector" / ".state" / "production.sqlite3"
     omb_common_bin: str = _resolve_omb_common(HUB_ROOT)
-    codex_bin: str = "/opt/homebrew/bin/codex"
-    agy_bin: str = "/Users/taeyoung/.local/bin/agy"
-    opencode_bin: str = "/opt/homebrew/bin/opencode"
-    cursor_bin: str = "/Users/taeyoung/.local/bin/cursor"
+    codex_bin: str = _resolve_bin("codex")
+    agy_bin: str = _resolve_bin("agy")
+    opencode_bin: str = _resolve_bin("opencode")
+    cursor_bin: str = _resolve_bin("cursor")
     worker_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "worker-result.schema.json"
     verifier_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "verifier-result.schema.json"
-    egm_plugin_root: Path = Path("/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1")
-    jscpd_bin: str = "/opt/homebrew/bin/jscpd"
+    egm_plugin_root: Path = _default_egm_plugin_root()
+    jscpd_bin: str = _resolve_bin("jscpd")
     agent_desktop_bin: str = _resolve_agent_desktop()
     cua_driver_bin: str = _resolve_cua_driver()
     cua_driver_socket: str | None = None
@@ -103,10 +128,13 @@ class RunnerConfig:
     default_gui_timeout_sec: int = 900
     default_gate_timeout_sec: int = 600
     default_lease_ttl_sec: int = 1800
-    serialized_quota_groups: tuple[str, ...] = ("aws-bedrock",)
+    serialized_quota_groups: tuple[str, ...] = ("aws-bedrock", "opengateway")
     max_concurrent_runs: int = 1
     max_parallel_verifiers: int = 1
+    max_timeout_fallbacks: int = 2
     subprocess_nice: int = 10
+    max_subprocess_rss_mb: int = 2560
+    block_on_critical_memory_pressure: bool = True
 
     def __post_init__(self) -> None:
         if type(self.max_concurrent_runs) is not int or self.max_concurrent_runs < 1:
@@ -117,9 +145,21 @@ class RunnerConfig:
             raise ValueError(
                 f"max_parallel_verifiers must be a positive integer >= 1, got {self.max_parallel_verifiers!r}"
             )
+        if type(self.max_timeout_fallbacks) is not int or self.max_timeout_fallbacks < 0:
+            raise ValueError(
+                f"max_timeout_fallbacks must be an integer >= 0, got {self.max_timeout_fallbacks!r}"
+            )
         if type(self.subprocess_nice) is not int or not (0 <= self.subprocess_nice <= 20):
             raise ValueError(
                 f"subprocess_nice must be an integer between 0 and 20, got {self.subprocess_nice!r}"
+            )
+        if type(self.max_subprocess_rss_mb) is not int or self.max_subprocess_rss_mb < 0:
+            raise ValueError(
+                f"max_subprocess_rss_mb must be an integer >= 0, got {self.max_subprocess_rss_mb!r}"
+            )
+        if type(self.block_on_critical_memory_pressure) is not bool:
+            raise ValueError(
+                f"block_on_critical_memory_pressure must be a bool, got {self.block_on_critical_memory_pressure!r}"
             )
 
     @classmethod
@@ -132,19 +172,19 @@ class RunnerConfig:
             runner_root=RUNNER_ROOT,
             state_dir=sdir,
             db_path=dpath,
-            python_bin=os.environ.get("OMB_PYTHON_BIN", cls.python_bin),
+            python_bin=os.environ.get("OMB_PYTHON_BIN", _resolve_python()),
             task_planner_bin=os.environ.get("OMB_TASK_PLANNER_BIN", _resolve_task_planner(hub)),
             model_selector_root=ms_root,
             default_catalog=Path(os.environ.get("OMB_DEFAULT_CATALOG", str(ms_root / "config" / "catalog.local.json"))),
             default_readiness=Path(os.environ.get("OMB_DEFAULT_READINESS", str(ms_root / ".state" / "readiness.local.json"))),
             default_selector_state=Path(os.environ.get("OMB_DEFAULT_SELECTOR_STATE", str(ms_root / ".state" / "production.sqlite3"))),
             omb_common_bin=os.environ.get("OMB_COMMON_BIN", _resolve_omb_common(hub)),
-            codex_bin=os.environ.get("OMB_CODEX_BIN", cls.codex_bin),
-            agy_bin=os.environ.get("OMB_AGY_BIN", cls.agy_bin),
-            opencode_bin=os.environ.get("OMB_OPENCODE_BIN", cls.opencode_bin),
-            cursor_bin=os.environ.get("OMB_CURSOR_BIN", cls.cursor_bin),
-            egm_plugin_root=Path(os.environ.get("OMB_EGM_PLUGIN_ROOT", str(cls.egm_plugin_root))),
-            jscpd_bin=os.environ.get("OMB_JSCPD_BIN", cls.jscpd_bin),
+            codex_bin=os.environ.get("OMB_CODEX_BIN", _resolve_bin("codex")),
+            agy_bin=os.environ.get("OMB_AGY_BIN", _resolve_bin("agy")),
+            opencode_bin=os.environ.get("OMB_OPENCODE_BIN", _resolve_bin("opencode")),
+            cursor_bin=os.environ.get("OMB_CURSOR_BIN", _resolve_bin("cursor")),
+            egm_plugin_root=Path(os.environ.get("OMB_EGM_PLUGIN_ROOT", str(_default_egm_plugin_root()))),
+            jscpd_bin=os.environ.get("OMB_JSCPD_BIN", _resolve_bin("jscpd")),
             agent_desktop_bin=os.environ.get("OMB_AGENT_DESKTOP_BIN", _resolve_agent_desktop()),
             cua_driver_bin=os.environ.get("OMB_CUA_DRIVER_BIN", _resolve_cua_driver()),
             cua_driver_socket=(os.environ.get("OMB_CUA_DRIVER_SOCKET") or "").strip() or None,
@@ -168,10 +208,25 @@ class RunnerConfig:
                 "OMB_MAX_PARALLEL_VERIFIERS",
                 cls.max_parallel_verifiers,
             ),
+            max_timeout_fallbacks=_int_range_env(
+                "OMB_MAX_TIMEOUT_FALLBACKS",
+                cls.max_timeout_fallbacks,
+                min_value=0,
+            ),
             subprocess_nice=_int_range_env(
                 "OMB_SUBPROCESS_NICE",
                 cls.subprocess_nice,
                 min_value=0,
                 max_value=20,
+            ),
+            max_subprocess_rss_mb=_int_range_env(
+                "OMB_MAX_SUBPROCESS_RSS_MB",
+                cls.max_subprocess_rss_mb,
+                min_value=0,
+                max_value=1024 * 1024,
+            ),
+            block_on_critical_memory_pressure=(
+                os.environ.get("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", "1").strip().lower()
+                not in ("0", "false", "no", "off")
             ),
         )

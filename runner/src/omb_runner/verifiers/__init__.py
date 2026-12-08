@@ -1,0 +1,124 @@
+"""Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-background`, `gui-live`, `gui-external`, `gui-design`)."""
+from ..adapters import CliRequest
+from ..cli_runner import run_cli
+from ..config import RunnerConfig
+from .. import gui_backends
+from .. import integrations
+from .. import repo_profile
+from .. import store
+
+from .egm_docs import (
+    EGM_LENS_MAP,
+    EGM_PRESETS,
+    MD_LINK_RE,
+    _discover_egm_context,
+    _resolve_repo_relative_file,
+    _run_egm_docs,
+)
+from .specs import (
+    DEFAULT_TEST_PATHS,
+    VALID_STRATEGIES,
+    VerifierSpecError,
+    normalize_verification_specs,
+    resolve_effective_test_paths,
+)
+from .common import (
+    IMPLEMENTER_REVIEW_CRITERIA,
+    MAX_FULL_DIFF_BYTES,
+    MAX_INLINE_DIFF_BYTES,
+    MAX_UNTRACKED_FILE_BYTES,
+    WORKTREE_IGNORED_COPY_PATTERNS,
+    WORKTREE_IGNORED_DIR_NAMES,
+    WORKTREE_IGNORED_FILE_NAMES,
+    _capture_diff_and_jscpd,
+    _capture_diff_bundle,
+    _cleanup_isolated_worktree,
+    _collect_untracked_files,
+    _create_isolated_worktree,
+    _is_ignored_worktree_file,
+    _make_attempt_record,
+    _mirror_dirty_working_tree,
+    _mirror_ignored_paths,
+    _record_quota_or_auth,
+    _resolve_effective_review_base,
+    _run_fresh_verifier_cli,
+    _snapshot_worktree_files,
+    _verifier_schema_hint,
+)
+from .code_review import _run_code_review_deep
+from .code_test import (
+    _export_unified_test_patch,
+    _is_allowed_test_path,
+    _run_code_test_isolated,
+    _run_isolated_tester_cli,
+    _scope_unittest_discover_commands,
+)
+from .gui import (
+    _build_gui_verifier_prompt,
+    _merge_acceptance_results,
+    _prepare_bound_acceptance_plan,
+    _resolve_gui_plan_source,
+    _run_gui_external,
+    _run_gui_verify,
+    _safe_gui_token,
+    _verify_gui_evidence_files,
+)
+from .gui_design import (
+    MAX_DESIGN_SKILL_CHARS,
+    MAX_DESIGN_SKILLS_TOTAL_CHARS,
+    _discover_existing_gui_screenshots,
+    _resolve_design_skill_docs,
+    _run_gui_design,
+)
+
+
+def run_specialized_verifier(
+    conn,
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    *,
+    pick_candidate_fn,
+    next_attempt_fn,
+    now_fn,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    strategy = spec.get("strategy", "standard")
+    if strategy == "code-review-deep":
+        return _run_code_review_deep(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "code-test-isolated":
+        return _run_code_test_isolated(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "egm-docs":
+        return _run_egm_docs(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "gui-external":
+        return _run_gui_external(config, run, ctx, spec)
+    if strategy in ("gui-background", "gui-live"):
+        return _run_gui_verify(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    if strategy == "gui-design":
+        return _run_gui_design(
+            conn, config, run, ctx, spec,
+            pick_candidate_fn=pick_candidate_fn,
+            next_attempt_fn=next_attempt_fn,
+            now_fn=now_fn,
+        )
+    raise ValueError(f"not a specialized strategy: {strategy}")

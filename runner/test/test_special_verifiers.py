@@ -13,7 +13,7 @@ from omb_runner import store
 from omb_runner.cli import main as runner_main
 
 MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
-EGM_PLUGIN_ROOT = Path("/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1")
+EGM_PLUGIN_ROOT = Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1"
 
 
 def _write_exec(path: Path, body: str) -> str:

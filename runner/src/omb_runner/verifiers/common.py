@@ -1,0 +1,493 @@
+"""Shared constants, diff capture, worktree mirroring, and CLI/report helpers."""
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import sys
+
+from ..adapters import CliRequest
+from ..config import RunnerConfig
+from .. import store
+
+def _pkg():
+    return sys.modules[__package__]
+
+MAX_FULL_DIFF_BYTES = 2 * 1024 * 1024
+
+MAX_INLINE_DIFF_BYTES = 24 * 1024
+
+MAX_UNTRACKED_FILE_BYTES = 64 * 1024
+
+WORKTREE_IGNORED_DIR_NAMES = frozenset({
+    ".git",
+    "__pycache__",
+    ".vite",
+    ".vitest",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+})
+
+WORKTREE_IGNORED_FILE_NAMES = frozenset({
+    ".DS_Store",
+    ".coverage",
+})
+
+WORKTREE_IGNORED_COPY_PATTERNS = (
+    *sorted(WORKTREE_IGNORED_DIR_NAMES),
+    *sorted(WORKTREE_IGNORED_FILE_NAMES),
+    "*.pyc",
+    ".coverage.*",
+)
+
+# Implementer-facing summary of the review bar in `_run_code_review_deep` (Finder 1/2 checklists)
+# and `code-test-isolated`. The worker sees the same criteria before it is graded by them;
+# update both places together when the reviewer checklist changes.
+IMPLEMENTER_REVIEW_CRITERIA: tuple[str, ...] = (
+    "1. 정확성·회귀: 삭제·이동한 가드(기능 비활성화 조건, 요청 크기 상한, 인증/Origin 검사, 락 순서)가 없는지, "
+    "거부될 요청이 본문을 먼저 읽거나 압축 해제한 뒤에야 거부되는 순서 회귀가 없는지 확인한다.",
+    "2. 교차 경계: 서버 엔드포인트·스트림(SSE/WebSocket/HTTP)·캐시 헤더·입력 검증을 바꿨다면 반대편 클라이언트·호출자·하위 서비스 "
+    "파일까지 열어 수명주기(정상 EOF/timeout/재연결), 검증 규칙(길이·정규식·타입), 캐시 정책이 서로 일치하는지 확인한다.",
+    "3. 오류·취소·자원 경로: 예외·timeout·취소·부분 초기화 실패 시에도 프로세스·FD·pipe·lock·임시 파일이 정리되고 "
+    "오류가 삼켜지지 않는지 확인한다.",
+    "4. 단일 정책 소유자: 형제 모듈에 이미 있는 전송·캐싱·압축·검증·종료 정책을 복제하거나 다른 기준으로 재구현하지 말고 "
+    "기존 구현을 재사용한다.",
+    "5. 명세 정합성: 아래 review_context·OpenSpec 계약을 위반하지 않는다. 관찰 가능한 동작·계약을 바꾸면 review_context가 요구하는 "
+    "OpenSpec/문서 갱신을 함께 한다. 요청하지 않은 기능·리팩터링·fallback 계약 변경은 하지 않는다.",
+    "6. 테스트: 변경한 동작마다 수정 전에는 실패하고 수정 후에는 통과하는 회귀 테스트를 추가한다. 픽스처가 검증 대상 경로를 직접 "
+    "재현해 우회하지 않고 실제 코드 경로를 통과해야 하며, 기존 테스트의 skip·삭제·완화로 통과시키지 않는다. 테스트 파일이 "
+    "write_paths 밖이면 만들지 말고 필요한 테스트를 remaining_issues에 적는다.",
+)
+
+def _verifier_schema_hint() -> str:
+    return (
+        '{"role":"...","verdict":"pass"|"fail"|"blocked"|"unverified","findings":["..."],'
+        '"checked_sha":string|null,"evidence":["..."],"unverified_items":["..."],"next_action":string|null}'
+    )
+
+def _resolve_effective_review_base(
+    run: dict,
+    ctx: dict,
+    spec: dict,
+    profile: dict | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(effective_base_sha, review_base_ref, error)` for diff capture."""
+    explicit_ref = spec.get("review_base") or ctx.get("review_base_ref")
+    if not explicit_ref and ctx.get("review_only"):
+        explicit_ref = (profile or {}).get("branch_base_ref")
+    if not explicit_ref:
+        return run["base_sha"], None, None
+
+    head_ref = run.get("current_sha") or "HEAD"
+    resolved = _pkg().repo_profile.resolve_merge_base(Path(run["repo_root"]), explicit_ref, head_ref)
+    if not resolved:
+        return None, explicit_ref, f"invalid_review_base:{explicit_ref}"
+    return resolved, explicit_ref, None
+
+def _collect_untracked_files(repo: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=True,
+        env=_pkg().repo_profile.clean_git_env(),
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    out: list[str] = []
+    entries = proc.stdout.split("\0")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        if not entry or len(entry) < 4:
+            idx += 1
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        if "R" in xy or "C" in xy:
+            idx += 2
+            continue
+        idx += 1
+        if xy == "??":
+            out.append(rel)
+    return out
+
+def _capture_diff_bundle(
+    config: RunnerConfig,
+    run: dict,
+    spec: dict,
+    run_dir: Path,
+    *,
+    diff_base_sha: str | None = None,
+) -> dict:
+    repo = Path(run["repo_root"])
+    effective_base = diff_base_sha or run["base_sha"]
+    log_dir = run_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diff_path = log_dir / "code-review-diff.patch"
+    git_env = _pkg().repo_profile.clean_git_env()
+
+    stat_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--stat", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    diff_stat = (stat_proc.stdout or "").strip()
+
+    names_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--name-only", "-z", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    changed_files: list[str] = (
+        [p for p in (names_proc.stdout or "").split("\0") if p]
+        if names_proc.returncode == 0 and names_proc.stdout
+        else []
+    )
+
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), "diff", effective_base],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    diff_text = proc.stdout or ""
+
+    untracked_rels = _pkg()._collect_untracked_files(repo)
+    untracked_parts: list[str] = []
+    repo_resolved = repo.resolve()
+    seen_files = set(changed_files)
+    for rel in untracked_rels:
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        fp = repo / rel_posix
+        if fp.is_symlink() or not fp.is_file():
+            continue
+        try:
+            if not fp.resolve().is_relative_to(repo_resolved):
+                continue
+            raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if rel not in seen_files:
+            changed_files.append(rel)
+            seen_files.add(rel)
+        body = raw_text[:_pkg().MAX_UNTRACKED_FILE_BYTES]
+        trunc_note = f"\n... [untracked file truncated at {_pkg().MAX_UNTRACKED_FILE_BYTES} chars of {len(raw_text)}]" if len(raw_text) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
+        untracked_parts.append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
+
+    if untracked_parts:
+        prefix = diff_text + ("\n\n" if diff_text.strip() else "")
+        diff_text = prefix + "\n\n".join(untracked_parts)
+    elif not diff_text.strip():
+        parts = []
+        for rel in run["context"]["task_snapshot"].get("write_paths", []):
+            fp = repo / rel
+            if fp.is_file() and not fp.is_symlink():
+                if rel not in seen_files:
+                    changed_files.append(rel)
+                    seen_files.add(rel)
+                parts.append(f"=== {rel} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:_pkg().MAX_UNTRACKED_FILE_BYTES])
+        diff_text = "\n".join(parts)
+
+    total_chars = len(diff_text)
+    file_truncated = total_chars > _pkg().MAX_FULL_DIFF_BYTES
+    written_text = diff_text[:_pkg().MAX_FULL_DIFF_BYTES]
+    if file_truncated:
+        written_text += f"\n\n... [DIFF FILE TRUNCATED AT {_pkg().MAX_FULL_DIFF_BYTES} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
+    diff_path.write_text(written_text, encoding="utf-8")
+
+    inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
+    inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]
+    changed_files = sorted(set(changed_files))
+
+    if inline_truncated:
+        truncation_banner = (
+            f"[WARNING: INLINE DIFF TRUNCATED — showing {len(inline_excerpt)} / {total_chars} chars across {len(changed_files)} changed file(s). "
+            f"Full diff file: {diff_path} (file_truncated={file_truncated}). "
+            f"You MUST read {diff_path} and inspect EVERY file in changed_files directly before returning verdict='pass'.]"
+        )
+    else:
+        truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
+
+    jscpd_summary = None
+    if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
+        jscpd_out = log_dir / "jscpd"
+        jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
+        targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
+        if not targets:
+            targets = [str(repo)]
+        subprocess.run(
+            [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        rep = jscpd_out / "jscpd-report.json"
+        if rep.is_file():
+            try:
+                data = json.loads(rep.read_text(encoding="utf-8"))
+                stats = data.get("statistics", {}).get("total", {})
+                dups = data.get("duplicates", [])[:10]
+                jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
+            except ValueError:
+                jscpd_summary = None
+
+    return {
+        "diff_base_sha": effective_base,
+        "diff_path": diff_path,
+        "diff_stat": diff_stat or "(no git diff --stat)",
+        "changed_files": changed_files,
+        "inline_excerpt": inline_excerpt,
+        "inline_truncated": inline_truncated,
+        "file_truncated": file_truncated,
+        "total_chars": total_chars,
+        "truncation_banner": truncation_banner,
+        "jscpd_summary": jscpd_summary,
+    }
+
+def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:
+    bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir)
+    return bundle["diff_path"], bundle["jscpd_summary"]
+
+def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: int, finished_at: int, res) -> store.AttemptRecord:
+    return _pkg().store.AttemptRecord(
+        step_name=step_name,
+        attempt=attempt,
+        executor=cand["executor"],
+        profile_id=cand["id"],
+        model=cand["model"],
+        quota_group=cand["quota_group"],
+        cli_session_id=res.session_id,
+        exit_code=res.exit_code,
+        status=res.status,
+        stdout_log_path=res.stdout_log_path,
+        stderr_log_path=res.stderr_log_path,
+        result_json=res.structured_output or ({"error": res.error_detail} if res.error_detail else None),
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+
+def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: dict, res, finished_at: int) -> None:
+    if res.status == "quota_429":
+        cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
+        reset_ts = finished_at + cooldown
+        if ctx.get("readiness_path"):
+            _pkg().integrations.update_readiness(
+                config,
+                readiness_path=ctx["readiness_path"],
+                event="quota_429",
+                quota_group=cand["quota_group"],
+                blocked_until=reset_ts,
+                source_run_id=run_id,
+                now=finished_at,
+            )
+        groups = list(ctx.get("blocked_quota_groups", []))
+        if cand["quota_group"] not in groups:
+            groups.append(cand["quota_group"])
+        ctx["blocked_quota_groups"] = groups
+        resets = list(ctx.get("quota_resets", []))
+        resets.append(reset_ts)
+        ctx["quota_resets"] = resets
+    elif res.status == "auth_error":
+        if ctx.get("readiness_path"):
+            _pkg().integrations.update_readiness(
+                config,
+                readiness_path=ctx["readiness_path"],
+                event="auth_error",
+                profile_id=cand["id"],
+                now=finished_at,
+            )
+        disabled = list(ctx.get("disabled_profiles", []))
+        if cand["id"] not in disabled:
+            disabled.append(cand["id"])
+        ctx["disabled_profiles"] = disabled
+
+def _run_fresh_verifier_cli(config: RunnerConfig, run: dict, step_name: str, cand: dict, prompt: str, attempt: int, now_fn) -> tuple[int, int, object]:
+    started_at = int(now_fn())
+    log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
+    res = _pkg().run_cli(
+        CliRequest(
+            run_id=run["run_id"],
+            step_name=step_name,
+            repo_root=run["repo_root"],
+            executor=cand["executor"],
+            model=cand["model"],
+            effort=cand.get("effort"),
+            prompt=prompt,
+            resume_session_id=None,
+            output_schema_path=str(config.verifier_schema_path),
+            timeout_sec=config.default_cli_timeout_sec,
+            read_only=True,
+            log_dir=str(log_dir),
+            attempt=attempt,
+            result_kind="verifier",
+            quota_group=cand.get("quota_group"),
+        ),
+        config,
+    )
+    finished_at = int(now_fn())
+    return started_at, finished_at, res
+
+def _is_ignored_worktree_file(fname: str) -> bool:
+    return (
+        fname in WORKTREE_IGNORED_FILE_NAMES
+        or fname.endswith(".pyc")
+        or fname.startswith(".coverage.")
+    )
+
+def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    root_str = str(worktree_dir)
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in WORKTREE_IGNORED_DIR_NAMES]
+        for fname in filenames:
+            if _pkg()._is_ignored_worktree_file(fname):
+                continue
+            full = Path(dirpath) / fname
+            rel = full.relative_to(worktree_dir).as_posix()
+            if full.is_symlink():
+                snap[rel] = "symlink:" + os.readlink(full)
+            elif full.is_file():
+                snap[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+    return snap
+
+def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "-uall"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return
+    repo_resolved = repo_root.resolve()
+    wt_resolved = worktree_dir.resolve()
+    entries = proc.stdout.split("\0")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        if not entry or len(entry) < 4:
+            idx += 1
+            continue
+        xy = entry[:2]
+        rel = entry[3:]
+        orig_rel = None
+        if "R" in xy or "C" in xy:
+            if idx + 1 < len(entries):
+                orig_rel = entries[idx + 1]
+            idx += 2
+        else:
+            idx += 1
+
+        if orig_rel and "R" in xy and orig_rel != rel:
+            orig_posix = PurePosixPath(orig_rel)
+            if not orig_posix.is_absolute() and ".." not in orig_posix.parts:
+                orig_dst = worktree_dir / orig_posix
+                if orig_dst.exists() and not (repo_root / orig_posix).exists():
+                    orig_dst.unlink(missing_ok=True)
+
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        src = repo_root / rel_posix
+        dst = worktree_dir / rel_posix
+        if "D" in xy or not src.exists():
+            dst.unlink(missing_ok=True)
+            continue
+        if src.is_symlink() or not src.is_file():
+            continue
+        try:
+            src.resolve().relative_to(repo_resolved)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.parent.resolve().relative_to(wt_resolved)
+        except ValueError:
+            continue
+        shutil.copy2(src, dst)
+
+def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
+    if not ignored_paths:
+        return
+    repo_resolved = repo_root.resolve()
+    wt_resolved = worktree_dir.resolve()
+    for rel in ignored_paths:
+        rel_posix = PurePosixPath(rel)
+        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+            continue
+        src = repo_root / rel_posix
+        dst = worktree_dir / rel_posix
+        if not src.exists() or src.is_symlink():
+            continue
+        try:
+            src.resolve().relative_to(repo_resolved)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.parent.resolve().relative_to(wt_resolved)
+        except ValueError:
+            continue
+        if src.is_file():
+            shutil.copy2(src, dst)
+        elif src.is_dir():
+            shutil.copytree(
+                src,
+                dst,
+                symlinks=False,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS),
+            )
+
+def _create_isolated_worktree(
+    repo_root: Path,
+    worktree_dir: Path,
+    head_sha: str,
+    *,
+    copy_ignored_paths: list[str] | None = None,
+) -> None:
+    worktree_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if worktree_dir.exists():
+        _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
+        capture_output=True,
+        text=True,
+        env=_pkg().repo_profile.clean_git_env(),
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+    _pkg()._mirror_dirty_working_tree(repo_root, worktree_dir)
+    _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
+
+def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
+    git_env = _pkg().repo_profile.clean_git_env()
+    subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )
+    if worktree_dir.exists():
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+    subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "prune"],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=30,
+        check=False,
+    )

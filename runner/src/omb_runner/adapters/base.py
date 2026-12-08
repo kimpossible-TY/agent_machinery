@@ -44,6 +44,7 @@ class AdapterCommand:
     cwd: str
     stdin_text: str | None = None
     last_message_path: str | None = None
+    env_overrides: tuple[tuple[str, str], ...] = ()
 
 
 class BaseAdapter(Protocol):

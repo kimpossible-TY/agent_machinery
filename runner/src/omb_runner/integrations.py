@@ -280,6 +280,13 @@ def update_readiness(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
+def _resolve_shell_command(command: str) -> list[str]:
+    for shell in ("/bin/zsh", "/bin/bash"):
+        if os.path.isfile(shell) and os.access(shell, os.X_OK):
+            return [shell, "-lc", command]
+    return ["/bin/sh", "-c", command]
+
+
 def run_verification_command(command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -287,7 +294,7 @@ def run_verification_command(command: str, *, repo_root: str, log_path: Path, ti
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     with log_path.open("wb") as out_f:
         proc = subprocess.Popen(
-            ["/bin/zsh", "-lc", command],
+            _resolve_shell_command(command),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,

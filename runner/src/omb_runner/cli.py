@@ -11,8 +11,10 @@ import time
 import uuid
 
 from . import __version__
+from . import bootstrap
 from .config import RunnerConfig
 from . import dashboard
+from . import lifecycle
 from . import state_machine as sm
 from . import store
 
@@ -153,6 +155,18 @@ def main(argv=None, *, now_fn=time.time) -> int:
 
     sub.add_parser("gc-leases")
 
+    p_gc_runs = sub.add_parser("gc-runs")
+    p_gc_runs.add_argument("--older-than-days", type=int, default=14)
+    p_gc_runs.add_argument("--gui-artifacts-only", action="store_true")
+    p_gc_runs.add_argument("--no-keep-reports", action="store_true")
+    p_gc_runs.add_argument("--dry-run", action="store_true")
+
+    p_recover = sub.add_parser("recover")
+    p_recover.add_argument("--run-id")
+    p_recover.add_argument("--action", choices=["cancel", "mark-blocked"], default="cancel")
+    p_recover.add_argument("--stale-after-sec", type=int, default=300)
+    p_recover.add_argument("--dry-run", action="store_true")
+
     p_verify_push = sub.add_parser("verify-push")
     p_verify_push.add_argument("--repo", required=True)
     p_verify_push.add_argument("--sha")
@@ -162,6 +176,21 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_install_hook = sub.add_parser("install-hook")
     p_install_hook.add_argument("--repo", required=True)
     p_install_hook.add_argument("--force", action="store_true")
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--repo", required=True)
+    p_init.add_argument("--preset", choices=["minimal", "strict"], default="minimal")
+    p_init.add_argument("--external", action="store_true")
+    p_init.add_argument("--with-checks", action="store_true")
+    p_init.add_argument("--no-hook", action="store_true")
+    p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("doctor")
+
+    p_check = sub.add_parser("check")
+    p_check.add_argument("name", help="Built-in check name")
+    p_check.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed through to the check script")
 
     args = parser.parse_args(argv)
     config = RunnerConfig.from_env(
@@ -193,6 +222,28 @@ def main(argv=None, *, now_fn=time.time) -> int:
             result = sm.install_pre_push_hook(config, repo_root=args.repo, force=args.force)
             _emit(result)
             return 0
+
+        if args.command == "init":
+            result = bootstrap.init_repo(
+                config,
+                repo_root=args.repo,
+                preset=args.preset,
+                external=args.external,
+                with_checks=args.with_checks,
+                install_hook=not args.no_hook,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+            _emit(result)
+            return 0
+
+        if args.command == "doctor":
+            result = bootstrap.diagnose_environment(config)
+            _emit(result)
+            return 0
+
+        if args.command == "check":
+            return bootstrap.run_builtin_check(config, args.name, args.extra_args)
 
         if args.command == "resume" and args.due:
             if not config.db_path.exists():
@@ -352,6 +403,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                         "repo_name": r["repo_name"],
                         "state": r["state"],
                         "is_active": r["is_active"],
+                        "stalled": r["stalled"],
                         "current_step": r["current_step"],
                         "verifications_done": r["verifications_done"],
                         "verifications_total": r["verifications_total"],
@@ -376,6 +428,32 @@ def main(argv=None, *, now_fn=time.time) -> int:
             if args.command == "gc-leases":
                 removed = store.gc_expired_leases(conn, now=int(now_fn()))
                 _emit({"schema_version": 1, "tool_version": __version__, "removed": removed})
+                return 0
+
+            if args.command == "gc-runs":
+                summary = lifecycle.gc_runs(
+                    conn,
+                    config,
+                    older_than_days=args.older_than_days,
+                    prune_gui_artifacts_only=args.gui_artifacts_only,
+                    keep_reports=not args.no_keep_reports,
+                    dry_run=args.dry_run,
+                    now=int(now_fn()),
+                )
+                _emit(summary)
+                return 0
+
+            if args.command == "recover":
+                summary = lifecycle.recover_stalled_runs(
+                    conn,
+                    config,
+                    action=args.action,
+                    run_id=args.run_id,
+                    stale_after_sec=args.stale_after_sec,
+                    dry_run=args.dry_run,
+                    now=int(now_fn()),
+                )
+                _emit(summary)
                 return 0
 
             if args.command == "verify-push":

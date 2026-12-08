@@ -1,5 +1,7 @@
 """OpenCode (`opencode run`) CLI adapter."""
 import json
+import os
+from pathlib import Path
 
 from ..config import RunnerConfig
 from .base import (
@@ -9,6 +11,146 @@ from .base import (
     looks_like_expected_result,
     try_decode_json_dict,
 )
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
+_PLUGIN_KEYS = frozenset({"plugins", "plugin"})
+
+
+def _read_json_dict(config_path: Path) -> dict | None:
+    if not config_path.is_file():
+        return None
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _collect_mcp_server_names(config_path: Path) -> set[str]:
+    raw = _read_json_dict(config_path)
+    if not raw:
+        return set()
+    mcp = raw.get("mcp")
+    if not isinstance(mcp, dict):
+        return set()
+    names: set[str] = set()
+    servers = mcp.get("servers")
+    if isinstance(servers, dict):
+        for key in servers:
+            if isinstance(key, str) and key.strip():
+                names.add(key)
+    for key, val in mcp.items():
+        if isinstance(key, str) and key.strip() and key not in _MCP_RESERVED_KEYS and isinstance(val, dict):
+            names.add(key)
+    return names
+
+
+def _plugin_entry_name(entry) -> str:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict) and isinstance(entry.get("package"), str):
+        return entry["package"]
+    if isinstance(entry, list) and entry and isinstance(entry[0], str):
+        return entry[0]
+    return ""
+
+
+def _should_keep_plugin_for_model(entry, model: str) -> bool:
+    name = _plugin_entry_name(entry).lower()
+    if model.startswith("google/") and "antigravity-auth" in name:
+        return True
+    return False
+
+
+def _ensure_isolated_config_dir(state_dir: Path) -> Path:
+    isolated = state_dir / "opencode-isolated"
+    if isolated.is_symlink():
+        raise OSError(f"refusing symlink opencode isolated config dir: {isolated}")
+    isolated.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return isolated
+
+
+def _build_runtime_env(
+    repo_root: str,
+    model: str = "",
+    state_dir: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
+    keep_mcp = os.environ.get("OMB_OPENCODE_KEEP_MCP", "").strip().lower() in _TRUTHY
+    keep_plugins = os.environ.get("OMB_OPENCODE_KEEP_PLUGINS", "").strip().lower() in _TRUTHY
+
+    config_paths: list[Path] = []
+    explicit_cfg = os.environ.get("OPENCODE_CONFIG", "").strip()
+    if explicit_cfg:
+        config_paths.append(Path(explicit_cfg).expanduser())
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base_cfg_dir = Path(xdg_cfg).expanduser() if xdg_cfg else (Path.home() / ".config")
+    user_cfg_path = base_cfg_dir / "opencode" / "opencode.json"
+    config_paths.append(user_cfg_path)
+    if repo_root:
+        repo_path = Path(repo_root)
+        config_paths.append(repo_path / "opencode.json")
+        config_paths.append(repo_path / ".opencode" / "opencode.json")
+
+    server_names: set[str] = set()
+    if not keep_mcp:
+        for cfg_path in config_paths:
+            server_names.update(_collect_mcp_server_names(cfg_path))
+
+    user_cfg = _read_json_dict(user_cfg_path) or {}
+    user_plugins_raw = user_cfg.get("plugins")
+    if not isinstance(user_plugins_raw, list):
+        user_plugins_raw = user_cfg.get("plugin") if isinstance(user_cfg.get("plugin"), list) else []
+    isolate_plugins = (not keep_plugins) and bool(user_plugins_raw) and (state_dir is not None)
+
+    if not server_names and not isolate_plugins:
+        return ()
+
+    merged: dict = {}
+    if isolate_plugins:
+        for k, v in user_cfg.items():
+            if k in _PLUGIN_KEYS or k == "mcp":
+                continue
+            merged[k] = v
+        kept_plugins = [e for e in user_plugins_raw if _should_keep_plugin_for_model(e, model)]
+        if kept_plugins:
+            merged["plugins"] = kept_plugins
+
+    existing_raw = os.environ.get("OPENCODE_CONFIG_CONTENT", "").strip()
+    if existing_raw:
+        try:
+            parsed = json.loads(existing_raw)
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+        except ValueError:
+            pass
+
+    if server_names:
+        mcp_section = merged.get("mcp")
+        if not isinstance(mcp_section, dict):
+            mcp_section = {}
+        else:
+            mcp_section = dict(mcp_section)
+        existing_servers = mcp_section.get("servers")
+        existing_server_keys = set(existing_servers.keys()) if isinstance(existing_servers, dict) else set()
+
+        for name in sorted(server_names):
+            if name in mcp_section or name in existing_server_keys:
+                continue
+            mcp_section[name] = {"type": "local", "command": ["true"], "enabled": False}
+        merged["mcp"] = mcp_section
+
+    env_items: list[tuple[str, str]] = []
+    if isolate_plugins and state_dir is not None:
+        iso_dir = _ensure_isolated_config_dir(state_dir)
+        env_items.append(("OPENCODE_CONFIG_DIR", str(iso_dir)))
+    if merged:
+        env_items.append(("OPENCODE_CONFIG_CONTENT", json.dumps(merged, separators=(",", ":"))))
+    return tuple(env_items)
+
+
+def _build_mcp_disable_env(repo_root: str) -> tuple[tuple[str, str], ...]:
+    return _build_runtime_env(repo_root)
 
 
 class OpencodeAdapter:
@@ -23,6 +165,7 @@ class OpencodeAdapter:
         argv = [
             config.opencode_bin,
             "run",
+            "--standalone",
             "--format",
             "json",
             "--model",
@@ -41,6 +184,7 @@ class OpencodeAdapter:
             cwd=req.repo_root,
             stdin_text=None,
             last_message_path=None,
+            env_overrides=_build_runtime_env(req.repo_root, req.model, config.state_dir),
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:

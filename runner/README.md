@@ -1,9 +1,9 @@
 # omb-runner 0.6.0
 
-`task-planner` · `model-selector` · `omb-common` · 로컬 코딩 CLI(`codex`, `agy`, `opencode`)를 연결하는 **순수 Python 표준 라이브러리 + SQLite WAL 결정론적 실행 상태 머신**입니다.
+로컬 코딩 CLI(`codex`, `agy`, `opencode`, `cursor`)와 검수 파이프라인을 연결하는 **순수 Python 표준 라이브러리 + SQLite WAL 결정론적 실행 상태 머신**입니다.
 
-- **외부 의존성 0개 / 상주 서버 없음**: `/opt/homebrew/bin/python3 -B` 1회성 실행 후 SQLite에 체크포인트를 커밋하고 종료합니다.
-- **거짓 완료 차단**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet` 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
+- **외부 의존성 0개 / 상주 서버 없음**: Python 3.11+ 표준 라이브러리만으로 동작하며, 1회성 실행 후 SQLite WAL에 체크포인트를 커밋하고 종료합니다.
+- **거짓 완료 차단 (Fail-Closed Gating)**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet`, 저장소 불변식 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
   - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
 - **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
@@ -12,9 +12,92 @@
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
+## 실행 상태 머신
+
+```text
+  INIT ──▶ PLAN_VALIDATED ──▶ MODEL_SELECTED ──▶ EXECUTING ──▶ VERIFYING ──▶ GATING ──▶ DONE
+                                    ▲                 │            │            │
+                                    │                 │            ▼            ▼
+                                    └─────────── FIX_LOOP ◀────────┴────────────┘
+                                                      │
+         (쿼터 소진 / 429) ──▶ PAUSED_QUOTA (exit 10)  │  (승인/리스/외부 GUI 대기) ──▶ PAUSED_APPROVAL (exit 11)
+         (한도 초과 / 치명 실패) ──▶ BLOCKED / FAILED (exit 1)   (수동/회수 취소) ──▶ CANCELLED
+```
+
+## 5분 Quick Start
+
+### 1. 설치
+
+Python 3.11 이상과 `git`이 있으면 추가 패키지 설치 없이 바로 사용할 수 있습니다.
+
+```sh
+# 방법 A: editable 설치 (추천 — `omb-runner` 콘솔 스크립트 등록)
+cd /path/to/agent_machinery/runner
+pip install -e .
+
+# 방법 B: 직접 실행 / 심볼릭 링크 연결
+ln -sf /path/to/agent_machinery/runner/bin/omb-runner ~/.local/bin/omb-runner
+```
+
+### 2. 환경 진단 (`doctor`)
+
+설치된 코딩 CLI, 동반 도구, readiness 상태를 한 번에 점검합니다.
+
+```sh
+omb-runner doctor
+```
+
+누락된 CLI나 `available` 프로필이 0개인 경우 즉시 실행 가능한 조치 안내(`hints`)를 출력합니다.
+
+### 3. 새 저장소 1분 온보딩 (`init`)
+
+저장소의 기본 브랜치(`origin/HEAD`), 언어/테스트 스택(Python/Node/Rust/Swift/Go), 설계 문서(`AGENTS.md`, `docs/ARCHITECTURE.md`, `openspec/` 등)를 자동 탐지해 `.omb-runner.json`, `.omb/open-findings.json`, 관리형 `pre-push` 훅을 생성합니다.
+
+```sh
+# 변경 내용을 쓰지 않고 생성될 프로필·훅만 미리 확인
+omb-runner init --repo /path/to/repo --dry-run
+
+# 최소 경고 모드(minimal, 기본값)로 온보딩 — 기존 개발 흐름을 막지 않고 경고로 시작
+omb-runner init --repo /path/to/repo --preset minimal
+
+# 엄격 차단 모드(strict)로 온보딩 — 불변식·브랜치 리뷰를 즉시 block으로 강제
+omb-runner init --repo /path/to/repo --preset strict
+
+# 저장소 내부에 파일을 남기지 않고 runner state 디렉터리에 외부 프로필만 생성
+omb-runner init --repo /path/to/repo --external
+```
+
+추가 옵션: `--with-checks`(사용자 정의 체크 스크립트 템플릿 `.omb/checks/check-example.py` 생성), `--no-hook`(`pre-push` 훅 설치 생략), `--force`(기존 파일/훅 덮어쓰기).
+
+### 4. 첫 실행 (`review` 및 `start`)
+
+```sh
+# plan.json 없이 현재 브랜치 전체 누적 diff를 읽기 전용으로 심화 리뷰 + 격리 테스트
+omb-runner review --repo /path/to/repo --base origin/main \
+  --verify-deep-code --verify-code-test
+
+# plan.json 기반 전체 상태 머신 실행 (--authorize 없으면 PAUSED_APPROVAL로 정지)
+omb-runner start --plan /path/to/plan.json --task-id TASK-001 --repo /path/to/repo \
+  --verify-deep-code --verify-code-test \
+  --authorize
+```
+
+## 동반 도구 의존성 매트릭스
+
+| 도구 / 구성요소 | 필수 여부 | 용도 | 기본 탐색 경로 / 환경변수 |
+| --- | --- | --- | --- |
+| `python3` (>= 3.11), `git` | **필수** | 상태 머신 실행, SQLite WAL, `git worktree` 격리 | `PATH` / `OMB_PYTHON_BIN` |
+| 로컬 코딩 CLI (`codex`, `agy`, `opencode`, `cursor`) | **최소 1개 필수** | 구현(`EXECUTING`) 및 독립 검수(`VERIFYING`) 실행 | `PATH` · `~/.local/bin` · `OMB_*_BIN` |
+| `omb-common` | **권장** (`GATING` 필수) | `repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet` | `$AGENT_MACHINERY_ROOT/common` / `OMB_COMMON_BIN` |
+| `model-selector` | 선택 (`--live-selector` 시 필수) | 카탈로그·readiness 기반 모델 선택 및 쿼터 폴백 | `$AGENT_MACHINERY_ROOT/model-selector` |
+| `task-planner` | 선택 (`start` 계획 검증 시 사용) | `plan.json` 스키마 검증 (`PLAN_VALIDATED`) | `$AGENT_MACHINERY_ROOT/task-planner` / `OMB_TASK_PLANNER_BIN` |
+| `agent-desktop` / `cua-driver` | 선택 | `gui-background` · `gui-live` 데스크톱 GUI 자동 검수 | `PATH` / `OMB_AGENT_DESKTOP_BIN`, `OMB_CUA_DRIVER_BIN` |
+| `egm` 플러그인 | 선택 | `egm-docs` Goldfish 문서 감사 | `~/.codex/plugins/cache/openai-curated-remote/egm/0.1.1` / `OMB_EGM_PLUGIN_ROOT` |
+| `jscpd` | 선택 | `code-review-deep` Finder 2 중복 코드 참고 분석 | `PATH` / `OMB_JSCPD_BIN` |
+
 ## 기본 사용법
 
-`~/.local/bin/omb-runner`가 `PATH`에 연결되어 있으며, `--readiness`를 생략하면 `AGENT_MACHINERY_ROOT/model-selector/.state/readiness.local.json`(기본 `/Users/taeyoung/Developer/agent_machinery/model-selector/.state/readiness.local.json`)을 자동 사용합니다.
+`omb-runner`가 `PATH`에 연결되어 있으며, `--readiness`를 생략하면 `$AGENT_MACHINERY_ROOT/model-selector/.state/readiness.local.json`을 자동 사용합니다.
 
 ```sh
 # 1. 계획 검증 + 모델 선택 + 병렬 읽기 전용 검수 (--authorize 없으면 PAUSED_APPROVAL 정지)
@@ -56,6 +139,56 @@ omb-runner review --repo /abs/repo --base origin/main \
 omb-runner verify-push --repo /abs/repo --sha HEAD --target-ref refs/heads/main [--base-ref origin/main]
 omb-runner install-hook --repo /abs/repo [--force]
 ```
+
+## 운영 수명주기 관리
+
+장기간 운영 시 좀비 런 정리, 디스크 용량 회수, 내장 범용 불변식 체크를 CLI에서 직접 수행할 수 있습니다.
+
+### 좀비·중단 런 감지 및 회수 (`recover`)
+
+활성 상태(`INIT`..`FIX_LOOP`)의 런은 SQLite에 `owner_pid`와 `heartbeat_at`을 기록합니다. 소유 프로세스가 비정상 종료되었거나 하트비트가 `--stale-after-sec`(기본 `300`초) 이상 갱신되지 않은 런은 대시보드(`watch`/`list`)에 `[STALLED]`로 표시되며, `recover`로 안전하게 회수할 수 있습니다.
+
+```sh
+# 중단된 런 목록만 미리 확인
+omb-runner recover --dry-run
+
+# 모든 중단 런을 CANCELLED로 전환하고 점유 리스 해제
+omb-runner recover --action cancel
+
+# 특정 런을 BLOCKED(stalled_owner_dead)로 표시
+omb-runner recover --run-id <RUN_ID> --action mark-blocked
+```
+
+### 아티팩트 및 GUI 산출물 정리 (`gc-runs`)
+
+종료된 런(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`)의 오래된 실행 디렉터리나 용량이 큰 GUI 스크린샷·녹화 아티팩트(`gui-artifacts-*`)를 정리합니다. 심볼릭 링크는 거부하며 `$STATE_DIR/runs/` 내부 경로만 다룹니다.
+
+```sh
+# 정리 대상과 예상 회수 용량 미리 확인
+omb-runner gc-runs --older-than-days 14 --dry-run
+
+# 14일 이상 지난 종료 런 정리 (기본적으로 reports/는 보존, 완전 삭제 시 --no-keep-reports)
+omb-runner gc-runs --older-than-days 14
+
+# 종료 런의 무거운 GUI 아티팩트만 선택 정리 (reports/·logs/ 유지)
+omb-runner gc-runs --gui-artifacts-only
+```
+
+### 내장 범용 체크 실행 (`check`)
+
+`.omb-runner.json`의 `invariant_rules`나 로컬 터미널에서 범용 불변식 스크립트를 일관된 인터페이스로 실행합니다.
+
+```sh
+omb-runner check <name> [extra args...]
+```
+
+| 체크 이름 | 설명 |
+| --- | --- |
+| `findings` | `.omb/open-findings.json` 원장의 `require-match` / `forbid-match` 단언 및 해결 커밋 이력 검증 |
+| `test-deletions` | diff에서 기존 테스트 파일·테스트 케이스 무단 삭제 감지 |
+| `task-evidence` | `openspec/changes/**/tasks.md`의 체크된 항목에 대한 `<!-- evidence: file=... test=... commit=... -->` 검증 |
+| `openspec-conflicts` | OpenSpec 변경 문서 간 스펙 충돌 검사 |
+| `workflows` | GitHub Actions 등 워크플로우 파일 정합성 검사 |
 
 ## 저장소 불변식 프로필 (`.omb-runner.json`) 및 Pre-push 게이트 (0.5.0 / 0.6.0)
 
@@ -111,12 +244,14 @@ omb-runner install-hook --repo /abs/repo [--force]
 - **`branch_base_ref` / `require_branch_review_on_push` (0.6.0)**:
   - `branch_base_ref`(예: `"origin/main"`)를 설정하면 `omb-runner review`의 기본 diff 기준 및 `verify-push`의 브랜치 변경 경로 합집합(`merge-base..HEAD`) 기준으로 사용됩니다. 마지막 커밋이 작더라도 브랜치 앞선 커밋에서 건드린 경로의 `push` 불변식과 동반 경로 규칙을 놓치지 않습니다.
   - `require_branch_review_on_push: true`를 켜면, `merge-base != HEAD`인 브랜치를 푸시할 때 `HEAD` 기준 clean 워킹트리에서 `merge-base..HEAD` 전체를 대상으로 `code-review-deep`가 통과한 `DONE` 실행이 있어야 `verify-push`를 통과합니다(단일 슬라이스 커밋 리뷰만으로는 차단되며 `omb-runner review` 안내를 반환).
-- **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
+- **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths` 또는 `require_all_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
 - **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.
-- **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다.
+- **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나이며, `"enforcement": "warn" | "block"`(기본 `"block"`)으로 단계적 도입이 가능합니다.
   - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <review_base_sha|base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
   - `verify-push` 단계에서는 `scope`가 `"push"` 또는 `"both"`인 일치 규칙을 대상 커밋의 임시 detached `git worktree`에서 실행하고 종료 시 worktree를 항상 정리합니다.
 - **`gui_test`** (선택): 프로젝트별 통합 GUI 검수 기본값(`backend`: `"auto"|"cua"|"agent-desktop"`, `artifact_path`, `build_cmd`, `launch_cmd`, `acceptance_plan_path`, `isolated_env`, `resources`)을 선언합니다. `artifact_path`/`acceptance_plan_path`는 저장소 상대 경로(`..` 금지)로 검증됩니다.
+
+> **실전 프로필 참고 예시**: 대규모 저장소에서 `warn` → `block` 단계적 불변식 롤아웃, `.omb/open-findings.json` 원장, OpenSpec 작업 근거 감사를 조합한 전체 예시는 [`profiles/lagrangian.example.json`](profiles/lagrangian.example.json)과 [`profiles/lagrangian.example.md`](profiles/lagrangian.example.md)를 참고하세요.
 
 ### `verify-push` 및 `install-hook`
 
@@ -129,7 +264,7 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 - **`code-review-deep` (`--verify-deep-code`)**: fresh-context 병렬 Finder 2개(`finder1` 정확성·회귀, `finder2` 재사용·설계 + 선택적 참고용 `jscpd`)를 독립 실행한 뒤 부모 `synthesizer`가 중복 제거·최종 판정합니다. 결과를 `reports/code-review-deep.md`(`review_status=complete|incomplete`)에 기록하며, Finder/Synthesizer 누락 시 `pass` 처리하지 않습니다(`unverified` → 실패/차단).
 - **`code-test-isolated` (`--verify-code-test`, 선택적 `--test-cmd`, `--copy-ignored-path`)**: 임시 `git worktree`에 현재 작업 상태(미커밋 변경 및 `--copy-ignored-path`/`copy_ignored_paths`로 지정한 사전 빌드 바이너리 포함)를 복제한 뒤 fresh-context 테스터 CLI로 사용자 기대 결과·경계·회귀 테스트를 `test/**`/`tests/**` 아래에 작성·실행합니다. 실행 전후 SHA-256 스냅샷으로 **제품 소스 및 복사된 바이너리 무변경을 물리적으로 강제**하고(`tester_modified_product_source` 시 즉시 `unverified` 실격), `omb-runner`가 테스트 명령을 독립 재실행(`unittest`/`vitest`/`node --test`는 `omb-common test-log`로 0건·전부 skip·잘림 차단)합니다. 결과는 `reports/code-test-report.md`와 `git apply` 가능한 `reports/code-tester-tests.patch`(새 패치가 없는 재시도 시 이전 패치 제거)로 보존하고 worktree는 항상 정리해 본 저장소를 오염시키지 않습니다.
-- **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `/Users/taeyoung/.codex/plugins/cache/openai-curated-remote/egm/0.1.1`의 공식 페르소나/표준을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
+- **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `~/.codex/plugins/cache/openai-curated-remote/egm/0.1.1`(`OMB_EGM_PLUGIN_ROOT`로 재정의 가능)의 공식 페르소나/표준을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
 - **`gui-background` (`--verify-gui-background`, `--gui-backend auto|cua|agent-desktop`, `--gui-artifact-path`, `--gui-build-cmd`, `--gui-launch-cmd`)**: 사용자 화면·포커스·커서를 방해하지 않는 1차 백그라운드 자동 GUI 검수입니다. `auto` 백엔드는 독립 `CuaDriver.app`(`cua-driver`, `agent_display` 가상 디스플레이·비활성 `launch_app`·`delivery_mode="background"`)을 우선 사용하고, 미설치/권한 미충족 시 `agent-desktop` 기본 headless(semantic AX) 모드로 자동 폴백합니다. 런별 `PATH` 정책+감사 shim이 `--headed`/`focus-window`/`bring_to_front`/`delivery_mode="foreground"` 호출을 물리 차단하고 모든 호출을 `logs/gui-*-attempt-*.audit.jsonl`에 기록합니다. 사후에 저장소 SHA-256 무변경, 실제 GUI 호출 1건 이상(코드만 읽고 허위 통과 차단), 스크린샷 증거 존재/비어있지 않음, `omb-common acceptance-check`를 결정론적으로 검증합니다.
 - **`gui-live` (`--verify-gui-live`, `--authorize-live-gui`)**: `agent-desktop --headed` 기반 2차 실화면 GUI 검수입니다. `res:os:foreground-focus` SQLite 리스를 자동 강제해 동시 화면 충돌을 방지하고, `--authorize-live-gui` 미지정 시 `reports/gui-live-handoff.json`을 작성한 뒤 `PAUSED_APPROVAL`(`pause_reason="awaiting_live_gui_authorization"`)로 정지합니다. `gui-background`와 함께 구성하면 (1) 백그라운드에서 모든 필수 case가 통과하면 실화면 점유 없이 자동 스킵(`skipped_all_passed_in_background`), (2) 백그라운드에서 제품 결함(`failed`)이 발견되면 즉시 `FIX_LOOP`/차단으로 전환(`skipped_background_failed`), (3) 백그라운드에서 `blocked`/`unverified`(예: `requires_headed_live_screen`)로 보류된 case만 이어서 실행해 `reports/acceptance-results.json`으로 병합 검증합니다.
 - **`gui-design` (`--verify-gui-design`, `--gui-design-skill <NAME_OR_PATH>`)**: UI/UX·시각·모션 변경 시 선택적으로 여는 디자인 감리 게이트입니다. 프로젝트 `.agents/skills/` 또는 `agent_skills/`에서 요청된 디자인 스킬(`apple-design`, `web-design-guidelines`, `transitions-dev` 등)의 `SKILL.md` 원문과 SHA-256을 읽어 프롬프트에 직접 주입하고, 앞선 `gui-background`/`gui-live`가 `reports/gui-artifacts/`에 캡처한 스크린샷을 재사용(필요 시 백그라운드 추가 캡처)해 `BLOCKER`/`SHOULD_FIX`/`NIT`를 분리 판정합니다. 결과를 `reports/gui-design-review.md`에 기록하며, 스킬 누락·저장소 변조·시각 증거 없음(코드만 읽고 통과 주장)은 fail-closed 차단합니다.
@@ -137,7 +272,7 @@ omb-runner install-hook --repo /abs/repo [--force]
 
 ## 자원 스로틀링 및 동시 실행 제어
 
-메모리가 제한된 Mac 환경(예: 16~24 GB 통합 메모리)에서 여러 `omb-runner` 프로세스와 내부 병렬 검수 CLI가 동시에 기동해 메모리 압박·스왑 폭주를 일으키는 것을 방지하기 위해, 기본값은 **단일 슬롯 직렬화(single-slot serialization)**로 동작합니다.
+메모리가 제한된 환경(예: 16~24 GB 통합 메모리)에서 여러 `omb-runner` 프로세스와 내부 병렬 검수 CLI가 동시에 기동해 메모리 압박·스왑 폭주를 일으키는 것을 방지하기 위해, 기본값은 **단일 슬롯 직렬화(single-slot serialization)**로 동작합니다.
 
 | 환경변수 | 기본값 | 허용 범위 | 설명 |
 | --- | --- | --- | --- |
@@ -152,25 +287,27 @@ omb-runner install-hook --repo /abs/repo [--force]
 `catalog.local.json`의 기본값은 `"unknown"`이므로 사용할 프로필은 운영자가 명시적으로 등록합니다.
 
 ```sh
-cd /Users/taeyoung/Developer/agent_machinery/model-selector
-PYTHONPATH=src /opt/homebrew/bin/python3 -B -m model_selector.cli update-readiness \
+cd "$AGENT_MACHINERY_ROOT/model-selector"
+PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
   --readiness .state/readiness.local.json \
   --event set-availability --profile codex-sol \
   --availability available --verified-by operator
 ```
 
-## LaunchAgent (`resume --due` 자동 복구)
+작업자 실행 직전마다 Selector의 `check-candidates`로 현재 카탈로그와 설정된 readiness를 다시 읽고, 원래 추천 순서에서 여전히 적격인 후보만 사용합니다. 로컬 작업자 어댑터는 `environment: local` 프로필만 실행합니다. Selector v3의 `assessment`는 실행 기록에 보존되어 PM이 명세 평가 여부와 독립 검수 권고를 확인할 수 있습니다.
 
-`com.taeyoung.codex-scheduler`와 분리된 독립 LaunchAgent(`com.taeyoung.omb-runner-resume`, 매시 2·7·12…분 실행)가 `PAUSED_QUOTA` 중 `resume_after`가 지난 작업을 재개합니다. `resume-due.lock`으로 중복 실행을 방지하며 DB가 없으면 즉시 종료합니다.
+## LaunchAgent (`resume --due` 자동 복구, macOS)
+
+독립 LaunchAgent(`com.omb.runner-resume`, 환경변수 `OMB_LAUNCHAGENT_LABEL`로 재정의 가능, 매시 2·7·12…분 실행)가 `PAUSED_QUOTA` 중 `resume_after`가 지난 작업을 재개합니다. `resume-due.lock`으로 중복 실행을 방지하며 DB가 없으면 즉시 종료합니다.
 
 ```sh
-/Users/taeyoung/Developer/agent_machinery/runner/scripts/install-launchagent.sh
-/Users/taeyoung/Developer/agent_machinery/runner/scripts/uninstall-launchagent.sh
+"$AGENT_MACHINERY_ROOT/runner/scripts/install-launchagent.sh"
+"$AGENT_MACHINERY_ROOT/runner/scripts/uninstall-launchagent.sh"
 ```
 
 ## 종료 코드
 
-- `0`: `DONE` 도달, `verify-push` 통과, 또는 조회·설치(`status`/`list`/`gc-leases`/`cancel`/`resume --due`/`install-hook`) 성공
+- `0`: `DONE` 도달, `verify-push` 통과, 또는 조회·관리(`init`/`doctor`/`status`/`list`/`recover`/`gc-runs`/`gc-leases`/`cancel`/`resume --due`/`install-hook`) 성공
 - `10`: `PAUSED_QUOTA` (모든 후보 쿼터 소진 — `resume_after` 이후 재개 필요)
 - `11`: `PAUSED_APPROVAL` (승인 미부여, 리스 경합, 또는 워커 질문 대기)
 - `1`: `BLOCKED` / `FAILED` 또는 `verify-push` 차단 (게이트 실패, 미검증 SHA, 불변식 위반 등)
@@ -179,65 +316,6 @@ PYTHONPATH=src /opt/homebrew/bin/python3 -B -m model_selector.cli update-readine
 ## 테스트
 
 ```sh
-cd /Users/taeyoung/Developer/agent_machinery/runner
-PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v
+cd "$AGENT_MACHINERY_ROOT/runner"
+PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
-
-작업자 실행 직전마다 Selector의 `check-candidates`로 현재 카탈로그와 설정된 readiness를 다시 읽고, 원래 추천 순서에서 여전히 적격인 후보만 사용한다. 로컬 작업자 어댑터는 `environment: local` 프로필만 실행한다. Selector v3의 `assessment`는 실행 기록에 보존되어 PM이 명세 평가 여부와 독립 검수 권고를 확인할 수 있다.
-
-### Lagrangian review findings
-
-The push invariant reads the tracked `.omb/open-findings.json`. A missing file
-produces a diagnostic. Set the top-level `missing_ledger` profile option to
-`"pass"`, `"warn"` (default, recorded in warnings), or `"block"` (rule failure).
-Rule enforcement determines whether a failure blocks the push. An explicitly
-requested historical ledger must exist.
-Initialize it with `{"findings":[]}` when the reviewer has no open assertions.
-Each finding has a stable ID, repo-relative tracked text path, Python multiline
-regular expression and one built-in command, `require-match` or `forbid-match`.
-See `schemas/open-findings.schema.json`. A resolved entry requires its full
-fix commit in the pushed history. Its check continues to run. Entries in the
-merge base cannot disappear or change their assertions. For historical replay,
-`check-findings.py --ledger /absolute/reviewer-export.json` reads the supplied
-snapshot and still checks the checkout's HEAD blobs.
-
-### Checked OpenSpec tasks
-
-The default audit examines newly checked tasks in changed
-`openspec/changes/<id>/**/tasks.md` files against the gate's diff base
-(standalone default `origin/main`, override with `--base REF`). Previously
-checked numbered tasks retain their identity when edited or moved within the
-file. Use `--all` for the complete backlog. Put the following comment at the end of
-each checked task line (unchecked tasks and fenced code examples are ignored).
-
-```md
-- [x] 2.3 Share transport headers. <!-- evidence: file=src/http.py test=tests/test_http.py#test_shared_headers commit=0123abc -->
-```
-
-Both paths must be existing repo-relative regular files. The test name must
-occur in the test file and the implementation commit must resolve to an ancestor
-of HEAD. The audit checks references. The tests themselves run in their normal gate.
-
-### Invariant rollout
-
-Set a new invariant or companion rule's `enforcement` to `"warn"` to collect
-failures in the `warnings` array of verify-push JSON and the gating summary.
-Warnings alone allow verification to pass. Review the affected paths and command
-output, correct outstanding findings, then change that rule to `"block"`.
-Omitting enforcement preserves the default blocking behavior.
-
-A companion rule can specify `require_all_paths` to require a changed file
-matching each pattern. If `require_any_paths` is also set, at least one of those
-patterns must match as well. The reader example uses server/web paths as a
-conservative trigger for contract changes.
-
-The Lagrangian example is the stage-one profile. Of the new rules, only
-`delivery_inventory` blocks immediately. Reader contracts, workflow, task
-evidence, findings and companion failures produce warnings. Existing production rules keep their enforcement.
-For subsequent stages, promote workflow checks, new-task evidence, documentation
-companions and findings in that order as each backlog clears. After provisioning
-the reviewer ledger, set `missing_ledger` to `block`. Enable
-`require_branch_review_on_push` once branch review runs cover the intended pushes.
-Promote `reader_contracts` to `block` after resolving the remaining issues on
-`main`: the `http.py` poll shim, missing `mtime=0` in `state.py` gzip calls,
-duplicated EMA weights and duplicated `Connection` header handling.

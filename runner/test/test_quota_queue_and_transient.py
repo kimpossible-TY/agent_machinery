@@ -197,6 +197,193 @@ exit 1""",
             cfg = RunnerConfig.from_env(state_dir=self.root / "state")
             self.assertEqual(cfg.serialized_quota_groups, ())
 
+    def test_config_from_env_parses_max_timeout_fallbacks(self):
+        with patch.dict(os.environ, {"OMB_MAX_TIMEOUT_FALLBACKS": "0"}):
+            cfg = RunnerConfig.from_env(state_dir=self.root / "state")
+            self.assertEqual(cfg.max_timeout_fallbacks, 0)
+        with patch.dict(os.environ, {"OMB_MAX_TIMEOUT_FALLBACKS": "3"}):
+            cfg = RunnerConfig.from_env(state_dir=self.root / "state")
+            self.assertEqual(cfg.max_timeout_fallbacks, 3)
+        with patch.dict(os.environ, {"OMB_MAX_TIMEOUT_FALLBACKS": "-1"}):
+            with self.assertRaises(ValueError):
+                RunnerConfig.from_env(state_dir=self.root / "state")
+
+    def test_executing_timeout_falls_back_prefers_diff_executor_on_zero_output_and_caps(self):
+        conn = store.connect(self.root / "runner-timeout.sqlite3")
+        self.addCleanup(conn.close)
+        cands = [
+            {
+                "id": "opencode-ergo",
+                "executor": "opencode",
+                "model": "amazon-bedrock/global.amazon.ergo-1.0",
+                "effort": "default",
+                "environment": "local",
+                "quota_group": "aws-bedrock",
+            },
+            {
+                "id": "opencode-hydrogen-high",
+                "executor": "opencode",
+                "model": "google/antigravity-gemini-4-hydrogen-high",
+                "effort": "model-defined",
+                "environment": "local",
+                "quota_group": "google-primary",
+            },
+            {
+                "id": "agy-neon-high",
+                "executor": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "environment": "local",
+                "quota_group": "google-primary",
+            },
+        ]
+        run = store.create_run(
+            conn,
+            run_id="run-timeout-fallback",
+            plan_id="p",
+            task_id="t",
+            repo_root=str(self.root),
+            base_sha="b" * 40,
+            max_retries=2,
+            context={
+                "task_snapshot": {"goal": "g", "write_paths": ["a.py"], "acceptance": ["ok"], "verification": []},
+                "selector_input": {"goal": "g", "acceptance": ["ok"], "required_tools": ["repository", "shell"]},
+                "catalog_path": str(self.root / "catalog.json"),
+                "candidates": cands,
+                "active_candidate_idx": 0,
+                "readiness_path": str(self.root / "readiness.json"),
+            },
+            now=2000,
+        )
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            run = store.commit_step(conn, run["run_id"], next_state=st, reason="fixture", context=run["context"], now=2000)
+
+        empty_out = self.root / "empty.stdout.log"
+        empty_err = self.root / "empty.stderr.log"
+        empty_out.write_text("", encoding="utf-8")
+        empty_err.write_text("", encoding="utf-8")
+        partial_out = self.root / "partial.stdout.log"
+        partial_out.write_text("partial progress\n", encoding="utf-8")
+
+        zero_timeout_res = CliResult(
+            status="timed_out",
+            exit_code=-9,
+            session_id=None,
+            structured_output=None,
+            stdout_log_path=str(empty_out),
+            stderr_log_path=str(empty_err),
+            error_detail="cli_timeout_expired",
+            retry_after_sec=None,
+        )
+        partial_timeout_res = CliResult(
+            status="timed_out",
+            exit_code=143,
+            session_id="ses_partial",
+            structured_output=None,
+            stdout_log_path=str(partial_out),
+            stderr_log_path=str(empty_err),
+            error_detail="cli_timeout_expired",
+            retry_after_sec=None,
+        )
+
+        cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=2)
+        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+             patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
+            # 1st timeout: 0-byte hang on opencode-ergo -> skips ahead to different executor (agy-neon-high).
+            with patch.object(state_machine, "run_cli", return_value=zero_timeout_res):
+                after1 = state_machine._handle_executing(conn, cfg, run, lambda: 2001)
+            self.assertEqual(after1["state"], "EXECUTING")
+            self.assertEqual(after1["context"]["timeout_fallbacks"], 1)
+            self.assertEqual(after1["context"]["active_candidate_idx"], 1)
+            self.assertEqual(
+                [c["id"] for c in after1["context"]["candidates"]],
+                ["opencode-ergo", "agy-neon-high", "opencode-hydrogen-high"],
+            )
+            self.assertIn("opencode-ergo", after1["context"]["disabled_profiles"])
+            mock_readiness.assert_not_called()
+
+            # 2nd timeout: partial output on agy-neon-high -> falls back to remaining opencode-hydrogen-high.
+            with patch.object(state_machine, "run_cli", return_value=partial_timeout_res):
+                after2 = state_machine._handle_executing(conn, cfg, after1, lambda: 2002)
+            self.assertEqual(after2["state"], "EXECUTING")
+            self.assertEqual(after2["context"]["timeout_fallbacks"], 2)
+            self.assertEqual(after2["context"]["active_candidate_idx"], 2)
+
+            # 3rd timeout: max_timeout_fallbacks=2 exhausted -> BLOCKED.
+            with patch.object(state_machine, "run_cli", return_value=partial_timeout_res):
+                after3 = state_machine._handle_executing(conn, cfg, after2, lambda: 2003)
+            self.assertEqual(after3["state"], "BLOCKED")
+            events = conn.execute(
+                "SELECT reason FROM transition_events WHERE run_id = ? ORDER BY seq",
+                (run["run_id"],),
+            ).fetchall()
+            reasons = [row["reason"] for row in events[-3:]]
+            self.assertEqual(
+                reasons,
+                [
+                    "cli_timeout_zero_output_fallback_from_opencode-ergo",
+                    "cli_timeout_fallback_from_agy-neon-high",
+                    "cli_timeout_all_candidates_exhausted",
+                ],
+            )
+
+    def test_verifier_timeout_falls_back_then_blocks_when_exhausted(self):
+        cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=1)
+        cands = [
+            {
+                "id": "opencode-ergo",
+                "executor": "opencode",
+                "model": "amazon-bedrock/global.amazon.ergo-1.0",
+                "effort": "default",
+                "environment": "local",
+                "quota_group": "aws-bedrock",
+            },
+            {
+                "id": "agy-neon-high",
+                "executor": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "environment": "local",
+                "quota_group": "google-primary",
+            },
+        ]
+        ctx = {
+            "candidates": cands,
+            "verification_results": {},
+            "blocked_quota_groups": [],
+            "disabled_profiles": [],
+            "quota_resets": [],
+        }
+        run = {"run_id": "run-v-to", "current_sha": "c" * 40}
+        spec = {"role": "code-reviewer", "read_only": True, "resources": [], "profile": None, "required": True}
+        timed_out_res = CliResult(
+            status="timed_out",
+            exit_code=-9,
+            session_id=None,
+            structured_output=None,
+            stdout_log_path="",
+            stderr_log_path="",
+            error_detail="cli_timeout_expired",
+            retry_after_sec=None,
+        )
+
+        # 1st timeout -> alternate verifier exists and budget allows fallback.
+        _, needs_retry1 = state_machine._apply_verifier_outcomes(
+            cfg, run, ctx, [(spec, cands[0], 1, 3000, 3900, timed_out_res)]
+        )
+        self.assertTrue(needs_retry1)
+        self.assertEqual(ctx["verifier_timeout_fallbacks"], {"code-reviewer": 1})
+        self.assertIn("opencode-ergo", ctx["disabled_profiles"])
+        self.assertNotIn("code-reviewer", ctx["verification_results"])
+
+        # 2nd timeout -> fallback cap reached -> records blocked verifier result instead of looping.
+        _, needs_retry2 = state_machine._apply_verifier_outcomes(
+            cfg, run, ctx, [(spec, cands[1], 2, 3901, 4801, timed_out_res)]
+        )
+        self.assertFalse(needs_retry2)
+        self.assertEqual(ctx["verification_results"]["code-reviewer"]["verdict"], "blocked")
+        self.assertEqual(ctx["verification_results"]["code-reviewer"]["findings"], ["cli_timeout_expired"])
+
 
 if __name__ == "__main__":
     unittest.main()

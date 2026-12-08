@@ -328,6 +328,150 @@ print(json.dumps({"type": "thread.started", "thread_id": "thr-mcp-noise"}))
             self.assertEqual(res.status, "ok")
             self.assertEqual(res.session_id, "thr-mcp-noise")
 
+    def test_opencode_standalone_and_disables_configured_mcp_servers(self):
+        from unittest.mock import patch
+        from omb_runner.adapters.opencode import OpencodeAdapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xdg = root / "xdg"
+            (xdg / "opencode").mkdir(parents=True)
+            (xdg / "opencode" / "opencode.json").write_text(
+                json.dumps({
+                    "mcp": {
+                        "servers": {"github": {"type": "remote", "url": "https://example.test/mcp"}},
+                        "aws-mcp": {"type": "local", "command": ["uvx", "mcp-proxy"]},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "opencode.json").write_text(
+                json.dumps({"mcp": {"repo-tool": {"type": "local", "command": ["tool"]}}}),
+                encoding="utf-8",
+            )
+            cfg = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3", opencode_bin="/fake/opencode")
+            adapter = OpencodeAdapter()
+            req = CliRequest(
+                run_id="r-oc-mcp",
+                step_name="exec",
+                repo_root=str(repo),
+                executor="opencode",
+                model="amazon-bedrock/global.amazon.ergo-1.0",
+                effort="default",
+                prompt="hi",
+            )
+            base_env = {"XDG_CONFIG_HOME": str(xdg)}
+            with patch.dict(os.environ, base_env, clear=False):
+                os.environ.pop("OPENCODE_CONFIG", None)
+                os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
+                os.environ.pop("OMB_OPENCODE_KEEP_MCP", None)
+                cmd = adapter.build_command(req, cfg, str(root / "last.json"))
+                self.assertIn("--standalone", cmd.argv)
+                env_map = dict(cmd.env_overrides)
+                self.assertIn("OPENCODE_CONFIG_CONTENT", env_map)
+                override = json.loads(env_map["OPENCODE_CONFIG_CONTENT"])
+                for name in ("aws-mcp", "github", "repo-tool"):
+                    self.assertEqual(
+                        override["mcp"][name],
+                        {"type": "local", "command": ["true"], "enabled": False},
+                    )
+
+                # Preserves existing OPENCODE_CONFIG_CONTENT keys and explicit MCP overrides.
+                os.environ["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+                    "model": "keep/me",
+                    "mcp": {"github": {"type": "remote", "url": "https://keep.test"}},
+                })
+                merged_cmd = adapter.build_command(req, cfg, str(root / "last.json"))
+                merged_override = json.loads(dict(merged_cmd.env_overrides)["OPENCODE_CONFIG_CONTENT"])
+                self.assertEqual(merged_override["model"], "keep/me")
+                self.assertEqual(merged_override["mcp"]["github"], {"type": "remote", "url": "https://keep.test"})
+                self.assertFalse(merged_override["mcp"]["aws-mcp"]["enabled"])
+
+                # Opt-out env disables automatic MCP suppression.
+                os.environ["OMB_OPENCODE_KEEP_MCP"] = "1"
+                keep_cmd = adapter.build_command(req, cfg, str(root / "last.json"))
+                self.assertEqual(keep_cmd.env_overrides, ())
+
+            # End-to-end: run_cli passes adapter env_overrides and lets req.env_overrides win.
+            env_dump = root / "captured_env.json"
+            mock_opencode = _write_exec(
+                root / "mock-opencode-env",
+                f"""
+import json, os
+from pathlib import Path
+Path({str(env_dump)!r}).write_text(json.dumps({{
+    "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+    "CUSTOM_KEY": os.environ.get("CUSTOM_KEY"),
+}}), encoding="utf-8")
+print(json.dumps({{"sessionID": "ses-env", "part": {{"text": json.dumps({{
+    "status": "completed",
+    "changed_files": [],
+    "commit_sha": None,
+    "test_summary": "ok",
+    "remaining_issues": [],
+    "question": None,
+}})}}}}))
+""",
+            )
+            cfg_exec = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3", opencode_bin=mock_opencode)
+            with patch.dict(os.environ, base_env, clear=False):
+                os.environ.pop("OPENCODE_CONFIG", None)
+                os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
+                os.environ.pop("OMB_OPENCODE_KEEP_MCP", None)
+                res = run_cli(
+                    CliRequest(
+                        run_id="r-oc-env",
+                        step_name="exec",
+                        repo_root=str(repo),
+                        executor="opencode",
+                        model="amazon-bedrock/global.amazon.ergo-1.0",
+                        effort="default",
+                        prompt="hi",
+                        env_overrides=(("CUSTOM_KEY", "from-req"),),
+                    ),
+                    cfg_exec,
+                )
+            self.assertEqual(res.status, "ok")
+            captured = json.loads(env_dump.read_text(encoding="utf-8"))
+            self.assertEqual(captured["CUSTOM_KEY"], "from-req")
+            self.assertIn("aws-mcp", json.loads(captured["OPENCODE_CONFIG_CONTENT"])["mcp"])
+
+    def test_opencode_bedrock_expired_session_classified_as_auth_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mock_opencode = _write_exec(
+                root / "mock-opencode-auth",
+                """
+import json, sys
+print(json.dumps({
+    "type": "error",
+    "sessionID": "ses_expired",
+    "error": {
+        "type": "provider.auth",
+        "message": "AWS default credential chain failed: Your session has expired. Please reauthenticate.",
+    },
+}))
+sys.exit(1)
+""",
+            )
+            cfg = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3", opencode_bin=mock_opencode)
+            res = run_cli(
+                CliRequest(
+                    run_id="r-oc-auth",
+                    step_name="exec",
+                    repo_root=str(root),
+                    executor="opencode",
+                    model="amazon-bedrock/global.amazon.ergo-1.0",
+                    effort="default",
+                    prompt="hi",
+                ),
+                cfg,
+            )
+            self.assertEqual(res.status, "auth_error")
+            self.assertEqual(res.error_detail, "authentication_error_detected")
+
 
 if __name__ == "__main__":
     unittest.main()

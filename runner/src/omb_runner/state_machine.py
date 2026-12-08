@@ -19,13 +19,27 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
+from .prompts import (
+    FIX_RETRY_GUIDANCE,
+    _build_verifier_prompt,
+    _build_worker_prompt,
+    _review_gate_summary,
+)
+from .push_gate import (
+    RunnerError,
+    _compute_spec_change_fingerprint,
+    _git_modified_or_deleted_paths,
+    _git_name_only_paths,
+    _has_passing_branch_deep_review,
+    _has_valid_spec_change_approval,
+    _is_dirty_review_only_run,
+    _sh_double_quote,
+    install_pre_push_hook,
+    verify_push,
+)
 from . import repo_profile
 from . import store
 from . import verifiers
-
-
-class RunnerError(RuntimeError):
-    pass
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
@@ -45,100 +59,102 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
 
 ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger exec profile
 
-FIX_RETRY_GUIDANCE = (
-    "재작업 지침:",
-    "1. 각 지적은 증상만 덮지 말고 근본 원인을 수정할 것.",
-    "2. 같은 유형의 결함이 변경 범위의 형제·대칭 경로(다른 핸들러, 오류·취소·timeout 경로, 반대편 클라이언트·호출자)에도 있는지 "
-    "찾아 함께 수정할 것. 재검수는 같은 유형을 다시 찾는다.",
-    "3. 지적된 결함마다 수정 전에는 실패하고 수정 후에는 통과하는 회귀 테스트를 write_paths 안에 추가할 것.",
-    "4. write_paths와 원래 목표 범위를 벗어나는 리팩터링·기능 추가는 하지 말 것.",
-    "5. 완료 전 위 자체 점검 기준을 수정 결과 전체에 다시 적용할 것.",
-)
 
-
-def _build_worker_prompt(
-    task: dict,
+def _resolve_selector_paths(
+    config: RunnerConfig,
     *,
-    fix_feedback: dict | None = None,
-    human_note: str | None = None,
-    require_clean_commit: bool = False,
-    review_gate: dict | None = None,
-    review_context: str | None = None,
-    review_spec_context: str | None = None,
-    fresh_session_retry: bool = False,
-) -> str:
-    schema_hint = (
-        '{"status":"completed"|"needs_input"|"blocked","changed_files":["..."],'
-        '"commit_sha":string|null,"test_summary":"...","remaining_issues":["..."],"question":string|null}'
+    catalog_path: str | None,
+    readiness_path: str | None,
+    selector_state_path: str | None,
+) -> tuple[str, str | None, str]:
+    resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
+    resolved_readiness = (
+        str(Path(readiness_path).resolve())
+        if readiness_path
+        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
     )
-    lines = [
-        f"목표: {task['goal']}",
-        f"수정 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
-        f"완료 기준(acceptance): {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"검증 명령(verification): {json.dumps(task['verification'], ensure_ascii=False)}",
-        f"출력 계약(유일한 최종 응답은 설명 없이 순수 JSON 객체 하나만 출력): {schema_hint}",
-        "금지 사항: write_paths 밖의 파일을 수정하거나 삭제하지 말 것. commit_sha는 새 커밋을 생성한 경우에만 채우고 커밋하지 않았으면 null로 둘 것. 결과를 반드시 지정된 JSON 스키마로만 반환할 것.",
-    ]
-    if require_clean_commit:
-        lines.append(
-            "커밋 필수 규칙(require_clean_commit): 완료 전 write_paths의 모든 변경 사항을 스테이징하고 git commit하여 작업 트리를 깨끗하게(dirty=false) 만든 뒤, 생성한 새 커밋의 전체 SHA를 commit_sha에 반환할 것."
-        )
-    gate = review_gate or {}
-    if gate.get("code_review"):
-        lines.append(
-            "검수 기준: 완료 후 fresh-context 독립 리뷰어가 아래 기준으로 diff를 검토하며, "
-            "BLOCKER 또는 SHOULD_FIX가 1건이라도 있으면 게이트가 실패하고 재작업이 예약된다."
-        )
-    if gate.get("code_test"):
-        lines.append("격리 code-tester가 사용자 기대 결과·경계·회귀 테스트를 별도로 작성·실행해 동작을 검증한다.")
-    lines.append("자체 점검 기준:")
-    lines.extend(verifiers.IMPLEMENTER_REVIEW_CRITERIA)
-    if review_context:
-        lines.append(
-            "저장소 설계·운영 불변식(review_context, 리뷰어에게도 동일하게 제공됨):\n" + review_context
-        )
-    if review_spec_context:
-        lines.append(
-            "관련 OpenSpec 계약(review_spec_context, 리뷰어에게도 동일하게 제공됨). 승인된 명세 변경 없이 위반하면 BLOCKER다:\n"
-            + review_spec_context
-        )
-    lines.append(
-        "완료 보고 전 자체 점검: 작업 시작 시점 대비 전체 변경(커밋했다면 커밋 포함)을 다시 읽고 위 기준 각각을 확인할 것. 위반을 찾으면 고친 뒤 보고하고, "
-        "write_paths 밖이라 고칠 수 없는 항목은 remaining_issues에 적을 것. test_summary에는 추가한 회귀 테스트와 실행 결과를 적을 것."
+    resolved_sel_state = (
+        str(Path(selector_state_path).resolve())
+        if selector_state_path
+        else str(config.default_selector_state)
     )
-    if human_note:
-        lines.append(f"사용자 답변/지시: {human_note}")
-    if fix_feedback:
-        if fresh_session_retry:
-            lines.append(
-                "이 재작업은 이전 시도와 다른 세션에서 실행된다. 먼저 git status·git log·git diff로 현재 작업 트리와 이전 시도의 변경을 확인할 것."
-            )
-        lines.append(f"이전 게이트 실패 피드백: {json.dumps(fix_feedback, ensure_ascii=False)}")
-        lines.extend(FIX_RETRY_GUIDANCE)
-    return "\n".join(lines)
+    return resolved_cat, resolved_readiness, resolved_sel_state
 
 
-def _build_verifier_prompt(task: dict, spec: dict, *, worker_result: dict | None, current_sha: str | None) -> str:
-    schema_hint = (
-        '{"role":"...","verdict":"pass"|"fail"|"blocked"|"unverified","findings":["..."],'
-        '"checked_sha":string|null,"evidence":["..."],"unverified_items":["..."],"next_action":string|null}'
-    )
-    lines = [
-        f"검수 역할(role): {spec['role']}",
-        f"검수 대상 수정본(checked_sha): {current_sha}",
-        f"원래 작업 목표(goal): {task['goal']}",
-        f"수정 허용 범위(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
-        f"완료 기준(acceptance): {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"실행 결과 요약(worker_result): {json.dumps(worker_result, ensure_ascii=False)}",
-        f"조작/공유 자원(resources): {json.dumps(spec['resources'], ensure_ascii=False)}",
-        f"출력 계약(유일한 최종 응답은 설명 없이 순수 JSON 객체 하나만 출력): {schema_hint}",
-        "규칙: 읽기 전용 검수일 경우 파일을 수정하지 말고, 관찰한 실제 근거와 미확인 항목(unverified_items)을 지정된 JSON 스키마로만 반환할 것.",
-    ]
-    if spec.get("read_only"):
-        lines.append(
-            "읽기 전용 샌드박스 규칙: 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기/소켓 바인딩 불가, 선택적 환경 부재)으로 테스트를 직접 실행하지 못한 사실은 unverified_items에만 기록하고, 코드/대상 검토에서 결함이 없으면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것."
-        )
-    return "\n".join(lines)
+def _build_initial_context(
+    *,
+    target_repo: str,
+    plan_path: str | None,
+    review_only: bool,
+    review_base_ref: str | None,
+    review_base_sha: str | None,
+    acceptance_plan_path: str | None,
+    acceptance_results_path: str | None,
+    handoff_path: str | None,
+    selector_results_path: str | None,
+    allow_simulation_packet: bool,
+    catalog_path: str,
+    readiness_path: str | None,
+    selector_state_path: str,
+    decision_file: str | None,
+    live_selector: bool,
+    dry_run: bool,
+    strict_unittest_log: bool,
+    require_clean_commit: bool,
+    task_snapshot: dict,
+    selector_input: dict,
+    blocked_quota_groups: list[str],
+    verification_specs: list[dict],
+    authorize_live_gui: bool,
+) -> dict:
+    return {
+        "schema_version": 1,
+        "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
+        "plan_path": plan_path,
+        "review_only": review_only,
+        "review_base_ref": review_base_ref,
+        "review_base_sha": review_base_sha,
+        "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
+        "acceptance_results_path": str(Path(acceptance_results_path).resolve()) if acceptance_results_path else None,
+        "handoff_path": str(Path(handoff_path).resolve()) if handoff_path else None,
+        "selector_results_path": str(Path(selector_results_path).resolve()) if selector_results_path else None,
+        "allow_simulation_packet": bool(allow_simulation_packet),
+        "catalog_path": catalog_path,
+        "resolved_catalog_path": None,
+        "readiness_path": readiness_path,
+        "selector_state_path": selector_state_path,
+        "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
+        "live_selector": bool(live_selector),
+        "dry_run": bool(dry_run),
+        "strict_unittest_log": bool(strict_unittest_log),
+        "require_clean_commit": bool(require_clean_commit),
+        "task_snapshot": task_snapshot,
+        "selector_input": selector_input,
+        "candidates": [],
+        "active_candidate_idx": 0,
+        "blocked_quota_groups": list(blocked_quota_groups),
+        "disabled_profiles": [],
+        "quota_resets": [],
+        "resume_sessions": {},
+        "fix_feedback": None,
+        "human_note": None,
+        "pending_approval_step": None,
+        "paused_from_state": None,
+        "question": None,
+        "last_worker_result": None,
+        "gate_summary": None,
+        "verification_specs": verification_specs,
+        "verification_roles": [s["role"] for s in verification_specs],
+        "verification_results": {},
+        "verifier_substeps": {},
+        "gui_results_submitted": False,
+        "live_gui_authorized": bool(authorize_live_gui),
+        "gui_background_completed": False,
+        "gui_background_results_path": None,
+        "gui_passed_cases": {},
+        "gui_deferred_cases": [],
+        "gui_built_sha": None,
+    }
 
 
 def start_run(
@@ -200,13 +216,12 @@ def start_run(
         raise RunnerError("repo_status_failed_at_start")
     base_sha = status_out["result"]["head"]
 
-    resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
-    resolved_readiness = (
-        str(Path(readiness_path).resolve())
-        if readiness_path
-        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+    resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
+        config,
+        catalog_path=catalog_path,
+        readiness_path=readiness_path,
+        selector_state_path=selector_state_path,
     )
-    resolved_sel_state = str(Path(selector_state_path).resolve()) if selector_state_path else str(config.default_selector_state)
     verification_specs = verifiers.normalize_verification_specs(
         verify_roles,
         verify_spec_path,
@@ -237,54 +252,31 @@ def start_run(
     if clean_review_base and not resolved_review_base_sha:
         raise RunnerError(f"invalid_review_base:{clean_review_base}")
 
-    context = {
-        "schema_version": 1,
-        "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
-        "plan_path": str(plan_file),
-        "review_only": False,
-        "review_base_ref": clean_review_base,
-        "review_base_sha": resolved_review_base_sha,
-        "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
-        "acceptance_results_path": str(Path(acceptance_results_path).resolve()) if acceptance_results_path else None,
-        "handoff_path": str(Path(handoff_path).resolve()) if handoff_path else None,
-        "selector_results_path": str(Path(selector_results_path).resolve()) if selector_results_path else None,
-        "allow_simulation_packet": bool(allow_simulation_packet),
-        "catalog_path": resolved_cat,
-        "resolved_catalog_path": None,
-        "readiness_path": resolved_readiness,
-        "selector_state_path": resolved_sel_state,
-        "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
-        "live_selector": bool(live_selector),
-        "dry_run": bool(dry_run),
-        "strict_unittest_log": bool(strict_unittest_log),
-        "require_clean_commit": bool(require_clean_commit),
-        "task_snapshot": task,
-        "selector_input": integrations.build_selector_input(plan, task),
-        "candidates": [],
-        "active_candidate_idx": 0,
-        "blocked_quota_groups": list(task.get("blocked_quota_groups", [])),
-        "disabled_profiles": [],
-        "quota_resets": [],
-        "resume_sessions": {},
-        "fix_feedback": None,
-        "human_note": None,
-        "pending_approval_step": None,
-        "paused_from_state": None,
-        "question": None,
-        "last_worker_result": None,
-        "gate_summary": None,
-        "verification_specs": verification_specs,
-        "verification_roles": [s["role"] for s in verification_specs],
-        "verification_results": {},
-        "verifier_substeps": {},
-        "gui_results_submitted": False,
-        "live_gui_authorized": bool(authorize_live_gui),
-        "gui_background_completed": False,
-        "gui_background_results_path": None,
-        "gui_passed_cases": {},
-        "gui_deferred_cases": [],
-        "gui_built_sha": None,
-    }
+    context = _build_initial_context(
+        target_repo=target_repo,
+        plan_path=str(plan_file),
+        review_only=False,
+        review_base_ref=clean_review_base,
+        review_base_sha=resolved_review_base_sha,
+        acceptance_plan_path=acceptance_plan_path,
+        acceptance_results_path=acceptance_results_path,
+        handoff_path=handoff_path,
+        selector_results_path=selector_results_path,
+        allow_simulation_packet=allow_simulation_packet,
+        catalog_path=resolved_cat,
+        readiness_path=resolved_readiness,
+        selector_state_path=resolved_sel_state,
+        decision_file=decision_file,
+        live_selector=live_selector,
+        dry_run=dry_run,
+        strict_unittest_log=strict_unittest_log,
+        require_clean_commit=require_clean_commit,
+        task_snapshot=task,
+        selector_input=integrations.build_selector_input(plan, task),
+        blocked_quota_groups=list(task.get("blocked_quota_groups", [])),
+        verification_specs=verification_specs,
+        authorize_live_gui=authorize_live_gui,
+    )
 
     store.create_run(
         conn,
@@ -391,13 +383,12 @@ def start_review_run(
         review_base=effective_base_ref,
     )
 
-    resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
-    resolved_readiness = (
-        str(Path(readiness_path).resolve())
-        if readiness_path
-        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+    resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
+        config,
+        catalog_path=catalog_path,
+        readiness_path=readiness_path,
+        selector_state_path=selector_state_path,
     )
-    resolved_sel_state = str(Path(selector_state_path).resolve()) if selector_state_path else str(config.default_selector_state)
 
     branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
     changed_summary = (
@@ -438,54 +429,31 @@ def start_review_run(
         "tasks": [synthetic_task],
     }
 
-    context = {
-        "schema_version": 1,
-        "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
-        "plan_path": None,
-        "review_only": True,
-        "review_base_ref": effective_base_ref,
-        "review_base_sha": review_base_sha,
-        "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
-        "acceptance_results_path": None,
-        "handoff_path": None,
-        "selector_results_path": None,
-        "allow_simulation_packet": False,
-        "catalog_path": resolved_cat,
-        "resolved_catalog_path": None,
-        "readiness_path": resolved_readiness,
-        "selector_state_path": resolved_sel_state,
-        "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
-        "live_selector": bool(live_selector),
-        "dry_run": False,
-        "strict_unittest_log": bool(strict_unittest_log),
-        "require_clean_commit": False,
-        "task_snapshot": synthetic_task,
-        "selector_input": integrations.build_selector_input(synthetic_plan, synthetic_task),
-        "candidates": [],
-        "active_candidate_idx": 0,
-        "blocked_quota_groups": [],
-        "disabled_profiles": [],
-        "quota_resets": [],
-        "resume_sessions": {},
-        "fix_feedback": None,
-        "human_note": None,
-        "pending_approval_step": None,
-        "paused_from_state": None,
-        "question": None,
-        "last_worker_result": None,
-        "gate_summary": None,
-        "verification_specs": verification_specs,
-        "verification_roles": [s["role"] for s in verification_specs],
-        "verification_results": {},
-        "verifier_substeps": {},
-        "gui_results_submitted": False,
-        "live_gui_authorized": bool(authorize_live_gui),
-        "gui_background_completed": False,
-        "gui_background_results_path": None,
-        "gui_passed_cases": {},
-        "gui_deferred_cases": [],
-        "gui_built_sha": None,
-    }
+    context = _build_initial_context(
+        target_repo=target_repo,
+        plan_path=None,
+        review_only=True,
+        review_base_ref=effective_base_ref,
+        review_base_sha=review_base_sha,
+        acceptance_plan_path=acceptance_plan_path,
+        acceptance_results_path=None,
+        handoff_path=None,
+        selector_results_path=None,
+        allow_simulation_packet=False,
+        catalog_path=resolved_cat,
+        readiness_path=resolved_readiness,
+        selector_state_path=resolved_sel_state,
+        decision_file=decision_file,
+        live_selector=live_selector,
+        dry_run=False,
+        strict_unittest_log=strict_unittest_log,
+        require_clean_commit=False,
+        task_snapshot=synthetic_task,
+        selector_input=integrations.build_selector_input(synthetic_plan, synthetic_task),
+        blocked_quota_groups=[],
+        verification_specs=verification_specs,
+        authorize_live_gui=authorize_live_gui,
+    )
 
     store.create_run(
         conn,
@@ -958,17 +926,6 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     )
 
 
-def _review_gate_summary(ctx: dict) -> dict:
-    """Which independent code verifiers will grade this worker's output."""
-    specs = [s for s in (ctx.get("verification_specs") or []) if isinstance(s, dict)]
-    pairs = {(s.get("role"), s.get("strategy")) for s in specs}
-    pairs |= {(r, None) for r in (ctx.get("verification_roles") or [])}
-    return {
-        "code_review": any(r == "code-reviewer" or st == "code-review-deep" for r, st in pairs),
-        "code_test": any(r == "code-tester" or st == "code-test-isolated" for r, st in pairs),
-    }
-
-
 def _profile_strength_map(ctx: dict) -> dict[str, tuple[int, int]]:
     """Catalog (capability_tier, usage_rank) per profile id; usage_rank orders effort within a tier."""
     cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
@@ -1009,6 +966,28 @@ def _escalate_exec_candidates(ctx: dict) -> dict | None:
     stronger_ids = {c["id"] for c in stronger}
     ctx["candidates"] = stronger + [c for c in candidates if c.get("id") not in stronger_ids]
     return {"from_profile": last_id, "to_profile": stronger[0]["id"]}
+
+
+def _is_log_empty(path_str: str | None) -> bool:
+    if not path_str:
+        return True
+    try:
+        path = Path(path_str)
+        if not path.is_file():
+            return True
+        return path.stat().st_size == 0
+    except OSError:
+        return False
+
+
+def _is_zero_output_timeout(res) -> bool:
+    return (
+        res.status == "timed_out"
+        and res.session_id is None
+        and res.structured_output is None
+        and _is_log_empty(res.stdout_log_path)
+        and _is_log_empty(res.stderr_log_path)
+    )
 
 
 def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[int | None, dict | None]:
@@ -1271,6 +1250,45 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=finished_at,
         )
 
+    if res.status == "timed_out":
+        zero_output = _is_zero_output_timeout(res)
+        disabled = list(ctx.get("disabled_profiles", []))
+        if cand["id"] not in disabled:
+            disabled.append(cand["id"])
+        ctx["disabled_profiles"] = disabled
+        ctx["active_candidate_idx"] = idx + 1
+
+        timeout_fallbacks = int(ctx.get("timeout_fallbacks", 0))
+        if timeout_fallbacks < config.max_timeout_fallbacks:
+            if zero_output:
+                remaining = list(ctx.get("candidates", [])[idx + 1 :])
+                diff_exec = [c for c in remaining if c.get("executor") != cand.get("executor")]
+                same_exec = [c for c in remaining if c.get("executor") == cand.get("executor")]
+                if diff_exec and same_exec:
+                    ctx["candidates"] = list(ctx["candidates"][: idx + 1]) + diff_exec + same_exec
+            next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
+            if next_idx is not None:
+                ctx["timeout_fallbacks"] = timeout_fallbacks + 1
+                reason_prefix = "cli_timeout_zero_output_fallback_from" if zero_output else "cli_timeout_fallback_from"
+                return store.commit_step(
+                    conn,
+                    run_id,
+                    next_state="EXECUTING",
+                    reason=f"{reason_prefix}_{cand['id']}",
+                    context=ctx,
+                    attempt_record=attempt_rec,
+                    now=finished_at,
+                )
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="cli_timeout_all_candidates_exhausted" if timeout_fallbacks > 0 else (res.error_detail or "cli_timeout_expired"),
+            context=ctx,
+            attempt_record=attempt_rec,
+            now=finished_at,
+        )
+
     if res.status == "needs_input":
         ctx["pending_approval_step"] = "EXECUTING"
         ctx["question"] = (res.structured_output or {}).get("question")
@@ -1518,6 +1536,30 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 if cand["id"] not in disabled_profiles:
                     disabled_profiles.append(cand["id"])
             needs_retry = True
+        elif res.status == "timed_out":
+            verifier_timeout_fallbacks = dict(ctx.get("verifier_timeout_fallbacks", {}))
+            prev_fallbacks = int(verifier_timeout_fallbacks.get(role, 0))
+            probe_disabled = disabled_profiles + ([cand["id"]] if cand["id"] not in disabled_profiles else [])
+            probe_ctx = {
+                **ctx,
+                "blocked_quota_groups": blocked_groups,
+                "disabled_profiles": probe_disabled,
+            }
+            if prev_fallbacks < config.max_timeout_fallbacks and _pick_verifier_candidate(probe_ctx, spec) is not None:
+                verifier_timeout_fallbacks[role] = prev_fallbacks + 1
+                ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
+                disabled_profiles = probe_disabled
+                needs_retry = True
+            else:
+                results_map[role] = {
+                    "role": role,
+                    "verdict": "blocked",
+                    "findings": [res.error_detail or res.status],
+                    "checked_sha": run["current_sha"],
+                    "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
+                    "unverified_items": [role],
+                    "next_action": "inspect verifier logs",
+                }
         else:
             results_map[role] = {
                 "role": role,
@@ -2473,13 +2515,23 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     run = store.load_run(conn, run_id)
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
+    pid = os.getpid()
     with _acquire_run_slot_lock(config):
-        while True:
-            run = store.load_run(conn, run_id)
-            if run["state"] in store.TERMINAL_OR_PAUSED:
-                return build_summary(conn, run_id)
-            handler = HANDLERS[run["state"]]
-            handler(conn, config, run, now_fn)
+        store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
+        try:
+            while True:
+                run = store.load_run(conn, run_id)
+                if run["state"] in store.TERMINAL_OR_PAUSED:
+                    return build_summary(conn, run_id)
+                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                handler = HANDLERS[run["state"]]
+                handler(conn, config, run, now_fn)
+                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+        finally:
+            try:
+                store.clear_run_owner(conn, run_id)
+            except Exception:
+                pass
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
@@ -2667,487 +2719,4 @@ def build_summary(conn, run_id: str) -> dict:
         "gate_summary": ctx.get("gate_summary"),
         **({"advisory_unverified": advisory_unverified} if advisory_unverified else {}),
         "updated_at": run["updated_at"],
-    }
-
-
-def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str]:
-    """Run a NUL-delimited, unquoted git `--name-only -z` query and return repo-relative paths."""
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo_root), *git_args],
-        capture_output=True,
-        text=True,
-        env=repo_profile.clean_git_env(),
-        timeout=30,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        return []
-    return [entry for entry in proc.stdout.split("\0") if entry]
-
-
-def _git_modified_or_deleted_paths(
-    repo_root: str | Path,
-    base_sha: str,
-    head_sha: str | None = None,
-) -> list[str]:
-    """Return existing files modified, deleted, or type-changed relative to `base_sha` (excluding brand-new adds)."""
-    if not isinstance(base_sha, str) or not base_sha.strip():
-        return []
-    args = ["diff", "--no-renames", "--name-only", "--diff-filter=MDT", "-z", base_sha.strip()]
-    if isinstance(head_sha, str) and head_sha.strip():
-        args.append(head_sha.strip())
-    return _git_name_only_paths(repo_root, args)
-
-
-def _compute_spec_change_fingerprint(
-    repo_root: str | Path,
-    paths: list[str],
-    *,
-    commit_sha: str | None = None,
-) -> str:
-    """Compute a deterministic SHA-256 digest over the current/committed state of modified protected spec paths."""
-    h = hashlib.sha256()
-    root = Path(repo_root)
-    git_env = repo_profile.clean_git_env()
-    for rel in sorted(paths):
-        h.update(rel.encode("utf-8") + b"\0")
-        if commit_sha is None:
-            p = root / rel
-            if p.is_symlink():
-                target = os.readlink(p).encode("utf-8", errors="surrogateescape")
-                h.update(b"L\0" + str(len(target)).encode("ascii") + b"\0" + target + b"\0")
-            elif p.is_file():
-                data = p.read_bytes()
-                h.update(b"F\0" + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
-            else:
-                h.update(b"D\0")
-        else:
-            ls_proc = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(root), "ls-tree", "-z", commit_sha, "--", rel],
-                capture_output=True,
-                text=False,
-                env=git_env,
-                timeout=15,
-                check=False,
-            )
-            ls_out = ls_proc.stdout or b""
-            if ls_proc.returncode != 0 or not ls_out:
-                h.update(b"D\0")
-                continue
-            mode = ls_out.split(b" ", 1)[0]
-            cat_proc = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(root), "cat-file", "-p", f"{commit_sha}:{rel}"],
-                capture_output=True,
-                text=False,
-                env=git_env,
-                timeout=15,
-                check=False,
-            )
-            if cat_proc.returncode != 0:
-                h.update(b"D\0")
-                continue
-            data = cat_proc.stdout or b""
-            tag = b"L\0" if mode == b"120000" else b"F\0"
-            h.update(tag + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
-    return h.hexdigest()
-
-
-def _has_valid_spec_change_approval(
-    run: dict,
-    *,
-    spec_paths: list[str],
-    fingerprint: str,
-    sha: str | None,
-) -> bool:
-    ctx = run.get("context") or {}
-    approval = ctx.get("spec_change_approval")
-    if not isinstance(approval, dict) or approval.get("approved") is not True:
-        return False
-    approved_paths = approval.get("paths")
-    if not isinstance(approved_paths, list) or sorted(approved_paths) != sorted(spec_paths):
-        return False
-    if approval.get("fingerprint") != fingerprint:
-        return False
-    if sha and approval.get("sha") != sha:
-        return False
-    return True
-
-
-def _sh_double_quote(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
-    return f'"{escaped}"'
-
-
-def _is_dirty_review_only_run(run: dict) -> bool:
-    ctx = run.get("context") or {}
-    if not ctx.get("review_only"):
-        return False
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    return gate_repo.get("dirty") is True
-
-
-def _has_passing_branch_deep_review(done_run: dict, branch_merge_base: str) -> bool:
-    ctx = done_run.get("context") or {}
-    gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
-    if gate_repo.get("dirty") is True:
-        return False
-    specs = ctx.get("verification_specs") or []
-    results = ctx.get("verification_results") or {}
-    for spec in specs:
-        if spec.get("strategy") != "code-review-deep":
-            continue
-        vr = results.get(spec["role"])
-        if not isinstance(vr, dict) or vr.get("verdict") != "pass":
-            continue
-        covered_base = vr.get("review_base_sha") or ctx.get("review_base_sha") or done_run.get("base_sha")
-        if covered_base == branch_merge_base:
-            return True
-    return False
-
-
-def verify_push(
-    conn,
-    config: RunnerConfig,
-    *,
-    repo_root: str,
-    sha: str | None = None,
-    target_ref: str | None = None,
-    base_ref: str | None = None,
-) -> dict:
-    repo_path = Path(repo_root).resolve()
-    if not repo_path.is_dir():
-        raise RunnerError(f"invalid_repo_root:{repo_root}")
-
-    git_env = repo_profile.clean_git_env()
-    rev_spec = f"{sha or 'HEAD'}^{{commit}}"
-    rev_proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo_path), "rev-parse", "--verify", rev_spec],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=15,
-        check=False,
-    )
-    resolved_sha = (rev_proc.stdout or "").strip()
-    if rev_proc.returncode != 0 or not resolved_sha:
-        raise RunnerError(f"invalid_git_revision:{sha or 'HEAD'}")
-
-    canonical_root = repo_profile.resolve_canonical_repo_root(repo_path)
-    warnings = []
-    base_payload = {
-        "warnings": warnings,
-        "schema_version": 1,
-        "tool_version": __version__,
-        "sha": resolved_sha,
-        "canonical_repo_root": str(canonical_root),
-        "target_ref": target_ref,
-    }
-
-    runs = store.list_runs_for_canonical_repo(conn, str(canonical_root), str(repo_path))
-    all_done_runs = [r for r in runs if r["state"] == "DONE" and r["current_sha"] == resolved_sha]
-    done_runs = [r for r in all_done_runs if not _is_dirty_review_only_run(r)]
-    if not done_runs:
-        if all_done_runs:
-            reason = "review_only_run_was_dirty"
-        else:
-            other_runs = [r for r in runs if r["current_sha"] == resolved_sha]
-            reason = f"non_done_run_sha:{other_runs[0]['state']}" if other_runs else "missing_done_run_for_sha"
-        return {
-            **base_payload,
-            "status": "blocked",
-            "passed": False,
-            "matched_done_run_id": None,
-            "reason": reason,
-            "invariant_results": [],
-        }
-
-    done_run = done_runs[0]
-    matched_done_run_id = done_run["run_id"]
-    profile = repo_profile.load_repo_profile(config, repo_path)
-
-    effective_branch_base_ref = (
-        base_ref.strip()
-        if isinstance(base_ref, str) and base_ref.strip()
-        else ((profile or {}).get("branch_base_ref") or None)
-    )
-    branch_merge_base = (
-        repo_profile.resolve_merge_base(repo_path, effective_branch_base_ref, resolved_sha)
-        if effective_branch_base_ref
-        else None
-    )
-
-    touched_paths_set: set[str] = set()
-    done_base_sha = done_run.get("base_sha")
-    if done_base_sha:
-        touched_paths_set.update(_git_name_only_paths(repo_path, ["diff", "--name-only", "-z", done_base_sha, resolved_sha]))
-    if branch_merge_base and branch_merge_base != resolved_sha:
-        touched_paths_set.update(_git_name_only_paths(repo_path, ["diff", "--name-only", "-z", branch_merge_base, resolved_sha]))
-    touched_paths_set.update(
-        _git_name_only_paths(repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
-    )
-
-    if (profile or {}).get("require_branch_review_on_push") is True:
-        if not effective_branch_base_ref or not branch_merge_base:
-            return {
-                **base_payload,
-                "status": "blocked",
-                "passed": False,
-                "matched_done_run_id": matched_done_run_id,
-                "reason": "branch_base_ref_unresolved_for_branch_review",
-                "invariant_results": [],
-            }
-        if branch_merge_base != resolved_sha:
-            branch_review_run = next(
-                (r for r in done_runs if _has_passing_branch_deep_review(r, branch_merge_base)),
-                None,
-            )
-            if branch_review_run is None:
-                return {
-                    **base_payload,
-                    "status": "blocked",
-                    "passed": False,
-                    "matched_done_run_id": matched_done_run_id,
-                    "branch_base_ref": effective_branch_base_ref,
-                    "branch_merge_base": branch_merge_base,
-                    "reason": "missing_branch_wide_code_review",
-                    "next_action": f"omb-runner review --repo {repo_path} --base {effective_branch_base_ref} --verify-deep-code --live-selector",
-                    "invariant_results": [],
-                }
-            matched_done_run_id = branch_review_run["run_id"]
-
-    sorted_touched = sorted(touched_paths_set)
-    protected_spec_approval_info: dict | None = None
-    if (profile or {}).get("protected_spec_paths"):
-        spec_diff_bases: list[str] = []
-        done_review_base = (done_run.get("context") or {}).get("review_base_sha")
-        for candidate_base in (done_base_sha, done_review_base, branch_merge_base):
-            if (
-                isinstance(candidate_base, str)
-                and candidate_base.strip()
-                and candidate_base != resolved_sha
-                and candidate_base not in spec_diff_bases
-            ):
-                spec_diff_bases.append(candidate_base)
-        modified_existing_set: set[str] = set()
-        for base_rev in spec_diff_bases:
-            modified_existing_set.update(_git_modified_or_deleted_paths(repo_path, base_rev, resolved_sha))
-        modified_protected_specs = repo_profile.match_protected_spec_paths(
-            profile, sorted(modified_existing_set)
-        )
-        if modified_protected_specs:
-            spec_fingerprint = _compute_spec_change_fingerprint(
-                repo_path, modified_protected_specs, commit_sha=resolved_sha
-            )
-            approved_run = next(
-                (
-                    r
-                    for r in done_runs
-                    if _has_valid_spec_change_approval(
-                        r,
-                        spec_paths=modified_protected_specs,
-                        fingerprint=spec_fingerprint,
-                        sha=resolved_sha,
-                    )
-                ),
-                None,
-            )
-            if approved_run is None:
-                return {
-                    **base_payload,
-                    "status": "blocked",
-                    "passed": False,
-                    "matched_done_run_id": matched_done_run_id,
-                    "reason": "protected_spec_change_unapproved",
-                    "protected_spec_paths": modified_protected_specs,
-                    "next_action": (
-                        f"Re-run omb-runner gating/review on {resolved_sha} and approve the protected spec "
-                        f"change via `omb-runner approve --run-id <ID> --run-now`"
-                    ),
-                    "invariant_results": [],
-                }
-            protected_spec_approval_info = {
-                "approved": True,
-                "paths": modified_protected_specs,
-                "fingerprint": spec_fingerprint,
-                "run_id": approved_run["run_id"],
-            }
-
-    companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="push")
-    warnings.extend(c for c in companion_results if not c["passed"] and c["enforcement"] == "warn")
-    failed_companion = next((c for c in companion_results if not c["passed"] and c["enforcement"] == "block"), None)
-    if failed_companion is not None:
-        return {
-            **base_payload,
-            "status": "blocked",
-            "passed": False,
-            "matched_done_run_id": matched_done_run_id,
-            "reason": f"companion_path_rule_failed:{failed_companion['rule']}",
-            "companion_path_results": companion_results,
-            "invariant_results": [],
-        }
-
-    matched_rules = repo_profile.match_invariant_rules(profile, sorted_touched, scope="push")
-    invariant_results: list[dict] = []
-    failed_rule_name: str | None = None
-
-    if matched_rules:
-        ledger_policy = (profile or {}).get("missing_ledger", "warn")
-        unset_prefix = f"unset {' '.join(repo_profile.GIT_REPO_ENV_VARS)}; export OMB_MISSING_LEDGER={ledger_policy}; "
-        diff_base = branch_merge_base or done_base_sha or resolved_sha
-        unset_prefix += f"export OMB_DIFF_BASE={shlex.quote(diff_base)}; "
-        with tempfile.TemporaryDirectory(prefix="omb-verify-push-") as tmpdir:
-            tmp_root = Path(tmpdir)
-            wt_dir = tmp_root / "worktree"
-            logs_dir = tmp_root / "logs"
-            logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-            add_proc = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(repo_path), "worktree", "add", "--detach", str(wt_dir), resolved_sha],
-                capture_output=True,
-                text=True,
-                env=git_env,
-                timeout=60,
-                check=False,
-            )
-            if add_proc.returncode != 0:
-                raise RunnerError(f"verify_push_worktree_add_failed:{(add_proc.stderr or add_proc.stdout).strip()[:300]}")
-
-            try:
-                inv_idx = 0
-                for rule in matched_rules:
-                    for cmd in rule.get("commands", []):
-                        log_path = logs_dir / f"push-invariant-{inv_idx}.log"
-                        code, timed_out = integrations.run_verification_command(
-                            unset_prefix + cmd,
-                            repo_root=str(wt_dir),
-                            log_path=log_path,
-                            timeout_sec=config.default_gate_timeout_sec,
-                        )
-                        output_tail = ""
-                        if log_path.is_file():
-                            output_tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
-                        invariant_results.append({
-                            "rule": rule["name"],
-                            "command": cmd,
-                            "exit_code": code,
-                            "timed_out": timed_out,
-                            "output_tail": output_tail,
-                        })
-                        inv_idx += 1
-                        if timed_out or code != 0:
-                            if rule.get("enforcement") == "warn":
-                                warnings.append(invariant_results[-1])
-                            elif failed_rule_name is None:
-                                failed_rule_name = rule["name"]
-                        elif "OMB_WARNING: missing findings ledger:" in output_tail:
-                            warnings.append({"reason": "missing_findings_ledger", **invariant_results[-1]})
-            finally:
-                verifiers._cleanup_isolated_worktree(repo_path, wt_dir)
-
-    if failed_rule_name is not None:
-        return {
-            **base_payload,
-            "status": "blocked",
-            "passed": False,
-            "matched_done_run_id": matched_done_run_id,
-            "reason": f"repo_invariant_failed:{failed_rule_name}",
-            "invariant_results": invariant_results,
-        }
-
-    return {
-        **base_payload,
-        "status": "ok",
-        "passed": True,
-        "matched_done_run_id": matched_done_run_id,
-        "reason": "verified",
-        **({"protected_spec_approval": protected_spec_approval_info} if protected_spec_approval_info else {}),
-        **({"companion_path_results": companion_results} if companion_results else {}),
-        "invariant_results": invariant_results,
-    }
-
-
-def install_pre_push_hook(
-    config: RunnerConfig,
-    *,
-    repo_root: str,
-    force: bool = False,
-) -> dict:
-    repo_path = Path(repo_root).resolve()
-    if not repo_path.is_dir():
-        raise RunnerError(f"invalid_repo_root:{repo_root}")
-
-    git_common_dir = repo_profile.resolve_git_common_dir(repo_path)
-    if git_common_dir is None:
-        raise RunnerError(f"not_a_git_repository:{repo_root}")
-
-    canonical_root = git_common_dir.parent.resolve() if git_common_dir.name == ".git" else git_common_dir.resolve()
-    hooks_dir = git_common_dir / "hooks"
-    if hooks_dir.is_symlink():
-        raise RunnerError(f"refusing_symlink_hooks_dir:{hooks_dir}")
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-
-    hook_path = hooks_dir / "pre-push"
-    if hook_path.is_symlink():
-        raise RunnerError(f"refusing_symlink_pre_push_hook:{hook_path}")
-
-    marker = "# omb-runner-managed-pre-push"
-    existed = hook_path.exists()
-    if existed:
-        if not hook_path.is_file():
-            raise RunnerError(f"pre_push_hook_not_regular_file:{hook_path}")
-        existing_text = hook_path.read_text(encoding="utf-8", errors="replace")
-        if not force and marker not in existing_text:
-            raise RunnerError(f"existing_pre_push_hook_refused_without_force:{hook_path}")
-
-    local_bin = (config.runner_root / "bin" / "omb-runner").resolve()
-    runner_bin = str(local_bin) if local_bin.is_file() else (shutil.which("omb-runner") or str(local_bin))
-    state_dir_str = str(config.state_dir.resolve())
-    db_path_str = str(config.db_path.resolve())
-    unset_vars = " ".join(repo_profile.GIT_REPO_ENV_VARS)
-
-    script = (
-        "#!/bin/sh\n"
-        f"{marker}\n"
-        "set -eu\n"
-        f"unset {unset_vars}\n"
-        "\n"
-        'ZERO_SHA="0000000000000000000000000000000000000000"\n'
-        'ZERO_SHA256="0000000000000000000000000000000000000000000000000000000000000000"\n'
-        "\n"
-        'while IFS=\' \' read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do\n'
-        '  [ -z "${local_sha:-}" ] && continue\n'
-        '  if [ "$local_sha" = "$ZERO_SHA" ] || [ "$local_sha" = "$ZERO_SHA256" ]; then\n'
-        "    continue\n"
-        "  fi\n"
-        f"  {_sh_double_quote(runner_bin)} --state-dir {_sh_double_quote(state_dir_str)} --db {_sh_double_quote(db_path_str)} "
-        'verify-push --repo "$(pwd)" --sha "$local_sha" --target-ref "$remote_ref"\n'
-        "done\n"
-    )
-
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(hook_path, flags, 0o755)
-    try:
-        stream = os.fdopen(fd, "w", encoding="utf-8")
-    except Exception:
-        os.close(fd)
-        raise
-    with stream:
-        stream.write(script)
-    os.chmod(hook_path, 0o755)
-
-    return {
-        "schema_version": 1,
-        "tool_version": __version__,
-        "status": "ok",
-        "hook_path": str(hook_path),
-        "canonical_repo_root": str(canonical_root),
-        "runner_bin": runner_bin,
-        "state_dir": state_dir_str,
-        "db_path": db_path_str,
-        "overwritten": existed,
     }
