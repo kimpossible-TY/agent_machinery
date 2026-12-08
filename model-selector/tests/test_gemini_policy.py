@@ -43,10 +43,10 @@ class GeminiPolicyTests(unittest.TestCase):
 
     def test_local_catalog_structure_inactivity_and_removed_models(self):
         profiles = self.local_catalog["profiles"]
-        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-06-v4")
-        self.assertEqual(len(profiles), 16)
+        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-08-v5")
+        self.assertEqual(len(profiles), 17)
         self.assertTrue(all(p["availability"] == "unknown" for p in profiles))
-        self.assertTrue(all(not p.get("fallback_only", False) for p in profiles))
+        self.assertEqual([p["id"] for p in profiles if p.get("fallback_only", False)], ["opencode-ergo"])
 
         by_id = {p["id"]: p for p in profiles}
         removed_ids = {
@@ -65,13 +65,18 @@ class GeminiPolicyTests(unittest.TestCase):
             "codex-terra",
             "codex-sol",
             "codex-sol-deep",
+            "opencode-deepseek-ultrafast",
             "opencode-ergo",
             "opencode-deepseek",
         }
         self.assertTrue(non_gemini_ids.issubset(by_id))
         self.assertEqual(
-            {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
-            {"id": "opencode-ergo", "executor": "opencode", "model": "amazon-bedrock/global.amazon.ergo-1.0", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "aws-bedrock"},
+            {k: by_id["opencode-deepseek-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-deepseek-ultrafast", "executor": "opencode", "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "opengateway"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group", "fallback_only")},
+            {"id": "opencode-ergo", "executor": "opencode", "model": "amazon-bedrock/global.amazon.ergo-1.0", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 19, "quota_group": "aws-bedrock", "fallback_only": True},
         )
         gemini_profiles = [p for p in profiles if p["id"] not in non_gemini_ids]
         self.assertEqual(len(gemini_profiles), 10)
@@ -106,8 +111,8 @@ class GeminiPolicyTests(unittest.TestCase):
         catalog = self.activated_catalog()
         cases = [
             ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
-            ("implementation", 2, ["opencode-ergo", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
-            ("implementation", 3, ["opencode-ergo", "codex-sol", "agy-neon-high", "opencode-neon-high"]),
+            ("implementation", 2, ["opencode-deepseek-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
+            ("implementation", 3, ["opencode-deepseek-ultrafast", "codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("math", 2, ["codex-sol", "agy-neon-high"]),
             ("analysis", 2, ["agy-neon-high", "opencode-neon-high", "codex-terra"]),
@@ -246,7 +251,7 @@ class GeminiPolicyTests(unittest.TestCase):
         # Partial / Revmux-filtered catalog keeps routing_preferences while only retaining a subset of profiles
         revmux_partial = {**catalog, "profiles": [p for p in catalog["profiles"] if p["executor"] == "opencode"]}
         partial_res = route({**self.base_task, "routing_intent": "implementation"}, revmux_partial, decision_for_tier(2))
-        self.assertEqual(partial_res["selection"]["id"], "opencode-ergo")
+        self.assertEqual(partial_res["selection"]["id"], "opencode-deepseek-ultrafast")
 
         partial_deep = route({**self.base_task, "routing_intent": "deep_reasoning"}, revmux_partial, decision_for_tier(3))
         self.assertEqual(partial_deep["selection"]["id"], "opencode-neon-xhigh")
@@ -267,7 +272,7 @@ class GeminiPolicyTests(unittest.TestCase):
             first = recommend(task, catalog, fixture, state)
             self.assertEqual(first["status"], "assigned")
             self.assertEqual(first["task_id"], task["task_id"])
-            self.assertEqual(first["selection"]["id"], "opencode-ergo")
+            self.assertEqual(first["selection"]["id"], "opencode-deepseek-ultrafast")
             self.assertTrue(first["simulation"])
             self.assertFalse(first["execution_authorized"])
 
@@ -284,7 +289,7 @@ class GeminiPolicyTests(unittest.TestCase):
 
             # Previously selected profile becomes unavailable -> needs_review
             for p in catalog["profiles"]:
-                if p["id"] == "opencode-ergo":
+                if p["id"] == "opencode-deepseek-ultrafast":
                     p["availability"] = "unavailable"
             with patch("model_selector.cli.read_api_key") as read_key, \
                  patch("model_selector.cli.evaluate") as api:

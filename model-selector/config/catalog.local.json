@@ -1,6 +1,6 @@
 {
-  "version": "local-candidates-2026-12-06-v4",
-  "readiness_note": "Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon and 2026-12-06 for Amazon Ergo 1.0 on Bedrock via OpenCode; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy. Execution readiness remains unknown on all profiles in the static catalog (see .state/readiness.local.json for verified runtime readiness).",
+  "version": "local-candidates-2026-12-08-v5",
+  "readiness_note": "Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon, 2026-12-06 for Amazon Ergo 1.0 on Bedrock via OpenCode, and 2026-12-08 for DeepSeek V4.1 Flash UltraFast via OpenGateway on OpenCode; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy. Execution readiness remains unknown on all profiles in the static catalog (see .state/readiness.local.json for verified runtime readiness).",
   "routing_preferences": {
     "routine": [
       "codex-luna",
@@ -11,14 +11,15 @@
       "opencode-hydrogen-medium"
     ],
     "implementation": [
-      "opencode-ergo",
+      "opencode-deepseek-ultrafast",
       "codex-terra",
       "agy-hydrogen-high",
       "opencode-deepseek",
       "opencode-hydrogen-high",
       "codex-sol",
       "agy-neon-high",
-      "opencode-neon-high"
+      "opencode-neon-high",
+      "opencode-ergo"
     ],
     "deep_reasoning": [
       "agy-neon-xhigh",
@@ -126,6 +127,23 @@
       "availability": "unknown"
     },
     {
+      "id": "opencode-deepseek-ultrafast",
+      "executor": "opencode",
+      "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast",
+      "effort": "default",
+      "quota_group": "opengateway",
+      "capability_tier": 3,
+      "usage_rank": 2,
+      "latency_rank": 1,
+      "priority": 5,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown"
+    },
+    {
       "id": "opencode-ergo",
       "executor": "opencode",
       "model": "amazon-bedrock/global.amazon.ergo-1.0",
@@ -134,7 +152,8 @@
       "capability_tier": 3,
       "usage_rank": 2,
       "latency_rank": 1,
-      "priority": 5,
+      "priority": 19,
+      "fallback_only": true,
       "environment": "local",
       "tools": [
         "repository",
