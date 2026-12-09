@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from .core import InvalidInput, validate as validate_core
+from .opengateway import apply_opengateway_pricing
 
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
@@ -133,11 +134,17 @@ def load_readiness(path: Path) -> dict:
     return validate_readiness(_parse_json_strict(raw))
 
 
-def resolve_catalog(catalog: dict, readiness: dict | None, *, now: int | None = None) -> dict:
+def resolve_catalog(
+    catalog: dict,
+    readiness: dict | None,
+    *,
+    now: int | None = None,
+    pricing: dict | None = None,
+) -> dict:
     validate_core({"task_id": "_catalog_check", "goal": "_catalog_check"}, catalog)
     resolved = copy.deepcopy(catalog)
     if readiness is None:
-        return resolved
+        return apply_opengateway_pricing(resolved, pricing) if pricing is not None else resolved
 
     validate_readiness(readiness)
     current_now = int(time.time()) if now is None else now
@@ -160,6 +167,8 @@ def resolve_catalog(catalog: dict, readiness: dict | None, *, now: int | None = 
         if (type(p_until) is int and p_until > current_now) or (type(qg_until) is int and qg_until > current_now):
             eff = "unavailable"
         profile["availability"] = eff
+    if pricing is not None:
+        resolved = apply_opengateway_pricing(resolved, pricing)
     return resolved
 
 

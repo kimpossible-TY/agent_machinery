@@ -10,7 +10,22 @@ import sys
 from .core import InvalidInput, eligible, route, validate
 from .credentials import read_api_key
 from .decision import evaluate
+from .opengateway import load_or_refresh_pricing, ranking_summary
 from .readiness import load_readiness, resolve_catalog, update_readiness, write_json_atomic
+
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no_pricing=False, now=None):
+    if no_pricing or os.environ.get("MODEL_SELECTOR_OPENGATEWAY_PRICING", "1").strip().lower() in _FALSY:
+        return None
+    if pricing_cache_arg:
+        cache_path = Path(pricing_cache_arg)
+    elif readiness_path and now is None:
+        cache_path = Path(readiness_path).parent / "opengateway_pricing.local.json"
+    else:
+        return None
+    return load_or_refresh_pricing(cache_path, catalog=catalog, now=now, write_atomic=write_json_atomic)
 
 
 def load(path):
@@ -37,9 +52,9 @@ def current_candidates(task, catalog, candidates, assessment):
     return current
 
 
-def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None):
-    if readiness is not None:
-        catalog = resolve_catalog(catalog, readiness, now=now)
+def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
+    if readiness is not None or pricing is not None:
+        catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
     digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -100,19 +115,31 @@ def main(argv=None):
     rec.add_argument("--key-file", help="Private key file for --live; GEMINI_API_KEY takes precedence")
     rec.add_argument("--state", default=".state/assignments.sqlite3")
     rec.add_argument("--readiness", help="Optional dynamic readiness overlay JSON")
+    rec.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
+    rec.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     rec.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
 
     check = sub.add_parser("check-candidates", help="Recheck stored candidates immediately before dispatch")
     check.add_argument("--packet", required=True)
     check.add_argument("--catalog", required=True)
     check.add_argument("--readiness")
+    check.add_argument("--pricing-cache")
+    check.add_argument("--no-opengateway-pricing", action="store_true")
     check.add_argument("--now", type=int)
 
     res = sub.add_parser("resolve-catalog")
     res.add_argument("--catalog", required=True)
     res.add_argument("--readiness", required=True)
+    res.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
+    res.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     res.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
     res.add_argument("--output", help="Optional file path to atomically write resolved catalog JSON")
+
+    sync_og = sub.add_parser("sync-opengateway-pricing", help="Fetch/cache live OpenGateway pricing and print effective-cost ranking")
+    sync_og.add_argument("--catalog", required=True)
+    sync_og.add_argument("--readiness")
+    sync_og.add_argument("--cache", help="Pricing cache path (defaults to <readiness_dir>/opengateway_pricing.local.json or .state/opengateway_pricing.local.json)")
+    sync_og.add_argument("--force", action="store_true")
 
     upd = sub.add_parser("update-readiness")
     upd.add_argument("--readiness", required=True)
@@ -130,31 +157,65 @@ def main(argv=None):
     try:
         if args.command == "check-candidates":
             packet = load(args.packet)
-            catalog = resolve_catalog(load(args.catalog), load_readiness(Path(args.readiness))
-                                      if args.readiness else None, now=args.now)
+            raw_cat = load(args.catalog)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
+            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness))
+                                      if args.readiness else None, now=args.now, pricing=pricing)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"])
             print(json.dumps({"candidates": current, "execution_authorized": False}))
             return 0
         if args.command == "recommend":
+            raw_cat = load(args.catalog)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             result = recommend(
                 load(args.task),
-                load(args.catalog),
+                raw_cat,
                 load(args.decision_file) if args.decision_file else None,
                 Path(args.state),
                 args.live,
                 args.key_file,
                 readiness=readiness_data,
                 now=args.now,
+                pricing=pricing,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
-            resolved = resolve_catalog(load(args.catalog), load_readiness(Path(args.readiness)), now=args.now)
+            raw_cat = load(args.catalog)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
+            resolved = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)), now=args.now, pricing=pricing)
             if args.output:
                 write_json_atomic(Path(args.output), resolved)
             print(json.dumps(resolved, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "sync-opengateway-pricing":
+            raw_cat = load(args.catalog)
+            cache_path = (
+                Path(args.cache)
+                if args.cache
+                else (Path(args.readiness).parent / "opengateway_pricing.local.json"
+                      if args.readiness else Path(".state/opengateway_pricing.local.json"))
+            )
+            snapshot = load_or_refresh_pricing(
+                cache_path,
+                catalog=raw_cat,
+                force_refresh=args.force,
+                write_atomic=write_json_atomic,
+            )
+            resolved = resolve_catalog(
+                raw_cat,
+                load_readiness(Path(args.readiness)) if args.readiness else None,
+                pricing=snapshot,
+            )
+            print(json.dumps({
+                "status": "ok" if snapshot is not None else "unavailable",
+                "cache_path": str(cache_path),
+                "fetched_at": snapshot.get("fetched_at") if snapshot else None,
+                "implementation_order": resolved.get("routing_preferences", {}).get("implementation", []),
+                "ranking": ranking_summary(resolved, snapshot),
+            }, ensure_ascii=False, indent=2))
+            return 0 if snapshot is not None else 2
         if args.command == "update-readiness":
             updated = update_readiness(
                 Path(args.readiness),

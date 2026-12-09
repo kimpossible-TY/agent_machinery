@@ -43,8 +43,8 @@ class GeminiPolicyTests(unittest.TestCase):
 
     def test_local_catalog_structure_inactivity_and_removed_models(self):
         profiles = self.local_catalog["profiles"]
-        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-08-v5")
-        self.assertEqual(len(profiles), 17)
+        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-09-v6")
+        self.assertEqual(len(profiles), 18)
         self.assertTrue(all(p["availability"] == "unknown" for p in profiles))
         self.assertEqual([p["id"] for p in profiles if p.get("fallback_only", False)], ["opencode-ergo"])
 
@@ -66,6 +66,7 @@ class GeminiPolicyTests(unittest.TestCase):
             "codex-sol",
             "codex-sol-deep",
             "opencode-deepseek-ultrafast",
+            "opencode-ergo-ultrafast",
             "opencode-ergo",
             "opencode-deepseek",
         }
@@ -73,6 +74,10 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertEqual(
             {k: by_id["opencode-deepseek-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
             {"id": "opencode-deepseek-ultrafast", "executor": "opencode", "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast", "effort": "default", "capability_tier": 2, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "opengateway"},
+        )
+        self.assertEqual(
+            {k: by_id["opencode-ergo-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
+            {"id": "opencode-ergo-ultrafast", "executor": "opencode", "model": "opengateway/amazon/ergo-1.0-ultrafast", "effort": "default", "capability_tier": 2, "usage_rank": 2, "latency_rank": 1, "priority": 6, "quota_group": "opengateway"},
         )
         self.assertEqual(
             {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group", "fallback_only")},
@@ -111,7 +116,7 @@ class GeminiPolicyTests(unittest.TestCase):
         catalog = self.activated_catalog()
         cases = [
             ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
-            ("implementation", 2, ["opencode-deepseek-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
+            ("implementation", 2, ["opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
             ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("math", 2, ["codex-sol", "agy-neon-high"]),
