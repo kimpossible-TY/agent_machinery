@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,16 @@ from math_agent_linter.parser import (
 )
 
 PDE_ROOT = Path(
-    "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations"
-)
+    os.environ.get("PDE_REPO_ROOT")
+    or os.environ.get("MATH_CORPUS_ROOT")
+    or (
+        Path.home()
+        / "Documents"
+        / "Department_of_Defense_Typst"
+        / "study"
+        / "Partial_Differential_Equations"
+    )
+).expanduser()
 FILE_3_3 = PDE_ROOT / "chapter 3" / "3.3.typ"
 FILE_3_4 = PDE_ROOT / "chapter 3" / "3.4.typ"
 FILE_3_6 = PDE_ROOT / "chapter 3" / "3.6.typ"

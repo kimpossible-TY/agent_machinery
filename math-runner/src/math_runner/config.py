@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import sys
 
 RUNNER_ROOT = Path(__file__).resolve().parents[2]
 HUB_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or RUNNER_ROOT.parent).resolve()
@@ -21,10 +22,7 @@ def _resolve_typst_lint(hub: Path) -> str:
     candidate = hub / "linters" / "typst-linter" / "tools" / "typst-lint" / "typst-lint"
     if candidate.is_file():
         return str(candidate)
-    fallback = Path("/Volumes/devSSD/Developer/agent_machinery/linters/typst-linter/tools/typst-lint/typst-lint")
-    if fallback.is_file():
-        return str(fallback)
-    return shutil.which("typst-lint") or str(fallback)
+    return shutil.which("typst-lint") or str(candidate)
 
 
 def _resolve_math_linter() -> str:
@@ -39,8 +37,20 @@ def _resolve_skills_root(hub: Path) -> Path:
     sibling = hub.parent / "agent_skills"
     if sibling.is_dir():
         return sibling
-    fallback = Path("/Volumes/devSSD/Developer/agent_skills")
-    return fallback
+    home_skills = Path.home() / "Developer" / "agent_skills"
+    if home_skills.is_dir():
+        return home_skills
+    return sibling
+
+
+def _resolve_cli_bin(name: str, fallback: str | None = None) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / name
+    if local_bin.is_file():
+        return str(local_bin)
+    return fallback or name
 
 
 @dataclass(frozen=True)
@@ -48,7 +58,7 @@ class MathRunnerConfig:
     runner_root: Path = RUNNER_ROOT
     state_dir: Path = RUNNER_ROOT / "state"
     db_path: Path = RUNNER_ROOT / "state" / "math_runner.sqlite3"
-    python_bin: str = "/opt/homebrew/bin/python3"
+    python_bin: str = sys.executable or shutil.which("python3") or "python3"
     typst_lint_bin: str = _resolve_typst_lint(HUB_ROOT)
     math_agent_linter_bin: str = _resolve_math_linter()
     omb_common_bin: str = _resolve_omb_common(HUB_ROOT)
@@ -57,9 +67,9 @@ class MathRunnerConfig:
     default_readiness: Path = HUB_ROOT / "model-selector" / ".state" / "readiness.local.json"
     default_selector_state: Path = HUB_ROOT / "model-selector" / ".state" / "production.sqlite3"
     skills_root: Path = _resolve_skills_root(HUB_ROOT)
-    codex_bin: str = "/opt/homebrew/bin/codex"
-    agy_bin: str = "/Users/taeyoung/.local/bin/agy"
-    opencode_bin: str = "/opt/homebrew/bin/opencode"
+    codex_bin: str = _resolve_cli_bin("codex")
+    agy_bin: str = _resolve_cli_bin("agy", str(Path.home() / ".local" / "bin" / "agy"))
+    opencode_bin: str = _resolve_cli_bin("opencode")
     worker_schema_path: Path = Path(__file__).resolve().parent / "schemas" / "worker-result.schema.json"
     default_quota_cooldown_sec: int = 1800
     default_cli_timeout_sec: int = 900

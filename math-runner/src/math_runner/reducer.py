@@ -52,6 +52,7 @@ STRUCTURAL_EXPANSION_TEMPLATES: frozenset[str] = frozenset({
     "B_unstructured_multi_check",
     "B_proof_arc_coherence",
     "B_definition_rationale",
+    "L_formulaic_purpose_staccato",
     "P_missing_justification",
     "P_transition_motivation",
     "tail_collapse_warning",
@@ -272,13 +273,16 @@ def classify_repair_tier(
         if d.get("engine") in MECHANICAL_PATCH_LOCAL_ENGINES:
             return "patch_local"
         tid_str = str(d.get("template_id") or "")
-        if tid_str.startswith(("typst.", "L_")):
+        if tid_str.startswith(("typst.", "L_")) and tid_str not in STRUCTURAL_EXPANSION_TEMPLATES:
             return "patch_local"
         engines = d.get("engines")
         if isinstance(engines, (list, tuple, set)) and MECHANICAL_PATCH_LOCAL_ENGINES.intersection(engines):
             return "patch_local"
         tids = d.get("template_ids")
-        if isinstance(tids, (list, tuple, set)) and any(str(t).startswith(("typst.", "L_")) for t in tids):
+        if isinstance(tids, (list, tuple, set)) and any(
+            str(t).startswith(("typst.", "L_")) and str(t) not in STRUCTURAL_EXPANSION_TEMPLATES
+            for t in tids
+        ):
             return "patch_local"
 
     if isinstance(document_result, dict) and document_result.get("compile_error"):

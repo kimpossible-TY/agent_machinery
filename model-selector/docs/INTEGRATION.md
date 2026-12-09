@@ -1,13 +1,13 @@
 # Task Planner → Model Selector → PM, policy v3
 
-Planner handoff: `/Users/taeyoung/Developer/task-planner/docs/CONTRACT.md`.
+Planner handoff: `~/Developer/task-planner/docs/CONTRACT.md`.
 For each `handoff.tasks[]`, pass its `selector_input` unchanged to this CLI. Keep
 the surrounding DAG, `bead_id`, verification steps, project root, resources and
 Beads status in the PM's handoff. The selector does not update these fields.
 
 ## CLI invocation
 
-Run from `/Users/taeyoung/Developer/agent_machinery/model-selector`:
+Run from `$AGENT_MACHINERY_ROOT/model-selector`:
 
 ```sh
 PYTHONPATH=src python3 -m model_selector.cli recommend \

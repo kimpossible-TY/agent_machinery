@@ -1,7 +1,7 @@
 {
   "handoff_kind": "offline_snapshot",
   "execution_mode": "mock",
-  "producer_path": "/Users/taeyoung/Documents/Codex/2026-11-15/task/revmux-manual-runner",
+  "producer_path": "$AGENT_MACHINERY_ROOT/revmux-manual-runner",
   "producer_files_sha256": {
     "runner.py": "13f180ce2d1226f021fdc119ae34db1e15c0a71080ec3245d06c3f2cae84b2aa",
     "contract.schema.json": "8edbc3a3aa893eb47999f09e1e2f2115392d32b1fa80657dce83e55656fcf522",

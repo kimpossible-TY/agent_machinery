@@ -20,9 +20,17 @@ from test_server import server
 from test_stdio import Client
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE = Path("/Users/taeyoung/Developer/revmux-staged-coupling-20261115")
+WORKSPACE = Path(
+    os.environ.get(
+        "REVMUX_STAGED_COUPLING_DIR",
+        str(Path.home() / "Developer" / "revmux-staged-coupling-20261115"),
+    )
+)
 PRODUCER = WORKSPACE / "revmux-manual-runner-staged"
-manifest = json.loads((WORKSPACE / "SOURCE_MANIFEST.json").read_text())
+MANIFEST_PATH = WORKSPACE / "SOURCE_MANIFEST.json"
+if not MANIFEST_PATH.is_file() or not PRODUCER.is_dir():
+    raise unittest.SkipTest(f"External staged coupling workspace not found: {WORKSPACE}")
+manifest = json.loads(MANIFEST_PATH.read_text())
 for relative in ("staged_adapter.py", "runner.py", "tests/staged_test_support.py"):
     expected = manifest[PRODUCER.name]["sha256"][relative]
     if hashlib.sha256((PRODUCER / relative).read_bytes()).hexdigest() != expected:

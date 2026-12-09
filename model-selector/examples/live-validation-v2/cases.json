@@ -4,17 +4,17 @@
   "call_cap": 7,
   "sources": {
     "MA15-CTX1": {
-      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/ma15-context-clarification/plan/selector-input.json",
+      "path": "/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/ma15-context-clarification/plan/selector-input.json",
       "sha256": "8e36ff64368e45e8a4cbc0f882fab8e036bac339d214255f6ca8d0ad46f5e41c",
       "json_pointer": ""
     },
     "synthetic": {
-      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/synthetic-input.json",
+      "path": "/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/synthetic-input.json",
       "sha256": "bde0dc96cccbcf4801b4a58f3c3bb36281fbe3c113de1b2c15838d4d8309b77f",
       "json_pointer": ""
     },
     "NA24-R01-C1": {
-      "path": "/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/native-reader-20261117/app-plan-native-cream-20261118/qa-resume-20261119/contract-clarification-20261119-0302/selector-input.json",
+      "path": "/path/to/bot-workspaces/lagrangian/native-reader-20261117/app-plan-native-cream-20261118/qa-resume-20261119/contract-clarification-20261119-0302/selector-input.json",
       "sha256": "ff55b7237b58c45425e7c48aab9e26a50a8bc3259c2694ea542224675ee9e2ea",
       "json_pointer": ""
     }

@@ -832,6 +832,104 @@ def check_lexicon_deterministically(
     return defects
 
 
+_PURPOSE_STACCATO_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:(?:First|Second|Third|Next|Finally|Now|Also|In particular|Moreover|Then),\s+[Tt]o|To)\s+([a-z]{2,})\b"
+)
+_NON_VERB_AFTER_TO: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "each",
+        "every",
+        "any",
+        "all",
+        "some",
+        "no",
+        "our",
+        "its",
+        "their",
+        "his",
+        "her",
+        "my",
+        "your",
+        "one",
+        "two",
+        "such",
+        "which",
+        "whom",
+        "date",
+    }
+)
+
+
+def check_formulaic_purpose_staccato(
+    text: str,
+    *,
+    blocks: Sequence[BlockSpan] | None = None,
+    subsection_id: str | None = None,
+    line_range: tuple[int, int] | None = None,
+    min_count: int = 3,
+) -> list[DefectItem]:
+    """Deterministically flag single paragraphs that stack ``min_count`` or more
+    sentence-opening ``'To <verb>...'`` purpose clauses (0 LLM API calls).
+    """
+    if blocks is None:
+        from math_agent_linter.parser.blocks import extract_blocks
+
+        blocks = extract_blocks(text)
+
+    defects: list[DefectItem] = []
+    for blk in blocks:
+        if blk.kind != "P" or bool(blk.metadata.get("in_statement", False)):
+            continue
+        if subsection_id is not None and blk.subsection_id != subsection_id:
+            continue
+        if line_range is not None and (
+            blk.line_end < line_range[0] or blk.line_start > line_range[1]
+        ):
+            continue
+
+        prose = re.sub(r"\s+", " ", blank_non_prose_spans(blk.text)).strip()
+        if not prose:
+            continue
+        openings = [
+            f"To {m.group(1)}"
+            for m in _PURPOSE_STACCATO_RE.finditer(prose)
+            if m.group(1) not in _NON_VERB_AFTER_TO
+        ]
+        if len(openings) < min_count:
+            continue
+
+        preview = ", ".join(repr(op) for op in openings[:5])
+        if len(openings) > 5:
+            preview += f", ... ({len(openings)} total)"
+        defects.append(
+            DefectItem(
+                subsection_id=blk.subsection_id,
+                block_id=blk.block_id,
+                line_start=blk.line_start,
+                line_end=blk.line_end,
+                template_id="L_formulaic_purpose_staccato",
+                severity="major",
+                defect_probability=1.0,
+                confidence=1.0,
+                prescription=(
+                    f"Paragraph [{blk.block_id}] stacks {len(openings)} formulaic "
+                    f"'To <verb>' sentence openings ({preview}). Split distinct "
+                    "sub-stages into separate `#paragraph_tab` paragraphs and vary "
+                    "transitions naturally (`Because ...`, `Substituting ... gives`, "
+                    "`Hence ...`) rather than repeating 'To <verb>' every sentence."
+                ),
+            )
+        )
+    return defects
+
+
 def render_lexicon_summary(lexicon: ProjectLexicon) -> str:
     """Format a compact project terminology/register reference block for LLM context."""
     sections: list[str] = []
@@ -875,6 +973,7 @@ __all__ = [
     "ProjectLexicon",
     "RequireIntroRule",
     "blank_non_prose_spans",
+    "check_formulaic_purpose_staccato",
     "check_lexicon_deterministically",
     "discover_lexicon_path",
     "load_project_lexicon",

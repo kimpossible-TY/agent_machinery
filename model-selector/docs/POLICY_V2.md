@@ -5,7 +5,7 @@ Historical v2 contract. Current assignments follow [Policy v3](../README.md#poli
 작성일: 2026-11-19 KST. Task: `openmausbot-model-selector-improvement-20261119-v1:MS-01:b0fe8c0bf918`.
 이 문서의 MUST/금지와 코드 블록은 MS-02/03/04/05/07/08/09/10의 구현·검증 계약이다.
 실행자나 모델의 성능을 측정한 정책이 아니라, 명세 충분성·불확실성·보수적 등급 선택 정책이다.
-원본 `/Users/taeyoung/Developer/agent_machinery/model-selector`는 읽기 전용이다. MS-01의 유일한 쓰기는 이 문서다.
+원본 `$AGENT_MACHINERY_ROOT/model-selector`는 읽기 전용이다. MS-01의 유일한 쓰기는 이 문서다.
 네트워크/API 호출, 상태 DB 생성·변경, 제품 실행은 하지 않는다.
 
 ## (a) `spec_sufficient` 문항: B 채택
@@ -429,16 +429,16 @@ external 원본 payload를 cases.json이나 새 fixture 파일에 복사하지 �
 
 | ID | 절대경로 | SHA-256 | JSON Pointer/용도 |
 | --- | --- | --- | --- |
-| E1 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/live-record-tljdb69n/results.json` | `1c37fb208c4abfacc440f903f38d528bac6ab2481ff8fe03b661745f0cec784b` | recorded answers: CTX1 A `/rows/0/answers`, synthetic B `/rows/1/answers`, CTX1 B `/rows/2/answers`, synthetic A `/rows/3/answers`; task payload 자체는 없음 |
-| E2 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/question-b.txt` | `3098371147626ea94ac265730f7071dd2bae99cb7311a179663cce198689f079` | B 원문; JSON 아님 |
-| E3 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/observation.json` | `7b1bf518ced063368eace0a28711089321736d1ca8809c7e3e0b1fc9b42fd410` | recorded answers `/answers`; task payload 자체는 없음 |
-| E4 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/result.json` | `933dc37f51f20384bdfd674326c6d4433221169af4ae0e12342bc90c3da398de` | `/status`=needs_review, `/reason_codes/0`=uncertain_decision; v1 공식 결과 |
-| E5 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/invocation.json` | `1ba8cafe75f01ce9b3336cf5d3bab1c594e88354ba292510e76f01ea2c002a16` | `/task_sha256`과 E8 결속 |
-| E6 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/ma15-context-clarification/plan/selector-input.json` | `8e36ff64368e45e8a4cbc0f882fab8e036bac339d214255f6ca8d0ad46f5e41c` | `""` root object; MA15-CTX1 원본; E1 input_origin과 일치 |
-| E7 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/synthetic-input.json` | `bde0dc96cccbcf4801b4a58f3c3bb36281fbe3c113de1b2c15838d4d8309b77f` | `""` root object; synthetic 원본; E1 input_origin과 일치 |
-| E8 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/native-reader-20261117/app-plan-native-cream-20261118/qa-resume-20261119/contract-clarification-20261119-0302/selector-input.json` | `ff55b7237b58c45425e7c48aab9e26a50a8bc3259c2694ea542224675ee9e2ea` | `""` root object; NA24-R01-C1 원본; E5 task_id/hash와 일치 |
-| E9 | `/Users/taeyoung/Documents/Codex/2026-11-08/task/openmausbot-setup/bot-workspaces/lagrangian/model-selector-improvement-20261119/plan/plan.json` | `9d958576c3c86326bae12df47c1886b8115249843838708477548f0dae3623d4` | `/tasks/1`, `/tasks/3`, `/tasks/10`의 C1–C15 및 작업 경계 |
-| E10 | `/Users/taeyoung/Developer/task-planner/docs/CONTRACT.md` | `57564fb2490be85e5359eea118ba5b9f30a19ac13f116e68c7911dff741a5c14` | Planner 계약 |
+| E1 | `/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/live-record-tljdb69n/results.json` | `1c37fb208c4abfacc440f903f38d528bac6ab2481ff8fe03b661745f0cec784b` | recorded answers: CTX1 A `/rows/0/answers`, synthetic B `/rows/1/answers`, CTX1 B `/rows/2/answers`, synthetic A `/rows/3/answers`; task payload 자체는 없음 |
+| E2 | `/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/question-b.txt` | `3098371147626ea94ac265730f7071dd2bae99cb7311a179663cce198689f079` | B 원문; JSON 아님 |
+| E3 | `/path/to/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/observation.json` | `7b1bf518ced063368eace0a28711089321736d1ca8809c7e3e0b1fc9b42fd410` | recorded answers `/answers`; task payload 자체는 없음 |
+| E4 | `/path/to/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/result.json` | `933dc37f51f20384bdfd674326c6d4433221169af4ae0e12342bc90c3da398de` | `/status`=needs_review, `/reason_codes/0`=uncertain_decision; v1 공식 결과 |
+| E5 | `/path/to/bot-workspaces/lagrangian/selector-clarification-followup-20261119-0254/pm-r01-c1-distribution-0322/invocation.json` | `1ba8cafe75f01ce9b3336cf5d3bab1c594e88354ba292510e76f01ea2c002a16` | `/task_sha256`과 E8 결속 |
+| E6 | `/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/ma15-context-clarification/plan/selector-input.json` | `8e36ff64368e45e8a4cbc0f882fab8e036bac339d214255f6ca8d0ad46f5e41c` | `""` root object; MA15-CTX1 원본; E1 input_origin과 일치 |
+| E7 | `/path/to/bot-workspaces/lagrangian/selector-blind-evaluation-20261119/spec-prompt-comparison-20261119/synthetic-input.json` | `bde0dc96cccbcf4801b4a58f3c3bb36281fbe3c113de1b2c15838d4d8309b77f` | `""` root object; synthetic 원본; E1 input_origin과 일치 |
+| E8 | `/path/to/bot-workspaces/lagrangian/native-reader-20261117/app-plan-native-cream-20261118/qa-resume-20261119/contract-clarification-20261119-0302/selector-input.json` | `ff55b7237b58c45425e7c48aab9e26a50a8bc3259c2694ea542224675ee9e2ea` | `""` root object; NA24-R01-C1 원본; E5 task_id/hash와 일치 |
+| E9 | `/path/to/bot-workspaces/lagrangian/model-selector-improvement-20261119/plan/plan.json` | `9d958576c3c86326bae12df47c1886b8115249843838708477548f0dae3623d4` | `/tasks/1`, `/tasks/3`, `/tasks/10`의 C1–C15 및 작업 경계 |
+| E10 | `~/Developer/task-planner/docs/CONTRACT.md` | `57564fb2490be85e5359eea118ba5b9f30a19ac13f116e68c7911dff741a5c14` | Planner 계약 |
 
 E1이 가리키는 task JSON 두 파일 모두 E6/E7로 확인했다. pm-r01-c1의 result/invocation을 확인하고,
 그 task_id/hash와 일치하는 실제 task JSON E8을 확인했다. response 파일을 입력 task로 오인하지 않는다.

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,16 @@ from math_agent_linter.parser import (
 )
 
 PDE_ROOT = Path(
-    "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations"
-)
+    os.environ.get("PDE_REPO_ROOT")
+    or os.environ.get("MATH_CORPUS_ROOT")
+    or (
+        Path.home()
+        / "Documents"
+        / "Department_of_Defense_Typst"
+        / "study"
+        / "Partial_Differential_Equations"
+    )
+).expanduser()
 REAL_4_1 = PDE_ROOT / "chapter 4" / "4.1.typ"
 FIXTURE_4_1 = (
     Path(__file__).resolve().parent
@@ -388,7 +397,7 @@ def test_real_4_1_p22_post_proof_metadata_linkage_and_reader_candidate() -> None
         if b.kind == "P"
         and b.subsection_id == "S01"
         and b.line_start > post_p.line_end
-        and "candidate pairing" in b.text
+        and "chevron.l u, v chevron.r :=" in b.text
     )
     eq_ids = pairing_p.metadata["equation_ids"]
     assert len(eq_ids) >= 1

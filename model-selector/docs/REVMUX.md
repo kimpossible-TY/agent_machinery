@@ -8,7 +8,7 @@ is used. It has no `--live` option.
 
 ## Exact smoke command
 
-From `/Users/taeyoung/Developer/model-selector`:
+From `$AGENT_MACHINERY_ROOT/model-selector`:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m model_selector.revmux \
@@ -147,7 +147,7 @@ The installer supplied v0.2.7, source
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
-REVMUX_TEST_BINARY=/Users/taeyoung/Documents/Codex/2026-11-12/task-2/revmux/vendor/v0.2.7/bin/revmux \
+REVMUX_TEST_BINARY=/path/to/revmux/vendor/v0.2.7/bin/revmux \
 python3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 

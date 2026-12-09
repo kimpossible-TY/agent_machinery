@@ -689,7 +689,7 @@ def test_local_block_concentration_gate_catches_clustered_moderate_defects_and_r
     assert rep_minor.gate_verdict["local_block_concentration_passed"] is True
     assert rep_minor.passed is True
 
-    # Dispersed moderate defects (2 on P01 + 1 on P02) do NOT trip concentration!
+    # Dispersed moderate defects (2 on P01 + 1 on P02, max < 0.70) do NOT trip concentration!
     dispersed_overrides: dict[str, Any] = {
         "P01__P_missing_justification": {"type": "noul", "noul": 0.68, "confidence": 0.70},
         "P01__P_transition_motivation": {"type": "noul", "noul": 0.65, "confidence": 0.68},
@@ -702,6 +702,35 @@ def test_local_block_concentration_gate_catches_clustered_moderate_defects_and_r
     )
     assert rep_dispersed.gate_verdict["local_block_concentration_passed"] is True
     assert rep_dispersed.passed is True
+
+    # Two mild boundary defects (0.58 + 0.56) do NOT trip the 2-hit high-severity rule!
+    two_mild_overrides: dict[str, Any] = {
+        "P01__P_missing_justification": {"type": "noul", "noul": 0.58, "confidence": 0.75},
+        "P01__P_transition_motivation": {"type": "noul", "noul": 0.56, "confidence": 0.75},
+    }
+    rep_two_mild = evaluate_document(
+        doc,
+        decision_client=DecisionClient(client=MockGenAIClient(overrides=two_mild_overrides)),
+        questions=qs,
+    )
+    assert rep_two_mild.gate_verdict["local_block_concentration_passed"] is True
+    assert rep_two_mild.passed is True
+
+    # Two distinct non-minor defects with max >= 0.70, second >= 0.55, sum >= 1.30 TRIP concentration!
+    two_severe_overrides: dict[str, Any] = {
+        "P01__P_missing_justification": {"type": "noul", "noul": 0.76, "confidence": 0.76},
+        "P01__P_transition_motivation": {"type": "noul", "noul": 0.56, "confidence": 0.56},
+    }
+    rep_two_severe = evaluate_document(
+        doc,
+        decision_client=DecisionClient(client=MockGenAIClient(overrides=two_severe_overrides)),
+        questions=qs,
+    )
+    assert rep_two_severe.gate_verdict["core_defects_passed"] is True
+    assert rep_two_severe.gate_verdict["local_block_concentration_passed"] is False
+    assert rep_two_severe.passed is False
+    assert rep_two_severe.gate_verdict["concentrated_defect_blocks"][0]["block_id"] == "P01"
+    assert rep_two_severe.gate_verdict["concentrated_defect_blocks"][0]["distinct_defect_count"] == 2
 
     # [B] block with 3 distinct non-minor defects at >= 0.60/0.60 trips concentration too!
     b_conc_overrides: dict[str, Any] = {

@@ -127,12 +127,12 @@ def resolve_repo_root(
 ) -> Path:
     """Resolve the Partial_Differential_Equations corpus root directory."""
     if override is not None:
-        return Path(override)
+        return Path(override).expanduser()
     env_var = manifest.get("repo_root_env_var", "PDE_REPO_ROOT")
     env_val = os.environ.get(env_var)
     if env_val:
-        return Path(env_val)
-    return Path(manifest.get("default_repo_root", str(DEFAULT_PDE_REPO_ROOT)))
+        return Path(env_val).expanduser()
+    return Path(manifest.get("default_repo_root", str(DEFAULT_PDE_REPO_ROOT))).expanduser()
 
 
 # ---------------------------------------------------------------------------

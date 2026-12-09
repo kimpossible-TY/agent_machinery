@@ -12,6 +12,7 @@ Splits:
 from __future__ import annotations
 
 import inspect
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -41,8 +42,16 @@ TEST_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = TEST_ROOT.parent
 FIXTURES_DIR = TEST_ROOT / "fixtures"
 DEFAULT_PDE_CORPUS_ROOT = Path(
-    "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations"
-)
+    os.environ.get("PDE_REPO_ROOT")
+    or os.environ.get("MATH_CORPUS_ROOT")
+    or (
+        Path.home()
+        / "Documents"
+        / "Department_of_Defense_Typst"
+        / "study"
+        / "Partial_Differential_Equations"
+    )
+).expanduser()
 DEFAULT_CANDIDATE_SOURCES_ROOT = (
     REPO_ROOT.parent
     / "typst-linter"

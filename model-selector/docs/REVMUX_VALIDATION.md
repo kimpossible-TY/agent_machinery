@@ -1,6 +1,6 @@
 # Revmux adapter validation — 2026-11-13 (KST)
 
-Implementation target: `/Users/taeyoung/Developer/model-selector`.
+Implementation target: `$AGENT_MACHINERY_ROOT/model-selector`.
 No existing project files need replacement: the adapter, tests, fixtures and these
 documents are additive. Existing Planner/recommend modules and production candidate
 catalog are unchanged.

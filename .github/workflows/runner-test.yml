@@ -1,0 +1,29 @@
+name: runner-test
+
+on:
+  push:
+    paths:
+      - "runner/**"
+      - ".github/workflows/runner-test.yml"
+  pull_request:
+    paths:
+      - "runner/**"
+      - ".github/workflows/runner-test.yml"
+
+jobs:
+  unittest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run omb-runner unit tests
+        working-directory: runner
+        env:
+          PYTHONPATH: src
+        run: python3 -B -m unittest discover -s test

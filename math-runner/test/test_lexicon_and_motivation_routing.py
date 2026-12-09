@@ -78,6 +78,12 @@ class LexiconAndMotivationRoutingTests(unittest.TestCase):
             ),
             "expand_structure",
         )
+        self.assertEqual(
+            classify_repair_tier(
+                [{"engine": "section-check", "template_id": "L_formulaic_purpose_staccato"}]
+            ),
+            "expand_structure",
+        )
 
     def test_gate_and_aci_preflight_catch_lexicon_with_zero_api_calls(self) -> None:
         real_math_linter = MathRunnerConfig.from_env().math_agent_linter_bin

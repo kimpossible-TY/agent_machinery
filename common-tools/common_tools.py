@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,7 +17,25 @@ import urllib.request
 
 VERSION = '0.2.0'
 ROOT = Path(__file__).resolve().parent
-PLANNER = Path('/Users/taeyoung/Developer/task-planner/bin/task-planner')
+
+
+def _resolve_planner() -> Path:
+    env_bin = os.environ.get('OMB_TASK_PLANNER_BIN') or os.environ.get('TASK_PLANNER_BIN')
+    if env_bin:
+        return Path(env_bin)
+    found = shutil.which('task-planner')
+    if found:
+        return Path(found)
+    for candidate in (
+        ROOT.parent / 'task-planner' / 'bin' / 'task-planner',
+        ROOT.parent.parent / 'task-planner' / 'bin' / 'task-planner',
+    ):
+        if candidate.exists():
+            return candidate
+    return ROOT.parent.parent / 'task-planner' / 'bin' / 'task-planner'
+
+
+PLANNER = _resolve_planner()
 MAX_BYTES = 16 * 1024 * 1024
 
 

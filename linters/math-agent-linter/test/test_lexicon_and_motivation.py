@@ -231,6 +231,49 @@ def test_b_definition_rationale_and_reader_check_post_result_transitions() -> No
     doc_def_rdr = parse_typst_text(def_only, mode="reader-check", subsection_id="S01")
     assert build_reader_questions(doc_def_rdr) == []
 
+    # 1c. Post-definition paragraph introducing a displayed candidate pairing (>=20 words)
+    # is selected as reader_transition_candidate and evaluated even if E_role=simple_definition
+    def_with_candidate = (
+        "== Spaces\n\n=== Duality\n\n"
+        "#definition(title: [Dual space])[\n"
+        "The dual space $X^(*)$ consists of all continuous linear functionals on $X$.\n"
+        "]\n\n"
+        "#paragraph_tab\n"
+        "With the dual space fixed, we ask which tempered distributions represent continuous linear functionals under a single $s$-independent extension of the inner product. For $u in X^(s)$ and $v in X^(-s)$, consider the candidate pairing\n"
+        "$\n"
+        " chevron.l u, v chevron.r := integral hat(u) overline(hat(v)) thin d xi.\n"
+        "$\n"
+    )
+    doc_def_cand = parse_typst_text(def_with_candidate, mode="reader-check", subsection_id="S01")
+    cand_qs = build_reader_questions(doc_def_cand)
+    cand_trans_qs = [q for q in cand_qs if q.template_id == "P_transition_motivation"]
+    assert len(cand_trans_qs) == 1
+    cand_pid = cand_trans_qs[0].block_id
+    cand_eids = [b.block_id for b in doc_def_cand.blocks if b.kind == "E"]
+    assert len(cand_eids) == 1
+    cand_overrides: dict[str, Any] = {
+        f"{cand_eids[0]}__E_role": {
+            "type": "choice",
+            "choice": "simple_definition",
+            "probabilities": {"simple_definition": 0.95, "nontrivial_derivation": 0.03, "operator_transfer": 0.02},
+            "confidence": 0.95,
+        },
+        f"{cand_pid}__P_transition_motivation": {
+            "type": "noul",
+            "noul": 0.91,
+            "confidence": 0.93,
+        },
+    }
+    cand_rep = evaluate_document(
+        doc_def_cand,
+        decision_client=DecisionClient(client=MockGenAIClient(overrides=cand_overrides)),
+    )
+    assert cand_rep.passed is False
+    assert any(
+        d.block_id == cand_pid and d.template_id == "P_transition_motivation"
+        for d in cand_rep.defects
+    )
+
     # 2. Proposition + proof followed by a non-proof transition paragraph -> picked up by reader-check!
     with_trans = (
         "== Spaces\n\n=== Duality\n\n"
@@ -324,3 +367,40 @@ def test_salsa_cache_invariance_for_lexicon_and_definition_next_p() -> None:
                 assert ka == kb, f"next_motivation_p polluted cache key for {q.template_id}"
 
     assert_zero_held_out_leakage()
+
+
+def test_formulaic_purpose_staccato_blocks_when_three_or_more() -> None:
+    staccato_src = (
+        "== Demo\n\n=== Staccato\n\n"
+        "#proposition(title: [Boundedness])[\n"
+        "The map $T$ is bounded.\n"
+        "]\n"
+        "#proof[\n"
+        "To express $T$ in frequencies, apply the transform. "
+        "To verify integrability, bound the tail. "
+        "To obtain the estimate, apply Cauchy-Schwarz.\n"
+        "]\n"
+    )
+    doc_bad = parse_typst_text(staccato_src, mode="section-check", subsection_id="S01")
+    assert any(
+        d.template_id == "L_formulaic_purpose_staccato" for d in doc_bad.deterministic_defects
+    )
+    rep_bad = evaluate_document(doc_bad, decision_client=DecisionClient(client=MockGenAIClient()))
+    assert rep_bad.passed is False
+    assert any(d.template_id == "L_formulaic_purpose_staccato" for d in rep_bad.defects)
+
+    varied_src = (
+        "== Demo\n\n=== Natural\n\n"
+        "#proposition(title: [Boundedness])[\n"
+        "The map $T$ is bounded.\n"
+        "]\n"
+        "#proof[\n"
+        "To express $T$ in frequencies, apply the transform. "
+        "Because the tail decays, integrability follows immediately. "
+        "To obtain the final estimate, apply Cauchy-Schwarz.\n"
+        "]\n"
+    )
+    doc_ok = parse_typst_text(varied_src, mode="section-check", subsection_id="S01")
+    assert not any(
+        d.template_id == "L_formulaic_purpose_staccato" for d in doc_ok.deterministic_defects
+    )

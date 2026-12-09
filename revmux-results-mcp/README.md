@@ -7,7 +7,7 @@
 해시 고정된 `human-synthetic-only / 01`만 노출하려면 다음과 같이 시작합니다.
 
 ```sh
-python3 -B /Users/taeyoung/Developer/agent_machinery/revmux-results-mcp/server.py --approved-snapshot-only
+python3 -B "$AGENT_MACHINERY_ROOT/revmux-results-mcp/server.py" --approved-snapshot-only
 ```
 
 실행 파일 뒤의 서버 인수는 정확히 `--approved-snapshot-only` 하나입니다. 이 모드는 `get_review_status`, `get_review_result` 두 도구만 목록에 표시하고 호출도 허용합니다. 둘 다 `task_id: human-synthetic-only`, `run_id: "01"`만 받으며 같은 승인된 fixture의 SHA-256을 확인합니다. `get_mock_review_result`와 `get_generated_mock_result`는 이름을 알고 직접 호출해도 `-32602 Unknown tool`로 거부합니다. `_meta`나 요청 인자로 모드를 바꿀 수 없습니다. 허용되지 않은 ID·추가 경로/명령 인자는 파일을 열기 전에 거부합니다.
@@ -36,7 +36,7 @@ python3 -B /Users/taeyoung/Developer/agent_machinery/revmux-results-mcp/server.p
 통합용 실행 인수는 다음과 같습니다. `<TEST_ROOT>`는 이미 준비된 임시 root의 실제 절대 경로로 치환합니다.
 
 ```text
-python3 -B /Users/taeyoung/Developer/agent_machinery/revmux-results-mcp/server.py --staged-test <TEST_ROOT>
+python3 -B "$AGENT_MACHINERY_ROOT/revmux-results-mcp/server.py" --staged-test <TEST_ROOT>
 ```
 
 Python argv 배열은 `[python_executable, "-B", server_path, "--staged-test", str(test_root)]`입니다. root를 만드는 시험 코드는 [tests/test_staged.py](tests/test_staged.py)의 `setUp`에 있습니다. 단독 재검증 명령은 다음과 같습니다.
@@ -124,7 +124,7 @@ python3 -B -m unittest discover -s tests -p test_staged.py -v
 ## 실행과 오프라인 확인
 
 ```sh
-cd /Users/taeyoung/Developer/agent_machinery/revmux-results-mcp
+cd "$AGENT_MACHINERY_ROOT/revmux-results-mcp"
 python3 -B -m unittest discover -s tests -v
 python3 -B server.py
 ```
@@ -193,7 +193,7 @@ PY
 python3 -B -m unittest discover -s tests -p test_integration.py -v
 ```
 
-동결 사본 통합 시험은 `/Users/taeyoung/Documents/Codex/2026-11-15/task/revmux-manual-runner` 호환 symlink로 고정 입력 4개를 읽고 해시를 검증합니다. 실제 위치는 `/Users/taeyoung/Developer/agent_machinery/revmux-manual-runner`입니다. 이 원본이 없거나 바뀌면 명시적으로 실패합니다. 기대 식별자는 반환 결과에서 가져오지 않고 고정된 코드 상수·계약 스키마·패치 바이트에서 도출합니다. 실행할 때만 이 MCP 폴더 아래에 임시 사본을 만들고 종료 후 정리하며, 원본 실행기의 one-shot claim/state는 소비하지 않습니다. 원본 파일 트리의 내용 불변도 검사합니다. MCP 서버 자체는 통합 시험 코드를 import하거나 실행하지 않습니다.
+동결 사본 통합 시험은 인접한 `$AGENT_MACHINERY_ROOT/revmux-manual-runner`에서 고정 입력 4개를 읽고 해시를 검증합니다. 이 원본이 없거나 바뀌면 명시적으로 실패합니다. 기대 식별자는 반환 결과에서 가져오지 않고 고정된 코드 상수·계약 스키마·패치 바이트에서 도출합니다. 실행할 때만 이 MCP 폴더 아래에 임시 사본을 만들고 종료 후 정리하며, 원본 실행기의 one-shot claim/state는 소비하지 않습니다. 원본 파일 트리의 내용 불변도 검사합니다. MCP 서버 자체는 통합 시험 코드를 import하거나 실행하지 않습니다.
 
 ## 프로토콜과 거부 동작
 
@@ -221,7 +221,7 @@ python3 -B -m unittest discover -s tests -p test_integration.py -v
 
 POSIX `O_DIRECTORY`, `O_NOFOLLOW`, `dir_fd`가 필요합니다. Windows 및 다른 Python 버전은 시험하지 않았습니다. 외부 MCP SDK나 Inspector를 설치하거나 앱에 연결하지 않았으므로 해당 클라이언트들과의 상호운용성 인증은 아닙니다. 새 결과를 같은 서버에서 읽는 동작은 오프라인 mock에 한해 검증했습니다. 실 Revmux 실행 어댑터, 실제 프로세스 timeout, 실모델 실행은 검증하지 않았습니다. 같은 UID가 코드·claim·결과를 일관되게 위조하는 것을 인증하는 장치는 아니며, 최초 최종 결과의 변조 감지 기록은 프로세스 메모리에만 있습니다.
 
-현재 MCP의 실제 변경 위치는 `/Users/taeyoung/Developer/agent_machinery/revmux-results-mcp`입니다. `/Users/taeyoung/Developer/revmux-results-mcp` 호환 symlink를 보존했고, entrypoint의 실제 위치를 기준으로 인접 실행기를 찾도록 시험했습니다. 원본 실행기와 기존 호환 symlink는 수정하지 않았습니다.
+현재 MCP의 실제 변경 위치는 `$AGENT_MACHINERY_ROOT/revmux-results-mcp`입니다. `~/Developer/revmux-results-mcp` 호환 symlink를 보존했고, entrypoint의 실제 위치를 기준으로 인접 실행기를 찾도록 시험했습니다. 원본 실행기와 기존 호환 symlink는 수정하지 않았습니다.
 
 이번 범위에서는 Code Reviewer 프로필·MCP 등록·네트워크 리스너·작업 접수/실행 도구·운영 데이터·권한·앱 재시작·실모델 호출·기존 EPERM 우회를 다루지 않습니다. 수동 실행기 폴더와 이전 결과/실행 스크립트를 수정하지 않았고 새 의존성도 설치하지 않았습니다.
 

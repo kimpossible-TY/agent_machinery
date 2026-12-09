@@ -1,6 +1,6 @@
 # Offline generated mock verification
 
-2026-11-15, macOS arm64, Python 3.15.2. 변경 위치는 `/Users/taeyoung/Developer/agent_machinery/revmux-results-mcp`입니다. 이 위치의 쓰기가 허용되어 원본 MCP 구현을 수정했고, 실행·상태 생성 시험은 그 안의 임시 사본에서만 수행했습니다. 권한 우회나 권한 변경은 없었습니다.
+2026-11-15, macOS arm64, Python 3.15.2. 변경 위치는 `$AGENT_MACHINERY_ROOT/revmux-results-mcp`입니다. 이 위치의 쓰기가 허용되어 원본 MCP 구현을 수정했고, 실행·상태 생성 시험은 그 안의 임시 사본에서만 수행했습니다. 권한 우회나 권한 변경은 없었습니다.
 
 ## 실행 및 결과
 

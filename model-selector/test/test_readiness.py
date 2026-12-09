@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,25 @@ from model_selector.core import InvalidInput
 from model_selector.readiness import load_readiness, resolve_catalog, update_readiness
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK_PLANNER_BIN = Path("/Users/taeyoung/Developer/task-planner/bin/task-planner")
+
+
+def _resolve_task_planner() -> Path:
+    env_bin = os.environ.get("OMB_TASK_PLANNER_BIN") or os.environ.get("TASK_PLANNER_BIN")
+    if env_bin:
+        return Path(env_bin)
+    found = shutil.which("task-planner")
+    if found:
+        return Path(found)
+    for candidate in (
+        ROOT.parent / "task-planner" / "bin" / "task-planner",
+        ROOT.parent.parent / "task-planner" / "bin" / "task-planner",
+    ):
+        if candidate.exists():
+            return candidate
+    return ROOT.parent.parent / "task-planner" / "bin" / "task-planner"
+
+
+TASK_PLANNER_BIN = _resolve_task_planner()
 
 
 class ReadinessTests(unittest.TestCase):

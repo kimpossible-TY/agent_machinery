@@ -2,12 +2,12 @@
 
 반복 조회·검증을 위한 Python 표준 라이브러리 CLI. 설치 의존성, 상주 서버, 모델 호출, 자동 스케줄러는 없다. 기존 프로젝트/사용자 권한 범위에서만 실행한다. 도구가 파일을 읽을 수 있다는 사실은 새로운 접근 허가가 아니다.
 
-진입점: `/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common`
+진입점: `$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common`
 
 `catalog`로 공통 기능과 기존 도구 위치를 조회한다. 각 명령의 `--help`로 정확한 인자를 확인한다. 셸 예시에서 `C`는 위 실행 파일의 약어일 뿐 실제 명령/alias로 설치하지 않았다.
 
 ```sh
-C=/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common
+C=$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common
 "$C" catalog
 "$C" repo-status --repo /absolute/project --revision FULL_COMMIT_SHA
 "$C" verify-files --repo /absolute/project --revision FULL_COMMIT_SHA --path src/file.py --path README.md
@@ -37,7 +37,7 @@ C=/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common
 
 `test-log`는 unittest의 단일 완료 로그만 지원한다. 실제 실행의 종료 코드를 전달해야 하며 0을 추정해서 넣지 않는다. 종료 코드 미제공, 잘림, 여러 실행 혼합, 0개 검사, 전부 skip은 unverified이다. pytest/npm 로그를 억지로 unittest 형식으로 해석하지 않는다. 테스트 성공이 수학/화면/제품 전체의 검증 성공은 아니다.
 
-`pm-packet`은 `/Users/taeyoung/Developer/task-planner/bin/task-planner pm-packet`을 그대로 실행한다. 검증 로직을 복제하지 않는다. fixture 허용은 명시적 `--allow-simulation`만 사용하며 결과의 simulation 및 execution_authorized=false를 보존한다. 실제 Beads 상태 재조회/claim과 실행 결정은 PM의 기존 절차다.
+`pm-packet`은 `~/Developer/task-planner/bin/task-planner pm-packet`을 그대로 실행한다. 검증 로직을 복제하지 않는다. fixture 허용은 명시적 `--allow-simulation`만 사용하며 결과의 simulation 및 execution_authorized=false를 보존한다. 실제 Beads 상태 재조회/claim과 실행 결정은 PM의 기존 절차다.
 
 ## 기존 도구 우선
 
@@ -52,9 +52,9 @@ C=/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common
 관리 책임은 기존 요청 PM에 둔다. common tool manager 봇은 추가하지 않는다. 반복 후보의 입력·출력이 안정되고 여러 작업에서 재사용 가치가 확인될 때 기능과 경계 시험을 함께 추가한다. catalog, 버전, README를 갱신하고 봇 지침에는 짧은 진입점만 유지한다. 테스트가 끝나기 전에 운영 명령으로 안내하지 않는다.
 
 ```sh
-/opt/homebrew/bin/python3 -B -m unittest discover -s /Users/taeyoung/Developer/agent_machinery/common-tools/tests -v
+/opt/homebrew/bin/python3 -B -m unittest discover -s "$AGENT_MACHINERY_ROOT/common-tools/tests" -v
 ```
 
 현재 실행기는 `/opt/homebrew/bin/python3`를 사용한다. 다른 머신 배포와 원격/격리 봇의 파일 접근은 별도 검증 대상이다. 파일 읽기는 제한하고 자식 명령 출력은 임시 파일로 받아 Python 메모리가 로그 크기만큼 증가하는 것을 피한다. 자식 명령은 30초 timeout이며 임시 파일의 디스크 사용량까지 엄격히 제한하는 sandbox는 아니다.
 
-봇 연결은 13개 봇 모두가 기존 soul에서 참조하는 `/Users/taeyoung/Developer/agent_skills/GLOBAL.md`의 공통 도구 절을 통해 이뤄진다. 앱 프로필 API는 데스크톱 인증이 필요해 변경되지 않았다. 봇 프로필·권한·모델·MCP 서버는 그대로다. 각 봇이 다음에 공통 지침을 읽을 때 적용되며, 진행 중 턴의 즉시 반영이나 실제 미래 호출률·비용 절감은 검증하지 않았다. 새 봇도 같은 GLOBAL.md를 참조하도록 기존 온보딩 절차를 따른다.
+봇 연결은 13개 봇 모두가 기존 soul에서 참조하는 `~/Developer/agent_skills/GLOBAL.md`의 공통 도구 절을 통해 이뤄진다. 앱 프로필 API는 데스크톱 인증이 필요해 변경되지 않았다. 봇 프로필·권한·모델·MCP 서버는 그대로다. 각 봇이 다음에 공통 지침을 읽을 때 적용되며, 진행 중 턴의 즉시 반영이나 실제 미래 호출률·비용 절감은 검증하지 않았다. 새 봇도 같은 GLOBAL.md를 참조하도록 기존 온보딩 절차를 따른다.

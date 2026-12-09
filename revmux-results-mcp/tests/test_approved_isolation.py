@@ -4,6 +4,7 @@ All process/file replacement experiments run against disposable server copies;
 the registered application and its process are never read, reconfigured or run.
 """
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,12 +17,19 @@ from test_server import server, INIT, READY, request, frames
 from test_stdio import Client, ACTUAL_ARGS, MOCK_ARGS
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = Path('/Users/taeyoung/Developer/revmux-staged-coupling-20261115/baseline-server.py')
+BASELINE = Path(
+    os.environ.get(
+        'REVMUX_BASELINE_SERVER',
+        str(Path.home() / 'Developer' / 'revmux-staged-coupling-20261115' / 'baseline-server.py'),
+    )
+)
 BASELINE_SHA256 = '8f528dba6ce7ca510853df314b522c34bf64cb7f71a04ffd8e94ab40ebe28a69'
 
 
 class ApprovedIsolationTests(unittest.TestCase):
     def setUp(self):
+        if not BASELINE.is_file():
+            self.skipTest(f'External baseline server not found: {BASELINE}')
         self.before = BASELINE.read_bytes()
         self.assertEqual(hashlib.sha256(self.before).hexdigest(), BASELINE_SHA256)
         self.after = (ROOT / 'server.py').read_bytes()

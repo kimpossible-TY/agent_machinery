@@ -92,6 +92,28 @@ class LiveValidationV2Tests(unittest.TestCase):
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
         shutil.copytree(ROOT / "src", target / "src", ignore=ignore)
         shutil.copytree(ROOT / "examples", target / "examples", ignore=ignore)
+        ext_dir = tmp / "external_sources"
+        ext_dir.mkdir(exist_ok=True)
+        canonical_cases = target / "examples/live-validation-v2/cases.json"
+        cases_data = json.loads(canonical_cases.read_text(encoding="utf-8"))
+        for source_id, spec in cases_data["sources"].items():
+            src_path = ext_dir / f"{source_id}.json"
+            task_id = "test-fixture:synthetic-tie" if source_id == "synthetic" else f"test-fixture:{source_id}:v1"
+            payload = json.dumps(
+                {
+                    "task_id": task_id,
+                    "goal": f"Synthetic validation fixture for {source_id}.",
+                    "acceptance": [f"Verify {source_id} fixture contract."],
+                    "required_tools": ["repository", "shell"],
+                    "preference": "balanced",
+                    "environment": "local",
+                },
+                indent=2,
+            ).encode("utf-8")
+            src_path.write_bytes(payload)
+            spec["path"] = str(src_path)
+            spec["sha256"] = hashlib.sha256(payload).hexdigest()
+        canonical_cases.write_text(json.dumps(cases_data, indent=2), encoding="utf-8")
         if custom_decision_py is not None:
             (target / "src/model_selector/decision.py").write_text(custom_decision_py, encoding="utf-8")
         if custom_core_py is not None:

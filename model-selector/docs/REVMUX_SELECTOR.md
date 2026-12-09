@@ -13,7 +13,7 @@ profile catalogs, bot instructions and the installer's static profile are unchan
 The following describes a **future authorized live invocation**; it was not run:
 
 ```sh
-cd /Users/taeyoung/Developer/model-selector
+cd "$AGENT_MACHINERY_ROOT/model-selector"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m model_selector.revmux_selector \
   --decision-source selector \
   --review /path/to/review.json \
@@ -140,7 +140,7 @@ Run all tests, including the installed Revmux config-only parser:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src \
-REVMUX_TEST_BINARY=/Users/taeyoung/Documents/Codex/2026-11-12/task-2/revmux/vendor/v0.2.7/bin/revmux \
+REVMUX_TEST_BINARY=/path/to/revmux/vendor/v0.2.7/bin/revmux \
 python3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 

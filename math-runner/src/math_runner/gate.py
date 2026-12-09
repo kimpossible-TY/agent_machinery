@@ -1629,7 +1629,7 @@ def _run_subsections_stage2_stage3_parallel(
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
     """Run Stage 2 (`section-check`) and Stage 3 (`reader-check`) concurrently across subsections.
 
     Uses a single flat `ThreadPoolExecutor` bounded by `config.max_gate_workers` (so Stage 2 + Stage 3
@@ -1638,7 +1638,7 @@ def _run_subsections_stage2_stage3_parallel(
     order.
     """
     if not per_sub_meta:
-        return [], [], False, None
+        return [], [], [], False, None
 
     tasks: list[tuple[str, str, int, int, tuple[int, int] | None]] = []
     for sid, sub_ls, sub_le, sub_eff_lines, _ in per_sub_meta:
@@ -1725,6 +1725,7 @@ def _run_subsections_stage2_stage3_parallel(
 
     subsection_results: list[dict[str, Any]] = []
     collected_defects: list[dict[str, Any]] = []
+    collected_warnings: list[dict[str, Any]] = []
     gemini_api_called = False
     failed_stage: str | None = None
 
@@ -1744,8 +1745,12 @@ def _run_subsections_stage2_stage3_parallel(
             )
         if not s2_summary["passed"]:
             collected_defects.extend(s2_defects)
+        elif s2_defects:
+            collected_warnings.extend(s2_defects)
         if not s3_summary["passed"]:
             collected_defects.extend(s3_defects)
+        elif s3_defects:
+            collected_warnings.extend(s3_defects)
 
         sub_passed = bool(s1_summary["passed"] and s2_summary["passed"] and s3_summary["passed"])
         if not sub_passed and failed_stage is None:
@@ -1766,7 +1771,7 @@ def _run_subsections_stage2_stage3_parallel(
             entry["scoped_lines"] = [sub_eff_lines[0], sub_eff_lines[1]]
         subsection_results.append(entry)
 
-    return subsection_results, collected_defects, gemini_api_called, failed_stage
+    return subsection_results, collected_defects, collected_warnings, gemini_api_called, failed_stage
 
 
 def run_pending_subsections_gate(
@@ -1841,9 +1846,10 @@ def run_pending_subsections_gate(
 
     sem_entries_by_sid: dict[str, dict[str, Any]] = {}
     sem_defects_by_sid: dict[str, list[dict[str, Any]]] = {}
+    sem_warnings_by_sid: dict[str, list[dict[str, Any]]] = {}
     sem_api_called = False
     if s1_passed_meta:
-        sem_entries, sem_defects, sem_api_called, _ = _run_subsections_stage2_stage3_parallel(
+        sem_entries, sem_defects, sem_warnings, sem_api_called, _ = _run_subsections_stage2_stage3_parallel(
             config,
             resolved_target,
             repo_root=repo_root,
@@ -1858,6 +1864,8 @@ def run_pending_subsections_gate(
             sem_entries_by_sid[str(entry["subsection_id"])] = entry
         for d in sem_defects:
             sem_defects_by_sid.setdefault(str(d["subsection_id"]), []).append(d)
+        for w in sem_warnings:
+            sem_warnings_by_sid.setdefault(str(w["subsection_id"]), []).append(w)
 
     out_reports: list[dict[str, Any]] = []
     for sid, sub_ls, sub_le, sub_eff_lines, sub_lines_arg, step_name in per_sub_info:
@@ -1918,6 +1926,9 @@ def run_pending_subsections_gate(
             )
 
         deduped, rtargets = consolidate_defects_and_repair_targets(raw_defects)
+        deduped_warnings, _ = consolidate_defects_and_repair_targets(
+            list(sem_warnings_by_sid.get(sid) or [])
+        )
         out_reports.append(
             {
                 "subsection_id": sid,
@@ -1929,6 +1940,8 @@ def run_pending_subsections_gate(
                 "subsection_results": [entry],
                 "defect_count": len(deduped),
                 "defects": deduped,
+                "warning_count": len(deduped_warnings),
+                "warnings": deduped_warnings,
                 "repair_targets": rtargets,
             }
         )
@@ -2027,6 +2040,7 @@ def run_gate(
                 s1_summary["lexicon_failed"] = True
         per_sub_meta.append((sid, sub_ls, sub_le, sub_eff_lines, s1_summary))
 
+    collected_warnings: list[dict[str, Any]] = []
     if any_s1_failed or any_lex_failed:
         failed_stage = "typst-lint" if any_s1_failed else "math-lexicon"
         for sid, sub_ls, sub_le, sub_eff_lines, s1_summary in per_sub_meta:
@@ -2045,7 +2059,7 @@ def run_gate(
                 entry["scoped_lines"] = [sub_eff_lines[0], sub_eff_lines[1]]
             subsection_results.append(entry)
     else:
-        par_results, par_defects, par_api, par_failed = _run_subsections_stage2_stage3_parallel(
+        par_results, par_defects, par_warnings, par_api, par_failed = _run_subsections_stage2_stage3_parallel(
             config,
             resolved_target,
             repo_root=repo_root,
@@ -2058,6 +2072,7 @@ def run_gate(
         )
         subsection_results.extend(par_results)
         collected_defects.extend(par_defects)
+        collected_warnings.extend(par_warnings)
         gemini_api_called = gemini_api_called or par_api
         if par_failed is not None and failed_stage is None:
             failed_stage = par_failed
@@ -2109,6 +2124,8 @@ def run_gate(
                 )
             if not s4_summary["passed"]:
                 collected_defects.extend(s4_defects)
+            elif s4_defects:
+                collected_warnings.extend(s4_defects)
             doc_public = _strip_raw_for_public(s4_summary)
             if not s4_summary["passed"] and failed_stage is None:
                 failed_stage = "typst-compile" if s4_summary.get("compile_error") else "document-check"
@@ -2145,6 +2162,14 @@ def run_gate(
         )
 
     deduped_defects, repair_targets = consolidate_defects_and_repair_targets(collected_defects)
+    deduped_warnings, _ = consolidate_defects_and_repair_targets(collected_warnings)
+    deduped_warnings.sort(
+        key=lambda w: (
+            -float(w.get("defect_probability") or 0.0),
+            str(w.get("subsection_id") or ""),
+            int(w.get("line_start") or 0),
+        )
+    )
 
     report = {
         "schema_version": 1,
@@ -2162,6 +2187,8 @@ def run_gate(
         "output_pdfs": output_pdfs,
         "defect_count": len(deduped_defects),
         "defects": deduped_defects,
+        "warning_count": len(deduped_warnings),
+        "warnings": deduped_warnings,
         "repair_targets": repair_targets,
     }
     if reports_dir is not None:
@@ -2173,7 +2200,11 @@ def run_gate(
 
 
 def format_gate_human(report: dict[str, Any]) -> str:
-    status = "PASS" if report["passed"] else f"FAIL ({report.get('failed_stage')})"
+    warnings = report.get("warnings") or []
+    if report["passed"] and warnings:
+        status = f"PASS ({len(warnings)} warning{'s' if len(warnings) != 1 else ''})"
+    else:
+        status = "PASS" if report["passed"] else f"FAIL ({report.get('failed_stage')})"
     sc = report["scope"]
     lines = [
         f"math-runner gate [{sc['mode']}] — {report['target_file']}",
@@ -2216,4 +2247,16 @@ def format_gate_human(report: dict[str, Any]) -> str:
                 lines.append(f"        -> {rx}")
     else:
         lines.append("  Repair Targets: none")
+    if warnings:
+        lines.append(f"  Warnings ({len(warnings)}, non-blocking):")
+        for w in warnings:
+            prob = w.get("defect_probability")
+            prob_txt = f" ({prob:.2f})" if isinstance(prob, (int, float)) else ""
+            lines.append(
+                f"    - [{str(w.get('severity', 'minor')).upper()}] {w.get('subsection_id')} {w.get('block_id')} "
+                f"(L{w.get('line_start')}-L{w.get('line_end')}, {w.get('engine')}): {w.get('template_id')}{prob_txt}"
+            )
+            rx = w.get("prescription")
+            if rx:
+                lines.append(f"        -> {rx}")
     return "\n".join(lines)

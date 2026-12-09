@@ -51,6 +51,7 @@ For short lemmas, recalled results, computations, and reference material, begin 
 
 - **Never substitute convention assertions for mathematical motivation:** avoid hollow declarations such as *"the natural next step is to identify…,"* *"it is standard to ask…,"* or *"as usual, we now study…"* after a concluded theorem or proof. A transition or motivating question must grow directly out of a concrete unresolved limitation, missing invariant, or structural tension in what was just established.
 - **State bridge premises before or inside motivating questions:** whenever a transition question introduces a new ambient category or framework (such as distributions, dual spaces, or boundary traces) immediately after establishing a property on a space $X$, state the connecting embedding, density, or pairing fact *before* posing the question rather than compressing two conceptual leaps into one sentence.
+- **Motivate nontrivial candidate objects before displaying them (outside proofs too):** after posing a motivating question in expository prose, do not immediately drop a nontrivial candidate space, pairing, or operator formula as a spoiler; state the constraint, symmetry, or cancellation that leads to that candidate first.
 - **Motivate nontrivial definition ingredients:** when a `#definition` adopts a nontrivial ambient space, a generalized operator, or a specialized weight/norm in place of a simpler naive candidate, explain immediately before or right after the definition why the simpler candidate breaks down.
 - **Maintain a visible multi-paragraph proof arc (`>= 3` proof paragraphs):** when a `#proof[...]` spans three or more paragraphs, local clarity inside each paragraph is not enough—(i) motivate any multi-paragraph auxiliary construction upfront from the constraint the target condition imposes (working backwards to show *why* the desired object must lie in a given subspace or family, rather than announcing a stiff procedural recipe or spoiling the final closed-form formula upfront), (ii) open each subsequent `#paragraph_tab` paragraph by naturally carrying the prior paragraph's output toward that target subspace/goal, and (iii) separate distinct remaining claims (such as norm equality or linearity properties) into their own `#paragraph_tab` paragraph once the main construction finishes.
 
@@ -107,6 +108,8 @@ Before a non-obvious maneuver—including a concise one-line operator, isomorphi
 - “We rewrite the expression because …”
 - “This reduces the problem to …”
 
+Do not turn purpose-before-operation into formulaic staccato signposting: never stack three or more sentence-opening *“To `<verb>`…”* clauses inside a single paragraph (`L_formulaic_purpose_staccato`). When a proof paragraph spans multiple sub-stages, break between stages with `#paragraph_tab` and vary natural causal connectors (*“Because …”*, *“Substituting … gives …”*, *“Hence …”*).
+
 ## Voice and Language
 
 ### Collaborative Explorer
@@ -133,7 +136,7 @@ Do not copy grammatical errors from source notes as stylistic features.
 
 ### Formula Over Verbal Algebra
 
-When an algebraic manipulation, inequality chain, combinatorial coefficient bound, or substitution effect fits clearly in one or two lines of mathematics, write the symbolic expression rather than narrating it in prose. Long verbal descriptions of algebraic relations overload working memory; reserve prose for purpose, structure, and interpretation, and let concise formulas carry the algebra.
+When an algebraic manipulation, factorization, reciprocal-factor insertion, inequality chain, combinatorial coefficient bound, or substitution effect fits clearly in one or two lines of mathematics, write the displayed symbolic identity rather than narrating it in prose. Sprinkling scattered inline math fragments into a long prose sentence (while leaving the actual factored equality `$X = Y$` unwritten) is still verbal algebra; reserve prose for purpose, structure, and interpretation, and let concise display formulas carry the algebra.
 
 ### Terminology Consistency & Project Register
 

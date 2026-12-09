@@ -769,30 +769,39 @@ QUESTION_TEMPLATES: tuple[QuestionTemplate, ...] = (
         direction="defect",
         instructions_template=(
             "In prose paragraph [{block_id}], does the text narrate algebraic "
-            "rearrangements, coefficient or exponent comparisons, substitution "
-            "mechanics, or multi-step inequality arguments primarily through "
-            "verbal prose sentences where 1-2 explicit symbolic equations or an "
-            "inequality chain would be immediately clearer?"
+            "rearrangements, factorizations, reciprocal-factor insertions, "
+            "cancellations, coefficient or exponent comparisons, substitution "
+            "mechanics, or multi-step inequality arguments through verbal "
+            "prose sentences—including long prose clauses sprinkled with "
+            "scattered inline math fragments while leaving the actual "
+            "factored equality or inequality chain unwritten—where 1-2 "
+            "explicit display equations would be immediately clearer?"
         ),
         criteria={
             "true_description": (
                 "Paragraph [{block_id}] narrates algebraic estimates, "
+                "factorizations, reciprocal-factor insertions, cancellations, "
                 "expansion-term counting, exponent/factor bounds, or a "
-                "two-direction algebraic proof sketch in prose sentences instead "
-                "of displaying a concise 1-2 line symbolic derivation or "
-                "inequality chain."
+                "two-direction algebraic proof sketch in prose sentences "
+                "(even when sprinkled with scattered inline symbols while "
+                "leaving the resulting equality or inequality itself "
+                "unwritten) instead of displaying a concise 1-2 line symbolic "
+                "derivation or inequality chain."
             ),
             "false_description": (
                 "Paragraph [{block_id}] uses prose for conceptual motivation, "
-                "strategy, or geometric interpretation, while concrete algebraic "
-                "bounds, counts, and manipulations appear in explicit display "
-                "equations or brief inline formulas."
+                "strategy, or geometric interpretation, while concrete "
+                "algebraic factorizations, bounds, counts, and manipulations "
+                "appear in explicit display equations (with inline math "
+                "reserved for a single brief relation, membership condition, "
+                "or short equality)."
             ),
         },
         prescription=(
-            "Compress the verbose algebraic narration into one or two explicit "
-            "symbolic equations or an inequality chain so the algebraic relation "
-            "is visible at a glance."
+            "Replace the verbose algebraic narration (including prose clauses "
+            "sprinkled with scattered inline math fragments) with one or two "
+            "explicit display equations or an inequality chain so the "
+            "factored identity or bound is visible at a glance."
         ),
     ),
     QuestionTemplate(
@@ -832,30 +841,44 @@ QUESTION_TEMPLATES: tuple[QuestionTemplate, ...] = (
         qtype="noul",
         direction="defect",
         instructions_template=(
-            "In prose paragraph [{block_id}], does a formal property statement or "
-            "proof argument rely on vague colloquial adjectives or metaphor verbs "
-            "(such as 'harmless', 'absorbs', 'kills', 'tames', 'eats', 'beats', "
-            "or 'cancels nicely') in place of exact mathematical predicates?"
+            "Does ANY sentence or clause in prose paragraph [{block_id}] use a "
+            "vague colloquial adjective or unexplained metaphor verb (such as "
+            "'harmless', 'absorbs', 'kills', 'tames', 'eats', 'beats', 'cancels "
+            "nicely', 'twists', 'distorts', or 'warps') to describe a "
+            "mathematical effect, claim, or motivation while omitting the "
+            "exact mathematical formula or predicate for that specific effect?"
         ),
         criteria={
             "true_description": (
-                "Paragraph [{block_id}] uses an imprecise colloquial adjective or "
-                "metaphor verb ('harmless', 'absorbs', 'kills', 'tames', 'eats', "
-                "etc.) to carry a mathematical claim or proof step instead of "
-                "stating the exact mathematical bound, vanishing, or invariance "
-                "(excluding clearly marked intuition paired immediately with the "
-                "exact formula)."
+                "At least one sentence or clause in paragraph [{block_id}] uses "
+                "an imprecise colloquial adjective or metaphor verb ('harmless', "
+                "'absorbs', 'kills', 'tames', 'eats', 'twists', 'distorts', "
+                "'warps', etc.) to describe a mathematical effect or claim "
+                "without explicitly writing the exact mathematical operation, "
+                "formula, bound, vanishing, or invariance for that specific "
+                "effect—merely having formulas elsewhere in the paragraph does "
+                "not excuse an unexplained metaphor verb (e.g., saying an "
+                "operator or inner product 'distorts' or 'twists' an object "
+                "without writing the explicit transformation formula is True). "
+                "Standard mathematical verbs such as "
+                "'embeds', 'induces', 'preserves', 'factors', 'extends', "
+                "'restricts', or clearly marked intuition paired immediately "
+                "with the exact formula for that metaphor are False."
             ),
             "false_description": (
-                "Formal claims and proof steps in paragraph [{block_id}] use "
-                "precise mathematical predicates, and any intuitive metaphor is "
-                "explicitly paired with its exact mathematical correspondence."
+                "Every mathematical claim, motivation, and proof step in "
+                "paragraph [{block_id}] uses precise mathematical predicates and "
+                "standard terminology, and any intuitive metaphor is paired "
+                "immediately with the exact formula or operation for that "
+                "specific effect."
             ),
         },
         prescription=(
-            "Replace vague colloquial predicates ('harmless', 'absorbs', 'kills', "
-            "'tames') with exact mathematical statements (e.g., boundedness, "
-            "cancellation, vanishing, or invariance), or pair an intuition remark "
+            "Replace vague colloquial or metaphorical predicates ('harmless', "
+            "'absorbs', 'kills', 'tames', 'twists', 'distorts') with the exact "
+            "mathematical operation or statement (e.g., an explicit formula, "
+            "operator conjugation, boundedness, cancellation, vanishing, or "
+            "invariance), or pair an explicitly marked intuition remark "
             "immediately with the exact formula."
         ),
     ),
@@ -1094,37 +1117,50 @@ QUESTION_TEMPLATES: tuple[QuestionTemplate, ...] = (
             "into a new concept, pairing, duality, construction, or formal "
             "assertion while omitting a grounded conceptual bridge—either "
             "starting cold, substituting a hollow convention assertion (such "
-            "as calling a topic 'the natural next step'), or jumping directly "
+            "as calling a topic 'the natural next step'), jumping directly "
             "to a new ambient category in a compressed question while skipping "
-            "the intermediate embedding or pairing premise?"
+            "the intermediate embedding or pairing premise, or posing a "
+            "question and immediately dropping a nontrivial candidate space, "
+            "pairing, or operator formula before explaining what constraint "
+            "from the preceding setup motivates that specific choice?"
         ),
         criteria={
             "true_description": (
-                "Paragraph [{block_id}] immediately follows a concluded result "
-                "or proof and (a) introduces a new concept, pairing, duality, "
-                "operator, or assertion cold, OR (b) relies on a hollow "
-                "convention assertion (such as declaring a topic 'the natural "
-                "next step' or 'a standard question to ask') instead of a "
-                "concrete unresolved limitation from the preceding result, OR "
-                "(c) poses a compressed transition question jumping to a new "
-                "ambient category while skipping the intermediate embedding or "
-                "pairing premise linking them."
+                "Paragraph [{block_id}] immediately follows a concluded result, "
+                "definition, or proof and (a) introduces a new concept, "
+                "pairing, duality, operator, or assertion cold, OR (b) relies "
+                "on a hollow convention assertion (such as declaring a topic "
+                "'the natural next step' or 'a standard question to ask') "
+                "instead of a concrete unresolved limitation from the "
+                "preceding result, OR (c) poses a compressed transition "
+                "question jumping to a new ambient category while skipping the "
+                "intermediate embedding or pairing premise linking them, OR "
+                "(d) poses a question and immediately proposes a nontrivial "
+                "candidate space, pairing, or operator formula as a spoiler "
+                "while leaving unstated what constraint or cancellation "
+                "motivates that specific candidate."
             ),
             "false_description": (
                 "Paragraph [{block_id}] either interprets or reflects on the "
-                "just-proved result (a remark, direct consequence, or structural "
-                "takeaway), OR articulates a concrete unresolved mathematical "
-                "limitation or question grounded in the preceding result together "
-                "with any intermediate embedding or pairing premise needed to "
-                "pose it, OR smoothly previews the following subsection."
+                "just-proved result (a remark, direct consequence, or "
+                "structural takeaway), OR articulates a concrete unresolved "
+                "mathematical limitation or question grounded in the preceding "
+                "result together with any intermediate embedding or pairing "
+                "premise—and when proposing a nontrivial candidate space, "
+                "pairing, or operator, explains first what constraint, "
+                "symmetry, or cancellation leads to that candidate—OR smoothly "
+                "previews the following subsection."
             ),
         },
         prescription=(
-            "Ground this post-result transition in a concrete unresolved "
-            "limitation or question arising from the preceding result (removing "
-            "hollow convention assertions such as 'the natural next step'), and "
-            "state any intermediate embedding or pairing premise before posing "
-            "a question about a new category."
+            "Ground this transition in a concrete unresolved limitation or "
+            "question arising from the preceding result (removing hollow "
+            "convention assertions such as 'the natural next step'), state "
+            "any intermediate embedding or pairing premise before introducing "
+            "a new category, and when proposing a nontrivial candidate space, "
+            "pairing, or operator, derive it from the constraint or "
+            "cancellation that motivates that choice rather than dropping the "
+            "candidate as a spoiler."
         ),
     ),
     QuestionTemplate(

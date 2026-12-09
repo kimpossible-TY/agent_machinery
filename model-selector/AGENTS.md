@@ -1,6 +1,6 @@
 # Model Selector
 
-Read /Users/taeyoung/Developer/agent_skills/GLOBAL.md for shared development guidance.
+Read ~/Developer/agent_skills/GLOBAL.md for shared development guidance.
 
 This program recommends execution profiles. PM owns task execution and DAG scheduling.
 Do not build another orchestration service. Provider calls require explicit `--live`.

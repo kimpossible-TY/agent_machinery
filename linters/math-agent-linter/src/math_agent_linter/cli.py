@@ -1,4 +1,4 @@
-"""Command-line interface for math-agent-linter (`section-check`, `reader-check`, `document-check`, `render-excerpt`)."""
+"""Command-line interface for math-agent-linter (`section-check`, `reader-check`, `document-check`, `render-excerpt`, `extract-flow`)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,21 @@ from typing import Any, Sequence
 
 from math_agent_linter.catalog import build_questions
 from math_agent_linter.engine import (
+    DEFAULT_AGY_EFFORT,
+    DEFAULT_AGY_MODEL,
+    DEFAULT_AGY_TIMEOUT_SEC,
+    DEFAULT_FLOW_BATCH_SIZE,
+    DEFAULT_GENAI_MODEL,
+    DEFAULT_MAX_BATCH_CHARS,
+    AgyFlowBackend,
     DecisionClient,
+    FlowExtractionError,
+    GenAIFlowBackend,
     MockGenAIClient,
     RenderError,
     RenderedArtifact,
     evaluate_document,
+    extract_chapter_flow,
     render_section_excerpt,
     render_typst_document,
 )
@@ -592,12 +602,186 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON summary.",
     )
 
+    # Narrative flow map extractor: extract-flow
+    flow = subparsers.add_parser(
+        "extract-flow",
+        help="Extract English fractal logical flow map (role + gist) into .lagrangian/chapter-flow.json.",
+    )
+    flow.add_argument(
+        "target",
+        help="Path to a .typ file or directory containing .typ files.",
+    )
+    flow.add_argument(
+        "--out",
+        default=None,
+        help="Output JSON path (default: <repo_root or target_dir>/.lagrangian/chapter-flow.json).",
+    )
+    flow.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional Typst project root for relative paths and cross-file references.",
+    )
+    flow.add_argument(
+        "--backend",
+        choices=("agy", "genai"),
+        default="agy",
+        help="Extraction backend (default: agy).",
+    )
+    flow.add_argument(
+        "--model",
+        default=None,
+        help=(
+            f"Optional model override (defaults: {DEFAULT_AGY_MODEL} for agy, "
+            f"{DEFAULT_GENAI_MODEL} for genai)."
+        ),
+    )
+    flow.add_argument(
+        "--effort",
+        default=DEFAULT_AGY_EFFORT,
+        help=f"Reasoning effort for agy backend (default: {DEFAULT_AGY_EFFORT}).",
+    )
+    flow.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_FLOW_BATCH_SIZE,
+        help=f"Maximum subsections per backend batch call (default: {DEFAULT_FLOW_BATCH_SIZE}).",
+    )
+    flow.add_argument(
+        "--max-batch-chars",
+        type=int,
+        default=DEFAULT_MAX_BATCH_CHARS,
+        help=f"Maximum prompt characters per backend batch call (default: {DEFAULT_MAX_BATCH_CHARS}).",
+    )
+    flow.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_AGY_TIMEOUT_SEC,
+        help=f"Timeout in seconds per agy batch call (default: {DEFAULT_AGY_TIMEOUT_SEC}).",
+    )
+    flow.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass incremental SHA-256 cache reuse and re-extract all subsections.",
+    )
+    flow.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Parse subsections and simulate incremental merge with offline mock without writing --out.",
+    )
+    flow.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON summary.",
+    )
+
     return parser
+
+
+def _infer_dir_repo_root(target_dir: Path) -> Path | None:
+    resolved = target_dir.resolve()
+    for cand in (resolved, *list(resolved.parents)[:3]):
+        if (cand / "main.typ").is_file():
+            return cand
+    return resolved
+
+
+def _run_extract_flow(args: argparse.Namespace) -> int:
+    target_path = Path(args.target)
+    if not target_path.exists():
+        print(f"Error: target path not found: {target_path}", file=sys.stderr)
+        return 2
+
+    repo_root = Path(args.repo_root) if args.repo_root else None
+    if repo_root is None:
+        repo_root = (
+            _infer_book_repo_root(target_path)
+            if target_path.is_file()
+            else _infer_dir_repo_root(target_path)
+        )
+
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        base_dir = (
+            repo_root
+            if repo_root is not None
+            else (target_path if target_path.is_dir() else target_path.parent)
+        )
+        out_path = base_dir / ".lagrangian" / "chapter-flow.json"
+
+    backend = None
+    if not args.dry_run:
+        if args.backend == "agy":
+            cwd = repo_root or (target_path if target_path.is_dir() else target_path.parent)
+            backend = AgyFlowBackend(
+                model=args.model or DEFAULT_AGY_MODEL,
+                effort=args.effort,
+                timeout_sec=args.timeout,
+                cwd=cwd,
+            )
+        else:
+            backend = GenAIFlowBackend(model=args.model or DEFAULT_GENAI_MODEL)
+
+    try:
+        result = extract_chapter_flow(
+            target_path,
+            out_path=out_path,
+            repo_root=repo_root,
+            backend=backend,
+            batch_size=args.batch_size,
+            max_batch_chars=args.max_batch_chars,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except FlowExtractionError as exc:
+        print(f"Error extracting chapter flow: {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        payload = {
+            "command": "extract-flow",
+            "target": str(target_path),
+            "out_path": str(result.out_path),
+            "dry_run": bool(args.dry_run),
+            "backend": result.flow_map.backend,
+            "model": result.flow_map.model,
+            "lang": result.flow_map.lang,
+            "stats": {
+                "files_scanned": result.stats.files_scanned,
+                "files_emitted": result.stats.files_emitted,
+                "sections_found": result.stats.sections_found,
+                "reused": result.stats.reused,
+                "extracted": result.stats.extracted,
+                "batches": result.stats.batches,
+                "total_beats": result.stats.total_beats,
+                "total_proof_steps": result.stats.total_proof_steps,
+                "written": result.stats.written,
+            },
+            "files": [f.model_dump(mode="json") for f in result.flow_map.files],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        mode_tag = " [DRY-RUN]" if args.dry_run else ""
+        print(
+            f"Chapter flow{mode_tag}: {result.stats.sections_found} sections "
+            f"(files_emitted={result.stats.files_emitted}, reused={result.stats.reused}, "
+            f"extracted={result.stats.extracted}, batches={result.stats.batches}, "
+            f"beats={result.stats.total_beats}, proof_steps={result.stats.total_proof_steps})"
+        )
+        print(f"Output: {result.out_path} (written={result.stats.written})")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "extract-flow":
+        return _run_extract_flow(args)
 
     target_path = Path(args.file)
     if not target_path.is_file():

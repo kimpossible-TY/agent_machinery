@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -19,7 +20,12 @@ from test_server import server
 from test_stdio import Client
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCER = Path('/Users/taeyoung/Documents/Codex/2026-11-15/task/revmux-manual-runner')
+PRODUCER = Path(
+    os.environ.get(
+        'REVMUX_MANUAL_RUNNER_DIR',
+        str(ROOT.parent / 'revmux-manual-runner'),
+    )
+)
 PINS = {
     'runner.py': '13f180ce2d1226f021fdc119ae34db1e15c0a71080ec3245d06c3f2cae84b2aa',
     'contract.schema.json': '8edbc3a3aa893eb47999f09e1e2f2115392d32b1fa80657dce83e55656fcf522',
@@ -40,6 +46,8 @@ def fingerprint(root):
 class OfflineIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not PRODUCER.is_dir():
+            raise unittest.SkipTest(f'External producer directory not found: {PRODUCER}')
         # Missing or changed producer inputs fail this integration check explicitly.
         cls.original_tree = fingerprint(PRODUCER)
         cls.inputs = {name: (PRODUCER / name).read_bytes() for name in PINS}

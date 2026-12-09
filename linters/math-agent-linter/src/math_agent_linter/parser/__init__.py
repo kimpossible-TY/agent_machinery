@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from math_agent_linter.lexicon import (
+    check_formulaic_purpose_staccato,
     check_lexicon_deterministically,
     discover_lexicon_path,
     load_project_lexicon,
@@ -61,9 +62,18 @@ def _select_reader_blocks(
         and not b.metadata.get("in_proof")
         and not b.metadata.get("in_statement")
         and bool(b.metadata.get("after_theorem_or_proof"))
-        and str(b.metadata.get("preceding_block_type") or "")
-        in ("theorem", "proposition", "lemma", "corollary", "proof")
-        and int(b.metadata.get("word_count", 0)) >= 6
+        and (
+            (
+                str(b.metadata.get("preceding_block_type") or "")
+                in ("theorem", "proposition", "lemma", "corollary", "proof")
+                and int(b.metadata.get("word_count", 0)) >= 6
+            )
+            or (
+                str(b.metadata.get("preceding_block_type") or "") == "definition"
+                and bool(b.metadata.get("equation_ids"))
+                and int(b.metadata.get("word_count", 0)) >= 20
+            )
+        )
         and (subsection_id is None or b.subsection_id == subsection_id)
     ]
     transition_ids = {b.block_id for b in transition_paras}
@@ -335,6 +345,14 @@ def parse_typst_text(
             if lexicon_obj is not None
             else []
         )
+        det_defects.extend(
+            check_formulaic_purpose_staccato(
+                text,
+                blocks=all_blocks,
+                subsection_id=target_s.subsection_id,
+            )
+        )
+        det_defects.sort(key=lambda d: (d.line_start, d.template_id, d.block_id))
         return ParsedDocument(
             target_path=target_path,
             mode=mode,
@@ -361,6 +379,13 @@ def parse_typst_text(
         if lexicon_obj is not None
         else []
     )
+    det_defects_doc.extend(
+        check_formulaic_purpose_staccato(
+            text,
+            blocks=all_blocks,
+        )
+    )
+    det_defects_doc.sort(key=lambda d: (d.line_start, d.template_id, d.block_id))
     return ParsedDocument(
         target_path=target_path,
         mode=mode,

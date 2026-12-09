@@ -648,6 +648,94 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(hist["transitions"][-1]["from_state"], "GATING")
         self.assertEqual(hist["transitions"][-1]["to_state"], "DONE")
 
+    def test_gate_surfaces_non_blocking_warnings_on_pass(self) -> None:
+        warning_linter = _write_executable(
+            self.bin_dir / "warn-math-linter",
+            textwrap.dedent(
+                """\
+                #!/opt/homebrew/bin/python3 -B
+                import argparse
+                import json
+                import sys
+
+                p = argparse.ArgumentParser()
+                sub = p.add_subparsers(dest="mode", required=True)
+                for name in ("section-check", "reader-check", "document-check"):
+                    sp = sub.add_parser(name)
+                    sp.add_argument("file")
+                    sp.add_argument("--subsection", default="S01")
+                    sp.add_argument("--lines", default=None)
+                    sp.add_argument("--repo-root", default=None)
+                    sp.add_argument("--glossary", default=None)
+                    sp.add_argument("--all-proof-paragraphs", action="store_true")
+                    sp.add_argument("--dry-run", action="store_true")
+                    sp.add_argument("--json", action="store_true")
+                args = p.parse_args()
+
+                a, b = (int(x) for x in args.lines.split(":", 1))
+                advisory = (
+                    [
+                        {
+                            "block_id": "P01",
+                            "line_start": 12,
+                            "line_end": 18,
+                            "template_id": "P_missing_paragraph_break",
+                            "severity": "major",
+                            "defect_probability": 0.61,
+                            "confidence": 0.61,
+                            "prescription": "Split long motivation paragraph.",
+                        }
+                    ]
+                    if args.mode == "section-check"
+                    else []
+                )
+                report = {
+                    "mode": args.mode,
+                    "target_path": args.file,
+                    "overall_score": 0.90,
+                    "passed": True,
+                    "tier1_math_gate_passed": True,
+                    "quantitative_signals": {},
+                    "subsection_scores": {args.subsection: 0.90},
+                    "defects": advisory,
+                    "low_confidence_review_flags": [],
+                    "raw_answers": {},
+                    "scoped_line_range": [a, b],
+                    "scoped_score": 0.90,
+                    "scoped_passed": True,
+                    "scoped_defects": advisory,
+                    "reader_paragraphs": [],
+                }
+                print(json.dumps(report))
+                sys.exit(0)
+                """
+            ),
+        )
+        target = self.repo_dir / "clean.typ"
+        target.write_text((FIXTURES_DIR / "completeness_repaired.typ").read_text(encoding="utf-8"), encoding="utf-8")
+
+        rc_json, out_json, err_json = self._invoke_cli(
+            ["gate", str(target), "--lines", "10:30", "--repo-root", str(self.repo_dir), "--json"],
+            extra_env={"MATH_RUNNER_MATH_LINTER_BIN": str(warning_linter)},
+        )
+        self.assertEqual(rc_json, 0, err_json)
+        rep = json.loads(out_json)
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["defect_count"], 0)
+        self.assertEqual(rep["defects"], [])
+        self.assertEqual(rep["repair_targets"], [])
+        self.assertEqual(rep["warning_count"], 1)
+        self.assertEqual(rep["warnings"][0]["template_id"], "P_missing_paragraph_break")
+
+        rc_txt, out_txt, err_txt = self._invoke_cli(
+            ["gate", str(target), "--lines", "10:30", "--repo-root", str(self.repo_dir)],
+            extra_env={"MATH_RUNNER_MATH_LINTER_BIN": str(warning_linter)},
+        )
+        self.assertEqual(rc_txt, 0, err_txt)
+        self.assertIn("PASS (1 warning)", out_txt)
+        self.assertIn("Warnings (1, non-blocking):", out_txt)
+        self.assertIn("P_missing_paragraph_break (0.61)", out_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ ID와 hash는 결과를 만들기 전에 고정한다. patch digest는 Git revis
 시험 컨트롤러가 `new_stage()`로 생성한 `.staged-test-work/session-*` root를 다음 argv에 넣는다. root는 절대·canonical 경로여야 하며 도구 호출자는 이를 선택하거나 변경할 수 없다.
 
 ```text
-python3 -B /Users/taeyoung/Developer/agent_machinery/revmux-results-mcp/server.py --staged-test <TEST_ROOT>
+python3 -B "$AGENT_MACHINERY_ROOT/revmux-results-mcp/server.py" --staged-test <TEST_ROOT>
 ```
 
 공개 도구는 `get_staged_review_result` 하나다. 초기화 완료 후 다음 네 인수만 허용한다. 추가 필드·다른 ID/hash·bool/int 타입 혼동·path/project/command/env는 거부한다.
@@ -83,7 +83,7 @@ python3 -I -B -m unittest discover -s tests -p test_staged_adapter_coupling.py -
 python3 -I -B -m unittest discover -s tests -v
 ```
 
-결합 시험은 이미 독립 검증한 `/Users/taeyoung/Developer/revmux-staged-coupling-20261115/revmux-manual-runner-staged` 사본을 사용한다. 실행 전에 producer 코드의 SHA-256을 초기 manifest와 대조한다. **새 정식 MCP `server.py`를 실제 subprocess로 시작**한 다음 producer의 기존 `new_stage()`와 `StagedSession.run(..., _test_transport=TestDouble(...))`를 실행한다. root를 유지한 채 동일 stdio PID의 `not_started → incomplete → pending alias 거부 → terminal`과 원본 envelope 바이트를 비교한다. 정상·무발견·실패·timeout·모의 EPERM 및 ID/hash/파일 거부를 검증한다. fixture를 교체하거나 성공 봉투를 손으로 만들지 않는다. 별도 root를 만들고 종료 때 지우는 standalone harness CLI를 먼저 실행해 그 뒤 다른 root를 조회하는 것은 이 연결 시험을 대체하지 않는다.
+결합 시험은 이미 독립 검증한 `~/Developer/revmux-staged-coupling-20261115/revmux-manual-runner-staged` 사본을 사용한다. 실행 전에 producer 코드의 SHA-256을 초기 manifest와 대조한다. **새 정식 MCP `server.py`를 실제 subprocess로 시작**한 다음 producer의 기존 `new_stage()`와 `StagedSession.run(..., _test_transport=TestDouble(...))`를 실행한다. root를 유지한 채 동일 stdio PID의 `not_started → incomplete → pending alias 거부 → terminal`과 원본 envelope 바이트를 비교한다. 정상·무발견·실패·timeout·모의 EPERM 및 ID/hash/파일 거부를 검증한다. fixture를 교체하거나 성공 봉투를 손으로 만들지 않는다. 별도 root를 만들고 종료 때 지우는 standalone harness CLI를 먼저 실행해 그 뒤 다른 root를 조회하는 것은 이 연결 시험을 대체하지 않는다.
 
 외부 개발 사본 의존성은 시험 전용이다. 서버는 그 경로나 코드를 import하지 않는다. 사본이 없거나 pin이 다르면 결합 시험은 실패하며 조용히 skip하지 않는다. 병행 실행기 변경을 검증할 때는 새 코드·고정 입력·스키마를 먼저 대조하고 독립 시험 사본의 pin을 검토해야 한다. 결과가 잘 맞게 보이도록 임의로 marker/hash를 변경하지 않는다.
 

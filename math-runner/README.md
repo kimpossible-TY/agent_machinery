@@ -1,8 +1,8 @@
 # `math-runner` (v0.1.0)
 
-Standalone pure-Python (`/opt/homebrew/bin/python3 -B` stdlib) + SQLite WAL deterministic state machine for 4-stage mathematical Typst gating, authoring, and two-tier context-isolated repair (`ARCHITECT_REWRITE` + `SCOPED_FIX_LOOP`) over an In-Memory Span-Splicing ACI.
+Standalone pure-Python (`python3 -B` stdlib) + SQLite WAL deterministic state machine for 4-stage mathematical Typst gating, authoring, and two-tier context-isolated repair (`ARCHITECT_REWRITE` + `SCOPED_FIX_LOOP`) over an In-Memory Span-Splicing ACI.
 
-Installed on `PATH` at `~/.local/bin/math-runner` → `/Users/taeyoung/Developer/agent_machinery/math-runner/bin/math-runner`.
+Installed on `PATH` at `~/.local/bin/math-runner` → `$AGENT_MACHINERY_ROOT/math-runner/bin/math-runner`.
 
 Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes:
 - Zero `task-planner` `plan.json` boilerplate, zero git worktree overhead, zero software-engineering personas, zero resident daemon.
@@ -89,7 +89,7 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 
 ## State & Environment Variables
 
-- `MATH_RUNNER_STATE_DIR` (or `--state-dir`): override state directory (default: `/Users/taeyoung/Developer/agent_machinery/math-runner/state`)
+- `MATH_RUNNER_STATE_DIR` (or `--state-dir`): override state directory (default: `$AGENT_MACHINERY_ROOT/math-runner/state`)
 - `MATH_RUNNER_DB` (or `--db`): override SQLite DB path (default: `$STATE_DIR/math_runner.sqlite3`)
 - `MATH_RUNNER_CODEX_BIN`, `MATH_RUNNER_AGY_BIN`, `MATH_RUNNER_OPENCODE_BIN`: override CLI binary paths (useful for isolated tests)
 - `MATH_RUNNER_TYPST_LINT_BIN`, `MATH_RUNNER_MATH_LINTER_BIN`: override linter executable paths
@@ -99,6 +99,6 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 ## Running Tests
 
 ```sh
-cd /Volumes/devSSD/Developer/agent_machinery/math-runner
-PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v
+cd "$AGENT_MACHINERY_ROOT/math-runner"
+PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```

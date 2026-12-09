@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "repo_root_env_var": "PDE_REPO_ROOT",
-  "default_repo_root": "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations",
+  "default_repo_root": "~/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations",
   "pass_threshold_default": 0.75,
   "documents": [
     {

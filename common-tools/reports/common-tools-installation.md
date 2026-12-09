@@ -4,7 +4,7 @@
 
 ## 설치 위치와 변경 파일
 
-실행 파일: `/Users/taeyoung/Developer/agent_machinery/common-tools/bin/omb-common`
+실행 파일: `$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common`
 
 새 파일:
 - common-tools/common_tools.py — 표준 라이브러리 기반 조회·검증 구현
@@ -15,7 +15,7 @@
 - common-tools/tests/test_common.py — 정상/실패 경계 시험
 
 기존 변경 파일:
-- `/Users/taeyoung/Developer/agent_skills/GLOBAL.md` 끝에 공통 도구 절 추가. 원래 바이트를 그대로 보존한 뒤 추가했으며 이전 파일은 [비공개 작업 기록](../archive/2026-11-16/GLOBAL.before-common-tools.md)에 보관했다.
+- `~/Developer/agent_skills/GLOBAL.md` 끝에 공통 도구 절 추가. 원래 바이트를 그대로 보존한 뒤 추가했으며 이전 파일은 [비공개 작업 기록](../archive/2026-11-16/GLOBAL.before-common-tools.md)에 보관했다.
 
 이 설치 디렉터리는 Git 저장소가 아니므로 커밋을 만들지 않았다.
 

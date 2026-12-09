@@ -17,11 +17,24 @@ from math_agent_linter.parser import (
 )
 
 PDE_ROOT = Path(
-    "/Users/taeyoung/Documents/Department_of_Defense_Typst/study/Partial_Differential_Equations"
-)
-CANDIDATE_4_1 = Path(
-    "/Volumes/devSSD/Developer/agent_machinery/linters/typst-linter/"
-    "validation/TL-HANDOFF-20261116-01/candidate-sources/chapter 4/4.1.typ"
+    os.environ.get("PDE_REPO_ROOT")
+    or os.environ.get("MATH_CORPUS_ROOT")
+    or (
+        Path.home()
+        / "Documents"
+        / "Department_of_Defense_Typst"
+        / "study"
+        / "Partial_Differential_Equations"
+    )
+).expanduser()
+CANDIDATE_4_1 = (
+    Path(__file__).resolve().parents[2]
+    / "typst-linter"
+    / "validation"
+    / "TL-HANDOFF-20261116-01"
+    / "candidate-sources"
+    / "chapter 4"
+    / "4.1.typ"
 )
 FIXTURE_4_1 = (
     Path(__file__).resolve().parent

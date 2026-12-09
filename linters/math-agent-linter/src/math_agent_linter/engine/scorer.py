@@ -45,6 +45,7 @@ CORE_MAJOR_TEMPLATES: frozenset[str] = frozenset(
         "P_spurious_paragraph_break",
         "L_avoided_register_term",
         "L_unintroduced_term",
+        "L_formulaic_purpose_staccato",
         "V_unambiguous_mapping",
         "V_rendered_legibility",
     }
@@ -95,6 +96,7 @@ TIER_A_SINGLE_HIT_TEMPLATES: frozenset[str] = frozenset(
         "P_missing_justification",
         "L_avoided_register_term",
         "L_unintroduced_term",
+        "L_formulaic_purpose_staccato",
     }
 )
 
@@ -168,6 +170,9 @@ class ScoringConfig:
     local_concentration_prob_threshold: float = 0.60
     local_concentration_conf_threshold: float = 0.60
     local_concentration_min_defects: int = 3
+    local_concentration_two_hit_max_prob: float = 0.70
+    local_concentration_two_hit_second_prob: float = 0.55
+    local_concentration_two_hit_sum_prob: float = 1.30
     # Quantitative structural density thresholds
     quant_min_prose_per_theorem: float = 7.0
     quant_multi_proof_min_lines: float = 18.0
@@ -539,13 +544,9 @@ def evaluate_local_block_concentration(
                     break
 
     grouped: dict[str, list[DefectItem]] = {}
+    grouped_two_hit: dict[str, list[DefectItem]] = {}
     for d in defects:
         if d.template_id not in _CONCENTRATION_ELIGIBLE_TEMPLATES:
-            continue
-        if (
-            d.defect_probability < cfg.local_concentration_prob_threshold
-            or d.confidence < cfg.local_concentration_conf_threshold
-        ):
             continue
         blk = blocks_by_id.get(d.block_id)
         if blk is None:
@@ -566,13 +567,47 @@ def evaluate_local_block_concentration(
                     group_bid = str(parent_bid)
         if group_bid is None:
             continue
-        grouped.setdefault(group_bid, []).append(d)
+        if (
+            d.defect_probability >= cfg.local_concentration_prob_threshold
+            and d.confidence >= cfg.local_concentration_conf_threshold
+        ):
+            grouped.setdefault(group_bid, []).append(d)
+        if (
+            d.defect_probability >= cfg.local_concentration_two_hit_second_prob
+            and d.confidence >= cfg.local_concentration_two_hit_second_prob
+        ):
+            grouped_two_hit.setdefault(group_bid, []).append(d)
 
     concentrated: list[dict[str, Any]] = []
-    for group_bid, grp_defects in grouped.items():
-        distinct_tids = sorted({d.template_id for d in grp_defects})
-        if len(distinct_tids) < cfg.local_concentration_min_defects:
+    for group_bid in sorted(set(grouped) | set(grouped_two_hit)):
+        three_defects = grouped.get(group_bid, [])
+        three_tids = sorted({d.template_id for d in three_defects})
+        has_three_hit = len(three_tids) >= cfg.local_concentration_min_defects
+
+        two_defects = grouped_two_hit.get(group_bid, [])
+        best_by_tid: dict[str, DefectItem] = {}
+        for d in two_defects:
+            prev = best_by_tid.get(d.template_id)
+            if prev is None or d.defect_probability > prev.defect_probability:
+                best_by_tid[d.template_id] = d
+        has_two_hit = False
+        if len(best_by_tid) >= 2:
+            top_two = sorted(
+                best_by_tid.values(),
+                key=lambda item: (-item.defect_probability, item.template_id),
+            )[:2]
+            p1, p2 = top_two[0].defect_probability, top_two[1].defect_probability
+            has_two_hit = (
+                p1 >= cfg.local_concentration_two_hit_max_prob
+                and p2 >= cfg.local_concentration_two_hit_second_prob
+                and (p1 + p2) >= cfg.local_concentration_two_hit_sum_prob
+            )
+
+        if not (has_three_hit or has_two_hit):
             continue
+
+        grp_defects = three_defects if has_three_hit else list(best_by_tid.values())
+        distinct_tids = sorted({d.template_id for d in grp_defects})
         grp_blk = blocks_by_id[group_bid]
         concentrated.append(
             {

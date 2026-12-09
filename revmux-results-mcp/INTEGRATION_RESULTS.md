@@ -12,7 +12,7 @@ python3 -B -m unittest discover -s tests -v
 
 ## 고정 입력과 정렬
 
-원본 producer는 `/Users/taeyoung/Documents/Codex/2026-11-15/task/revmux-manual-runner`입니다. `runner.py`, `contract.schema.json`, `fixtures/source.txt`, `fixtures/patch.diff`를 읽고 [MOCK_PROVENANCE.json](MOCK_PROVENANCE.json)의 SHA-256과 대조했습니다. 기대값은 producer의 코드 상수와 스키마에서 도출하고 패치·소스의 바이트 해시로 검증했으며, 반환 결과로부터 생성하지 않았습니다.
+원본 producer는 `$AGENT_MACHINERY_ROOT/revmux-manual-runner`입니다. `runner.py`, `contract.schema.json`, `fixtures/source.txt`, `fixtures/patch.diff`를 읽고 [MOCK_PROVENANCE.json](MOCK_PROVENANCE.json)의 SHA-256과 대조했습니다. 기대값은 producer의 코드 상수와 스키마에서 도출하고 패치·소스의 바이트 해시로 검증했으며, 반환 결과로부터 생성하지 않았습니다.
 
 | 항목 | 값 |
 | --- | --- |

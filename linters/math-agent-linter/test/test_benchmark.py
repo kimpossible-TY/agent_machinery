@@ -89,7 +89,7 @@ class TestManifestIntegrity:
         assert resolve_repo_root(manifest, override=cli_dir) == cli_dir
 
         monkeypatch.delenv("PDE_REPO_ROOT", raising=False)
-        assert resolve_repo_root(manifest) == Path(manifest["default_repo_root"])
+        assert resolve_repo_root(manifest) == Path(manifest["default_repo_root"]).expanduser()
 
     def test_all_manifest_files_and_subsection_spans_exist(self) -> None:
         manifest = load_manifest(DEFAULT_MANIFEST_PATH)

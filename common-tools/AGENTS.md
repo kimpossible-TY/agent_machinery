@@ -1,5 +1,5 @@
 # Common tools
-Read /Users/taeyoung/Developer/agent_skills/GLOBAL.md.
+Read ~/Developer/agent_skills/GLOBAL.md.
 Keep this CLI standard-library-only, on demand and read-only against supplied targets.
 Reuse Task Planner/Model Selector contracts; do not create another orchestrator or model manager.
 Never equate observation success, fixture results or zero-test logs with verified task completion.
