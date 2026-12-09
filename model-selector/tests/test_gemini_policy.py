@@ -72,7 +72,7 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertTrue(non_gemini_ids.issubset(by_id))
         self.assertEqual(
             {k: by_id["opencode-deepseek-ultrafast"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group")},
-            {"id": "opencode-deepseek-ultrafast", "executor": "opencode", "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast", "effort": "default", "capability_tier": 3, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "opengateway"},
+            {"id": "opencode-deepseek-ultrafast", "executor": "opencode", "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast", "effort": "default", "capability_tier": 2, "usage_rank": 2, "latency_rank": 1, "priority": 5, "quota_group": "opengateway"},
         )
         self.assertEqual(
             {k: by_id["opencode-ergo"][k] for k in ("id", "executor", "model", "effort", "capability_tier", "usage_rank", "latency_rank", "priority", "quota_group", "fallback_only")},
@@ -112,7 +112,7 @@ class GeminiPolicyTests(unittest.TestCase):
         cases = [
             ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
             ("implementation", 2, ["opencode-deepseek-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
-            ("implementation", 3, ["opencode-deepseek-ultrafast", "codex-sol", "agy-neon-high", "opencode-neon-high"]),
+            ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("math", 2, ["codex-sol", "agy-neon-high"]),
             ("analysis", 2, ["agy-neon-high", "opencode-neon-high", "codex-terra"]),
@@ -214,11 +214,32 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertEqual(res_fb["selection"]["id"], "synth-fb-a")
         self.assertEqual([f["id"] for f in res_fb["fallbacks"]], ["synth-fb-b"])
 
-        # Explicit requested_profile overrides fallback_only and bypasses classification
+        # Explicit requested_profile overrides fallback_only and bypasses classification,
+        # while preserving eligible non-fallback_only profiles at >= chosen capability_tier
+        # so runner retry escalation and 429/timeout fallback remain functional.
         explicit = route({**self.base_task, "requested_profile": "synth-fb-b"}, synthetic_catalog)
         self.assertEqual(explicit["status"], "assigned")
         self.assertEqual(explicit["selection"]["id"], "synth-fb-b")
         self.assertEqual(explicit["reason_codes"], ["user_selected_profile"])
+        self.assertEqual([f["id"] for f in explicit["fallbacks"]], ["primary-a", "primary-b"])
+
+        # Real local catalog: requested_profile=opencode-deepseek-ultrafast keeps eligible
+        # >= capability_tier peers + tier-3 escalation fallbacks, and excludes lower-tier
+        # profiles and fallback_only opencode-ergo.
+        local_active = self.activated_catalog()
+        explicit_og = route(
+            {**self.base_task, "routing_intent": "implementation", "requested_profile": "opencode-deepseek-ultrafast"},
+            local_active,
+        )
+        self.assertEqual(explicit_og["status"], "assigned")
+        self.assertEqual(explicit_og["selection"]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual(explicit_og["reason_codes"], ["user_selected_profile"])
+        og_fb_ids = [f["id"] for f in explicit_og["fallbacks"]]
+        self.assertIn("codex-sol", og_fb_ids)
+        self.assertIn("agy-neon-high", og_fb_ids)
+        self.assertNotIn("opencode-ergo", og_fb_ids)
+        self.assertNotIn("codex-luna", og_fb_ids)
+        self.assertNotIn("opencode-deepseek", og_fb_ids)
 
     def test_google_quota_block_excludes_all_gemini_across_executors(self):
         gemini_ids = {p["id"] for p in self.local_catalog["profiles"] if p["quota_group"] == "google-primary"}

@@ -232,9 +232,18 @@ def route(task, catalog, response=None):
     candidates = eligible(task, catalog)
     explicit = task.get("requested_profile")
     if explicit:
-        candidates = [p for p in candidates if p["id"] == explicit]
-        if not candidates:
+        selected = [p for p in candidates if p["id"] == explicit]
+        if not selected:
             return stop("unavailable", "requested_profile_not_eligible")
+        chosen = selected[0]
+        fallbacks = [
+            p for p in candidates
+            if p["id"] != chosen["id"]
+            and not p.get("fallback_only", False)
+            and p["capability_tier"] >= chosen["capability_tier"]
+        ]
+        sort_candidates(fallbacks, task, catalog)
+        candidates = [chosen, *fallbacks]
         assessment = {"spec_status": "not_evaluated"}
         reason = "user_selected_profile"
     else:
