@@ -30,7 +30,7 @@ use `effort: "model-defined"`.
 | `codex-terra` | `codex` / `gpt-6.1-terra` | `high` | 2 | Normal coding | `chatgpt-primary` |
 | `codex-sol` | `codex` / `gpt-6.1-sol` | `high` | 3 | Complex coding, review, math | `chatgpt-primary` |
 | `codex-sol-deep` | `codex` / `gpt-6.1-sol` | `xhigh` | 3 | Deep coding / reasoning | `chatgpt-primary` |
-| `opencode-deepseek-ultrafast` | `opencode` / `opengateway/deepseek/deepseek-v4.1-flash-ultrafast` | `default` | 3 | Primary implementation worker via OpenGateway (escalates to Sol/Neon) | `opengateway` |
+| `opencode-deepseek-ultrafast` | `opencode` / `opengateway/deepseek/deepseek-v4.1-flash-ultrafast` | `default` | 2 | Primary Tier 1-2 implementation worker & lightweight fix worker via OpenGateway (Tier 3 routes straight to Sol/Neon) | `opengateway` |
 | `opencode-ergo` | `opencode` / `amazon-bedrock/global.amazon.ergo-1.0` | `default` | 3 | Fallback-only implementation worker (`fallback_only: true`, cost-capped) | `aws-bedrock` |
 | `opencode-deepseek` | `opencode` / `opencode/deepseek-v4.1-flash-free` | `default` | 1 | Small documents/configuration | `opencode-free` |
 | `agy-hydrogen-low` | `agy` / `gemini-4-hydrogen-low` | `low` | 1 | Routine / simple tasks | `google-primary` |

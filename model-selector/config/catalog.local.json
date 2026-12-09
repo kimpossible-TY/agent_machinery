@@ -132,7 +132,7 @@
       "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast",
       "effort": "default",
       "quota_group": "opengateway",
-      "capability_tier": 3,
+      "capability_tier": 2,
       "usage_rank": 2,
       "latency_rank": 1,
       "priority": 5,
