@@ -253,5 +253,282 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(state_machine._pick_verifier_candidate(updated["context"], {"role": "code-reviewer"})["id"], "codex-sol")
 
 
+class TieredFixLoopRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._seq = 0
+        self.catalog_path = self.root / "catalog-tiered.json"
+        self.catalog_path.write_text(
+            json.dumps(
+                {
+                    "version": "tiered-fix-test-v1",
+                    "routing_preferences": {
+                        "implementation": ["opencode-deepseek-ultrafast", "agy-hydrogen-high", "codex-sol", "agy-neon-high"],
+                        "review": ["codex-sol", "agy-neon-high"],
+                    },
+                    "profiles": [
+                        {
+                            "id": "opencode-deepseek-ultrafast",
+                            "executor": "opencode",
+                            "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast",
+                            "effort": "default",
+                            "environment": "local",
+                            "quota_group": "opengateway",
+                            "capability_tier": 2,
+                            "usage_rank": 2,
+                            "latency_rank": 1,
+                            "priority": 5,
+                            "tools": ["repository", "shell"],
+                            "availability": "available",
+                        },
+                        {
+                            "id": "agy-hydrogen-high",
+                            "executor": "agy",
+                            "model": "gemini-4-hydrogen-high",
+                            "effort": "high",
+                            "environment": "local",
+                            "quota_group": "google-primary",
+                            "capability_tier": 2,
+                            "usage_rank": 2,
+                            "latency_rank": 2,
+                            "priority": 13,
+                            "tools": ["repository", "shell"],
+                            "availability": "available",
+                        },
+                        {
+                            "id": "codex-sol",
+                            "executor": "codex",
+                            "model": "gpt-6.1-sol",
+                            "effort": "high",
+                            "environment": "local",
+                            "quota_group": "chatgpt-primary",
+                            "capability_tier": 3,
+                            "usage_rank": 3,
+                            "latency_rank": 3,
+                            "priority": 1,
+                            "tools": ["repository", "shell"],
+                            "availability": "available",
+                        },
+                        {
+                            "id": "agy-neon-high",
+                            "executor": "agy",
+                            "model": "gemini-4-neon-high",
+                            "effort": "high",
+                            "environment": "local",
+                            "quota_group": "google-primary",
+                            "capability_tier": 3,
+                            "usage_rank": 3,
+                            "latency_rank": 3,
+                            "priority": 15,
+                            "tools": ["repository", "shell"],
+                            "availability": "available",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run_fix_loop(
+        self,
+        *,
+        last_exec: str,
+        candidates: list[dict],
+        failures: list[dict],
+        retry_before: int = 0,
+        selector_input: dict | None = None,
+        assessment: dict | None = None,
+    ) -> dict:
+        self._seq += 1
+        conn = store.connect(self.root / f"runner-{self._seq}.sqlite3")
+        self.addCleanup(conn.close)
+        run = store.create_run(
+            conn,
+            run_id=f"run-{self._seq}",
+            plan_id="p",
+            task_id="t",
+            repo_root=str(self.root),
+            base_sha="a" * 40,
+            max_retries=3,
+            context={
+                "catalog_path": str(self.catalog_path),
+                "resolved_catalog_path": str(self.catalog_path),
+                "last_exec_profile_id": last_exec,
+                "candidates": candidates,
+                "selector_input": selector_input or {"required_tools": ["repository", "shell"]},
+                "assessment": assessment or {"minimum_tier": 3, "requires_gui": False},
+                "fix_feedback": {"failures": failures},
+            },
+            now=1000,
+        )
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING", "FIX_LOOP"):
+            run = store.commit_step(
+                conn,
+                run["run_id"],
+                next_state=st,
+                reason="fixture",
+                context=run["context"],
+                retry_count=retry_before,
+                now=1000,
+            )
+        state_machine._handle_fix_loop(conn, RunnerConfig(state_dir=self.root / "state"), run, lambda: 1001)
+        return store.load_run(conn, run["run_id"])
+
+    def test_classify_fix_loop_failures_three_ways(self):
+        classify = state_machine._classify_fix_loop_failures
+        self.assertEqual(classify([]), "standard")
+        self.assertEqual(classify([{"gate": "clean_commit", "reason": "working_tree_dirty"}]), "light")
+        self.assertEqual(
+            classify([{"gate": "verification", "command": "yarn lint:readers", "timed_out": False}]),
+            "light",
+        )
+        self.assertEqual(
+            classify([
+                {
+                    "gate": "verifying",
+                    "role": "code-reviewer",
+                    "verdict": "fail",
+                    "findings": ["SHOULD_FIX: a.py:1 clean up unused helper", "NIT: a.py:5 typo"],
+                }
+            ]),
+            "light",
+        )
+        # >=3 SHOULD_FIX stays standard (not light)
+        self.assertEqual(
+            classify([
+                {
+                    "gate": "verifying",
+                    "role": "code-reviewer",
+                    "verdict": "fail",
+                    "findings": ["SHOULD_FIX: 1", "SHOULD_FIX: 2", "SHOULD_FIX: 3"],
+                }
+            ]),
+            "standard",
+        )
+        # Unit test or code-tester failure stays standard
+        self.assertEqual(
+            classify([{"gate": "verification", "command": "python3 -m unittest tests/test_app.py", "timed_out": False}]),
+            "standard",
+        )
+        self.assertEqual(
+            classify([{"gate": "verifying", "role": "code-tester", "verdict": "fail", "findings": ["SHOULD_FIX: 1"]}]),
+            "standard",
+        )
+        # Unstructured reviewer finding fails safe to standard
+        self.assertEqual(
+            classify([{"gate": "verifying", "role": "code-reviewer", "verdict": "fail", "findings": ["race condition"]}]),
+            "standard",
+        )
+        # Any BLOCKER triggers severe even when combined with mechanical failures
+        self.assertEqual(
+            classify([
+                {"gate": "clean_commit", "reason": "working_tree_dirty"},
+                {"gate": "verifying", "role": "code-reviewer", "verdict": "fail", "findings": ["BLOCKER: auth bypass"]},
+            ]),
+            "severe",
+        )
+
+    def test_tier3_light_failure_downgrades_to_tier2_and_pins_tier3_verifier_then_recovers_on_retry2(self):
+        cat_profiles = {p["id"]: p for p in json.loads(self.catalog_path.read_text(encoding="utf-8"))["profiles"]}
+        cands = [
+            {k: cat_profiles[pid][k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+            for pid in ("agy-neon-high", "codex-sol")
+        ]
+        light_failures = [
+            {"gate": "clean_commit", "reason": "working_tree_dirty"},
+            {
+                "gate": "verifying",
+                "role": "code-reviewer",
+                "verdict": "fail",
+                "findings": ["SHOULD_FIX: home.py:12 extract constant"],
+            },
+        ]
+        r1 = self._run_fix_loop(last_exec="agy-neon-high", candidates=cands, failures=light_failures, retry_before=0)
+        ctx1 = r1["context"]
+        self.assertEqual(r1["retry_count"], 1)
+        self.assertEqual(ctx1["candidates"][0]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual([c["id"] for c in ctx1["candidates"][1:]], ["agy-neon-high", "codex-sol"])
+        self.assertEqual(ctx1["fix_minimum_tier_override"], 2)
+        self.assertEqual(ctx1["verifier_profile_id"], "codex-sol")
+        self.assertEqual(ctx1["fix_routing"][-1]["action"], "downgrade")
+
+        # Verify model_selector check-candidates honors the capped dispatch tier while keeping all other checks.
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        pkt = self.root / "dispatch-pkt.json"
+        pkt.write_text(
+            json.dumps({
+                "task": {"task_id": "t", "goal": "g", "environment": "local", "required_tools": ["repository", "shell"]},
+                "candidates": ctx1["candidates"],
+                "assessment": {"minimum_tier": 2, "requires_gui": False},
+            }),
+            encoding="utf-8",
+        )
+        rc, checked, _ = state_machine.integrations.check_candidates(cfg, pkt, str(self.catalog_path), None, 1001)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["id"] for c in checked["candidates"]], ["opencode-deepseek-ultrafast", "agy-neon-high", "codex-sol"])
+
+        # If the downgraded Tier-2 retry still fails, retry 2 clears the override and escalates back to Tier-3.
+        r2 = self._run_fix_loop(
+            last_exec="opencode-deepseek-ultrafast",
+            candidates=ctx1["candidates"],
+            failures=light_failures,
+            retry_before=1,
+        )
+        ctx2 = r2["context"]
+        self.assertEqual(r2["retry_count"], 2)
+        self.assertIsNone(ctx2["fix_minimum_tier_override"])
+        self.assertIn(ctx2["candidates"][0]["id"], ("agy-neon-high", "codex-sol"))
+        self.assertEqual(ctx2["escalations"][-1]["from_profile"], "opencode-deepseek-ultrafast")
+
+    def test_tier2_light_failure_keeps_session_and_blocker_escalates_on_retry1(self):
+        cands = [
+            _cand("opencode-deepseek-ultrafast", "opengateway"),
+            _cand("agy-neon-high", "google-primary"),
+            _cand("codex-sol", "chatgpt-primary"),
+        ]
+        # Already Tier 2 + light failure -> keep same model & prompt cache (no switch)
+        r_keep = self._run_fix_loop(
+            last_exec="opencode-deepseek-ultrafast",
+            candidates=cands,
+            failures=[{"gate": "verifying", "role": "code-reviewer", "verdict": "fail", "findings": ["SHOULD_FIX: minor"]}],
+            retry_before=0,
+            assessment={"minimum_tier": 2, "requires_gui": False},
+        )
+        self.assertEqual(r_keep["context"]["candidates"][0]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual(r_keep["context"]["fix_routing"][-1]["action"], "keep_session")
+        self.assertIsNone(r_keep["context"]["fix_minimum_tier_override"])
+
+        # Tier 2 + BLOCKER -> early escalation on retry 1!
+        r_esc = self._run_fix_loop(
+            last_exec="opencode-deepseek-ultrafast",
+            candidates=cands,
+            failures=[{"gate": "verifying", "role": "code-reviewer", "verdict": "fail", "findings": ["BLOCKER: lock inversion"]}],
+            retry_before=0,
+            assessment={"minimum_tier": 2, "requires_gui": False},
+        )
+        self.assertEqual(r_esc["retry_count"], 1)
+        self.assertIn(r_esc["context"]["candidates"][0]["id"], ("agy-neon-high", "codex-sol"))
+        self.assertEqual(r_esc["context"]["escalations"][-1]["retry"], 1)
+        self.assertEqual(r_esc["context"]["fix_routing"][-1]["action"], "escalate")
+        self.assertEqual(r_esc["context"]["fix_routing"][-1]["severity"], "severe")
+
+    def test_explicit_requested_profile_never_downgrades(self):
+        cands = [_cand("agy-neon-high", "google-primary")]
+        r = self._run_fix_loop(
+            last_exec="agy-neon-high",
+            candidates=cands,
+            failures=[{"gate": "clean_commit", "reason": "working_tree_dirty"}],
+            retry_before=0,
+            selector_input={"required_tools": ["repository", "shell"], "requested_profile": "agy-neon-high"},
+        )
+        self.assertEqual([c["id"] for c in r["context"]["candidates"]], ["agy-neon-high"])
+        self.assertEqual(r["context"]["fix_routing"][-1]["action"], "keep_session")
+        self.assertIsNone(r["context"]["fix_minimum_tier_override"])
+
+
 if __name__ == "__main__":
     unittest.main()

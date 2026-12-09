@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import shutil
 import subprocess
@@ -58,6 +59,29 @@ def _path_in_allowed_writes(rel_path: str, write_paths: list[str]) -> bool:
 
 
 ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger exec profile
+LIGHT_FIX_MAX_SHOULD_FIX = 2  # <= 2 SHOULD_FIX (with 0 BLOCKER) qualifies for lightweight fix routing
+LIGHT_FIX_TARGET_TIER = 2  # Tier-2 coding worker target when downgrading mechanical/light Tier-3 fixes
+
+_BLOCKER_FINDING_RE = re.compile(
+    r"^\s*(?:\[\s*)?(?:BLOCKER|CRITICAL|MUST[_ -]?FIX)(?:\s*\])?(?:\s*[:\-—]|\b)",
+    re.IGNORECASE,
+)
+_SHOULD_FIX_FINDING_RE = re.compile(
+    r"^\s*(?:\[\s*)?SHOULD[_ -]?FIX(?:\s*\])?(?:\s*[:\-—]|\b)",
+    re.IGNORECASE,
+)
+_NIT_FINDING_RE = re.compile(
+    r"^\s*(?:\[\s*)?NIT(?:\s*\])?(?:\s*[:\-—]|\b)",
+    re.IGNORECASE,
+)
+_LIGHT_VERIFICATION_CMD_RE = re.compile(
+    r"(?:\blint\b|eslint|prettier|ruff|flake8|black\s+--check|isort\s+--check|"
+    r"check-dead-assets|check-task-evidence|check-reader-contracts|"
+    r"openspec\s+validate|git\s+diff\s+--check|link-docs\.mjs\s+--check)",
+    re.IGNORECASE,
+)
+_MECHANICAL_GATES = frozenset({"clean_commit", "verify_files", "write_scope"})
+_LIGHT_REVIEW_ROLES = frozenset({"code-reviewer", "docs-auditor"})
 
 
 def _resolve_selector_paths(
@@ -926,14 +950,19 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     )
 
 
-def _profile_strength_map(ctx: dict) -> dict[str, tuple[int, int]]:
-    """Catalog (capability_tier, usage_rank) per profile id; usage_rank orders effort within a tier."""
+def _load_catalog_dict(ctx: dict) -> dict:
     cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
     try:
         catalog = json.loads(Path(cat_path).read_text(encoding="utf-8")) if cat_path else {}
     except (OSError, ValueError):
         return {}
-    profiles = catalog.get("profiles") if isinstance(catalog, dict) else None
+    return catalog if isinstance(catalog, dict) else {}
+
+
+def _profile_strength_map(ctx: dict) -> dict[str, tuple[int, int]]:
+    """Catalog (capability_tier, usage_rank) per profile id; usage_rank orders effort within a tier."""
+    catalog = _load_catalog_dict(ctx)
+    profiles = catalog.get("profiles")
     strength: dict[str, tuple[int, int]] = {}
     for p in profiles if isinstance(profiles, list) else []:
         if not isinstance(p, dict) or not isinstance(p.get("id"), str):
@@ -943,6 +972,159 @@ def _profile_strength_map(ctx: dict) -> dict[str, tuple[int, int]]:
         except (TypeError, ValueError):
             continue
     return strength
+
+
+def _finding_severity(finding) -> str:
+    """Classify a verifier finding into 'blocker', 'should_fix', 'nit', or 'unknown'."""
+    if isinstance(finding, dict):
+        sev = str(finding.get("severity") or finding.get("priority") or "").strip().lower()
+        if sev in ("blocker", "critical", "must_fix", "must-fix", "p0"):
+            return "blocker"
+        if sev in ("should_fix", "should-fix", "major", "p1"):
+            return "should_fix"
+        if sev in ("nit", "minor", "info", "p2"):
+            return "nit"
+        text = str(finding.get("title") or finding.get("summary") or finding.get("message") or "")
+    else:
+        text = str(finding or "")
+    if _BLOCKER_FINDING_RE.search(text):
+        return "blocker"
+    if _SHOULD_FIX_FINDING_RE.search(text):
+        return "should_fix"
+    if _NIT_FINDING_RE.search(text):
+        return "nit"
+    return "unknown"
+
+
+def _classify_fix_loop_failures(failures: list | None) -> str:
+    """Deterministically classify gate failures into 'severe', 'light', or 'standard'.
+
+    - 'severe': any verifier reported a BLOCKER/CRITICAL/MUST_FIX finding -> immediate escalation.
+    - 'light': all failures are mechanical (clean_commit/write_scope/verify_files/lint) or
+      bounded review findings (code-reviewer/docs-auditor, 0 BLOCKER, <= LIGHT_FIX_MAX_SHOULD_FIX
+      SHOULD_FIX, no unclassified findings) -> eligible for Tier-2 downgrade if Tier-3 ran first,
+      otherwise keep existing Tier<=2 worker session to preserve prompt cache.
+    - 'standard': test/GUI/unknown failures, empty failures, or >=3 SHOULD_FIX -> keep worker
+      session on retry 1 and escalate on retry >= ESCALATE_FROM_RETRY.
+    """
+    if not isinstance(failures, list) or not failures:
+        return "standard"
+    has_blocker = False
+    all_light = True
+    total_should_fix = 0
+    for item in failures:
+        if not isinstance(item, dict):
+            all_light = False
+            continue
+        gate = str(item.get("gate") or "").strip().lower()
+        if gate == "verifying":
+            role = str(item.get("role") or "").strip().lower()
+            verdict = str(item.get("verdict") or "").strip().lower()
+            findings = item.get("findings")
+            findings_list = findings if isinstance(findings, list) else []
+            for f in findings_list:
+                sev = _finding_severity(f)
+                if sev == "blocker":
+                    has_blocker = True
+                    all_light = False
+                elif sev == "should_fix":
+                    total_should_fix += 1
+                elif sev == "unknown":
+                    all_light = False
+            if role not in _LIGHT_REVIEW_ROLES or verdict not in ("fail", "pass") or not findings_list:
+                all_light = False
+        elif gate in _MECHANICAL_GATES:
+            continue
+        elif gate == "verification":
+            cmd = str(item.get("command") or "")
+            if item.get("timed_out") or not _LIGHT_VERIFICATION_CMD_RE.search(cmd):
+                all_light = False
+        else:
+            all_light = False
+
+    if has_blocker:
+        return "severe"
+    if all_light and total_should_fix <= LIGHT_FIX_MAX_SHOULD_FIX:
+        return "light"
+    return "standard"
+
+
+def _downgrade_exec_candidates(ctx: dict) -> dict | None:
+    """For mechanical/light fixes after a Tier-3 attempt, delegate to an eligible Tier-2 worker.
+
+    Preserves session cache when the previous worker was already Tier <= LIGHT_FIX_TARGET_TIER,
+    respects explicit requested_profile, tools/GUI/readiness constraints, and keeps all original
+    Tier-3 candidates behind the downgraded worker as fallbacks/escalation targets.
+    """
+    sel_input = ctx.get("selector_input") if isinstance(ctx.get("selector_input"), dict) else {}
+    if sel_input.get("requested_profile"):
+        return None
+    last_id = ctx.get("last_exec_profile_id")
+    strength = _profile_strength_map(ctx)
+    if not last_id or last_id not in strength:
+        return None
+    base = strength[last_id]
+    if base[0] <= LIGHT_FIX_TARGET_TIER:
+        return None
+
+    catalog = _load_catalog_dict(ctx)
+    profiles = catalog.get("profiles")
+    if not isinstance(profiles, list):
+        return None
+    blocked_groups = set(ctx.get("blocked_quota_groups", []))
+    disabled_profiles = set(ctx.get("disabled_profiles", []))
+    req_tools = set(sel_input.get("required_tools") or [])
+    requires_gui = bool((ctx.get("assessment") or {}).get("requires_gui"))
+
+    routing_prefs = catalog.get("routing_preferences")
+    impl_order = (
+        routing_prefs.get("implementation", [])
+        if isinstance(routing_prefs, dict) and isinstance(routing_prefs.get("implementation"), list)
+        else []
+    )
+    rank = {pid: idx for idx, pid in enumerate(impl_order) if isinstance(pid, str)}
+    default_rank = len(impl_order)
+
+    eligible: list[dict] = []
+    for p in profiles:
+        if not isinstance(p, dict) or not isinstance(p.get("id"), str):
+            continue
+        pid = p["id"]
+        if p.get("availability") != "available" or p.get("environment") != "local":
+            continue
+        if p.get("fallback_only"):
+            continue
+        if p.get("quota_group") in blocked_groups or pid in disabled_profiles:
+            continue
+        if pid not in strength:
+            continue
+        cap, _ = strength[pid]
+        if cap != LIGHT_FIX_TARGET_TIER or strength[pid] >= base:
+            continue
+        ptools = set(p.get("tools") or [])
+        if not req_tools.issubset(ptools):
+            continue
+        if requires_gui and "gui" not in ptools:
+            continue
+        eligible.append(p)
+
+    if not eligible:
+        return None
+    eligible.sort(
+        key=lambda p: (
+            rank.get(p["id"], default_rank),
+            int(p.get("usage_rank", 0)),
+            int(p.get("latency_rank", 0)),
+            int(p.get("priority", 0)),
+            p["id"],
+        )
+    )
+    target = eligible[0]
+    target_cand = {k: target[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+    existing = list(ctx.get("candidates") or [])
+    ctx["candidates"] = [target_cand] + [c for c in existing if c.get("id") != target_cand["id"]]
+    ctx["fix_minimum_tier_override"] = LIGHT_FIX_TARGET_TIER
+    return {"from_profile": last_id, "to_profile": target_cand["id"]}
 
 
 def _escalate_exec_candidates(ctx: dict) -> dict | None:
@@ -1016,8 +1198,17 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     packet_path = rdir / "dispatch-candidates.json"
     dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
+    dispatch_assessment = dict(ctx.get("assessment", {}))
+    fix_tier_override = ctx.get("fix_minimum_tier_override")
+    if isinstance(fix_tier_override, int) and fix_tier_override >= 1:
+        orig_tier = dispatch_assessment.get("minimum_tier")
+        dispatch_assessment["minimum_tier"] = (
+            min(int(orig_tier), fix_tier_override)
+            if isinstance(orig_tier, int)
+            else fix_tier_override
+        )
     packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": ctx["candidates"],
-                                       "assessment": ctx.get("assessment", {})}), encoding="utf-8")
+                                       "assessment": dispatch_assessment}), encoding="utf-8")
     rc, current, _ = integrations.check_candidates(
         config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)
     if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
@@ -2423,13 +2614,62 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_bound_plan_sha"] = None
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
-    pre_esc_verifier = _pick_verifier_candidate(ctx, {"role": "default"}) if retry_count >= ESCALATE_FROM_RETRY else None
-    escalation = _escalate_exec_candidates(ctx) if retry_count >= ESCALATE_FROM_RETRY else None
-    if escalation:
-        pin_id = pre_esc_verifier["id"] if pre_esc_verifier else escalation["from_profile"]
-        ctx.setdefault("verifier_profile_id", pin_id)
-        ctx["escalations"] = [*(ctx.get("escalations") or []), {**escalation, "retry": retry_count}]
-        reason = f"retry_with_gate_feedback_escalated_to_{escalation['to_profile']}"
+    ctx["fix_minimum_tier_override"] = None
+    severity = _classify_fix_loop_failures((ctx.get("fix_feedback") or {}).get("failures"))
+    should_escalate = retry_count >= ESCALATE_FROM_RETRY or severity == "severe"
+    if should_escalate:
+        pre_esc_verifier = _pick_verifier_candidate(ctx, {"role": "default"})
+        escalation = _escalate_exec_candidates(ctx)
+        if escalation:
+            pin_id = pre_esc_verifier["id"] if pre_esc_verifier else escalation["from_profile"]
+            ctx.setdefault("verifier_profile_id", pin_id)
+            ctx["escalations"] = [*(ctx.get("escalations") or []), {**escalation, "retry": retry_count}]
+            ctx["fix_routing"] = [
+                *(ctx.get("fix_routing") or []),
+                {"retry": retry_count, "severity": severity, "action": "escalate", **escalation},
+            ]
+            reason = f"retry_with_gate_feedback_escalated_to_{escalation['to_profile']}"
+        else:
+            ctx["fix_routing"] = [
+                *(ctx.get("fix_routing") or []),
+                {
+                    "retry": retry_count,
+                    "severity": severity,
+                    "action": "keep_session",
+                    "profile": ctx.get("last_exec_profile_id"),
+                },
+            ]
+    elif severity == "light":
+        pre_dg_verifier = _pick_verifier_candidate(ctx, {"role": "default"})
+        downgrade = _downgrade_exec_candidates(ctx)
+        if downgrade:
+            pin_id = pre_dg_verifier["id"] if pre_dg_verifier else downgrade["from_profile"]
+            ctx.setdefault("verifier_profile_id", pin_id)
+            ctx["fix_routing"] = [
+                *(ctx.get("fix_routing") or []),
+                {"retry": retry_count, "severity": severity, "action": "downgrade", **downgrade},
+            ]
+            reason = f"retry_with_gate_feedback_downgraded_to_{downgrade['to_profile']}"
+        else:
+            ctx["fix_routing"] = [
+                *(ctx.get("fix_routing") or []),
+                {
+                    "retry": retry_count,
+                    "severity": severity,
+                    "action": "keep_session",
+                    "profile": ctx.get("last_exec_profile_id"),
+                },
+            ]
+    else:
+        ctx["fix_routing"] = [
+            *(ctx.get("fix_routing") or []),
+            {
+                "retry": retry_count,
+                "severity": severity,
+                "action": "keep_session",
+                "profile": ctx.get("last_exec_profile_id"),
+            },
+        ]
     return store.commit_step(
         conn,
         run["run_id"],
