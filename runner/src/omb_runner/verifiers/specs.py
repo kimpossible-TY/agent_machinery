@@ -186,6 +186,20 @@ def normalize_verification_specs(
             "required": required,
         }
 
+        if "selection" in item:
+            selection = item["selection"]
+            if not isinstance(selection, dict) or set(selection) != {"required_tools", "allowed_tiers"}:
+                raise VerifierSpecError("invalid_verifier_selection")
+            tiers = selection["allowed_tiers"]
+            tools = selection["required_tools"]
+            if not isinstance(tiers, list) or not tiers or any(type(t) is not int or t < 0 for t in tiers):
+                raise VerifierSpecError("invalid_verifier_allowed_tiers")
+            if not isinstance(tools, list) or any(not isinstance(t, str) or not t.strip() for t in tools):
+                raise VerifierSpecError("invalid_verifier_required_tools")
+            if profile or item.get("lens_profiles"):
+                raise VerifierSpecError("cannot_mix_verifier_selection_and_pins")
+            normalized["selection"] = {"required_tools": list(tools), "allowed_tiers": list(tiers)}
+
         if strategy == "code-review-deep":
             use_jscpd = item.get("use_jscpd", False)
             verify_uncertain = item.get("verify_uncertain", False)

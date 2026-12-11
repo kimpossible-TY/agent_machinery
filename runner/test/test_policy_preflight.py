@@ -121,6 +121,35 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(evidence["exit_code"], 0)
         self.assertIn("matched-pr", Path(evidence["log_path"]).read_text(encoding="utf-8"))
 
+    def test_selector_quota_exhaustion_never_launches_premium(self):
+        self.set_policy(pr_commands=["true"])
+        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(catalog_path.read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        self.catalog.write_text(json.dumps(catalog))
+        spec = self.root / "tester.json"
+        spec.write_text(json.dumps([{
+            "role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
+        }]))
+        limited = CliResult(status="quota_429", exit_code=1, session_id=None, stdout_log_path=None,
+                            stderr_log_path=None, error_detail="quota", retry_after_sec=300, structured_output=None)
+        with patch.object(state_machine, "run_cli", return_value=limited) as model:
+            code, result = self.review("--verify-spec", str(spec))
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["state"], "PAUSED_QUOTA")
+        model.assert_called_once()
+        self.assertEqual(model.call_args.args[0].quota_group, "opengateway")
+
+        for profile in catalog["profiles"]:
+            if profile["capability_tier"] == 2:
+                profile["availability"] = "unavailable"
+        self.catalog.write_text(json.dumps(catalog))
+        with patch.object(state_machine, "run_cli", side_effect=AssertionError("unexpected premium call")):
+            code, result = self.review("--verify-spec", str(spec))
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+
     def test_worker_completion_uses_actual_paths_and_runs_overlapping_commands_once(self):
         command = "echo auth-tests"
         self.set_policy(slice_policy={"rules": [{

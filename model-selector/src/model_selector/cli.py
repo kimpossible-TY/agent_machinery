@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from .core import InvalidInput, eligible, route, validate
+from .core import InvalidInput, eligible, route, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import load_or_refresh_pricing, ranking_summary
@@ -119,6 +119,17 @@ def main(argv=None):
     rec.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     rec.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
 
+    verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
+    verify.add_argument("--role", required=True)
+    verify.add_argument("--tool", action="append", default=[])
+    verify.add_argument("--tier", type=int, action="append", required=True)
+    verify.add_argument("--catalog", required=True)
+    verify.add_argument("--readiness")
+    verify.add_argument("--blocked-group", action="append", default=[])
+    verify.add_argument("--disabled-profile", action="append", default=[])
+    verify.add_argument("--pricing-cache")
+    verify.add_argument("--now", type=int)
+
     check = sub.add_parser("check-candidates", help="Recheck stored candidates immediately before dispatch")
     check.add_argument("--packet", required=True)
     check.add_argument("--catalog", required=True)
@@ -155,6 +166,15 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "verifier-candidates":
+            raw_cat = load(args.catalog)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
+            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)) if args.readiness else None,
+                                      now=args.now, pricing=pricing)
+            result = verifier_candidates(catalog, args.role, args.tool, args.tier,
+                                         blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
+            print(json.dumps(result))
+            return 0
         if args.command == "check-candidates":
             packet = load(args.packet)
             raw_cat = load(args.catalog)

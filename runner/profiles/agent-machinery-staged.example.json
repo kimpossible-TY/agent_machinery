@@ -2,7 +2,7 @@
   "branch_base_ref": "origin/main",
   "verification_policy": {
     "version": 1,
-    "merge_review_profile": "codex-sol-deep",
+    "merge_review_selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [3]},
     "documentation_paths": ["LICENSE", "runner/LICENSE"],
     "stages": {
       "slice": {
@@ -23,7 +23,7 @@
               {
                 "role": "code-tester",
                 "strategy": "code-test-isolated",
-                "profile": "opencode-deepseek-ultrafast",
+                "selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [2]},
                 "test_paths": ["runner/test/**"],
                 "test_commands": [
                   "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_quota_queue_and_transient.py",
@@ -58,7 +58,7 @@
               {
                 "role": "code-tester",
                 "strategy": "code-test-isolated",
-                "profile": "codex-sol",
+                "selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [3]},
                 "test_paths": ["runner/test/**"],
                 "test_commands": ["cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"]
               }
