@@ -1,5 +1,6 @@
 {
   "branch_base_ref": "origin/main",
+  "require_branch_review_on_push": false,
   "verification_policy": {
     "version": 1,
     "merge_review_profile": "agy-neon-xhigh",
