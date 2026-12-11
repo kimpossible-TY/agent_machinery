@@ -53,7 +53,7 @@
               ".github/workflows/runner-test.yml"
             ],
             "test_commands": [
-              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"
+              "cd runner && env -u OMB_DIFF_BASE PYTHONPATH=src python3 -B -m unittest discover -s test"
             ]
           }
         ]
