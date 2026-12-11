@@ -326,6 +326,28 @@ runner 프로세스와 후보 테스트가 호스트의 자격 증명을 공유�
 deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`를 끕니다.
 일반 push의 `verify-push`와 GitHub의 병합 정책은 각각 실행됩니다.
 
+#### `agent_machinery` 파일럿
+
+이 개인 소유 저장소에서는 준비 완료한 소유자의 동일 저장소 PR을 GitHub의
+테스트 병합 커밋으로 검사합니다. 기존 작업 담당 에이전트가 깨끗한 최신 `main`
+체크아웃에서 다음 명령을 실행합니다.
+
+```sh
+runner/bin/omb-github-merge-gate PR_NUMBER
+```
+
+게시기는 PR의 머리 SHA와 최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인합니다.
+`omb-runner`의 단계와 정책 증거를 확인한 뒤 해당 후보에만 `omb-runner/merge`
+상태를 게시합니다. 후보가 바뀌면 새 후보를 검증합니다. Draft PR과 일반 push는
+이 검사를 시작하지 않습니다.
+
+코드 후보의 게이트 회귀 테스트는 OrbStack 또는 Docker의 로컬 데몬에서 네트워크 없이
+실행합니다. 후보 소스를 읽기 전용으로 마운트하고 컨테이너에 GitHub·모델 자격
+증명을 전달하지 않습니다. 파일럿의 필수 테스트 모음은 병합 정책, 브랜치 검수,
+할당량과 실행 상태, EGM 라우팅을 포함합니다. Task Planner 및 GUI 환경에 의존하는
+전체 개발 테스트는 별도 환경에서 실행할 수 있습니다. Docker 데몬, 고정 Python
+이미지, 저장소 소유자의 `gh` 인증과 사용 가능한 모델 프로필이 실행에 필요합니다.
+
 ### `verify-push` 및 `install-hook`
 
 - **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.
