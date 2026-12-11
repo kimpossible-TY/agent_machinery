@@ -2,7 +2,7 @@
   "branch_base_ref": "origin/main",
   "verification_policy": {
     "version": 1,
-    "merge_review_profile": "agy-neon-xhigh",
+    "merge_review_selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [3]},
     "documentation_paths": [
       "LICENSE",
       "runner/LICENSE"
@@ -28,7 +28,7 @@
               {
                 "role": "code-tester",
                 "strategy": "code-test-isolated",
-                "profile": "opencode-deepseek-ultrafast",
+                "selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [2]},
                 "test_paths": [
                   "runner/test/**"
                 ],
