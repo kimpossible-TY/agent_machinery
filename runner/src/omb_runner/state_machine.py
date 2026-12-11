@@ -324,7 +324,7 @@ def start_run(
             if not resolved_review_base_sha:
                 raise RunnerError(f"invalid_review_base:{clean_review_base}")
         policy_base_sha = resolved_review_base_sha or base_sha
-        paths = task.get("write_paths", [])
+        paths = [PurePosixPath(path).as_posix() for path in task.get("write_paths", [])]
         if stage == "pr":
             branch_paths = _policy_paths(target_repo, policy_base_sha)
             paths = [*paths, *branch_paths] if branch_paths is not None else None
@@ -805,6 +805,15 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input_path = rdir / "selector-input.json"
     sel_input = dict(ctx["selector_input"])
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if ctx.get("review_only") and "verification_policy" in ctx and all(
+        spec.get("profile") or spec.get("strategy") == "gui-external"
+        for spec in ctx.get("verification_specs", [])
+    ):
+        return store.commit_step(
+            conn, run_id, next_state="MODEL_SELECTED",
+            reason="review_policy_profiles_fixed", context=ctx, now=now,
+        )
 
     if ctx.get("review_only") and not sel_input.get("requested_profile"):
         candidates, err_reason = _select_review_only_candidates(ctx, sel_input)
@@ -1402,7 +1411,10 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["human_note"] = None
         rc_st, st_out, _ = integrations.repo_status(config, run["repo_root"])
         cur_sha = st_out["result"]["head"] if (rc_st == 0 and st_out and st_out.get("status") == "ok") else run["current_sha"]
-        next_state = "VERIFYING" if (ctx.get("verification_specs") or ctx.get("verification_roles")) else "GATING"
+        ctx.pop("verification_preflight", None)
+        next_state = "VERIFYING" if (
+            "verification_policy" in ctx or ctx.get("verification_specs") or ctx.get("verification_roles")
+        ) else "GATING"
         return store.commit_step(
             conn,
             run_id,
@@ -1860,10 +1872,129 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
+def _run_plan_commands(config, run, ctx, commands, log_prefix):
+    records = []
+    failures = []
+    rdir = _run_dir(config, run["run_id"])
+    for index, command in enumerate(commands):
+        log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
+        code, timed_out = integrations.run_verification_command(
+            command, repo_root=run["repo_root"], log_path=log_path,
+            timeout_sec=config.default_gate_timeout_sec,
+        )
+        record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
+        if timed_out or code != 0:
+            failures.append({"gate": "verification", "reason": "verification_command_failed", **record})
+        else:
+            log_format = integrations.detect_test_log_format(
+                command, strict_unittest_log=bool(ctx.get("strict_unittest_log")),
+            )
+            if log_format:
+                log_rc, log_result, _ = integrations.test_log(config, str(log_path), code, fmt=log_format)
+                record["test_log"] = log_result
+                if log_rc:
+                    failures.append({"gate": "test_log", "reason": f"{log_format}_log_unverified", **record})
+        records.append(record)
+    return records, failures
+
+
+def _policy_snapshot(repo: str, head: str) -> str | None:
+    """Bind preflight evidence to tracked changes and untracked input bytes."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30,
+        )
+
+    try:
+        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
+            return None
+        digest = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"))
+        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if not raw_path:
+                continue
+            path = Path(repo) / os.fsdecode(raw_path)
+            if path.is_symlink():
+                content = os.fsencode(os.readlink(path))
+            elif path.is_file():
+                content = integrations.sha256_file(path).encode("ascii")
+            else:
+                return None
+            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _policy_preflight(conn, config, run, ctx, now_fn):
+    now = int(now_fn())
+    run_id = run["run_id"]
+    number = store.next_attempt_number(conn, run_id, "verify:preflight")
+    stage = ctx["verification_plan"]["stage"]
+    base_sha = (ctx.get("review_base_sha") if stage != "slice" else None) or run["base_sha"]
+    rc, status, _ = integrations.repo_status(config, run["repo_root"])
+    if rc or not status or status.get("status") != "ok":
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_preflight_repo_status_failed",
+            context=ctx, now=now,
+        )
+    snapshot = status["result"]
+    if snapshot["head"] != run["current_sha"]:
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+            context=ctx, now=now,
+        )
+    fingerprint = _policy_snapshot(run["repo_root"], snapshot["head"])
+    if fingerprint is None:
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
+            context=ctx, now=now,
+        )
+    paths = _policy_paths(run["repo_root"], base_sha)
+    if paths is not None:
+        paths.extend(
+            path for change in snapshot.get("changes", [])
+            for key in ("path", "original_path") if (path := change.get(key))
+        )
+    plan = _verification_plan(
+        ctx["verification_policy"], stage, paths, ctx["explicit_verification_specs"], base_sha,
+    )
+    ctx["verification_plan"] = plan
+    ctx["verification_specs"] = plan["verification_specs"]
+    ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
+    commands = list(dict.fromkeys([*ctx["task_snapshot"].get("verification", []), *plan["test_commands"]]))
+    results, failures = _run_plan_commands(config, run, ctx, commands, f"policy-preflight-{number}")
+    if fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"]):
+        failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+    evidence = {
+        "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
+        "fingerprint": fingerprint, "results": results, "failures": failures,
+    }
+    ctx["verification_preflight"] = evidence
+    return store.commit_step(
+        conn, run_id, next_state="GATING" if failures else "VERIFYING",
+        reason="policy_preflight_failed" if failures else "policy_preflight_passed",
+        context=ctx, now=int(now_fn()),
+        attempt_record=store.AttemptRecord(
+            step_name="verify:preflight", attempt=number, status="blocked" if failures else "ok",
+            exit_code=int(bool(failures)), started_at=now, finished_at=int(now_fn()),
+            result_json=evidence,
+        ),
+    )
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    if "verification_policy" in ctx and not ctx.get("verification_preflight"):
+        return _policy_preflight(conn, config, run, ctx, now_fn)
+    preflight = ctx.get("verification_preflight")
+    if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+            context=ctx, now=now,
+        )
     specs = list(ctx.get("verification_specs") or [])
     if not specs and ctx.get("verification_roles"):
         specs = [{"role": r, "read_only": True, "resources": [], "profile": None, "required": True} for r in ctx["verification_roles"]]
@@ -2452,28 +2583,18 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     gate_checks["clean_commit"]["passed"] = False
 
     # 3. Run verification commands declared in plan
-    verify_results = []
-    for idx_cmd, cmd in enumerate(task.get("verification", [])):
-        log_path = rdir / "logs" / f"gate-attempt-{attempt}-verify-{idx_cmd}.log"
-        v_code, v_timeout = integrations.run_verification_command(
-            cmd,
-            repo_root=run["repo_root"],
-            log_path=log_path,
-            timeout_sec=config.default_gate_timeout_sec,
+    preflight = ctx.get("verification_preflight")
+    if preflight:
+        verify_results = preflight["results"]
+        failures.extend(preflight["failures"])
+        if (preflight["candidate_sha"] != cur_sha
+                or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
+            failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+    else:
+        verify_results, command_failures = _run_plan_commands(
+            config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
         )
-        v_rec = {"command": cmd, "exit_code": v_code, "timed_out": v_timeout, "log_path": str(log_path)}
-        if v_timeout or v_code != 0:
-            failures.append({"gate": "verification", "reason": "verification_command_failed", **v_rec})
-        else:
-            log_fmt = integrations.detect_test_log_format(
-                cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))
-            )
-            if log_fmt:
-                rc_tl, tl_out, _ = integrations.test_log(config, str(log_path), v_code, fmt=log_fmt)
-                v_rec["test_log"] = tl_out
-                if rc_tl != 0:
-                    failures.append({"gate": "test_log", "reason": f"{log_fmt}_log_unverified", **v_rec})
-        verify_results.append(v_rec)
+        failures.extend(command_failures)
     gate_checks["verification"] = verify_results
 
     # 4. Run acceptance-check if acceptance plan is attached
