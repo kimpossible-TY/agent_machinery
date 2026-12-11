@@ -234,6 +234,8 @@ def normalize_verification_specs(
             if lenses is not None:
                 if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENS_MAP for lens in lenses):
                     raise VerifierSpecError("invalid_egm_lenses")
+                if len(set(lenses)) != len(lenses):
+                    raise VerifierSpecError("duplicate_egm_lenses")
             gctx = item.get("goldfish_context", [])
             if not isinstance(gctx, list) or any(not isinstance(g, str) or not g.strip() for g in gctx):
                 raise VerifierSpecError("invalid_goldfish_context")
@@ -241,6 +243,17 @@ def normalize_verification_specs(
             normalized["preset"] = preset
             normalized["lenses"] = list(lenses) if lenses is not None else None
             normalized["goldfish_context"] = list(gctx)
+            if "lens_profiles" in item:
+                lens_profiles = item["lens_profiles"]
+                allowed_lenses = set(lenses or EGM_PRESETS[preset]) | {"synth"}
+                if not isinstance(lens_profiles, dict) or any(
+                    lens not in allowed_lenses or not isinstance(profile, str) or not profile.strip()
+                    for lens, profile in lens_profiles.items()
+                ):
+                    raise VerifierSpecError("invalid_egm_lens_profiles")
+                normalized["lens_profiles"] = {
+                    lens: profile.strip() for lens, profile in lens_profiles.items()
+                }
         elif strategy in ("gui-background", "gui-live"):
             backend_name = item.get("backend")
             if backend_name is None:

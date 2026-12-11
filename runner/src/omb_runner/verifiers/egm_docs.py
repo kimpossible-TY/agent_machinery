@@ -156,11 +156,16 @@ def _run_egm_docs(
 
     uncompleted = [l for l in lenses if l not in lenses_done and l not in not_run]
     attempt_records: list[_pkg().store.AttemptRecord] = []
+    lens_profiles = spec.get("lens_profiles", {})
 
     if uncompleted:
-        cand = pick_candidate_fn(ctx, spec)
-        if cand is None:
-            return attempt_records, "no_candidate", None
+        candidates = {}
+        for lens in uncompleted:
+            profile = lens_profiles.get(lens, spec.get("profile"))
+            if profile not in candidates:
+                candidates[profile] = pick_candidate_fn(ctx, {**spec, "profile": profile})
+            if candidates[profile] is None:
+                return attempt_records, "no_candidate", None
 
         jobs = []
         target_list_str = "\n".join(f"- {p}" for p in target_paths)
@@ -189,18 +194,19 @@ def _run_egm_docs(
                     f"Output ONLY a raw JSON object matching: {_pkg()._verifier_schema_hint()}",
                 ])
             att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:{lens}")
-            jobs.append((lens, att, prompt))
+            cand = candidates[lens_profiles.get(lens, spec.get("profile"))]
+            jobs.append((lens, att, cand, prompt))
 
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (lens, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn))
-                for lens, att, pr in jobs
+                (lens, att, cand, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn))
+                for lens, att, cand, pr in jobs
             ]
-            raw_outcomes = [(lens, att, fut.result()) for lens, att, fut in futs]
+            raw_outcomes = [(lens, att, cand, fut.result()) for lens, att, cand, fut in futs]
 
         needs_retry = False
-        for lens, att, (st, fn, res) in raw_outcomes:
+        for lens, att, cand, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:egm:{lens}", att, cand, st, fn, res))
             if res.status == "ok":
                 lenses_done[lens] = res.structured_output
@@ -261,7 +267,7 @@ def _run_egm_docs(
         return attempt_records, "done", None
 
     # Synthesize all completed lenses
-    cand = pick_candidate_fn(ctx, spec)
+    cand = pick_candidate_fn(ctx, {**spec, "profile": lens_profiles.get("synth", spec.get("profile"))})
     if cand is None:
         return attempt_records, "no_candidate", None
 

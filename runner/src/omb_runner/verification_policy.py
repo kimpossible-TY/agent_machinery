@@ -14,7 +14,7 @@ _GUI_KEYS = {"backend", "artifact_path", "build_cmd", "launch_cmd"}
 _STRATEGY_KEYS = {
     "code-review-deep": {"use_jscpd", "verify_uncertain"},
     "code-test-isolated": {"test_paths", "test_commands", "copy_ignored_paths", "export_test_patch"},
-    "egm-docs": {"target_files", "preset", "lenses", "goldfish_context"},
+    "egm-docs": {"target_files", "preset", "lenses", "goldfish_context", "lens_profiles"},
     "gui-background": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-live": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-design": _GUI_KEYS | {"design_skills"},
@@ -59,6 +59,8 @@ def _check_actions(actions: dict, label: str, stage: str) -> None:
     for spec in normalize_verification_specs(raw_specs=raw_specs):
         if stage == "merge" and (spec["role"] == "code-reviewer" or spec["strategy"] == "code-review-deep"):
             raise ValueError("merge deep review is defined by merge_review_profile")
+        if spec["strategy"] != "gui-external" and not spec.get("profile"):
+            raise ValueError(f"{label} verifier {spec['role']} requires a pinned profile")
 
 
 def validate_policy(policy: object) -> None:
@@ -74,8 +76,11 @@ def validate_policy(policy: object) -> None:
     for stage in STAGES:
         label = f"stages.{stage}"
         actions = stages.get(stage)
-        _check_object(actions, _STAGE_KEYS, label)
+        stage_keys = _STAGE_KEYS | {"documentation_test_commands"} if stage == "merge" else _STAGE_KEYS
+        _check_object(actions, stage_keys, label)
         _check_actions(actions, label, stage)
+        if "documentation_test_commands" in actions:
+            _check_text_list(actions["documentation_test_commands"], f"{label}.documentation_test_commands", required=True)
         rules = actions.get("rules", [])
         if not isinstance(rules, list):
             raise ValueError(f"{label}.rules must be a list")
@@ -122,6 +127,11 @@ def build_plan(
         raise ValueError(f"invalid verification stage: {stage}")
     paths = None if changed_paths is None else _sorted_paths(changed_paths)
     actions = policy["stages"][stage]
+    documentation_only = stage == "merge" and bool(paths) and all(
+        match_posix_glob(path, policy.get("documentation_paths", [])) for path in paths
+    )
+    if documentation_only and "documentation_test_commands" in actions:
+        actions = {**actions, "test_commands": actions["documentation_test_commands"]}
     matches = [
         rule for rule in actions.get("rules", [])
         if paths is None or any(match_posix_glob(path, rule["when_paths"]) for path in paths)
@@ -140,8 +150,7 @@ def build_plan(
                 raise ValueError(f"conflicting verification policy specs for role: {role}")
             specs[role] = spec
     if stage == "merge":
-        docs = policy.get("documentation_paths", [])
-        if paths is None or any(not match_posix_glob(path, docs) for path in paths):
+        if paths is None or (paths and not documentation_only):
             deep_review, = normalize_verification_specs(
                 raw_specs=[{
                     "role": "code-reviewer",

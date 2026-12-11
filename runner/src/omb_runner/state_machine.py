@@ -202,6 +202,8 @@ def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
     for spec in explicit_specs:
         role = spec["role"]
+        if stage != "merge" and spec["strategy"] != "gui-external" and not spec.get("profile"):
+            raise RunnerError(f"policy_explicit_verifier_requires_profile:{role}")
         if role in by_role and by_role[role] != spec:
             raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
         by_role[role] = spec
@@ -530,6 +532,11 @@ def start_review_run(
         review_base=effective_base_ref,
     )
 
+    if policy is not None and requested_profile:
+        verification_specs = [
+            {**spec, "profile": spec.get("profile") or requested_profile}
+            for spec in verification_specs
+        ]
     verification_plan = None
     if policy is not None:
         paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
@@ -1948,15 +1955,16 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
-def _run_plan_commands(config, run, ctx, commands, log_prefix):
+def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None):
     records = []
     failures = []
     rdir = _run_dir(config, run["run_id"])
+    command_options = {"env_overrides": {"OMB_DIFF_BASE": base_sha}} if base_sha else {}
     for index, command in enumerate(commands):
         log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
         code, timed_out = integrations.run_verification_command(
             command, repo_root=run["repo_root"], log_path=log_path,
-            timeout_sec=config.default_gate_timeout_sec,
+            timeout_sec=config.default_gate_timeout_sec, **command_options,
         )
         record = {"command": command, "exit_code": code, "timed_out": timed_out, "log_path": str(log_path)}
         if timed_out or code != 0:
@@ -2085,7 +2093,9 @@ def _policy_preflight(conn, config, run, ctx, now_fn):
     ctx["verification_specs"] = plan["verification_specs"]
     ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
     commands = list(dict.fromkeys([*ctx["task_snapshot"].get("verification", []), *plan["test_commands"]]))
-    results, failures = _run_plan_commands(config, run, ctx, commands, f"policy-preflight-{number}")
+    results, failures = _run_plan_commands(
+        config, run, ctx, commands, f"policy-preflight-{number}", base_sha=base_sha,
+    )
     profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     invariant_paths = paths
     if invariant_paths is not None:

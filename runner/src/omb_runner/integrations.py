@@ -287,11 +287,14 @@ def _resolve_shell_command(command: str) -> list[str]:
     return ["/bin/sh", "-c", command]
 
 
-def run_verification_command(command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300) -> tuple[int, bool]:
+def run_verification_command(
+    command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     os.close(fd)
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1", **(env_overrides or {})}
     with log_path.open("wb") as out_f:
         proc = subprocess.Popen(
             _resolve_shell_command(command),

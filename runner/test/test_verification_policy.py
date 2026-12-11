@@ -69,6 +69,24 @@ class VerificationPolicyTest(unittest.TestCase):
                 self.assertEqual(plan["verification_specs"], [])
                 self.assertIn(reason, plan["reasons"])
 
+    def test_docs_only_can_use_a_cheaper_baseline(self):
+        policy = make_policy()
+        policy["stages"]["merge"]["documentation_test_commands"] = ["check-links"]
+        for paths, commands in [
+            (["docs/README.md"], ["check-links"]),
+            (["docs/README.md", "src/cli.py"], ["full-regression"]),
+            (None, ["full-regression"]),
+        ]:
+            with self.subTest(paths=paths):
+                plan = build_plan(policy, stage="merge", changed_paths=paths)
+                self.assertEqual(plan["test_commands"], commands)
+
+    def test_policy_model_requires_a_profile(self):
+        policy = make_policy()
+        policy["stages"]["pr"]["verifiers"] = [{"role": "contract-reviewer"}]
+        with self.assertRaisesRegex(ValueError, "requires a pinned profile"):
+            validate_policy(policy)
+
     def test_missing_scope_does_not_use_docs_shortcut_or_skip_rule_actions(self):
         plan = build_plan(make_policy(), stage="merge", changed_paths=None, review_base="base-sha")
         self.assertFalse(plan["scope_known"])

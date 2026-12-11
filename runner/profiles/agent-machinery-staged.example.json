@@ -1,0 +1,71 @@
+{
+  "branch_base_ref": "origin/main",
+  "verification_policy": {
+    "version": 1,
+    "merge_review_profile": "codex-sol-deep",
+    "documentation_paths": ["LICENSE", "runner/LICENSE"],
+    "stages": {
+      "slice": {
+        "test_commands": ["git diff --check \"$OMB_DIFF_BASE\""],
+        "rules": [
+          {
+            "name": "runner lifecycle and push boundary",
+            "when_paths": [
+              "runner/src/omb_runner/state_machine.py",
+              "runner/src/omb_runner/store.py",
+              "runner/src/omb_runner/push_gate.py"
+            ],
+            "test_commands": [
+              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_quota_queue_and_transient.py",
+              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_repo_profiles_and_push_gate.py"
+            ],
+            "verifiers": [
+              {
+                "role": "code-tester",
+                "strategy": "code-test-isolated",
+                "profile": "opencode-deepseek-ultrafast",
+                "test_paths": ["runner/test/**"],
+                "test_commands": [
+                  "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_quota_queue_and_transient.py",
+                  "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_repo_profiles_and_push_gate.py"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "pr": {
+        "rules": [
+          {
+            "name": "runner integration",
+            "when_paths": ["runner/**", "common-tools/**", "model-selector/**", ".github/workflows/runner-test.yml"],
+            "test_commands": ["cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"]
+          }
+        ]
+      },
+      "merge": {
+        "documentation_test_commands": ["git diff --check \"$OMB_DIFF_BASE\""],
+        "test_commands": ["cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"],
+        "rules": [
+          {
+            "name": "independent recovery and boundary tests",
+            "when_paths": [
+              "runner/src/omb_runner/state_machine.py",
+              "runner/src/omb_runner/store.py",
+              "runner/src/omb_runner/push_gate.py"
+            ],
+            "verifiers": [
+              {
+                "role": "code-tester",
+                "strategy": "code-test-isolated",
+                "profile": "codex-sol",
+                "test_paths": ["runner/test/**"],
+                "test_commands": ["cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

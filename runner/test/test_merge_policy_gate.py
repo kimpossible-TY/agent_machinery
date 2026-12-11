@@ -223,6 +223,22 @@ class MergePolicyGateTest(unittest.TestCase):
             ["finder1", "finder2"],
         )
 
+    def test_candidate_mutation_by_a_passing_test_blocks_before_model(self):
+        self.git("switch", "-q", "main")
+        profile = self.profile()
+        profile["verification_policy"]["stages"]["merge"]["test_commands"] = [
+            "echo 'mutated = True' >> src/changed.py",
+        ]
+        base = self.commit(".omb-runner.json", json.dumps(profile))
+        self.git("switch", "-q", "-C", "candidate")
+        candidate = self.commit("src/changed.py", "value = 1")
+
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("mutated candidate must block")):
+            code, out = self.merge_review(candidate, base=base)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["state"], "BLOCKED")
+        self.assertIn("policy_candidate_changed", [item.get("reason") for item in out["gate_summary"]["failures"]])
+
     def test_later_candidate_gets_distinct_evidence(self):
         first_candidate = self.commit("docs/README.md", "# First")
         second_candidate = self.commit("docs/README.md", "# Second")

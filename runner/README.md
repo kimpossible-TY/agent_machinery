@@ -271,6 +271,32 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 실패한 경우 로그와 종료 코드가 실행 기록에 남습니다. 검수 명세를 명시적으로
 추가할 수 있으며 동일 역할의 정책 명세와 충돌하면 오류를 반환합니다.
 
+[단계별 예제 프로필](profiles/agent-machinery-staged.example.json)은 일반 슬라이스에는
+자동 검사만 적용하고, 상태 저장·재시도·push 경계를 변경할 때만 독립 테스트를
+추가합니다. 기존 프로필에 합쳐 사용합니다. 테스트 명령에서 `OMB_DIFF_BASE`로
+검수 기준 SHA를 참조할 수 있습니다. 병합 후보의 모든 변경 경로가
+`documentation_paths`와 일치하면 `documentation_test_commands`를 사용할 수
+있습니다. CLI 계약이나 실행 예제가 포함된 문서는 경로 예외를 좁게 잡습니다.
+프로필에 정의한 모델 검수는 모델
+프로필 ID를 고정합니다. 작업 담당 에이전트가 일반 검수에 검수 역할을 추가할
+때는 `--verify-spec`에 프로필 ID를 지정하거나 `review --profile`을 함께
+전달합니다. 고정한 프로필에 장애가 생기면 해당 실행 결과에 실패 또는 할당량
+대기가 기록됩니다.
+
+EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다.
+아래 명세에서 `comprehension`과 `synth`는 역할의 기본 프로필을 사용합니다.
+
+```json
+{
+  "role": "docs-auditor",
+  "strategy": "egm-docs",
+  "profile": "opencode-deepseek-ultrafast",
+  "target_files": ["docs/design.md"],
+  "lenses": ["comprehension", "codebase-details"],
+  "lens_profiles": {"codebase-details": "codex-sol"}
+}
+```
+
 #### 보호된 `main` 병합 후보
 
 저장소가 신뢰하는 CI에서 정확한 기준 SHA와 깨끗하게 체크아웃한 후보 SHA를 넘깁니다.

@@ -953,7 +953,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 self.assertEqual(spy_recommend.call_count, 1)
                 self.assertEqual(run["state"], "DONE")
                 stored = store.load_run(conn, "rev-explicit-profile")
-                self.assertEqual([c["id"] for c in stored["context"]["candidates"]], ["p-explicit"])
+                self.assertEqual([c["id"] for c in stored["context"]["candidates"]], ["p-explicit", "p-default"])
                 self.assertEqual(stored["context"]["assessment"].get("spec_status"), "not_evaluated")
                 self.assertTrue(seen_models)
                 self.assertTrue(all(m == "m-explicit" for m in seen_models))
