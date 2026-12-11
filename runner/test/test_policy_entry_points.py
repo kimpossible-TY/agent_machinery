@@ -1,0 +1,164 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from omb_runner import cli, state_machine, store
+
+
+class PolicyEntryPointTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.state = self.root / "state"
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Runner Tests")
+        self.git("config", "user.email", "tests@example.com")
+        for path in ("src/old.py", "src/deleted.py", "docs/readme.md"):
+            self.write_repo_file(path, f"# {path}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Seed repo")
+        self.plan = self.root / "plan.json"
+        self.plan.write_text(json.dumps({
+            "plan_id": "policy-integration",
+            "project_root": str(self.repo),
+            "goal": "Test CLI policy integration",
+            "tasks": [{
+                "task_id": "T1",
+                "goal": "Update core",
+                "acceptance": ["Core passes tests"],
+                "required_tools": ["shell"],
+                "write_paths": ["src/core.py"],
+            }],
+        }), encoding="utf-8")
+        self.profile = {
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "codex-sol",
+                "documentation_paths": ["docs/**"],
+                "stages": {
+                    "slice": {
+                        "test_commands": ["true"],
+                        "rules": [{
+                            "name": "core-tests",
+                            "when_paths": ["src/core.py"],
+                            "test_commands": ["echo slice-core"],
+                        }],
+                    },
+                    "pr": {"test_commands": ["echo pr"]},
+                    "merge": {"test_commands": ["echo merge"]},
+                },
+            },
+        }
+        self.set_profile(self.profile)
+        # Use real git for scope and merge base discovery. Keep the test portable
+        # across machines without a local omb-common installation.
+        status = patch.object(
+            state_machine.integrations, "repo_status", side_effect=self.repo_status,
+        )
+        status.start()
+        self.addCleanup(status.stop)
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def repo_status(self, config, repo):
+        self.assertEqual(Path(repo).resolve(), self.repo.resolve())
+        return 0, {"status": "ok", "result": {
+            "head": self.git("rev-parse", "HEAD"),
+            "dirty": bool(self.git("status", "--porcelain")),
+        }}, ""
+
+    def write_repo_file(self, rel, content):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def set_profile(self, profile):
+        path = self.state / "repo-profiles" / "repo.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(profile), encoding="utf-8")
+
+    def run_cli(self, command, *options):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = cli.main([
+                "--state-dir", str(self.state), command, "--repo", str(self.repo),
+                *options,
+            ], now_fn=lambda: 1700000000)
+        return rc, json.loads(stdout.getvalue())
+
+    def preview(self, command, *options):
+        with patch.object(store, "connect", side_effect=AssertionError("preview opened run DB")):
+            return self.run_cli(command, "--preview-policy", *options)
+
+    def captured_run(self, conn, config, run_id, **kwargs):
+        return {"state": "DONE", "context": store.load_run(conn, run_id)["context"]}
+
+    def test_start_preview_defaults_to_slice_and_uses_declared_write_paths(self):
+        self.write_repo_file("src/core.py", "x = 1\n")
+        before = self.git("status", "--porcelain")
+        rc, result = self.preview("start", "--plan", str(self.plan), "--task-id", "T1")
+        self.assertEqual(rc, 0, result)
+        selected = result["verification_plan"]
+        self.assertEqual(selected["stage"], "slice")
+        self.assertEqual(selected["changed_paths"], ["src/core.py"])
+        self.assertEqual(selected["test_commands"], ["true", "echo slice-core"])
+        self.assertEqual(selected["verification_specs"], [])
+        self.assertEqual(self.git("status", "--porcelain"), before)
+
+    def test_review_preview_uses_cumulative_paths_including_both_sides_of_rename(self):
+        self.git("checkout", "-qb", "feature")
+        self.git("mv", "src/old.py", "docs/moved.md")
+        self.git("commit", "-qm", "Rename source")
+        self.git("rm", "src/deleted.py")
+        self.git("commit", "-qm", "Delete source in later commit")
+        rc, result = self.preview("review")
+        self.assertEqual(rc, 0, result)
+        selected = result["verification_plan"]
+        self.assertEqual(selected["stage"], "pr")
+        self.assertEqual(selected["changed_paths"], [
+            "docs/moved.md", "src/deleted.py", "src/old.py",
+        ])
+        self.assertEqual(selected["test_commands"], ["echo pr"])
+        self.assertEqual(selected["verification_specs"], [])
+
+    def test_merge_preview_retains_policy_review_and_adds_explicit_role(self):
+        self.git("checkout", "-qb", "feature")
+        self.write_repo_file("src/old.py", "x = 1\n")
+        self.git("commit", "-qam", "Change code")
+        rc, result = self.preview("review", "--stage", "merge", "--verify-role", "docs-auditor")
+        self.assertEqual(rc, 0, result)
+        specs = {spec["role"]: spec for spec in result["verification_plan"]["verification_specs"]}
+        self.assertEqual(set(specs), {"code-reviewer", "docs-auditor"})
+        self.assertEqual(specs["code-reviewer"]["strategy"], "code-review-deep")
+        self.assertEqual(specs["code-reviewer"]["profile"], "codex-sol")
+        self.assertTrue(specs["code-reviewer"]["required"])
+
+        rc, result = self.preview("review", "--stage", "merge", "--verify-role", "code-reviewer")
+        self.assertNotEqual(rc, 0, result)
+        self.assertIn("code-reviewer", result["error"])
+
+    def test_review_without_policy_keeps_default_deep_review(self):
+        self.set_profile({"branch_base_ref": "main"})
+        with patch.object(state_machine, "drive", side_effect=self.captured_run):
+            rc, result = self.run_cli("review")
+        self.assertEqual(rc, 0, result)
+        specs = result["context"]["verification_specs"]
+        self.assertEqual([(spec["role"], spec["strategy"]) for spec in specs], [
+            ("code-reviewer", "code-review-deep"),
+        ])
+        rc, result = self.preview("review", "--stage", "pr")
+        self.assertNotEqual(rc, 0, result)
+        self.assertIn("policy", result["error"])

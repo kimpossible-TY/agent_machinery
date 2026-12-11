@@ -40,6 +40,7 @@ from .push_gate import (
 )
 from . import repo_profile
 from . import store
+from . import verification_policy
 from . import verifiers
 
 
@@ -181,6 +182,32 @@ def _build_initial_context(
     }
 
 
+def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list[str] | None:
+    # Disabling rename detection retains both sides of a moved path for policy matching.
+    result = subprocess.run(
+        ["git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+         base_sha, *([head_sha] if head_sha else []), "--"],
+        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
+    )
+    if result.returncode:
+        return None
+    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
+
+
+def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
+    plan = verification_policy.build_plan(
+        policy, stage=stage, changed_paths=changed_paths, review_base=base_sha,
+    )
+    by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
+    for spec in explicit_specs:
+        role = spec["role"]
+        if role in by_role and by_role[role] != spec:
+            raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
+        by_role[role] = spec
+    plan["verification_specs"] = list(by_role.values())
+    return plan
+
+
 def start_run(
     conn,
     config: RunnerConfig,
@@ -223,6 +250,8 @@ def start_run(
     strict_unittest_log: bool = False,
     require_clean_commit: bool = False,
     review_base: str | None = None,
+    stage: str | None = None,
+    preview_policy: bool = False,
     now_fn=time.time,
 ) -> dict:
     plan_file = Path(plan_path).resolve()
@@ -276,6 +305,35 @@ def start_run(
     if clean_review_base and not resolved_review_base_sha:
         raise RunnerError(f"invalid_review_base:{clean_review_base}")
 
+    profile = repo_profile.load_repo_profile(config, Path(target_repo))
+    policy = (profile or {}).get("verification_policy")
+    if (stage or preview_policy) and policy is None:
+        raise RunnerError("verification_policy_required")
+    verification_plan = None
+    if policy is not None:
+        stage = stage or "slice"
+        if stage == "merge":
+            raise RunnerError("merge_stage_requires_review")
+        if stage == "pr":
+            clean_review_base = clean_review_base or profile.get("branch_base_ref")
+            if not clean_review_base:
+                raise RunnerError("review_base_required")
+            resolved_review_base_sha = repo_profile.resolve_merge_base(
+                Path(target_repo), clean_review_base, base_sha,
+            )
+            if not resolved_review_base_sha:
+                raise RunnerError(f"invalid_review_base:{clean_review_base}")
+        policy_base_sha = resolved_review_base_sha or base_sha
+        paths = task.get("write_paths", [])
+        if stage == "pr":
+            branch_paths = _policy_paths(target_repo, policy_base_sha)
+            paths = [*paths, *branch_paths] if branch_paths is not None else None
+        verification_plan = _verification_plan(
+            policy, stage, paths, verification_specs, policy_base_sha,
+        )
+        if preview_policy:
+            return {"status": "preview", "verification_plan": verification_plan}
+
     context = _build_initial_context(
         target_repo=target_repo,
         plan_path=str(plan_file),
@@ -301,6 +359,13 @@ def start_run(
         verification_specs=verification_specs,
         authorize_live_gui=authorize_live_gui,
     )
+
+    if verification_plan is not None:
+        context["verification_policy"] = policy
+        context["verification_plan"] = verification_plan
+        context["explicit_verification_specs"] = verification_specs
+        context["verification_specs"] = verification_plan["verification_specs"]
+        context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
     store.create_run(
         conn,
@@ -350,6 +415,8 @@ def start_review_run(
     decision_file: str | None = None,
     live_selector: bool = False,
     strict_unittest_log: bool = False,
+    stage: str | None = None,
+    preview_policy: bool = False,
     now_fn=time.time,
 ) -> dict:
     """Start a read-only branch-wide verification run (no worker execution or repo mutations)."""
@@ -363,6 +430,9 @@ def start_review_run(
     head_sha = status_out["result"]["head"]
 
     profile = repo_profile.load_repo_profile(config, Path(target_repo))
+    policy = (profile or {}).get("verification_policy")
+    if (stage or preview_policy) and policy is None:
+        raise RunnerError("verification_policy_required")
     effective_base_ref = (
         base_ref.strip()
         if isinstance(base_ref, str) and base_ref.strip()
@@ -375,7 +445,7 @@ def start_review_run(
     if not review_base_sha:
         raise RunnerError(f"invalid_review_base:{effective_base_ref}")
 
-    if not any([
+    if policy is None and not any([
         verify_roles,
         verify_spec_path,
         verify_deep_code,
@@ -406,6 +476,20 @@ def start_review_run(
         gui_launch_cmd=gui_launch_cmd,
         review_base=effective_base_ref,
     )
+
+    verification_plan = None
+    if policy is not None:
+        paths = _policy_paths(target_repo, review_base_sha)
+        if paths is not None:
+            paths.extend(
+                path for change in status_out["result"].get("changes", [])
+                for key in ("path", "original_path") if (path := change.get(key))
+            )
+        verification_plan = _verification_plan(
+            policy, stage or "pr", paths, verification_specs, review_base_sha,
+        )
+        if preview_policy:
+            return {"status": "preview", "verification_plan": verification_plan}
 
     resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
         config,
@@ -478,6 +562,13 @@ def start_review_run(
         verification_specs=verification_specs,
         authorize_live_gui=authorize_live_gui,
     )
+
+    if verification_plan is not None:
+        context["verification_policy"] = policy
+        context["verification_plan"] = verification_plan
+        context["explicit_verification_specs"] = verification_specs
+        context["verification_specs"] = verification_plan["verification_specs"]
+        context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
     store.create_run(
         conn,
@@ -2955,6 +3046,7 @@ def build_summary(conn, run_id: str) -> dict:
             "exit_code": last_attempt["exit_code"],
         } if last_attempt else None,
         "worker_result": worker_out,
+        **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
         "verification_results": ctx.get("verification_results") or {},
         "gate_summary": ctx.get("gate_summary"),
         **({"advisory_unverified": advisory_unverified} if advisory_unverified else {}),

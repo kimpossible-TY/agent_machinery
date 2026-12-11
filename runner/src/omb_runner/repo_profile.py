@@ -125,6 +125,10 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"repo profile must be a JSON object: {source}")
 
+    if "verification_policy" in data:
+        from .verification_policy import validate_policy
+        validate_policy(data["verification_policy"])
+
     if "require_clean_commit" in data and type(data["require_clean_commit"]) is not bool:
         raise ValueError(f"require_clean_commit must be a boolean: {source}")
 
