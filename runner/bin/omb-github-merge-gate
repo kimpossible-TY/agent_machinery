@@ -94,6 +94,15 @@ def trusted_policy_digest(runtime, candidate):
     return hashlib.sha256(data).hexdigest()
 
 
+def require_identical_head_tree(objects, candidate):
+    if git(objects, "merge-base", candidate.base, candidate.head) != candidate.base:
+        raise GateError("update the PR branch to the latest main before running the gate")
+    head_tree = git(objects, "rev-parse", f"{candidate.head}^{{tree}}")
+    merge_tree = git(objects, "rev-parse", f"{candidate.merge}^{{tree}}")
+    if head_tree != merge_tree:
+        raise GateError("the PR head tree does not match the exact merge candidate")
+
+
 @contextmanager
 def candidate_checkout(state_dir, number, candidate):
     # A stable, separate object store gives retries the same runner repository identity.
@@ -108,6 +117,7 @@ def candidate_checkout(state_dir, number, candidate):
     lineage = git(objects, "rev-list", "--parents", "-n", "1", candidate.merge).split()
     if lineage != [candidate.merge, candidate.base, candidate.head]:
         raise GateError("merge candidate has unexpected base or PR head")
+    require_identical_head_tree(objects, candidate)
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=state_dir) as workspace:
         checkout = Path(workspace) / "checkout"
         git(objects, "worktree", "add", "--quiet", "--detach", str(checkout), candidate.merge)
@@ -150,19 +160,23 @@ def verify(runtime, state_dir, checkout, candidate, policy_digest):
     raise GateError(f"runner did not reach a publishable terminal state: {state}")
 
 
-def publish(number, candidate, state, run_id):
+def publish(number, candidate, state, run_id, state_dir):
     if resolve_candidate(number) != candidate:
         raise GateError("main or the PR head moved during verification")
-    result = github(
-        f"repos/{REPOSITORY}/statuses/{candidate.merge}", "--method", "POST",
-        "-f", f"state={state}", "-f", f"context={CONTEXT}",
-        "-f", f"description=omb-runner merge candidate {state}",
-        "-f", f"target_url=https://github.com/{REPOSITORY}/pull/{number}",
-    )
-    if (result.get("state"), result.get("context")) != (state, CONTEXT):
-        raise GateError("GitHub did not confirm the requested status")
-    print(json.dumps({"pr": number, "candidate_sha": candidate.merge, "base_sha": candidate.base,
-                      "github_status": state, "context": CONTEXT, "run_id": run_id}))
+    require_identical_head_tree(state_dir / "candidates.git", candidate)
+    # Some GitHub rulesets require the status on the PR head. Both SHAs have the tested tree.
+    for sha in dict.fromkeys((candidate.merge, candidate.head)):
+        result = github(
+            f"repos/{REPOSITORY}/statuses/{sha}", "--method", "POST",
+            "-f", f"state={state}", "-f", f"context={CONTEXT}",
+            "-f", f"description=omb-runner merge candidate {state}",
+            "-f", f"target_url=https://github.com/{REPOSITORY}/pull/{number}",
+        )
+        if (result.get("state"), result.get("context")) != (state, CONTEXT):
+            raise GateError("GitHub did not confirm the requested status")
+    print(json.dumps({"pr": number, "candidate_sha": candidate.merge, "head_sha": candidate.head,
+                      "base_sha": candidate.base, "github_status": state, "context": CONTEXT,
+                      "run_id": run_id}))
 
 
 def main():
@@ -181,7 +195,7 @@ def main():
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with candidate_checkout(state_dir, args.pr, candidate) as checkout:
             state, evidence = verify(runtime, state_dir, checkout, candidate, digest)
-        publish(args.pr, candidate, state, evidence["run_id"])
+        publish(args.pr, candidate, state, evidence["run_id"], state_dir)
         return 0 if state == "success" else 1
     except (GateError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         print(f"merge gate: {exc}", file=sys.stderr)

@@ -6,10 +6,10 @@ from .verifiers.specs import normalize_verification_specs
 
 STAGES = ("slice", "pr", "merge")
 
-_POLICY_KEYS = {"version", "stages", "merge_review_profile", "documentation_paths"}
+_POLICY_KEYS = {"version", "stages", "merge_review_profile", "merge_review_selection", "documentation_paths"}
 _STAGE_KEYS = {"test_commands", "verifiers", "rules"}
 _RULE_KEYS = {"name", "when_paths", "test_commands", "verifiers"}
-_VERIFIER_KEYS = {"role", "strategy", "read_only", "resources", "profile", "required"}
+_VERIFIER_KEYS = {"role", "strategy", "read_only", "resources", "profile", "selection", "required"}
 _GUI_KEYS = {"backend", "artifact_path", "build_cmd", "launch_cmd"}
 _STRATEGY_KEYS = {
     "code-review-deep": {"use_jscpd", "verify_uncertain"},
@@ -59,8 +59,8 @@ def _check_actions(actions: dict, label: str, stage: str) -> None:
     for spec in normalize_verification_specs(raw_specs=raw_specs):
         if stage == "merge" and (spec["role"] == "code-reviewer" or spec["strategy"] == "code-review-deep"):
             raise ValueError("merge deep review is defined by merge_review_profile")
-        if spec["strategy"] != "gui-external" and not spec.get("profile"):
-            raise ValueError(f"{label} verifier {spec['role']} requires a pinned profile")
+        if spec["strategy"] != "gui-external" and not (spec.get("profile") or spec.get("selection")):
+            raise ValueError(f"{label} verifier {spec['role']} requires a pinned profile or selector constraints")
 
 
 def validate_policy(policy: object) -> None:
@@ -68,7 +68,11 @@ def validate_policy(policy: object) -> None:
     _check_object(policy, _POLICY_KEYS, "verification_policy")
     if type(policy.get("version")) is not int or policy["version"] != 1:
         raise ValueError("verification_policy.version must be 1")
-    if not _is_nonempty_text(policy.get("merge_review_profile")):
+    if "merge_review_selection" in policy:
+        if "merge_review_profile" in policy:
+            raise ValueError("choose a merge review profile or selector constraints")
+        normalize_verification_specs(raw_specs=[{"role": "code-reviewer", "selection": policy["merge_review_selection"]}])
+    elif not _is_nonempty_text(policy.get("merge_review_profile")):
         raise ValueError("verification_policy.merge_review_profile must be a nonempty profile ID")
     _check_patterns(policy.get("documentation_paths", []), "verification_policy.documentation_paths")
     stages = policy.get("stages")
@@ -155,7 +159,8 @@ def build_plan(
                 raw_specs=[{
                     "role": "code-reviewer",
                     "strategy": "code-review-deep",
-                    "profile": policy["merge_review_profile"],
+                    **({"selection": policy["merge_review_selection"]} if "merge_review_selection" in policy
+                       else {"profile": policy["merge_review_profile"]}),
                     "required": True,
                     "use_jscpd": True,
                 }],

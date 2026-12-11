@@ -202,7 +202,7 @@ def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
     by_role = {spec["role"]: spec for spec in plan["verification_specs"]}
     for spec in explicit_specs:
         role = spec["role"]
-        if stage != "merge" and spec["strategy"] != "gui-external" and not spec.get("profile"):
+        if stage != "merge" and spec["strategy"] != "gui-external" and not (spec.get("profile") or spec.get("selection")):
             raise RunnerError(f"policy_explicit_verifier_requires_profile:{role}")
         if role in by_role and by_role[role] != spec:
             raise RunnerError(f"explicit_verifier_conflicts_with_policy:{role}")
@@ -533,6 +533,8 @@ def start_review_run(
     )
 
     if policy is not None and requested_profile:
+        if any(spec.get("selection") for spec in verification_specs):
+            raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
         verification_specs = [
             {**spec, "profile": spec.get("profile") or requested_profile}
             for spec in verification_specs
@@ -890,7 +892,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if ctx.get("review_only") and "verification_policy" in ctx and all(
-        spec.get("profile") or spec.get("strategy") == "gui-external"
+        spec.get("profile") or spec.get("selection") or spec.get("strategy") == "gui-external"
         for spec in ctx.get("verification_specs", [])
     ):
         return store.commit_step(
@@ -1779,6 +1781,12 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
 def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
+    if "selection" in spec:
+        response = ctx.get("verifier_selections", {}).get(spec["role"], {})
+        for cand in response.get("candidates", []):
+            if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
+                return cand
+        return None
     explicit_id = spec.get("profile")
     if explicit_id:
         for cand in ctx.get("candidates", []):
@@ -2160,6 +2168,14 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             context=ctx,
             now=now,
         )
+
+    for spec in pending:
+        if "selection" in spec:
+            rc, response, _ = integrations.verifier_candidates(config, ctx, spec)
+            if rc or not response or not isinstance(response.get("candidates"), list):
+                return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                         reason="verifier_selector_failed", context=ctx, now=now)
+            ctx.setdefault("verifier_selections", {})[spec["role"]] = response
 
     parallel_specs = [
         s for s in pending
@@ -3311,6 +3327,7 @@ def build_summary(conn, run_id: str) -> dict:
         "worker_result": worker_out,
         **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
         **({"merge_candidate": ctx["merge_candidate"]} if "merge_candidate" in ctx else {}),
+        **({"verifier_selections": ctx["verifier_selections"]} if ctx.get("verifier_selections") else {}),
         "verification_results": ctx.get("verification_results") or {},
         "gate_summary": ctx.get("gate_summary"),
         **({"advisory_unverified": advisory_unverified} if advisory_unverified else {}),

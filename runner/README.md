@@ -277,11 +277,12 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 검수 기준 SHA를 참조할 수 있습니다. 병합 후보의 모든 변경 경로가
 `documentation_paths`와 일치하면 `documentation_test_commands`를 사용할 수
 있습니다. CLI 계약이나 실행 예제가 포함된 문서는 경로 예외를 좁게 잡습니다.
-프로필에 정의한 모델 검수는 모델
-프로필 ID를 고정합니다. 작업 담당 에이전트가 일반 검수에 검수 역할을 추가할
-때는 `--verify-spec`에 프로필 ID를 지정하거나 `review --profile`을 함께
-전달합니다. 고정한 프로필에 장애가 생기면 해당 실행 결과에 실패 또는 할당량
-대기가 기록됩니다.
+파일럿에서 검수 역할별 모델 선택은 model-selector에 위임합니다.
+검수 명세의 `selection`에는 `required_tools`와 `allowed_tiers`를 지정합니다.
+병합 deep review에는 동일한 형식의 `merge_review_selection`을 사용합니다.
+selector는 카탈로그의 역할별 후보 목록에 기존 OpenGateway 가격 순위와 가용성을 적용한 뒤
+허용 등급과 도구 조건을 충족하는 후보만 반환합니다. 사용 가능한 후보가 없으면 대기 또는
+차단되며, 실제 호출 프로필은 실행 이력에서 확인할 수 있습니다. 기존 고정 프로필 명세도 지원합니다.
 
 EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다.
 아래 명세에서 `comprehension`과 `synth`는 역할의 기본 프로필을 사용합니다.
@@ -337,9 +338,10 @@ runner/bin/omb-github-merge-gate PR_NUMBER
 ```
 
 게시기는 PR의 머리 SHA와 최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인합니다.
-`omb-runner`의 단계와 정책 증거를 확인한 뒤 해당 후보에만 `omb-runner/merge`
-상태를 게시합니다. 후보가 바뀌면 새 후보를 검증합니다. Draft PR과 일반 push는
-이 검사를 시작하지 않습니다.
+`omb-runner`의 단계와 정책 증거를 확인한 뒤 `omb-runner/merge` 상태를 게시합니다.
+PR이 최신 `main`을 포함하고 머리 SHA의 트리가 검증한 병합 후보와 동일해야 합니다.
+GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니다. 후보가 바뀌면
+새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.
 
 코드 후보의 게이트 회귀 테스트는 OrbStack 또는 Docker의 로컬 데몬에서 네트워크 없이
 실행합니다. 후보 소스를 읽기 전용으로 마운트하고 컨테이너에 GitHub·모델 자격

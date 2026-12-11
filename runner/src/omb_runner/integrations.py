@@ -199,6 +199,26 @@ def resolve_catalog(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
+def verifier_candidates(config, ctx, spec):
+    selection = spec["selection"]
+    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "verifier-candidates",
+            "--catalog", ctx["catalog_path"], "--role", spec["role"]]
+    for tool in selection["required_tools"]:
+        argv.extend(["--tool", tool])
+    for tier in selection["allowed_tiers"]:
+        argv.extend(["--tier", str(tier)])
+    for group in ctx.get("blocked_quota_groups", []):
+        argv.extend(["--blocked-group", group])
+    for profile in ctx.get("disabled_profiles", []):
+        argv.extend(["--disabled-profile", profile])
+    if ctx.get("readiness_path"):
+        argv.extend(["--readiness", ctx["readiness_path"]])
+    try:
+        return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, None, str(exc)
+
+
 def check_candidates(config, packet_path, catalog_path, readiness_path, now):
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
             "--packet", str(packet_path), "--catalog", catalog_path, "--now", str(now)]

@@ -191,6 +191,9 @@ class MergePolicyGateTest(unittest.TestCase):
         def fake_cli(request, config):
             self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "x")
             self.assertEqual(request.model, "test-premium-model")
+            self.assertIn("동일 기준·후보 SHA에서 runner가 직접 통과시킨 검사", request.prompt)
+            self.assertIn(self.test_command, request.prompt)
+            self.assertIn("policy-preflight-1-0.log", request.prompt)
             return CliResult(
                 status="ok",
                 exit_code=0,

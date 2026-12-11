@@ -224,6 +224,24 @@ def sort_candidates(candidates, task, catalog):
     ))
 
 
+def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=()):
+    """Return eligible local verifiers in the resolved catalog's price-aware order."""
+    strings(required_tools, "required_tools")
+    if not allowed_tiers or any(type(t) is not int or t < 0 for t in allowed_tiers):
+        raise InvalidInput("allowed_tiers must contain capability tiers")
+    task = {"goal": "verification", "required_tools": required_tools, "environment": "local",
+            "routing_intent": role, "preference": "economy", "blocked_quota_groups": blocked_groups}
+    pool = catalog.get("routing_preferences", {}).get(role, [])
+    candidates = [p for p in eligible(task, catalog)
+                  if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
+    sort_candidates(candidates, task, catalog)
+    fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
+    return {"candidates": [{k: p[k] for k in fields} for p in candidates],
+            "catalog_version": catalog.get("version"),
+            "reason_codes": ["eligible_role_tools_tier" if candidates else "no_eligible_verifier"],
+            "execution_authorized": False}
+
+
 def route(task, catalog, response=None):
     validate(task, catalog)
     result = {"task_id": task["task_id"], "policy_version": POLICY_VERSION, "catalog_version": catalog.get("version", "unspecified")}
