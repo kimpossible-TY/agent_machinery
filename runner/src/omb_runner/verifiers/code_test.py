@@ -136,7 +136,7 @@ def _run_code_test_isolated(
         return [], "no_candidate", None
 
     try:
-        profile = _pkg().repo_profile.load_repo_profile(config, repo_root)
+        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
     except (ValueError, OSError):
         profile = None
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)

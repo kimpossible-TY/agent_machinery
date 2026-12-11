@@ -90,6 +90,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
 
     p_review = sub.add_parser("review")
     p_review.add_argument("--repo", required=True)
+    p_review.add_argument("--candidate-sha", help="Exact clean merge candidate SHA from trusted CI")
     p_review.add_argument("--base", help="Base ref/SHA for branch-wide diff (defaults to repo profile branch_base_ref)")
     p_review.add_argument("--goal", help="Optional review goal summary")
     p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
@@ -338,6 +339,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     preview_policy=preview,
                     repo_root=args.repo,
                     base_ref=args.base,
+                    candidate_sha=args.candidate_sha,
                     goal=args.goal,
                     requested_profile=args.requested_profile,
                     catalog_path=args.catalog,
@@ -367,7 +369,12 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return 0 if preview else _exit_code_for_state(summary["state"])
+                if preview:
+                    return 0
+                exit_code = _exit_code_for_state(summary["state"])
+                if args.candidate_sha and summary["state"] != "DONE":
+                    return exit_code or 1
+                return exit_code
 
             if args.command == "resume":
                 summary = sm.resume_run(conn, config, args.run_id, now_fn=now_fn)

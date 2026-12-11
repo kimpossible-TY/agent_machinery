@@ -253,6 +253,53 @@ omb-runner check <name> [extra args...]
 
 > **실전 프로필 참고 예시**: 대규모 저장소에서 `warn` → `block` 단계적 불변식 롤아웃, `.omb/open-findings.json` 원장, OpenSpec 작업 근거 감사를 조합한 전체 예시는 [`profiles/lagrangian.example.json`](profiles/lagrangian.example.json)과 [`profiles/lagrangian.example.md`](profiles/lagrangian.example.md)를 참고하세요.
 
+### 단계별 검수 정책
+
+저장소 프로필의 `verification_policy`로 단계별 테스트와 독립 검수를 지정합니다.
+`start`의 기본 단계는 `slice`이고, `review`의 기본 단계는 `pr`입니다.
+정책이 없는 저장소의 기존 명령은 기존 기본값을 사용합니다.
+
+```sh
+omb-runner start --repo "$repo" --plan "$plan" --task-id "$task" --stage slice --preview-policy
+omb-runner review --repo "$repo" --base origin/main --stage pr --preview-policy
+omb-runner review --repo "$repo" --base origin/main --stage pr
+```
+
+미리보기는 선택된 변경 경로, 규칙, 테스트 명령, 검수 프로필을 JSON으로 출력합니다.
+`start` 미리보기는 계획의 쓰기 경로를 사용하며 실행 시 워커 완료 후 실제 변경을 다시
+분류합니다. 필수 테스트와 해당 저장소의 gating 불변식을 먼저 실행합니다. 검수가
+실패한 경우 로그와 종료 코드가 실행 기록에 남습니다. 검수 명세를 명시적으로
+추가할 수 있으며 동일 역할의 정책 명세와 충돌하면 오류를 반환합니다.
+
+#### 보호된 `main` 병합 후보
+
+저장소가 신뢰하는 CI에서 정확한 기준 SHA와 깨끗하게 체크아웃한 후보 SHA를 넘깁니다.
+GitHub merge queue를 쓰는 경우 `merge_group.checks_requested` 이벤트의
+`merge_group.base_sha`와 `merge_group.head_sha`입니다.
+
+```sh
+omb-runner --state-dir "$trusted_state_dir" review --repo "$candidate_checkout" \
+  --stage merge --base "$base_sha" --candidate-sha "$candidate_sha"
+```
+
+runner는 기준 커밋의 `.omb-runner.json`을 읽고 그 프로필을 실행에 고정합니다.
+JSON 결과의 `state`가 `DONE`이고 `merge_candidate`의 두 SHA가 현재 이벤트와
+일치할 때 CI가 해당 후보의 필수 검사를 성공으로 게시합니다. GitHub에서는 보호된
+워크플로 또는 지정된 GitHub App이 검사 결과를 게시하도록 설정합니다. 같은 저장소와
+상태 DB에서 동일 기준·후보·정책 조합은 하나의 실행을 공유합니다. 진행 중인 중복
+요청은 비성공 상태를 반환하므로 기존 실행 결과를 기다려 게시합니다.
+
+CI 배포에는 신뢰된 runner와 모델 카탈로그, 후보 코드의 테스트를 위한 격리 환경,
+결과 게시 권한을 가진 별도 CI 구성 요소가 필요합니다. 후보가 실행하는 테스트
+프로세스의 환경에서는 모델 자격 증명과 검사 게시 토큰에 접근할 수 없어야 합니다.
+runner 프로세스와 후보 테스트가 호스트의 자격 증명을 공유하는 일반 환경에서
+이 명령을 필수 검사로 배포하는 구성은 피합니다.
+
+파일럿에서는 기준 브랜치에 정책 파일을 먼저 반영하고, 서버 측 필수 검사가
+성공·실패를 올바르게 게시하는 것을 확인합니다. 이후 일반 브랜치 push의 누적
+deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`를 끕니다.
+일반 push의 `verify-push`와 GitHub의 병합 정책은 각각 실행됩니다.
+
 ### `verify-push` 및 `install-hook`
 
 - **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.

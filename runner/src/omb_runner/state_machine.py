@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -362,6 +363,7 @@ def start_run(
 
     if verification_plan is not None:
         context["verification_policy"] = policy
+        context["verification_repo_profile"] = profile
         context["verification_plan"] = verification_plan
         context["explicit_verification_specs"] = verification_specs
         context["verification_specs"] = verification_plan["verification_specs"]
@@ -382,6 +384,39 @@ def start_run(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
+def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
+        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
+    )
+    return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) is not None
+
+
+def _merge_review_identity(repo: str, base_sha: str, candidate_sha: str) -> tuple[dict, dict]:
+    for name, sha in (("base", base_sha), ("candidate", candidate_sha)):
+        if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
+            raise RunnerError(f"merge_{name}_must_be_full_sha")
+    if not _check_merge_checkout(repo, candidate_sha):
+        raise RunnerError("merge_requires_exact_clean_candidate")
+    proc = subprocess.run(
+        ["git", "-C", repo, "merge-base", "--is-ancestor", base_sha, candidate_sha],
+        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
+    )
+    if proc.returncode != 0:
+        raise RunnerError("merge_base_must_be_ancestor_of_candidate")
+    profile = repo_profile.load_merge_policy_profile(Path(repo), base_sha)
+    if "verification_policy" not in profile:
+        raise RunnerError("merge_policy_required_at_base")
+    profile_bytes = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
+    identity = {
+        "base_sha": base_sha,
+        "candidate_sha": candidate_sha,
+        "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
+        "policy_version": profile["verification_policy"]["version"],
+    }
+    return profile, identity
+
+
 def start_review_run(
     conn,
     config: RunnerConfig,
@@ -389,6 +424,7 @@ def start_review_run(
     run_id: str,
     repo_root: str,
     base_ref: str | None = None,
+    candidate_sha: str | None = None,
     goal: str | None = None,
     requested_profile: str | None = None,
     catalog_path: str | None = None,
@@ -429,7 +465,21 @@ def start_review_run(
         raise RunnerError("repo_status_failed_at_start")
     head_sha = status_out["result"]["head"]
 
-    profile = repo_profile.load_repo_profile(config, Path(target_repo))
+    merge_candidate = None
+    if candidate_sha is not None:
+        if stage != "merge":
+            raise RunnerError("candidate_sha_requires_merge_stage")
+        if any((verify_roles, verify_spec_path, verify_deep_code, verify_code_test, test_commands,
+                verify_egm_docs, verify_gui_background, verify_gui_live, verify_gui_design,
+                requested_profile, decision_file, authorize_live_gui)):
+            raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
+        profile, merge_candidate = _merge_review_identity(target_repo, base_ref, candidate_sha)
+        if head_sha != candidate_sha:
+            raise RunnerError("merge_requires_exact_clean_candidate")
+    else:
+        if stage == "merge" and not preview_policy:
+            raise RunnerError("merge_requires_candidate_sha")
+        profile = repo_profile.load_repo_profile(config, Path(target_repo))
     policy = (profile or {}).get("verification_policy")
     if (stage or preview_policy) and policy is None:
         raise RunnerError("verification_policy_required")
@@ -441,7 +491,10 @@ def start_review_run(
     if not effective_base_ref:
         raise RunnerError("review_base_required")
 
-    review_base_sha = repo_profile.resolve_merge_base(Path(target_repo), effective_base_ref, head_sha)
+    review_base_sha = (
+        merge_candidate["base_sha"] if merge_candidate else
+        repo_profile.resolve_merge_base(Path(target_repo), effective_base_ref, head_sha)
+    )
     if not review_base_sha:
         raise RunnerError(f"invalid_review_base:{effective_base_ref}")
 
@@ -479,7 +532,7 @@ def start_review_run(
 
     verification_plan = None
     if policy is not None:
-        paths = _policy_paths(target_repo, review_base_sha)
+        paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
         if paths is not None:
             paths.extend(
                 path for change in status_out["result"].get("changes", [])
@@ -489,7 +542,10 @@ def start_review_run(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
         if preview_policy:
-            return {"status": "preview", "verification_plan": verification_plan}
+            return {
+                "status": "preview", "verification_plan": verification_plan,
+                **({"merge_candidate": merge_candidate} if merge_candidate else {}),
+            }
 
     resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
         config,
@@ -565,23 +621,36 @@ def start_review_run(
 
     if verification_plan is not None:
         context["verification_policy"] = policy
+        context["verification_repo_profile"] = profile
         context["verification_plan"] = verification_plan
         context["explicit_verification_specs"] = verification_specs
         context["verification_specs"] = verification_plan["verification_specs"]
         context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
-    store.create_run(
-        conn,
-        run_id=run_id,
-        plan_id=synthetic_plan["plan_id"],
-        task_id=synthetic_task["task_id"],
-        repo_root=target_repo,
-        base_sha=review_base_sha,
-        context=context,
-        authorized=True,
-        max_retries=0,
-        now=int(now_fn()),
-    )
+    if merge_candidate:
+        context["merge_candidate"] = merge_candidate
+        key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
+        run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
+    try:
+        store.create_run(
+            conn,
+            run_id=run_id,
+            plan_id=synthetic_plan["plan_id"],
+            task_id=synthetic_task["task_id"],
+            repo_root=target_repo,
+            base_sha=review_base_sha,
+            context=context,
+            authorized=True,
+            max_retries=0,
+            now=int(now_fn()),
+        )
+    except sqlite3.IntegrityError:
+        if not merge_candidate:
+            raise
+        existing = store.load_run(conn, run_id)
+        if existing["context"].get("merge_candidate") != merge_candidate:
+            raise
+        return build_summary(conn, run_id)
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
@@ -608,6 +677,13 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
     base_sha = status_out["result"]["head"]
+
+    merge_candidate = ctx.get("merge_candidate")
+    if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
+            context=ctx, now=now,
+        )
 
     effective_catalog_path = ctx["catalog_path"]
     resolved_sha = None
@@ -1926,6 +2002,39 @@ def _policy_snapshot(repo: str, head: str) -> str | None:
         return None
 
 
+def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix):
+    invariant_results = []
+    warnings = []
+    failures = []
+    rdir = _run_dir(config, run["run_id"])
+    inv_idx = 0
+    ledger_policy = (profile or {}).get("missing_ledger", "warn")
+    for rule in matched_invariants:
+        for cmd in rule.get("commands", []):
+            log_path = rdir / "logs" / f"{log_prefix}-{inv_idx}.log"
+            code, timed_out = integrations.run_verification_command(
+                f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(base_sha)}; " + cmd,
+                repo_root=run["repo_root"],
+                log_path=log_path,
+                timeout_sec=config.default_gate_timeout_sec,
+            )
+            inv_rec = {
+                "rule": rule["name"],
+                "command": cmd,
+                "exit_code": code,
+                "timed_out": timed_out,
+                "log_path": str(log_path),
+            }
+            invariant_results.append(inv_rec)
+            if timed_out or code != 0:
+                issues = warnings if rule.get("enforcement") == "warn" else failures
+                issues.append({"gate": "repo_invariants", **inv_rec})
+            elif log_path.is_file() and "OMB_WARNING: missing findings ledger:" in log_path.read_text(errors="replace"):
+                warnings.append({"gate": "repo_invariants", "reason": "missing_findings_ledger", **inv_rec})
+            inv_idx += 1
+    return invariant_results, warnings, failures
+
+
 def _policy_preflight(conn, config, run, ctx, now_fn):
     now = int(now_fn())
     run_id = run["run_id"]
@@ -1944,6 +2053,12 @@ def _policy_preflight(conn, config, run, ctx, now_fn):
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
+    merge = ctx.get("merge_candidate")
+    if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
+            context=ctx, now=now,
+        )
     fingerprint = _policy_snapshot(run["repo_root"], snapshot["head"])
     if fingerprint is None:
         return store.commit_step(
@@ -1956,19 +2071,43 @@ def _policy_preflight(conn, config, run, ctx, now_fn):
             path for change in snapshot.get("changes", [])
             for key in ("path", "original_path") if (path := change.get(key))
         )
-    plan = _verification_plan(
-        ctx["verification_policy"], stage, paths, ctx["explicit_verification_specs"], base_sha,
-    )
+    try:
+        plan = _verification_plan(
+            ctx["verification_policy"], stage, paths, ctx["explicit_verification_specs"], base_sha,
+        )
+    except (ValueError, RunnerError) as exc:
+        ctx["verification_plan_error"] = str(exc)
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
+            context=ctx, now=now,
+        )
     ctx["verification_plan"] = plan
     ctx["verification_specs"] = plan["verification_specs"]
     ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
     commands = list(dict.fromkeys([*ctx["task_snapshot"].get("verification", []), *plan["test_commands"]]))
     results, failures = _run_plan_commands(config, run, ctx, commands, f"policy-preflight-{number}")
+    profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+    invariant_paths = paths
+    if invariant_paths is not None:
+        invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
+        if base_sha != run["base_sha"]:
+            slice_paths = _policy_paths(run["repo_root"], run["base_sha"])
+            invariant_paths = invariant_paths + slice_paths if slice_paths is not None else None
+    invariant_rules = (
+        [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]
+        if invariant_paths is None else
+        repo_profile.match_invariant_rules(profile, invariant_paths, scope="gating")
+    )
+    invariant_results, warnings, invariant_failures = _run_invariant_commands(
+        config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
+    )
+    failures.extend(invariant_failures)
     if fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"]):
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     evidence = {
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
         "fingerprint": fingerprint, "results": results, "failures": failures,
+        "invariant_results": invariant_results, "warnings": warnings,
     }
     ctx["verification_preflight"] = evidence
     return store.commit_step(
@@ -2482,6 +2621,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 advisory_unverified[role] = list(vr["unverified_items"])
             if not spec.get("required", True):
                 continue
+            merge = ctx.get("merge_candidate")
+            if merge and vr and vr.get("verdict") == "pass":
+                if vr.get("checked_sha") != merge["candidate_sha"] or vr.get("unverified_items"):
+                    failures.append({"gate": "verifying", "role": role, "reason": "incomplete_merge_evidence"})
             if vr is None or vr.get("verdict") != "pass":
                 failures.append({
                     "gate": "verifying",
@@ -2523,7 +2666,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     profile = None
     profile_error: Exception | None = None
     try:
-        profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+        profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
         profile_error = exc
     require_clean_commit = (
@@ -2652,32 +2795,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     else:
         sorted_touched = sorted(touched_paths_set)
-        matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
-        inv_idx = 0
-        ledger_policy = (profile or {}).get("missing_ledger", "warn")
-        for rule in matched_invariants:
-            for cmd in rule.get("commands", []):
-                log_path = rdir / "logs" / f"gate-attempt-{attempt}-invariant-{inv_idx}.log"
-                code, timed_out = integrations.run_verification_command(
-                    f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(touched_base_sha)}; " + cmd,
-                    repo_root=run["repo_root"],
-                    log_path=log_path,
-                    timeout_sec=config.default_gate_timeout_sec,
-                )
-                inv_rec = {
-                    "rule": rule["name"],
-                    "command": cmd,
-                    "exit_code": code,
-                    "timed_out": timed_out,
-                    "log_path": str(log_path),
-                }
-                invariant_results.append(inv_rec)
-                if timed_out or code != 0:
-                    issues = warnings if rule.get("enforcement") == "warn" else failures
-                    issues.append({"gate": "repo_invariants", **inv_rec})
-                elif log_path.is_file() and "OMB_WARNING: missing findings ledger:" in log_path.read_text(errors="replace"):
-                    warnings.append({"gate": "repo_invariants", "reason": "missing_findings_ledger", **inv_rec})
-                inv_idx += 1
+        if preflight:
+            invariant_results = preflight["invariant_results"]
+            warnings.extend(preflight["warnings"])
+        else:
+            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+            invariant_results, invariant_warnings, invariant_failures = _run_invariant_commands(
+                config, run, profile, matched_invariants, touched_base_sha, f"gate-attempt-{attempt}-invariant",
+            )
+            warnings.extend(invariant_warnings)
+            failures.extend(invariant_failures)
         gate_checks["repo_invariants"] = invariant_results
 
         companion_results = repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="gating")
@@ -2726,7 +2853,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     "requires_approval": True,
                 }
 
+    merge = ctx.get("merge_candidate")
+    if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+        failures.append({"gate": "merge", "reason": "merge_candidate_changed"})
     needs_spec_approval = (not failures) and bool(modified_protected_specs) and (not spec_approved)
+
     ctx["gate_summary"] = {
         "passed": (not failures) and (not needs_spec_approval),
         "checks": gate_checks,
@@ -3158,6 +3289,7 @@ def build_summary(conn, run_id: str) -> dict:
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
         "last_attempt": {
             "step_name": last_attempt["step_name"],
             "attempt": last_attempt["attempt"],
@@ -3168,6 +3300,7 @@ def build_summary(conn, run_id: str) -> dict:
         } if last_attempt else None,
         "worker_result": worker_out,
         **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
+        **({"merge_candidate": ctx["merge_candidate"]} if "merge_candidate" in ctx else {}),
         "verification_results": ctx.get("verification_results") or {},
         "gate_summary": ctx.get("gate_summary"),
         **({"advisory_unverified": advisory_unverified} if advisory_unverified else {}),
