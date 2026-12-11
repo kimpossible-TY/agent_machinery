@@ -74,7 +74,7 @@ class GitHubMergeGateTests(unittest.TestCase):
         moved = GATE.Candidate(self.candidate.base, "e" * 40, "f" * 40)
         with patch.object(GATE, "resolve_candidate", return_value=moved), patch.object(GATE, "github") as github:
             with self.assertRaisesRegex(GATE.GateError, "moved"):
-                GATE.publish(31, self.candidate, "success", "test-run")
+                GATE.publish(31, self.candidate, "success", "test-run", Path("/state"))
         github.assert_not_called()
 
     def test_candidate_checkout_isolated_and_same_object_store_on_repeat(self):
@@ -107,6 +107,20 @@ class GitHubMergeGateTests(unittest.TestCase):
                         common_dirs.append(GATE.git(checkout, "rev-parse", "--git-common-dir"))
                     self.assertFalse(checkout.exists())
             self.assertEqual(common_dirs, [str((state / "candidates.git").resolve())] * 2)
+            with patch.object(GATE, "resolve_candidate", return_value=candidate), patch.object(
+                GATE, "github", return_value={"state": "success", "context": GATE.CONTEXT},
+            ) as github, patch("builtins.print"):
+                GATE.publish(31, candidate, "success", "test-run", state)
+            self.assertEqual(
+                [call.args[0].rsplit("/", 1)[-1] for call in github.call_args_list],
+                [merge, head],
+            )
+
+            GATE.git(remote, "commit", "--allow-empty", "-qm", "advanced main")
+            newer_base = GATE.git(remote, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(GATE.GateError, "update the PR branch"):
+                GATE.require_identical_head_tree(remote, GATE.Candidate(newer_base, head, merge))
+
 
 
 if __name__ == "__main__":

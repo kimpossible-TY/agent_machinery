@@ -338,9 +338,10 @@ runner/bin/omb-github-merge-gate PR_NUMBER
 ```
 
 게시기는 PR의 머리 SHA와 최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인합니다.
-`omb-runner`의 단계와 정책 증거를 확인한 뒤 해당 후보에만 `omb-runner/merge`
-상태를 게시합니다. 후보가 바뀌면 새 후보를 검증합니다. Draft PR과 일반 push는
-이 검사를 시작하지 않습니다.
+`omb-runner`의 단계와 정책 증거를 확인한 뒤 `omb-runner/merge` 상태를 게시합니다.
+PR이 최신 `main`을 포함하고 머리 SHA의 트리가 검증한 병합 후보와 동일해야 합니다.
+GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니다. 후보가 바뀌면
+새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.
 
 코드 후보의 게이트 회귀 테스트는 OrbStack 또는 Docker의 로컬 데몬에서 네트워크 없이
 실행합니다. 후보 소스를 읽기 전용으로 마운트하고 컨테이너에 GitHub·모델 자격
