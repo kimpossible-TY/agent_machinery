@@ -344,7 +344,7 @@ def _run_gui_verify(
     unified_results_path = reports_dir / "acceptance-results.json"
 
     try:
-        profile = _pkg().repo_profile.load_repo_profile(config, repo_root)
+        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
     except (ValueError, OSError):
         profile = None
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}

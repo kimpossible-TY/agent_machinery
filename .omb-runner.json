@@ -1,0 +1,70 @@
+{
+  "branch_base_ref": "origin/main",
+  "verification_policy": {
+    "version": 1,
+    "merge_review_profile": "agy-neon-xhigh",
+    "documentation_paths": [
+      "LICENSE",
+      "runner/LICENSE"
+    ],
+    "stages": {
+      "slice": {
+        "test_commands": [
+          "git diff --check \"$OMB_DIFF_BASE\""
+        ],
+        "rules": [
+          {
+            "name": "runner lifecycle and push boundary",
+            "when_paths": [
+              "runner/src/omb_runner/state_machine.py",
+              "runner/src/omb_runner/store.py",
+              "runner/src/omb_runner/push_gate.py"
+            ],
+            "test_commands": [
+              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_quota_queue_and_transient.py",
+              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_repo_profiles_and_push_gate.py"
+            ],
+            "verifiers": [
+              {
+                "role": "code-tester",
+                "strategy": "code-test-isolated",
+                "profile": "opencode-deepseek-ultrafast",
+                "test_paths": [
+                  "runner/test/**"
+                ],
+                "test_commands": [
+                  "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_quota_queue_and_transient.py",
+                  "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_repo_profiles_and_push_gate.py"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "pr": {
+        "rules": [
+          {
+            "name": "runner integration",
+            "when_paths": [
+              "runner/**",
+              "common-tools/**",
+              "model-selector/**",
+              ".github/workflows/runner-test.yml"
+            ],
+            "test_commands": [
+              "cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test"
+            ]
+          }
+        ]
+      },
+      "merge": {
+        "documentation_test_commands": [
+          "git diff --check \"$OMB_DIFF_BASE\""
+        ],
+        "test_commands": [
+          "docker run --rm --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,exec,nosuid,nodev --tmpfs /opt/homebrew/bin:rw,exec,nosuid,nodev --mount \"type=bind,src=$PWD,dst=/candidate,readonly\" -w /candidate/runner -e PYTHONPATH=src -e PYTHONDONTWRITEBYTECODE=1 python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149 /bin/sh -ec 'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec python3 -B -c '\"'\"'import unittest as u; patterns = ['\"'\"'\"'\"'\"'\"'\"'\"'test_*policy*.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_branch_review_and_hardening.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_egm_lens_profiles.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_github_merge_gate.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_quota_queue_and_transient.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_store.py'\"'\"'\"'\"'\"'\"'\"'\"', '\"'\"'\"'\"'\"'\"'\"'\"'test_verifier_speedups.py'\"'\"'\"'\"'\"'\"'\"'\"']; suite = u.TestSuite(u.TestLoader().discover(\"test\", pattern=p) for p in patterns); result = u.TextTestRunner().run(suite); raise SystemExit(not result.wasSuccessful() or result.testsRun == len(result.skipped))'\"'\"''"
+        ]
+      }
+    }
+  }
+}

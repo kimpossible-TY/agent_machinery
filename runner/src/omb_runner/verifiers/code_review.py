@@ -34,7 +34,7 @@ def _run_code_review_deep(
     finders_done = dict(sub.get("finders") or {})
 
     try:
-        profile = _pkg().repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+        profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
         report_path.write_text(
             f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"

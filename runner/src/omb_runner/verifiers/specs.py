@@ -28,6 +28,7 @@ def normalize_verification_specs(
     verify_roles: list[str] | None = None,
     verify_spec_path: str | None = None,
     *,
+    raw_specs: list[dict] | None = None,
     verify_deep_code: bool = False,
     verify_code_test: bool = False,
     test_commands: list[str] | None = None,
@@ -45,7 +46,7 @@ def normalize_verification_specs(
     gui_launch_cmd: str | None = None,
     review_base: str | None = None,
 ) -> list[dict]:
-    raw_items: list[dict] = []
+    raw_items: list[dict] = list(raw_specs or [])
     if verify_spec_path:
         spec_file = Path(verify_spec_path).resolve()
         if not spec_file.is_file():
@@ -153,7 +154,7 @@ def normalize_verification_specs(
         seen.add(role)
 
         strategy = item.get("strategy", "standard")
-        if strategy not in VALID_STRATEGIES:
+        if not isinstance(strategy, str) or strategy not in VALID_STRATEGIES:
             raise VerifierSpecError(f"unsupported_verifier_strategy:{strategy}")
 
         read_only = item.get("read_only", True)
@@ -227,12 +228,14 @@ def normalize_verification_specs(
             if not isinstance(targets, list) or not targets or any(not isinstance(t, str) or not t.strip() for t in targets):
                 raise VerifierSpecError("egm_docs_requires_nonempty_target_files")
             preset = item.get("preset", "light")
-            if preset not in EGM_PRESETS:
+            if not isinstance(preset, str) or preset not in EGM_PRESETS:
                 raise VerifierSpecError(f"invalid_egm_preset:{preset}")
             lenses = item.get("lenses")
             if lenses is not None:
-                if not isinstance(lenses, list) or not lenses or any(l not in EGM_LENS_MAP for l in lenses):
+                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENS_MAP for lens in lenses):
                     raise VerifierSpecError("invalid_egm_lenses")
+                if len(set(lenses)) != len(lenses):
+                    raise VerifierSpecError("duplicate_egm_lenses")
             gctx = item.get("goldfish_context", [])
             if not isinstance(gctx, list) or any(not isinstance(g, str) or not g.strip() for g in gctx):
                 raise VerifierSpecError("invalid_goldfish_context")
@@ -240,6 +243,17 @@ def normalize_verification_specs(
             normalized["preset"] = preset
             normalized["lenses"] = list(lenses) if lenses is not None else None
             normalized["goldfish_context"] = list(gctx)
+            if "lens_profiles" in item:
+                lens_profiles = item["lens_profiles"]
+                allowed_lenses = set(lenses or EGM_PRESETS[preset]) | {"synth"}
+                if not isinstance(lens_profiles, dict) or any(
+                    lens not in allowed_lenses or not isinstance(profile, str) or not profile.strip()
+                    for lens, profile in lens_profiles.items()
+                ):
+                    raise VerifierSpecError("invalid_egm_lens_profiles")
+                normalized["lens_profiles"] = {
+                    lens: profile.strip() for lens, profile in lens_profiles.items()
+                }
         elif strategy in ("gui-background", "gui-live"):
             backend_name = item.get("backend")
             if backend_name is None:

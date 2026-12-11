@@ -125,6 +125,10 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError(f"repo profile must be a JSON object: {source}")
 
+    if "verification_policy" in data:
+        from .verification_policy import validate_policy
+        validate_policy(data["verification_policy"])
+
     if "require_clean_commit" in data and type(data["require_clean_commit"]) is not bool:
         raise ValueError(f"require_clean_commit must be a boolean: {source}")
 
@@ -318,6 +322,31 @@ def load_repo_profile(config: RunnerConfig, repo_root: Path) -> dict | None:
         return _validate_profile_dict(loaded, candidate)
 
     return None
+
+
+def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
+    """Load the profile blob from the trusted base tree."""
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True,
+            env=clean_git_env(), timeout=30, check=True,
+        ).stdout
+
+    source = Path(f"{base_sha}:.omb-runner.json")
+    try:
+        tree_entry = git("ls-tree", base_sha, "--", ".omb-runner.json")
+        if not tree_entry.startswith((b"100644 blob ", b"100755 blob ")):
+            raise ValueError(f"merge_base_profile_missing_or_not_regular:{source}")
+        profile = json.loads(git("show", str(source)))
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"merge_base_profile_unreadable:{source}") from exc
+    return _validate_profile_dict(profile, source)
+
+
+def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | None:
+    if "verification_repo_profile" in context:
+        return context["verification_repo_profile"]
+    return load_repo_profile(config, repo)
 
 
 def load_review_context_excerpt(

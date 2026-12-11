@@ -1,6 +1,6 @@
 """Command-line interface for omb-runner."""
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import fcntl
 import json
 import os
@@ -90,6 +90,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
 
     p_review = sub.add_parser("review")
     p_review.add_argument("--repo", required=True)
+    p_review.add_argument("--candidate-sha", help="Exact clean merge candidate SHA from trusted CI")
     p_review.add_argument("--base", help="Base ref/SHA for branch-wide diff (defaults to repo profile branch_base_ref)")
     p_review.add_argument("--goal", help="Optional review goal summary")
     p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
@@ -118,6 +119,10 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--decision-file")
     p_review.add_argument("--live-selector", action="store_true")
     p_review.add_argument("--strict-unittest-log", action="store_true")
+
+    for command in (p_start, p_review):
+        command.add_argument("--stage", choices=sm.verification_policy.STAGES)
+        command.add_argument("--preview-policy", action="store_true", help="Print the verification plan without starting a run")
 
     p_resume = sub.add_parser("resume")
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
@@ -272,13 +277,16 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     pass
                 os.close(lock_fd)
 
-        with closing(store.connect(config.db_path)) as conn:
+        preview = getattr(args, "preview_policy", False)
+        with closing(store.connect(config.db_path)) if not preview else nullcontext() as conn:
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)
                 summary = sm.start_run(
                     conn,
                     config,
                     run_id=run_id,
+                    stage=args.stage,
+                    preview_policy=preview,
                     plan_path=args.plan,
                     task_id=args.task_id,
                     repo_root=args.repo,
@@ -319,7 +327,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return _exit_code_for_state(summary["state"])
+                return 0 if preview else _exit_code_for_state(summary["state"])
 
             if args.command == "review":
                 run_id = args.run_id or _default_run_id("REVIEW")
@@ -327,8 +335,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     conn,
                     config,
                     run_id=run_id,
+                    stage=args.stage,
+                    preview_policy=preview,
                     repo_root=args.repo,
                     base_ref=args.base,
+                    candidate_sha=args.candidate_sha,
                     goal=args.goal,
                     requested_profile=args.requested_profile,
                     catalog_path=args.catalog,
@@ -358,7 +369,12 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     now_fn=now_fn,
                 )
                 _emit(summary)
-                return _exit_code_for_state(summary["state"])
+                if preview:
+                    return 0
+                exit_code = _exit_code_for_state(summary["state"])
+                if args.candidate_sha and summary["state"] != "DONE":
+                    return exit_code or 1
+                return exit_code
 
             if args.command == "resume":
                 summary = sm.resume_run(conn, config, args.run_id, now_fn=now_fn)

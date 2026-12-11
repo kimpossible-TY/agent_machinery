@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Run and publish the agent_machinery owner's exact GitHub merge-candidate gate."""
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+OWNER = "kimpossible-TY"
+REPOSITORY = f"{OWNER}/agent_machinery"
+ORIGIN = f"https://github.com/{REPOSITORY}.git"
+CONTEXT = "omb-runner/merge"
+PULL_ENDPOINT = f"repos/{REPOSITORY}/pulls"
+
+
+class GateError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Candidate:
+    base: str
+    head: str
+    merge: str
+
+
+def command(argv, *, cwd=None, env=None, timeout=30, check=True):
+    return subprocess.run(
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, timeout=timeout, check=check,
+    )
+
+
+def github(endpoint, *args):
+    return json.loads(command(["gh", "api", endpoint, *args]).stdout)
+
+
+def git(repo, *args):
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    return command(
+        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
+        env=env, timeout=120,
+    ).stdout.strip()
+
+
+def resolve_candidate(number):
+    pull = github(f"{PULL_ENDPOINT}/{number}")
+    base = pull.get("base") or {}
+    head = pull.get("head") or {}
+    if (
+        pull.get("state") != "open"
+        or pull.get("draft") is not False
+        or (pull.get("user") or {}).get("login") != OWNER
+        or (base.get("repo") or {}).get("full_name") != REPOSITORY
+        or (head.get("repo") or {}).get("full_name") != REPOSITORY
+        or base.get("ref") != "main"
+    ):
+        raise GateError("pilot accepts only open, ready same-repository PRs by the owner into main")
+
+    latest = github(f"repos/{REPOSITORY}/git/ref/heads/main")["object"]["sha"]
+    candidate = Candidate(base.get("sha"), head.get("sha"), pull.get("merge_commit_sha"))
+    if not all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha)
+               for sha in (candidate.base, candidate.head, candidate.merge)):
+        raise GateError("GitHub has not produced an exact merge candidate")
+    if candidate.base != latest:
+        raise GateError("main advanced while resolving the candidate")
+    return candidate
+
+
+def trusted_policy_digest(runtime, candidate):
+    if git(runtime, "rev-parse", "HEAD") != candidate.base or git(
+        runtime, "status", "--porcelain=v1", "--untracked-files=all",
+    ):
+        raise GateError("run this publisher from a clean checkout at the current GitHub main SHA")
+    entry = git(runtime, "ls-tree", candidate.base, "--", ".omb-runner.json")
+    if not entry.startswith(("100644 blob ", "100755 blob ")):
+        raise GateError("trusted main does not contain an ordinary .omb-runner.json")
+    profile = json.loads(git(runtime, "show", f"{candidate.base}:.omb-runner.json"))
+    if "verification_policy" not in profile:
+        raise GateError("trusted main does not have a stage verification policy")
+    data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+@contextmanager
+def candidate_checkout(state_dir, number, candidate):
+    # A stable, separate object store gives retries the same runner repository identity.
+    objects = state_dir / "candidates.git"
+    objects.mkdir(mode=0o700, exist_ok=True)
+    git(objects, "init", "--bare", "-q")
+    git(objects, "fetch", "--no-write-fetch-head", "--no-tags", ORIGIN,
+        f"refs/pull/{number}/merge:refs/candidates/{candidate.merge}")
+    actual = git(objects, "rev-parse", f"refs/candidates/{candidate.merge}")
+    if actual != candidate.merge:
+        raise GateError("GitHub's merge ref moved before checkout")
+    lineage = git(objects, "rev-list", "--parents", "-n", "1", candidate.merge).split()
+    if lineage != [candidate.merge, candidate.base, candidate.head]:
+        raise GateError("merge candidate has unexpected base or PR head")
+    with tempfile.TemporaryDirectory(prefix="candidate-", dir=state_dir) as workspace:
+        checkout = Path(workspace) / "checkout"
+        git(objects, "worktree", "add", "--quiet", "--detach", str(checkout), candidate.merge)
+        try:
+            yield checkout
+        finally:
+            git(objects, "worktree", "remove", "--force", str(checkout))
+
+
+def verify(runtime, state_dir, checkout, candidate, policy_digest):
+    # Keep the publisher's GitHub token environment variables out of the runner.
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+    }
+    env["AGENT_MACHINERY_ROOT"] = str(runtime)
+    proc = command(
+        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir),
+         "review", "--repo", str(checkout), "--stage", "merge", "--base", candidate.base,
+         "--candidate-sha", candidate.merge],
+        cwd=runtime, env=env, check=False, timeout=3600,
+    )
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise GateError("runner failed to return structured merge evidence") from exc
+    identity = result.get("merge_candidate") or {}
+    if (identity.get("candidate_sha"), identity.get("base_sha"), identity.get("policy_sha256")) != (
+        candidate.merge, candidate.base, policy_digest,
+    ):
+        raise GateError("runner evidence does not match the trusted candidate and policy")
+    if (result.get("verification_plan") or {}).get("stage") != "merge":
+        raise GateError("runner evidence did not use merge policy")
+    state = result.get("state")
+    gate = result.get("gate_summary") or {}
+    if state == "DONE" and proc.returncode == 0 and gate.get("passed") is True:
+        return "success", result
+    if state in {"BLOCKED", "FAILED"} and proc.returncode == 1:
+        return "failure", result
+    raise GateError(f"runner did not reach a publishable terminal state: {state}")
+
+
+def publish(number, candidate, state, run_id):
+    if resolve_candidate(number) != candidate:
+        raise GateError("main or the PR head moved during verification")
+    result = github(
+        f"repos/{REPOSITORY}/statuses/{candidate.merge}", "--method", "POST",
+        "-f", f"state={state}", "-f", f"context={CONTEXT}",
+        "-f", f"description=omb-runner merge candidate {state}",
+        "-f", f"target_url=https://github.com/{REPOSITORY}/pull/{number}",
+    )
+    if (result.get("state"), result.get("context")) != (state, CONTEXT):
+        raise GateError("GitHub did not confirm the requested status")
+    print(json.dumps({"pr": number, "candidate_sha": candidate.merge, "base_sha": candidate.base,
+                      "github_status": state, "context": CONTEXT, "run_id": run_id}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pr", type=int, help="GitHub pull request number")
+    args = parser.parse_args()
+    if args.pr <= 0:
+        parser.error("PR number must be positive")
+    runtime = Path(__file__).resolve().parents[2]
+    try:
+        if github("user").get("login") != OWNER:
+            raise GateError("the publisher requires the repository owner's GitHub login")
+        candidate = resolve_candidate(args.pr)
+        digest = trusted_policy_digest(runtime, candidate)
+        state_dir = runtime / "runner/state/github-merge-gate"
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with candidate_checkout(state_dir, args.pr, candidate) as checkout:
+            state, evidence = verify(runtime, state_dir, checkout, candidate, digest)
+        publish(args.pr, candidate, state, evidence["run_id"])
+        return 0 if state == "success" else 1
+    except (GateError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        print(f"merge gate: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
