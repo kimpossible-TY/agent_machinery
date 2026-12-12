@@ -852,11 +852,19 @@ print(json.dumps({{"conversation_id": "conv-stale", "structured_output": out}}))
                 flag = root / "good"
                 fake_bin = root / "bin"
                 fake_bin.mkdir()
+                # The main checkout passes preflight. Exercise the isolated tester's
+                # own log validation by varying the output only in its worktree.
+                fake_js = (
+                    "import pathlib, sys\n"
+                    f"main_checkout = pathlib.Path.cwd().resolve() == pathlib.Path({str(repo.resolve())!r})\n"
+                    f"passed = main_checkout or pathlib.Path({str(flag)!r}).exists()\n"
+                    f"sys.stdout.write({good_output!r} if passed else {bad_output!r})\n"
+                )
                 if fmt == "vitest":
-                    _write_exec(fake_bin / "vitest", f'import pathlib, sys\nsys.stdout.write({good_output!r} if pathlib.Path({str(flag)!r}).exists() else {bad_output!r})\n')
+                    _write_exec(fake_bin / "vitest", fake_js)
                     test_cmd = f"{fake_bin / 'vitest'} run"
                 else:
-                    _write_exec(fake_bin / "node", f'import pathlib, sys\nsys.stdout.write({good_output!r} if pathlib.Path({str(flag)!r}).exists() else {bad_output!r})\n')
+                    _write_exec(fake_bin / "node", fake_js)
                     test_cmd = f"{fake_bin / 'node'} --test test/test_sample.mjs"
 
                 plan_path = root / "plan.json"
