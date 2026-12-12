@@ -1497,6 +1497,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         rc_st, st_out, _ = integrations.repo_status(config, run["repo_root"])
         cur_sha = st_out["result"]["head"] if (rc_st == 0 and st_out and st_out.get("status") == "ok") else run["current_sha"]
         ctx.pop("verification_preflight", None)
+        ctx.pop("verification_preflight_invalidated", None)
         next_state = "VERIFYING" if (
             "verification_policy" in ctx or ctx.get("verification_specs") or ctx.get("verification_roles")
         ) else "GATING"
@@ -2167,7 +2168,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
-    if not ctx.get("verification_preflight"):
+    if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
             return transition
@@ -2595,6 +2596,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     finally:
         if res_keys:
             store.release_resource_keys(conn, run_id, res_keys)
+
+    if preflight and "verification_policy" not in ctx and not spec["read_only"]:
+        if preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+            # This verifier is allowed to edit the checkout. Gating checks the
+            # resulting tree and must run the commands against those bytes.
+            ctx.pop("verification_preflight")
+            ctx["verification_preflight_invalidated"] = True
 
     attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, [outcome])
     end_now = int(now_fn())

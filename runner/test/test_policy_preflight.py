@@ -134,6 +134,42 @@ class PolicyPreflightTests(unittest.TestCase):
                     for call in model.call_args_list:
                         self.assertIn("policy-invariant-1-0.log", call.args[0].prompt)
 
+    def test_writable_verifier_rechecks_modified_tree_without_policy(self):
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+            "name": "check-code", "when_paths": ["code.py"], "commands": ["cat code.py"],
+            "scope": "gating", "enforcement": "block",
+        }]}))
+        spec = self.root / "writable.json"
+        spec.write_text(json.dumps([{
+            "role": "code-tester", "read_only": False, "profile": "test-profile",
+        }]))
+        candidate = self.git("rev-parse", "HEAD")
+
+        def review_model(request, config):
+            (self.repo / "code.py").write_text("value = 3\n")
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={"role": "code-tester", "verdict": "pass", "findings": [],
+                                   "checked_sha": candidate, "evidence": ["code.py"],
+                                   "unverified_items": [], "next_action": None},
+            )
+
+        with patch.object(state_machine, "run_cli", side_effect=review_model) as model, patch.object(
+            state_machine.integrations, "run_verification_command",
+            wraps=state_machine.integrations.run_verification_command,
+        ) as check, redirect_stdout(io.StringIO()) as stdout:
+            rc = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                           "--base", "main", "--verify-spec", str(spec)])
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(rc, 0, result)
+        model.assert_called_once()
+        self.assertEqual(check.call_count, 2)
+        evidence, = result["gate_summary"]["checks"]["repo_invariants"]
+        self.assertEqual(Path(evidence["log_path"]).read_text().strip(), "value = 3")
+
     def test_task_command_without_policy_blocks_before_review(self):
         head = self.git("rev-parse", "HEAD")
         config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
