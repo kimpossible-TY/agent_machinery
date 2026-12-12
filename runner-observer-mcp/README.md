@@ -144,3 +144,5 @@ The tests create temporary SQLite files from `store.SCHEMA_SQL`, exercise the
 seven numbered cases through direct function calls (including the stdio
 framing function), and never read operational data. They did not modify the
 runner database and require no credentials or external services.
+
+On a retention gap, the host explicitly calls `ShadowEvaluator.resnapshot(project)` to get a fresh scoped run page and restart the scan from retained events. Existing inbox, receipt and acknowledgement records are preserved. A replacement database requires a new operator-supplied generation.

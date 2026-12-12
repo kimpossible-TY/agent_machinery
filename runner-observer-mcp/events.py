@@ -20,6 +20,7 @@ Contract summary
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 import hashlib
 import json
 from pathlib import Path
@@ -132,6 +133,9 @@ def evaluate_notification(
 ) -> dict:
     """Pure decision function.  No PM/caller note argument exists on purpose."""
     item, _generation = _view_parts(view)
+    source = view.get("source") if isinstance(view, dict) else None
+    if not isinstance(source, dict) or not _safe_label(_generation) or not _safe_label(source.get("project")):
+        return _suppressed("invalid_run")
     if item is None or _safe_run_id(item.get("run_id")) is None:
         return _suppressed("invalid_run")
     if recipient != AUTHORIZED_RECIPIENT:
@@ -203,6 +207,23 @@ def evaluate_notification(
     return result
 
 
+def atomic(method):
+    """Serialize the read, decision, and write of one shadow transition."""
+    @wraps(method)
+    def run(store, *args, **kwargs):
+        if store._conn.in_transaction:
+            return method(store, *args, **kwargs)
+        store._conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = method(store, *args, **kwargs)
+            store._conn.commit()
+            return result
+        except BaseException:
+            store._conn.rollback()
+            raise
+    return run
+
+
 class ShadowStore:
     """Caller-owned local store for receipt/refetch/dedupe state.
 
@@ -252,7 +273,7 @@ class ShadowStore:
     ):
         self.path = Path(path)
         self._time = time_fn
-        self._conn = sqlite3.connect(str(self.path), timeout=2.0)
+        self._conn = sqlite3.connect(str(self.path), timeout=2.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         tables = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if tables.difference({"shadow_requests", "shadow_meta", "inbox"}):
@@ -327,38 +348,37 @@ class ShadowStore:
         resolution: str | None,
         now: int,
     ) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO shadow_requests ("
-                "display_id, source_generation, project, recipient, run_id, occurrence, "
-                "action, candidate_sha, fingerprint, evidence_observed_at, state, "
-                "resolution, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    display_id,
-                    generation,
-                    project,
-                    recipient,
-                    run_id,
-                    occurrence,
-                    action,
-                    candidate_sha,
-                    fingerprint,
-                    observed_at,
-                    state,
-                    resolution,
-                    now,
-                ),
-            )
+        self._conn.execute(
+            "INSERT INTO shadow_requests ("
+            "display_id, source_generation, project, recipient, run_id, occurrence, "
+            "action, candidate_sha, fingerprint, evidence_observed_at, state, "
+            "resolution, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                display_id,
+                generation,
+                project,
+                recipient,
+                run_id,
+                occurrence,
+                action,
+                candidate_sha,
+                fingerprint,
+                observed_at,
+                state,
+                resolution,
+                now,
+            ),
+        )
 
+    @atomic
     def _close(self, display_id: str, reason: str, now: int) -> None:
-        with self._conn:
-            self._conn.execute(
-                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
-                "close_reason = ?, resolution = ? "
-                "WHERE display_id = ? AND state != 'closed'",
-                (now, reason, reason, display_id),
-            )
+        self._conn.execute(
+            "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+            "close_reason = ?, resolution = ? "
+            "WHERE display_id = ? AND state != 'closed'",
+            (now, reason, reason, display_id),
+        )
 
     @staticmethod
     def _display_id(
@@ -386,6 +406,7 @@ class ShadowStore:
             and row["fingerprint"] == evidence.fingerprint
         )
 
+    @atomic
     def deliver(
         self,
         view: dict,
@@ -402,6 +423,7 @@ class ShadowStore:
         ts = self._now() if now is None else int(now)
         if recipient != AUTHORIZED_RECIPIENT:
             return _suppressed("unauthorized_recipient")
+        self.expire(now=ts)
         item, generation = _view_parts(view)
         decision = evaluate_notification(view, evidence, now=ts, recipient=recipient)
         if item is None:
@@ -423,36 +445,7 @@ class ShadowStore:
                 and item.get("state") in {"DONE", "BLOCKED", "FAILED", "CANCELLED"}
                 and occurrence is not None
             ):
-                for active in self.active_for_run(generation, run_id):
-                    self._close(active["display_id"], "not_paused", ts)
-                display_id = self._display_id(generation, occurrence, recipient, None, None)
-                existing = self._row(display_id)
-                if existing is None:
-                    self._insert(
-                        display_id=display_id,
-                        generation=generation,
-                        project=project,
-                        recipient=recipient,
-                        run_id=run_id,
-                        occurrence=occurrence,
-                        action=None,
-                        candidate_sha=None,
-                        fingerprint=None,
-                        observed_at=None,
-                        state="historical",
-                        resolution="historical",
-                        now=ts,
-                    )
-                elif existing["state"] != "historical":
-                    with self._conn:
-                        self._conn.execute(
-                            "UPDATE shadow_requests SET state = 'historical', "
-                            "resolution = 'historical', created_at = ?, "
-                            "acknowledged_at = NULL, receipt_at = NULL, "
-                            "refetched_at = NULL, closed_at = NULL, "
-                            "close_reason = NULL WHERE display_id = ?",
-                            (ts, display_id),
-                        )
+                self.record_history(generation, project, run_id, occurrence, recipient, ts)
                 historical = dict(decision)
                 historical["reason"] = "historical"
                 historical["historical"] = True
@@ -506,14 +499,13 @@ class ShadowStore:
         if existing_display is not None:
             # Returning to earlier evidence after a changed-evidence closure
             # reuses the one identity for that occurrence/evidence pair.
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE shadow_requests SET state = 'pending', created_at = ?, "
-                    "acknowledged_at = NULL, receipt_at = NULL, refetched_at = NULL, "
-                    "closed_at = NULL, close_reason = NULL, resolution = NULL "
-                    "WHERE display_id = ?",
-                    (ts, display_id),
-                )
+            self._conn.execute(
+                "UPDATE shadow_requests SET state = 'pending', created_at = ?, "
+                "acknowledged_at = NULL, receipt_at = NULL, refetched_at = NULL, "
+                "closed_at = NULL, close_reason = NULL, resolution = NULL "
+                "WHERE display_id = ?",
+                (ts, display_id),
+            )
         else:
             self._insert(
                 display_id=display_id,
@@ -535,8 +527,23 @@ class ShadowStore:
         result["duplicate"] = False
         return result
 
+    @atomic
+    def record_history(self, generation, project, run_id, occurrence, recipient, now):
+        """Record only the observed occurrence, never a later candidate's SHA."""
+        for active in self.active_for_run(generation, run_id):
+            if active["occurrence"] <= occurrence:
+                self._close(active["display_id"], "not_paused", now)
+        display_id = self._display_id(generation, occurrence, recipient, None, None)
+        if self._row(display_id) is None:
+            self._insert(display_id=display_id, generation=generation, project=project,
+                         recipient=recipient, run_id=run_id, occurrence=occurrence, action=None,
+                         candidate_sha=None, fingerprint=None, observed_at=None,
+                         state="historical", resolution="historical", now=now)
+
+    @atomic
     def acknowledge(self, display_id: str, *, now: int | None = None) -> dict:
         ts = self._now() if now is None else int(now)
+        self.expire(now=ts)
         row = self._row(display_id)
         if row is None:
             raise ObserverError("not_found")
@@ -554,13 +561,12 @@ class ShadowStore:
                 "state": row["state"],
                 "acknowledged_at": row["acknowledged_at"],
             }
-        with self._conn:
-            self._conn.execute(
-                "UPDATE shadow_requests SET acknowledged_at = ?, state = 'acknowledged' "
-                "WHERE display_id = ? AND acknowledged_at IS NULL",
-                (ts, display_id),
-            )
-            self.finish_occurrence(row["source_generation"], row["occurrence"], commit=False)
+        self._conn.execute(
+            "UPDATE shadow_requests SET acknowledged_at = ?, state = 'acknowledged' "
+            "WHERE display_id = ? AND acknowledged_at IS NULL",
+            (ts, display_id),
+        )
+        self.finish_occurrence(row["source_generation"], row["occurrence"])
         return {
             "ack": "recorded",
             "display_id": display_id,
@@ -568,7 +574,8 @@ class ShadowStore:
             "acknowledged_at": ts,
         }
 
-    def finish_occurrence(self, generation, seq, *, commit=True):
+    @atomic
+    def finish_occurrence(self, generation, seq):
         self._conn.execute("UPDATE inbox SET disposition='finished' WHERE generation=? AND seq=?", (generation, seq))
         # A later acknowledgement cannot consume an earlier outstanding item.
         frontier = self._conn.execute(
@@ -576,51 +583,57 @@ class ShadowStore:
             "AND seq < COALESCE((SELECT MIN(seq) FROM inbox WHERE generation=? AND disposition='pending'), 9223372036854775807)",
             (generation, generation)).fetchone()[0]
         if frontier is not None:
-            self._set_cursor(generation, frontier, self._now(), commit=False)
-        if commit:
-            self._conn.commit()
+            self._set_cursor(generation, frontier, self._now())
 
+    @atomic
+    def reset_scan(self, scope, generation):
+        bound = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", ("scope:" + generation,)).fetchone()
+        if bound and bound[0] != scope:
+            raise ObserverError("cursor_expired")
+        self._conn.execute("DELETE FROM shadow_meta WHERE key=?", ("scan:" + scope,))
+
+    @atomic
     def ingest(self, reader, project, limit):
         scope = reader._source_key()
         generation = reader.config.source_generation
         key = "scan:" + scope
         binding = "scope:" + generation
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            self._conn.execute("INSERT OR IGNORE INTO shadow_meta VALUES (?,?)", (binding, scope))
-            if self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (binding,)).fetchone()[0] != scope:
-                raise ObserverError("cursor_expired")
-            row = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (key,)).fetchone()
-            page = reader.list_events(project, after=row[0] if row else None, limit=limit)
-            self._conn.executemany("INSERT OR IGNORE INTO inbox(generation,seq,run_id,state) VALUES (?,?,?,?)",
-                [(generation,e["seq"],e["run_id"],e["to_state"]) for e in page["items"]])
-            self._conn.execute("INSERT OR REPLACE INTO shadow_meta VALUES (?,?)", (key,page["page"]["next_cursor"]))
+        self._conn.execute("INSERT OR IGNORE INTO shadow_meta VALUES (?,?)", (binding, scope))
+        if self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (binding,)).fetchone()[0] != scope:
+            raise ObserverError("cursor_expired")
+        row = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (key,)).fetchone()
+        page = reader.list_events(project, after=row[0] if row else None, limit=limit)
+        self._conn.executemany("INSERT OR IGNORE INTO inbox(generation,seq,run_id,state) VALUES (?,?,?,?)",
+            [(generation,e["seq"],e["run_id"],e["to_state"]) for e in page["items"]])
+        self._conn.execute("INSERT OR REPLACE INTO shadow_meta VALUES (?,?)", (key,page["page"]["next_cursor"]))
         return self._conn.execute("SELECT * FROM inbox WHERE generation=? AND disposition='pending' ORDER BY seq",
                                   (generation,)).fetchall()
 
+    @atomic
     def record_receipt(self, display_id: str, *, now: int | None = None) -> dict:
         ts = self._now() if now is None else int(now)
+        self.expire(now=ts)
         row = self._row(display_id)
         if row is None:
             raise ObserverError("not_found")
-        if row["acknowledged_at"] is None:
-            raise ObserverError("not_acknowledged")
         if row["state"] == "closed":
             return {"receipt": "closed", "display_id": display_id, "close_reason": row["close_reason"]}
+        if row["acknowledged_at"] is None:
+            raise ObserverError("not_acknowledged")
         if row["receipt_at"] is not None:
             return {
                 "receipt": "duplicate",
                 "display_id": display_id,
                 "receipt_at": row["receipt_at"],
             }
-        with self._conn:
-            self._conn.execute(
-                "UPDATE shadow_requests SET receipt_at = ?, state = 'receipted' "
-                "WHERE display_id = ? AND receipt_at IS NULL",
-                (ts, display_id),
-            )
+        self._conn.execute(
+            "UPDATE shadow_requests SET receipt_at = ?, state = 'receipted' "
+            "WHERE display_id = ? AND receipt_at IS NULL",
+            (ts, display_id),
+        )
         return {"receipt": "recorded", "display_id": display_id, "receipt_at": ts}
 
+    @atomic
     def refetch(
         self,
         display_id: str,
@@ -665,12 +678,11 @@ class ShadowStore:
         if not decision["display"] or evidence.fingerprint != row["fingerprint"] or evidence.run_id != row["run_id"]:
             self._close(display_id, "evidence_changed", ts)
             return {"state": "closed", "display_id": display_id, "close_reason": "evidence_changed"}
-        with self._conn:
-            self._conn.execute(
-                "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
-                "WHERE display_id = ?",
-                (ts, display_id),
-            )
+        self._conn.execute(
+            "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
+            "WHERE display_id = ?",
+            (ts, display_id),
+        )
         return {
             "state": "refetched",
             "display_id": display_id,
@@ -678,31 +690,31 @@ class ShadowStore:
             "occurrence_match": True,
         }
 
+    @atomic
     def replace_source(self, new_generation: str, *, now: int | None = None) -> int:
         ts = self._now() if now is None else int(now)
-        with self._conn:
-            cur = self._conn.execute(
-                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
-                "close_reason = 'source_replaced', resolution = 'source_replaced' "
-                "WHERE source_generation != ? AND state != 'closed'",
-                (ts, new_generation),
-            )
+        cur = self._conn.execute(
+            "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+            "close_reason = 'source_replaced', resolution = 'source_replaced' "
+            "WHERE source_generation != ? AND state != 'closed'",
+            (ts, new_generation),
+        )
         return cur.rowcount
 
+    @atomic
     def expire(self, *, now: int | None = None) -> int:
         ts = self._now() if now is None else int(now)
-        with self._conn:
-            cur = self._conn.execute(
-                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
-                "close_reason = 'expired', resolution = 'expired' "
-                "WHERE state NOT IN ('closed', 'historical') AND created_at < ?",
-                (ts, ts - DISPLAY_TTL_SECONDS),
-            )
+        cur = self._conn.execute(
+            "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+            "close_reason = 'expired', resolution = 'expired' "
+            "WHERE state NOT IN ('closed', 'historical') AND created_at < ?",
+            (ts, ts - DISPLAY_TTL_SECONDS),
+        )
         return cur.rowcount
 
     # --------------------------------------------------------------- meta
     def _set_cursor(
-        self, generation: str, occurrence: int, now: int, *, commit: bool = True
+        self, generation: str, occurrence: int, now: int
     ) -> None:
         key = f"cursor:{generation}"
         previous = self.last_acknowledged_cursor(generation)
@@ -713,11 +725,7 @@ class ShadowStore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
         params = (key, json.dumps({"after": occurrence, "at": now}, sort_keys=True))
-        if commit:
-            with self._conn:
-                self._conn.execute(statement, params)
-        else:
-            self._conn.execute(statement, params)
+        self._conn.execute(statement, params)
 
     def last_acknowledged_cursor(self, generation: str) -> int:
         row = self._conn.execute(
@@ -761,6 +769,12 @@ class ShadowEvaluator:
     def _now(self) -> int:
         return int(self._time())
 
+    def resnapshot(self, project):
+        """Explicitly recover a retention gap, keeping the inbox and receipt ledger."""
+        snapshot = self.reader.list_runs(project)
+        self.store.reset_scan(self.reader._source_key(), self.reader.config.source_generation)
+        return snapshot
+
     def observe(self, project: str, *, limit: int = 25) -> list[dict]:
         """Return decisions for events after the last acknowledged cursor.
 
@@ -779,6 +793,10 @@ class ShadowEvaluator:
                 continue
             item = view["item"]
             now = self._now()
+            if event["state"] in {"DONE", "BLOCKED", "FAILED", "CANCELLED"}:
+                self.store.record_history(generation, project, run_id, seq, AUTHORIZED_RECIPIENT, now)
+                self.store.finish_occurrence(generation, seq)
+                continue
             if event["state"] not in PAUSED_STATES:
                 for row in self.store.active_for_run(generation, run_id):
                     if row["occurrence"] < seq:
@@ -789,6 +807,7 @@ class ShadowEvaluator:
                 for row in self.store.active_for_run(generation, run_id):
                     if row["occurrence"] == seq:
                         self.store._close(row["display_id"], "not_paused", now)
+                self.store.record_history(generation, project, run_id, seq, AUTHORIZED_RECIPIENT, now)
                 self.store.finish_occurrence(generation, seq)
                 decisions.append({"display": False, "reason": "historical", "run_id": run_id})
                 continue

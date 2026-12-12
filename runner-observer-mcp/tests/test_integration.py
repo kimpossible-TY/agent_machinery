@@ -158,3 +158,68 @@ class IntegrationTests(ObserverTestBase):
                 self.assertNotIn("maximum", limit)
                 page = self.call(rpc, tool["name"], project="lagrangian", limit=101)
                 self.assertEqual(page["page"]["limit"], 100)
+
+    def test_missing_evidence_scope_and_expired_ack(self):
+        self.paused_run("expiry")
+        view = self.reader().get_run("lagrangian", "expiry")
+        item = view["item"]
+        evidence = events_mod.Evidence("expiry", item["pause"]["occurrence"], item["current_sha"], NOW)
+        self.assertFalse(events_mod.evaluate_notification({**view, "source": {}}, evidence, now=NOW)["display"])
+        store = self.store()
+        evidence = dataclasses.replace(evidence, generation="gen-1", project="lagrangian")
+        display = store.deliver(view, evidence, now=NOW)["display_id"]
+        self.assertEqual(store.acknowledge(display, now=NOW + 301)["ack"], "closed")
+        self.assertIsNone(store.get(display)["acknowledged_at"])
+
+    def test_second_connection_cannot_reopen_closed_display(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        self.paused_run("concurrent")
+        view = self.reader().get_run("lagrangian", "concurrent")
+        item = view["item"]
+        proof = events_mod.Evidence("concurrent", item["pause"]["occurrence"], item["current_sha"],
+                                    NOW, generation="gen-1", project="lagrangian")
+        store = self.store()
+        display = store.deliver(view, proof, now=NOW)["display_id"]
+        started = Event()
+        release = Event()
+        def acknowledge():
+            with events_mod.ShadowStore(store.path) as other:
+                started.set()
+                release.wait(2)
+                return other.acknowledge(display, now=NOW)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(acknowledge)
+            self.assertTrue(started.wait(2))
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                store._close(display, "superseded", NOW)
+                release.set()
+                store._conn.commit()
+            finally:
+                store._conn.rollback()
+            self.assertEqual(job.result(timeout=3)["ack"], "closed")
+        self.assertIsNone(store.get(display)["acknowledged_at"])
+
+    def test_verifier_substeps_and_explicit_gap_recovery(self):
+        self.add_run("review", state="DONE", current_sha=SHA_A)
+        steps = ["verify:code-reviewer:finder1", "verify:code-reviewer:synth",
+                 "verify:docs-auditor:egm:codebase-details"]
+        for step in steps:
+            self.add_attempt("review", step)
+        marker = self.add_event("review", "GATING", "DONE")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "review")["item"]
+        self.assertEqual([a["step_name"] for a in item["attempts"]], steps)
+        observer = ShadowEvaluator(reader, store, events_mod.StaticEvidenceProvider(), time_fn=self.clock.time)
+        observer.observe("lagrangian")
+        record, = store.rows_for_run("review")
+        self.assertEqual(record["resolution"], "historical")
+        self.assertIsNone(record["candidate_sha"])
+        self.conn.execute("DELETE FROM transition_events WHERE seq=?", (marker,))
+        self.conn.commit()
+        with self.assertRaisesRegex(ObserverError, "cursor_expired"):
+            observer.observe("lagrangian")
+        self.assertEqual(observer.resnapshot("lagrangian")["items"][0]["run_id"], "review")
+        self.assertEqual(observer.observe("lagrangian"), [])
+        self.assertEqual(store.rows_for_run("review"), [record])
