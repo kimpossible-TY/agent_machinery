@@ -1,11 +1,16 @@
 """Source-backed theorem cards shared by mathematical authors and section checks."""
+import hashlib
 import re
+import shlex
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .catalog import make_question_key
 from .models import ParsedDocument, QuestionSpec
+from .parser.references import _find_enclosing_macro_start, _scan_label_definitions
+
+WIKI_PATH = Path("rules/math-wiki.json")
 
 
 class TheoremCard(BaseModel):
@@ -29,29 +34,108 @@ class TheoremCard(BaseModel):
         return False
 
 
-def load_cards(root: Path) -> list[TheoremCard]:
-    path = root / "rules/math-wiki.json"
-    if not path.exists():
-        return []
-    cards = TypeAdapter(list[TheoremCard]).validate_json(path.read_bytes())
-    sources: dict[Path, str] = {}
-    labels: set[str] = set()
+def _parse_cards(data: bytes) -> list[TheoremCard]:
+    cards = TypeAdapter(list[TheoremCard]).validate_json(data)
+    labels = set()
     for card in cards:
-        source = (root / card.source).resolve()
-        if not source.is_relative_to(root.resolve()) or source.suffix != ".typ":
-            raise ValueError(f"Invalid wiki source: {card.source}")
         if card.label in labels:
             raise ValueError(f"Duplicate wiki label: {card.label}")
         labels.add(card.label)
-        if source not in sources:
-            sources[source] = " ".join(source.read_text(encoding="utf-8").split())
-        anchor = f"<{card.label}>"
-        # Match the whole stored statement up to its label, allowing line wrapping.
-        statement = " ".join(card.statement.split())
-        actual = sources[source]
-        if actual.count(anchor) != 1 or not any(statement + gap + anchor in actual for gap in (" ", "")):
-            raise ValueError(f"Review stale theorem card {card.label} in {path}")
     return cards
+
+
+def _source_path(root: Path, card: TheoremCard) -> Path:
+    source = (root / card.source).resolve()
+    if Path(card.source).is_absolute() or not source.is_relative_to(root) or source.suffix != ".typ":
+        raise ValueError(f"Invalid wiki source: {card.source}")
+    return source
+
+
+def _label_offsets(text: str) -> dict[str, list[int]]:
+    offsets: dict[str, list[int]] = {}
+    for kind, start, _, label in _scan_label_definitions(text):
+        if kind == "angle_label":
+            offsets.setdefault(label, []).append(start)
+    return offsets
+
+
+def _statement_matches(card: TheoremCard, text: str, anchors: list[int]) -> bool:
+    if len(anchors) != 1:
+        return False
+    # Check the text immediately before the actual label, allowing line wrapping.
+    before_label = " ".join(text[:anchors[0]].split())
+    return before_label.endswith(" ".join(card.statement.split()))
+
+
+def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCard]:
+    root = root.resolve()
+    path = root / WIKI_PATH
+    if candidate is None and not path.exists():
+        return []
+    cards = _parse_cards(candidate if candidate is not None else path.read_bytes())
+    sources: dict[Path, tuple[str, dict[str, list[int]]]] = {}
+    for card in cards:
+        source = _source_path(root, card)
+        if source not in sources:
+            text = source.read_text(encoding="utf-8")
+            sources[source] = (text, _label_offsets(text))
+        text, offsets = sources[source]
+        if not _statement_matches(card, text, offsets.get(card.label, [])):
+            raise ValueError(
+                f"Review stale theorem card {card.label} in {path}. "
+                f"Run math-runner wiki propose --repo-root {shlex.quote(str(root))} to prepare a refresh."
+            )
+    return cards
+
+
+def inspect_cards(root: Path) -> dict:
+    """Return the old cards and exact current statements for changed, resolvable anchors."""
+    root = root.resolve()
+    path = root / WIKI_PATH
+    if not path.exists():
+        return {"wiki_sha256": None, "source_sha256": {}, "cards": [], "changes": []}
+    data = path.read_bytes()
+    cards = _parse_cards(data)
+    sources: dict[Path, tuple[str, dict[str, list[int]]] | None] = {}
+    digests = {}
+    changes = []
+    for card in cards:
+        source = _source_path(root, card)
+        if source not in sources:
+            try:
+                raw = source.read_bytes()
+            except FileNotFoundError:
+                sources[source] = None
+            else:
+                text = raw.decode("utf-8")
+                sources[source] = (text, _label_offsets(text))
+                digests[str(source.relative_to(root))] = hashlib.sha256(raw).hexdigest()
+        snapshot = sources[source]
+        change = {"label": card.label, "source": card.source}
+        if snapshot is None:
+            change["problem"] = "missing_source"
+        else:
+            text, offsets = snapshot
+            anchors = offsets.get(card.label, [])
+            if _statement_matches(card, text, anchors):
+                continue
+            if len(anchors) != 1:
+                change["problem"] = "missing_label" if not anchors else "ambiguous_label"
+            else:
+                end = len(text[:anchors[0]].rstrip())
+                start = _find_enclosing_macro_start(text, 0, end)
+                if start is None:
+                    change["problem"] = "unsupported_statement"
+                else:
+                    change["statement"] = text[start:end]
+                    change["line"] = text.count("\n", 0, start) + 1
+        changes.append(change)
+    return {
+        "wiki_sha256": hashlib.sha256(data).hexdigest(),
+        "source_sha256": digests,
+        "cards": [card.model_dump() for card in cards],
+        "changes": changes,
+    }
 
 
 def application_questions(doc: ParsedDocument, cards: list[TheoremCard],

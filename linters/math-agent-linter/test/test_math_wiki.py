@@ -72,3 +72,29 @@ def test_application_diagnosis(book, choice, advice):
         (defect,) = report.defects
         assert defect.line_start == 5
         assert advice in defect.prescription and text in defect.prescription
+
+
+def test_wiki_inspect_extracts_the_replacement_under_the_same_label(book, capsys):
+    source = book / "main.typ"
+    statement = '#theorem(title: [Sufficient condition])[Convexity [on the domain].]'
+    source.write_text(f'// #theorem[Old copy.] <other>\n\n{statement}\n<stationary>\n')
+    assert main(["wiki-inspect", "--repo-root", str(book)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["changes"] == [{
+        "label": "stationary", "source": "main.typ", "statement": statement, "line": 3,
+    }]
+    assert report["cards"][0]["statement"] != statement
+    assert len(report["source_sha256"]["main.typ"]) == 64
+
+
+@pytest.mark.parametrize(("source", "problem"), [
+    ("// <stationary>\n", "missing_label"),
+    ("#theorem[P.] <stationary>\n#theorem[Q.] <stationary>", "ambiguous_label"),
+    ("== Heading <stationary>\n", "unsupported_statement"),
+])
+def test_wiki_inspect_requires_unambiguous_statement_anchor(book, source, problem, capsys):
+    (book / "main.typ").write_text(source)
+    assert main(["wiki-inspect", "--repo-root", str(book)]) == 0
+    change, = json.loads(capsys.readouterr().out)["changes"]
+    assert change["problem"] == problem
+    assert "statement" not in change

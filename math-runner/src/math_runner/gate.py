@@ -116,6 +116,7 @@ def _run_json_command(
     *,
     cwd: Path | None = None,
     timeout_sec: int = 360,
+    stdin_text: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, str, str]:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     try:
@@ -123,6 +124,7 @@ def _run_json_command(
             argv,
             cwd=str(cwd) if cwd else None,
             env=env,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=timeout_sec,

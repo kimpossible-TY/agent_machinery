@@ -34,7 +34,7 @@ from math_agent_linter.lexicon import (
     discover_lexicon_path,
     load_project_lexicon,
 )
-from math_agent_linter.math_wiki import application_questions, load_cards
+from math_agent_linter.math_wiki import application_questions, inspect_cards, load_cards
 from math_agent_linter.parser.references import infer_repo_root
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
@@ -293,6 +293,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     wiki = subparsers.add_parser("wiki-context", help="Read source-checked theorem cards before drafting.")
     wiki.add_argument("--repo-root", type=Path, required=True)
     wiki.add_argument("--query", help="Filter by theorem label or topic alias.")
+
+    wiki_inspect = subparsers.add_parser("wiki-inspect", help="Report changes to theorem card sources as JSON.")
+    wiki_inspect.add_argument("--repo-root", type=Path, required=True)
+    wiki_inspect.add_argument("--candidate", action="store_true", help="Validate candidate card JSON from stdin.")
 
     # Stage 1: section-check
     sec = subparsers.add_parser(
@@ -785,6 +789,19 @@ def _run_extract_flow(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "wiki-inspect":
+        try:
+            if args.candidate:
+                cards = load_cards(args.repo_root, candidate=sys.stdin.buffer.read())
+                report = {"card_count": len(cards)}
+            else:
+                report = inspect_cards(args.repo_root)
+            print(json.dumps(report, ensure_ascii=False))
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.command == "wiki-context":
         try:

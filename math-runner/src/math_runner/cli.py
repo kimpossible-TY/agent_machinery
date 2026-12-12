@@ -17,7 +17,7 @@ from . import __version__
 from .config import MathRunnerConfig
 from .gate import GateInputError, GateQuotaError, format_gate_human, run_gate
 from . import state_machine as sm
-from . import store
+from . import store, wiki
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
@@ -66,6 +66,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_wiki = sub.add_parser("wiki", help="Inspect, propose, or apply theorem card updates.")
+    _add_shared_state_flags(p_wiki)
+    wiki_commands = p_wiki.add_subparsers(dest="wiki_command", required=True)
+    for name, help_text in (
+        ("status", "Inspect changed source statements without running an agent."),
+        ("propose", "Generate and review updates while leaving the book untouched."),
+        ("apply", "Apply a previously reviewed proposal."),
+    ):
+        command = wiki_commands.add_parser(name, help=help_text)
+        _add_shared_state_flags(command)
+        command.add_argument("--repo-root", required=True, type=Path, help="Typst project root.")
+        command.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON.")
+        if name == "propose":
+            command.add_argument("--model", help="Codex model override.")
+            command.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "default"))
+        if name == "apply":
+            command.add_argument("proposal_id", help="ID returned by wiki propose.")
 
     # 1. gate
     p_gate = sub.add_parser(
@@ -268,6 +286,19 @@ def main(argv=None, *, now_fn=time.time) -> int:
     )
 
     try:
+        if args.command == "wiki":
+            root = args.repo_root.resolve()
+            if args.wiki_command == "propose":
+                result = wiki.propose(config, root, model=args.model, effort=args.effort)
+            elif args.wiki_command == "apply":
+                result = wiki.apply(config, root, args.proposal_id)
+            else:
+                result = wiki.status(config, root)
+            _emit(result, as_json=args.as_json, human_text=result.get("diff"))
+            if not args.as_json and args.wiki_command == "propose" and result["status"] == "proposed":
+                print(f"Proposal {result['proposal_id']}\n{result['review']}")
+            return 0
+
         if args.command == "gate":
             report = run_gate(
                 config,

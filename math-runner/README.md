@@ -102,3 +102,30 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 cd "$AGENT_MACHINERY_ROOT/math-runner"
 PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
+
+## Refresh theorem cards from Typst
+
+Books with `rules/math-wiki.json` can refresh existing cards after editing a
+labeled theorem, lemma, or other supported statement. Run these as separate commands.
+
+```sh
+math-runner wiki status --repo-root /path/to/book
+math-runner wiki propose --repo-root /path/to/book
+math-runner wiki apply PROPOSAL_ID --repo-root /path/to/book
+```
+
+`status` reports changed statements and unresolved source anchors. `propose`
+extracts the new statement at each existing label, asks a read-only Codex agent
+to update its assumptions and conclusion, validates the candidate against Typst,
+and asks a fresh agent session to review its mathematical fidelity. It prints a
+diff and stores the reviewed proposal in the runner state directory. Add
+`--model` or `--effort` to override the existing Codex defaults. A current wiki
+returns `up_to_date` without an agent call.
+
+`apply` takes the reviewed proposal ID. It checks the proposal and verifies the
+current hashes of the wiki and its source files before atomically replacing the
+wiki. Use the same `--state-dir` for both commands if you override it. A stale
+proposal or failed review requires a fresh proposal. A removed or ambiguous
+source label requires a human decision about the affected card. Statement
+changes drive refreshes. Proof-only changes and new labels can be handled by
+editing the corresponding cards directly.

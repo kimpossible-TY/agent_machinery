@@ -827,10 +827,8 @@ def _atomic_write_target(target_file: Path, new_text: str) -> None:
     data = new_text.encode("utf-8")
     try:
         fd = os.open(tmp_sibling, os.O_CREAT | os.O_WRONLY | os.O_EXCL, orig_mode)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
         os.chmod(tmp_sibling, orig_mode)
         os.replace(tmp_sibling, target_file)
     finally:

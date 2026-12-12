@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "wiki_updates"],
+  "properties": {
+    "status": {"type": "string", "enum": ["completed", "blocked"]},
+    "summary": {"type": "string"},
+    "wiki_updates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "assumptions", "conclusion"],
+        "properties": {
+          "label": {"type": "string"},
+          "assumptions": {"type": "array", "items": {"type": "string"}},
+          "conclusion": {"type": "string"}
+        }
+      }
+    }
+  }
+}
