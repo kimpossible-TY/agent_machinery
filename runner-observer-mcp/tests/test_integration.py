@@ -107,6 +107,36 @@ class IntegrationTests(ObserverTestBase):
         with self.assertRaisesRegex(ObserverError, "unsupported_schema"):
             reader.list_events("lagrangian")
 
+    def test_slow_evidence_lookup_cannot_consume_a_milestone(self):
+        self.paused_run("slow-proof")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "slow-proof")["item"]
+        proof = events_mod.Evidence("slow-proof", item["pause"]["occurrence"], item["current_sha"],
+                                    NOW, project="lagrangian", generation="gen-1")
+        provider = events_mod.StaticEvidenceProvider()
+        host = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+
+        def lookup(run_id, start):
+            self.clock.now += 3
+            return proof
+
+        provider.current = lookup
+        self.clock.now = NOW + 119
+        self.assertEqual(host.observe("lagrangian")[0]["reason"], "stale_evidence")
+        self.clock.now = NOW
+        display = host.observe("lagrangian")[0]["display_id"]
+        for action, field in [(host.acknowledge, "acknowledged_at"),
+                              (host.record_receipt, "receipt_at")]:
+            self.clock.now = NOW + 119
+            with self.assertRaisesRegex(ObserverError, "evidence_unavailable"):
+                action(display)
+            self.assertIsNone(store.get(display)[field])
+            self.clock.now = NOW + 5
+            action(display)
+        self.clock.now = NOW + 119
+        self.assertEqual(host.refetch(display, "lagrangian")["error"], "evidence_unavailable")
+        self.assertIsNone(store.get(display)["refetched_at"])
+
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)
         self.addCleanup(store.close)

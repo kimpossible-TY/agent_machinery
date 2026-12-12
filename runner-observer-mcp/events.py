@@ -561,6 +561,22 @@ class ShadowStore:
                          state="historical", resolution="historical", now=now)
 
     @atomic
+    def recheck_display(self, display_id, view, proof, *, milestone=None):
+        row = self._row(display_id)
+        if row is None:
+            raise ObserverError("not_found")
+        now = self._now()
+        reason = display_recheck_reason(row, view, proof, now)
+        if reason == "evidence_unavailable":
+            raise ObserverError(reason)
+        if reason is not None:
+            self._close(display_id, reason, now)
+        if milestone == "ack":
+            return self.acknowledge(display_id, now=now)
+        if milestone == "receipt":
+            return self.record_receipt(display_id, now=now)
+
+    @atomic
     def acknowledge(self, display_id: str, *, now: int | None = None) -> dict:
         ts = self._now() if now is None else int(now)
         self.expire(now=ts)
@@ -857,39 +873,41 @@ class ShadowEvaluator:
                 decisions.append(_suppressed("historical", item=item))
                 continue
             proof = self.provider.current(run_id, now)
-            decision = self.store.deliver(view, proof, now=now)
+            self._check_source()
+            current = self.reader.get_run(project, run_id)
+            if (current["item"].get("pause") or {}).get("occurrence") != seq:
+                # Reconcile this inbox row on the next pass. A slow evidence
+                # provider may have observed a run that already moved on.
+                continue
+            decision = self.store.deliver(current, proof)
             decisions.append(decision)
             if decision["reason"] in ("duplicate", "closed", "not_actionable"):
                 self.store.finish_occurrence(generation, seq)
         return decisions
 
-    def _recheck_target(self, display_id):
+    def _recheck_target(self, display_id, milestone=None):
         self._check_source()
         row = self.store.get(display_id)
         if row is None or row["source_generation"] != self.reader.config.source_generation or row["project"] != self.reader.config.project:
             raise ObserverError("not_found")
+        proof = self.provider.current(row["run_id"], self._now())
+        self._check_source()
         try:
             view = self.reader.get_run(row["project"], row["run_id"])
         except ObserverError as exc:
             if exc.code == "not_found":
                 self.store.close_run(row["source_generation"], row["run_id"], exc.code, self._now())
+                return self.store.recheck_display(display_id, {}, None, milestone=milestone)
             else:
                 raise
             return
-        now = self._now()
-        reason = display_recheck_reason(row, view, self.provider.current(row["run_id"], now), now)
-        if reason == "evidence_unavailable":
-            raise ObserverError(reason)
-        if reason is not None:
-            self.store._close(display_id, reason, now)
+        return self.store.recheck_display(display_id, view, proof, milestone=milestone)
 
     def acknowledge(self, display_id: str) -> dict:
-        self._recheck_target(display_id)
-        return self.store.acknowledge(display_id, now=self._now())
+        return self._recheck_target(display_id, "ack")
 
     def record_receipt(self, display_id: str) -> dict:
-        self._recheck_target(display_id)
-        return self.store.record_receipt(display_id, now=self._now())
+        return self._recheck_target(display_id, "receipt")
 
     def refetch(self, display_id: str, project: str) -> dict:
         self._check_source()
@@ -897,6 +915,8 @@ class ShadowEvaluator:
         if (row is None or project != self.reader.config.project or row["project"] != project
                 or row["source_generation"] != self.reader.config.source_generation):
             raise ObserverError("not_found")
+        proof = self.provider.current(row["run_id"], self._now())
+        self._check_source()
         try:
             view = self.reader.get_run(project, row["run_id"])
         except ObserverError as exc:
@@ -904,5 +924,4 @@ class ShadowEvaluator:
                 self.store.close_run(row["source_generation"], row["run_id"], exc.code, self._now())
                 return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
             return {"state": "unavailable", "display_id": display_id, "error": exc.code}
-        now = self._now()
-        return self.store.refetch(display_id, view, evidence=self.provider.current(row["run_id"], now), now=now)
+        return self.store.refetch(display_id, view, evidence=proof)
