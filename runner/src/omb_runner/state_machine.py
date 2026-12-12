@@ -2598,11 +2598,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             store.release_resource_keys(conn, run_id, res_keys)
 
     if preflight and "verification_policy" not in ctx and not spec["read_only"]:
-        if preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
-            # This verifier is allowed to edit the checkout. Gating checks the
-            # resulting tree and must run the commands against those bytes.
-            ctx.pop("verification_preflight")
-            ctx["verification_preflight_invalidated"] = True
+        # Writable verifiers can change ignored inputs that the fingerprint
+        # does not cover. Always run the final checks after such a verifier.
+        ctx.pop("verification_preflight")
+        ctx["verification_preflight_invalidated"] = True
 
     attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, [outcome])
     end_now = int(now_fn())

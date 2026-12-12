@@ -134,11 +134,13 @@ class PolicyPreflightTests(unittest.TestCase):
                     for call in model.call_args_list:
                         self.assertIn("policy-invariant-1-0.log", call.args[0].prompt)
 
-    def test_writable_verifier_rechecks_modified_tree_without_policy(self):
+    def test_writable_verifier_rechecks_ignored_input_without_policy(self):
+        (self.repo / ".git" / "info" / "exclude").write_text("generated.txt\n")
+        (self.repo / "generated.txt").write_text("old input\n")
         profiles = self.state / "repo-profiles"
         profiles.mkdir(parents=True)
         (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
-            "name": "check-code", "when_paths": ["code.py"], "commands": ["cat code.py"],
+            "name": "check-code", "when_paths": ["code.py"], "commands": ["cat generated.txt"],
             "scope": "gating", "enforcement": "block",
         }]}))
         spec = self.root / "writable.json"
@@ -148,7 +150,7 @@ class PolicyPreflightTests(unittest.TestCase):
         candidate = self.git("rev-parse", "HEAD")
 
         def review_model(request, config):
-            (self.repo / "code.py").write_text("value = 3\n")
+            (self.repo / "generated.txt").write_text("new input\n")
             return CliResult(
                 status="ok", exit_code=0, session_id=None, stdout_log_path=None,
                 stderr_log_path=None, error_detail=None, retry_after_sec=None,
@@ -168,7 +170,7 @@ class PolicyPreflightTests(unittest.TestCase):
         model.assert_called_once()
         self.assertEqual(check.call_count, 2)
         evidence, = result["gate_summary"]["checks"]["repo_invariants"]
-        self.assertEqual(Path(evidence["log_path"]).read_text().strip(), "value = 3")
+        self.assertEqual(Path(evidence["log_path"]).read_text().strip(), "new input")
 
     def test_task_command_without_policy_blocks_before_review(self):
         head = self.git("rev-parse", "HEAD")

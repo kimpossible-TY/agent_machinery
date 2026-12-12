@@ -261,7 +261,7 @@ omb-runner check <name> [extra args...]
 해당하는 gating 불변식을 실행합니다. 필수 검사에 실패하면 해당 후보의 검수 모델
 호출을 건너뛰고 gate 결과에 실패 로그를 남깁니다. 경고 규칙만 실패하거나 적용할
 검사가 없으면 요청한 독립 검수를 진행합니다. 쓰기 권한이 있는 일반 검수자가
-작업 트리를 바꾸면 최종 게이트가 변경된 파일을 대상으로 검사를 다시 실행합니다.
+실행된 경우 최종 게이트가 현재 작업 트리에서 검사를 다시 실행합니다.
 
 ```sh
 omb-runner start --repo "$repo" --plan "$plan" --task-id "$task" --stage slice --preview-policy
