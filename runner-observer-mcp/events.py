@@ -376,7 +376,7 @@ class ShadowStore:
         self._conn.execute(
             "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
             "close_reason = ?, resolution = ? "
-            "WHERE display_id = ? AND state != 'closed'",
+            "WHERE display_id = ? AND state NOT IN ('closed','historical')",
             (now, reason, reason, display_id),
         )
 
@@ -426,12 +426,13 @@ class ShadowStore:
         self.expire(now=ts)
         item, generation = _view_parts(view)
         decision = evaluate_notification(view, evidence, now=ts, recipient=recipient)
-        if item is None:
+        if item is None or decision["reason"] == "invalid_run":
             return decision
         if generation is None:
             # The evaluator requires an envelope carrying the source
             # generation so dedupe can never cross generations.
             return _suppressed("invalid_run", item=item)
+        self.replace_source(generation, now=ts)
         run_id = item["run_id"]
         project = (view.get("source") or {}).get("project") if isinstance(view.get("source"), dict) else None
         project = project if isinstance(project, str) else "unknown"
@@ -456,32 +457,20 @@ class ShadowStore:
         assert evidence is not None
         key_row = self.latest_for_key(generation, occurrence, recipient)
         if key_row is not None:
-            if self._same_evidence(key_row, evidence):
-                if key_row["state"] == "closed":
-                    result = dict(decision)
-                    result.update({
-                        "display": False,
-                        "reason": "closed",
-                        "display_id": key_row["display_id"],
-                        "close_reason": key_row["close_reason"],
-                    })
-                    return result
-                if key_row["acknowledged_at"] is not None:
-                    result = dict(decision)
-                    result.update({
-                        "display": False,
-                        "reason": "duplicate",
-                        "display_id": key_row["display_id"],
-                        "duplicate": True,
-                    })
-                    return result
-                result = dict(decision)
-                result["display_id"] = key_row["display_id"]
-                result["duplicate"] = False
-                return result
-            # Changed evidence for the same occurrence replaces the request.
-            if key_row["state"] != "closed":
-                self._close(key_row["display_id"], "evidence_changed", ts)
+            display_id = key_row["display_id"]
+            if key_row["acknowledged_at"] is not None:
+                if not self._same_evidence(key_row, evidence):
+                    self._close(display_id, "evidence_changed", ts)
+                return {**decision, "display": False, "reason": "duplicate",
+                        "display_id": display_id, "duplicate": True}
+            if key_row["state"] in ("closed", "historical"):
+                return {**decision, "display": False, "reason": "closed",
+                        "display_id": display_id, "close_reason": key_row["close_reason"]}
+            if not self._same_evidence(key_row, evidence):
+                self._close(display_id, "evidence_changed", ts)
+                return {**decision, "display": False, "reason": "closed",
+                        "display_id": display_id, "close_reason": "evidence_changed"}
+            return {**decision, "display_id": display_id, "duplicate": False}
 
         prior = self.open_for_run(generation, run_id)
         if prior is not None:
@@ -495,33 +484,21 @@ class ShadowStore:
         display_id = self._display_id(
             generation, occurrence, recipient, evidence.candidate_sha, fingerprint
         )
-        existing_display = self._row(display_id)
-        if existing_display is not None:
-            # Returning to earlier evidence after a changed-evidence closure
-            # reuses the one identity for that occurrence/evidence pair.
-            self._conn.execute(
-                "UPDATE shadow_requests SET state = 'pending', created_at = ?, "
-                "acknowledged_at = NULL, receipt_at = NULL, refetched_at = NULL, "
-                "closed_at = NULL, close_reason = NULL, resolution = NULL "
-                "WHERE display_id = ?",
-                (ts, display_id),
-            )
-        else:
-            self._insert(
-                display_id=display_id,
-                generation=generation,
-                project=project,
-                recipient=recipient,
-                run_id=run_id,
-                occurrence=occurrence,
-                action=decision.get("action"),
-                candidate_sha=evidence.candidate_sha,
-                fingerprint=fingerprint,
-                observed_at=evidence.observed_at,
-                state="pending",
-                resolution=None,
-                now=ts,
-            )
+        self._insert(
+            display_id=display_id,
+            generation=generation,
+            project=project,
+            recipient=recipient,
+            run_id=run_id,
+            occurrence=occurrence,
+            action=decision.get("action"),
+            candidate_sha=evidence.candidate_sha,
+            fingerprint=fingerprint,
+            observed_at=evidence.observed_at,
+            state="pending",
+            resolution=None,
+            now=ts,
+        )
         result = dict(decision)
         result["display_id"] = display_id
         result["duplicate"] = False
@@ -547,7 +524,7 @@ class ShadowStore:
         row = self._row(display_id)
         if row is None:
             raise ObserverError("not_found")
-        if row["state"] == "closed":
+        if row["state"] in ("closed", "historical"):
             return {
                 "ack": "closed",
                 "display_id": display_id,
@@ -586,7 +563,13 @@ class ShadowStore:
             self._set_cursor(generation, frontier, self._now())
 
     @atomic
+    def close_run(self, generation, run_id, reason, now):
+        for row in self.active_for_run(generation, run_id):
+            self._close(row["display_id"], reason, now)
+
+    @atomic
     def reset_scan(self, scope, generation):
+        self.replace_source(generation)
         bound = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", ("scope:" + generation,)).fetchone()
         if bound and bound[0] != scope:
             raise ObserverError("cursor_expired")
@@ -597,6 +580,7 @@ class ShadowStore:
         scope = reader._source_key()
         generation = reader.config.source_generation
         key = "scan:" + scope
+        self.replace_source(generation)
         binding = "scope:" + generation
         self._conn.execute("INSERT OR IGNORE INTO shadow_meta VALUES (?,?)", (binding, scope))
         if self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (binding,)).fetchone()[0] != scope:
@@ -693,6 +677,12 @@ class ShadowStore:
     @atomic
     def replace_source(self, new_generation: str, *, now: int | None = None) -> int:
         ts = self._now() if now is None else int(now)
+        if self._conn.execute("SELECT 1 FROM shadow_meta WHERE key=?", ("retired:" + new_generation,)).fetchone():
+            raise ObserverError("cursor_expired")
+        old = self._conn.execute("SELECT value FROM shadow_meta WHERE key='current_generation'").fetchone()
+        if old and old[0] != new_generation:
+            self._conn.execute("INSERT OR IGNORE INTO shadow_meta VALUES (?,?)", ("retired:" + old[0], str(ts)))
+        self._conn.execute("INSERT OR REPLACE INTO shadow_meta VALUES ('current_generation',?)", (new_generation,))
         cur = self._conn.execute(
             "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
             "close_reason = 'source_replaced', resolution = 'source_replaced' "
@@ -789,6 +779,7 @@ class ShadowEvaluator:
                 view = self.reader.get_run(project, run_id)
             except ObserverError as exc:
                 if exc.code == "not_found":
+                    self.store.close_run(generation, run_id, exc.code, self._now())
                     self.store.finish_occurrence(generation, seq)
                 continue
             item = view["item"]
@@ -822,21 +813,45 @@ class ShadowEvaluator:
                     self.store.finish_occurrence(generation, seq)
         return decisions
 
+    def _recheck_target(self, display_id):
+        row = self.store.get(display_id)
+        if row is None or row["source_generation"] != self.reader.config.source_generation or row["project"] != self.reader.config.project:
+            raise ObserverError("not_found")
+        try:
+            view = self.reader.get_run(row["project"], row["run_id"])
+        except ObserverError as exc:
+            if exc.code == "not_found":
+                self.store.close_run(row["source_generation"], row["run_id"], exc.code, self._now())
+            else:
+                raise
+            return
+        now = self._now()
+        evidence = self.provider.current(row["run_id"], now)
+        decision = evaluate_notification(view, evidence, now=now)
+        if decision["reason"] in ("missing_evidence", "stale_evidence", "future_evidence"):
+            raise ObserverError("evidence_unavailable")
+        if (not decision["display"] or decision["occurrence"] != row["occurrence"]
+                or not self.store._same_evidence(row, evidence)):
+            self.store._close(display_id, "superseded", now)
+
     def acknowledge(self, display_id: str) -> dict:
+        self._recheck_target(display_id)
         return self.store.acknowledge(display_id, now=self._now())
 
     def record_receipt(self, display_id: str) -> dict:
+        self._recheck_target(display_id)
         return self.store.record_receipt(display_id, now=self._now())
 
     def refetch(self, display_id: str, project: str) -> dict:
         row = self.store.get(display_id)
-        if row is None:
+        if (row is None or project != self.reader.config.project or row["project"] != project
+                or row["source_generation"] != self.reader.config.source_generation):
             raise ObserverError("not_found")
         try:
             view = self.reader.get_run(project, row["run_id"])
         except ObserverError as exc:
             if exc.code == "not_found":
-                self.store._close(display_id, exc.code, self._now())
+                self.store.close_run(row["source_generation"], row["run_id"], exc.code, self._now())
                 return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
             return {"state": "unavailable", "display_id": display_id, "error": exc.code}
         now = self._now()

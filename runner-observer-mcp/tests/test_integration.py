@@ -260,3 +260,33 @@ class IntegrationTests(ObserverTestBase):
         server_mod.serve(server_mod.RpcServer(self.config), stdin=BytesIO(b"".join(chunks)), stdout=output)
         self.assertEqual([json.loads(line)["error"]["code"] for line in output.getvalue().splitlines()],
                          [-32700, -32700, -32700])
+
+    def test_observe_revokes_scope_and_retires_previous_generation(self):
+        self.paused_run("active")
+        self.add_run("anchor")
+        self.add_event("anchor", "INIT", "PLAN_VALIDATED")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "active")["item"]
+        proof = events_mod.Evidence("active", item["pause"]["occurrence"], item["current_sha"], NOW,
+                                    generation="gen-1", project="lagrangian")
+        provider = events_mod.StaticEvidenceProvider({"active": proof})
+        old = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+        display = old.observe("lagrangian")[0]["display_id"]
+        self.update_run("active", canonical_repo_root="/outside")
+        old.observe("lagrangian")
+        self.assertEqual(store.get(display)["close_reason"], "not_found")
+        self.assertEqual(store.acknowledge(display)["ack"], "closed")
+        self.update_run("active", canonical_repo_root=self.root)
+        self.paused_run("second")
+        item = reader.get_run("lagrangian", "second")["item"]
+        proof = dataclasses.replace(proof, run_id="second", occurrence=item["pause"]["occurrence"])
+        provider.set(proof)
+        display = old.observe("lagrangian")[0]["display_id"]
+        config = dataclasses.replace(self.config, source_generation="gen-2")
+        new = ShadowEvaluator(self.reader(config=config), store, provider, time_fn=self.clock.time)
+        new.observe("lagrangian")
+        self.assertEqual(store.get(display)["close_reason"], "source_replaced")
+        with self.assertRaisesRegex(ObserverError, "not_found"):
+            new.record_receipt(display)
+        with self.assertRaisesRegex(ObserverError, "cursor_expired"):
+            old.observe("lagrangian")

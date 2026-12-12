@@ -1414,8 +1414,8 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
             ),
             now=NOW + 1,
         )
-        self.assertTrue(new["display"])
-        self.assertNotEqual(old["display_id"], new["display_id"])
+        self.assertFalse(new["display"])
+        self.assertEqual(old["display_id"], new["display_id"])
         old_row = store.get(old["display_id"])
         self.assertEqual(old_row["state"], "closed")
         self.assertEqual(old_row["close_reason"], "evidence_changed")
@@ -1436,10 +1436,10 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
             ),
             now=NOW + 2,
         )
-        self.assertTrue(back["display"])
+        self.assertFalse(back["display"])
         self.assertEqual(back["display_id"], old["display_id"])
-        self.assertEqual(store.get(old["display_id"])["state"], "pending")
-        self.assertIsNone(store.get(old["display_id"])["close_reason"])
+        self.assertEqual(store.get(old["display_id"])["state"], "closed")
+        self.assertEqual(store.get(old["display_id"])["acknowledged_at"], NOW)
 
     def test_source_replacement_is_generation_bound(self) -> None:
         self.paused_run("replace-run")
