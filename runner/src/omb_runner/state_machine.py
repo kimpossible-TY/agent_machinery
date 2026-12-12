@@ -2164,6 +2164,19 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
 
 
+def _invalidate_preflight_after_writable_verifier(ctx, spec):
+    if (
+        ctx.get("verification_preflight")
+        and "verification_policy" not in ctx
+        and not spec["read_only"]
+        and spec.get("strategy") != "code-test-isolated"
+    ):
+        # Writable verifiers and GUI builds can change ignored inputs in the
+        # main checkout. Isolated code tests run in a separate worktree.
+        ctx.pop("verification_preflight")
+        ctx["verification_preflight_invalidated"] = True
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2480,6 +2493,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if res_keys:
                 store.release_resource_keys(conn, run_id, res_keys)
 
+        _invalidate_preflight_after_writable_verifier(ctx, spec)
         end_now = int(now_fn())
         if outcome_kind == "paused_approval":
             ctx["pending_approval_step"] = "VERIFYING"
@@ -2597,11 +2611,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if res_keys:
             store.release_resource_keys(conn, run_id, res_keys)
 
-    if preflight and "verification_policy" not in ctx and not spec["read_only"]:
-        # Writable verifiers can change ignored inputs that the fingerprint
-        # does not cover. Always run the final checks after such a verifier.
-        ctx.pop("verification_preflight")
-        ctx["verification_preflight_invalidated"] = True
+    _invalidate_preflight_after_writable_verifier(ctx, spec)
 
     attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, [outcome])
     end_now = int(now_fn())

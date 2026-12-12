@@ -135,6 +135,12 @@ class PolicyPreflightTests(unittest.TestCase):
                         self.assertIn("policy-invariant-1-0.log", call.args[0].prompt)
 
     def test_writable_verifier_rechecks_ignored_input_without_policy(self):
+        self.assert_writable_verifier_rechecks_ignored_input("standard")
+
+    def test_gui_build_rechecks_ignored_input_without_policy(self):
+        self.assert_writable_verifier_rechecks_ignored_input("gui-background")
+
+    def assert_writable_verifier_rechecks_ignored_input(self, strategy):
         (self.repo / ".git" / "info" / "exclude").write_text("generated.txt\n")
         (self.repo / "generated.txt").write_text("old input\n")
         profiles = self.state / "repo-profiles"
@@ -145,7 +151,7 @@ class PolicyPreflightTests(unittest.TestCase):
         }]}))
         spec = self.root / "writable.json"
         spec.write_text(json.dumps([{
-            "role": "code-tester", "read_only": False, "profile": "test-profile",
+            "role": "code-tester", "read_only": False, "profile": "test-profile", "strategy": strategy,
         }]))
         candidate = self.git("rev-parse", "HEAD")
 
@@ -159,7 +165,14 @@ class PolicyPreflightTests(unittest.TestCase):
                                    "unverified_items": [], "next_action": None},
             )
 
+        def gui_verifier(conn, config, run, ctx, spec, **kwargs):
+            result = review_model(None, config)
+            ctx["verification_results"][spec["role"]] = result.structured_output
+            return [], "done", None
+
         with patch.object(state_machine, "run_cli", side_effect=review_model) as model, patch.object(
+            verifiers, "run_specialized_verifier", side_effect=gui_verifier,
+        ) as gui, patch.object(
             state_machine.integrations, "run_verification_command",
             wraps=state_machine.integrations.run_verification_command,
         ) as check, redirect_stdout(io.StringIO()) as stdout:
@@ -167,7 +180,8 @@ class PolicyPreflightTests(unittest.TestCase):
                            "--base", "main", "--verify-spec", str(spec)])
         result = json.loads(stdout.getvalue())
         self.assertEqual(rc, 0, result)
-        model.assert_called_once()
+        self.assertEqual(model.call_count, int(strategy == "standard"))
+        self.assertEqual(gui.call_count, int(strategy == "gui-background"))
         self.assertEqual(check.call_count, 2)
         evidence, = result["gate_summary"]["checks"]["repo_invariants"]
         self.assertEqual(Path(evidence["log_path"]).read_text().strip(), "new input")
