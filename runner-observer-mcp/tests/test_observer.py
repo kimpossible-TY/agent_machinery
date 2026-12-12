@@ -1270,6 +1270,7 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
 
         ack = store.acknowledge(first["display_id"], now=NOW)
         self.assertEqual(ack["ack"], "recorded")
+        self.assertEqual(store.get(first["display_id"])["source_generation"], "gen-1")
         self.assertEqual(
             store.acknowledge(first["display_id"], now=NOW)["ack"], "duplicate"
         )
