@@ -222,3 +222,22 @@
   4. **Track 4 (`TARGET_WRITING_STYLE.md`)**: 2.2절의 인지 피로 최소화 규칙(공간 지시 산문 금지 및 `mannot` 대체, 산문 대수 금지, 어휘 고정, 시각화 1:1 대응 및 도표 누락 기준)을 집필 가이드 본문에 통합.
 * **Phase 2 (단일 수렴 보정)**:
   실제 3장 정본과 `4.1.typ`에 벤치마크를 실행하여 **`min(3장 소절 점수) > 합격 커트라인 > max(4.1.typ 결함 소절 점수)`** 및 3장 오탐률 최소화가 달성될 때까지 각 문항의 `instructions` / `criteria` 문구와 임계값을 미세 보정한 뒤 CLI 인터페이스를 최종 확정한다.
+
+### Project theorem cards
+
+A book can keep a JSON array in `rules/math-wiki.json`. Each card has a unique
+Typst `label`, project-relative `source`, exact labeled `statement` (including
+the Typst macro, excluding the trailing label), a list of `assumptions`, a
+`conclusion` and optional search `aliases`. Write the implication in the
+direction established in the cited source. Review the assumptions and conclusion
+when the source changes. A stale or ambiguous statement requires review and
+causes exit 2. Moving the same statement within its file preserves the card.
+
+Run `math-agent-linter wiki-context --repo-root BOOK` before writing. Add
+`--query "first variation"` to select cards by label or alias. The result is JSON.
+Section checks discover the same cards under the book root and ask about
+converses and unestablished hypotheses for matching paragraphs in the selected
+scope. Model findings include the passage, labeled source and expected
+implication. A paragraph without a matching label or alias gets no additional
+questions. In multi-section books select the subsection with `--subsection`
+when checking a specific line window.

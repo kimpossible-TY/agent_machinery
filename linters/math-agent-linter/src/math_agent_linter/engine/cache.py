@@ -11,6 +11,7 @@ import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -589,9 +590,16 @@ class DocumentDependencyIndex:
             return _normalize_text(peers[idx + 1].text)
         return ""
 
+    @cached_property
+    def section_digest(self) -> str:
+        return hashlib.sha256(self.doc.tagged_text.encode()).hexdigest()
+
     def compute_key(self, spec: QuestionSpec, *, model: str) -> str:
         """Compute the SHA-256 content-addressed cache key for one `QuestionSpec`."""
         ctx = dict(self.scoped_context_for_block(spec.block_id))
+        if spec.template_id.startswith("P_wiki_"):
+            # A distant hypothesis in this section can justify the local application.
+            ctx["section"] = self.section_digest
         if spec.template_id == "P_register_shorthand":
             ctx["lexicon"] = self.effective_lexicon
         elif spec.template_id == "B_definition_rationale":

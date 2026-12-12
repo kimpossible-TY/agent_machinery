@@ -545,6 +545,8 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
     def test_authoring_prompt_must_pass_fresh_gating_and_auth_error_falls_back(self) -> None:
         mock_linter = self._build_mock_math_linter()
+        (self.repo_dir / "rules").mkdir()
+        (self.repo_dir / "rules/math-wiki.json").write_text("[]", encoding="utf-8")
         target = self.repo_dir / "new_section.typ"
         repaired_content = (FIXTURES_DIR / "completeness_repaired.typ").read_text(encoding="utf-8")
 
@@ -598,6 +600,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                 import json
                 from pathlib import Path
                 import sys
+                assert any("wiki-context --repo-root" in arg for arg in sys.argv)
                 Path({str(target)!r}).write_text({repaired_content!r}, encoding="utf-8")
                 print(json.dumps({{
                     "status": "completed",

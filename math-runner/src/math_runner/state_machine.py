@@ -5,6 +5,7 @@ import difflib
 import json
 from pathlib import Path
 import re
+import shlex
 import time
 from typing import Any
 
@@ -1038,6 +1039,11 @@ def _handle_authoring(conn, config: MathRunnerConfig, run: dict[str, Any], now_f
         human_note=ctx.get("human_note"),
         lexicon_guidance=lex_guidance,
     )
+    root = Path(run["repo_root"])
+    if (root / "rules/math-wiki.json").is_file():
+        command = shlex.join([str(config.math_agent_linter_bin), "wiki-context", "--repo-root", str(root)])
+        prompt += (f"\nBefore drafting, read the project's source-checked theorem cards with {command}. "
+                   "Check each invoked implication and its hypotheses against this draft's local assumptions.")
     outcome_kind, payload = _execute_cli_with_boundary(
         conn,
         config,

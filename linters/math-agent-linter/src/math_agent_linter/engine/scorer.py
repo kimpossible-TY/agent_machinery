@@ -275,6 +275,14 @@ def _score_single_answer(
         quality = _clamp01(raw_score / max_scale)
         return quality, 1.0 - quality, prescription
 
+    if spec.direction == "application":
+        quality = _clamp01(answer.probabilities.get("compatible", float(answer.choice == "compatible")))
+        reason = {
+            "converse": "Check the reversed implication or give an independent proof.",
+            "missing_premise": "Identify and establish each hypothesis used at this step.",
+        }.get(answer.choice, "Review the application against the cited statement.")
+        return quality, 1.0 - quality, f"{reason} {prescription}"
+
     if spec.direction == "balance":
         if "balanced" in answer.probabilities:
             quality = _clamp01(answer.probabilities["balanced"])

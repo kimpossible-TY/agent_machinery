@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 BlockKind = Literal["S", "B", "E", "P", "R", "V"]
 EvaluationMode = Literal["section-check", "document-check", "reader-check"]
 QuestionType = Literal["noul", "choice", "score"]
-QuestionDirection = Literal["router", "requirement", "defect", "scale", "balance"]
+QuestionDirection = Literal["router", "requirement", "defect", "scale", "balance", "application"]
 DefectSeverity = Literal["critical", "major", "minor"]
 
 

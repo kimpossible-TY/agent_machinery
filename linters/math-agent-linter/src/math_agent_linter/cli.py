@@ -34,6 +34,8 @@ from math_agent_linter.lexicon import (
     discover_lexicon_path,
     load_project_lexicon,
 )
+from math_agent_linter.math_wiki import application_questions, load_cards
+from math_agent_linter.parser.references import infer_repo_root
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
 
@@ -287,6 +289,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    wiki = subparsers.add_parser("wiki-context", help="Read source-checked theorem cards before drafting.")
+    wiki.add_argument("--repo-root", type=Path, required=True)
+    wiki.add_argument("--query", help="Filter by theorem label or topic alias.")
 
     # Stage 1: section-check
     sec = subparsers.add_parser(
@@ -780,6 +786,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    if args.command == "wiki-context":
+        try:
+            cards = load_cards(args.repo_root)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps([card.model_dump() for card in cards
+                          if not args.query or card.matches(args.query)], ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "extract-flow":
         return _run_extract_flow(args)
 
@@ -1094,6 +1110,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     cache = None
     try:
         questions = build_questions(parsed_doc, include_multimodal=include_multimodal)
+        if mode == "section-check":
+            try:
+                cards = load_cards(repo_root or infer_repo_root(target_path))
+            except (ValueError, OSError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            questions.extend(application_questions(parsed_doc, cards, line_range))
         if args.dry_run:
             mock_client = MockGenAIClient()
             client = DecisionClient(client=mock_client, no_cache=True)
