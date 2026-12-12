@@ -58,6 +58,9 @@ ATTEMPT_STATUSES = frozenset({
     "blocked",
     "failed",
     "timed_out",
+    "needs_input",
+    "nonzero_exit",
+    "invalid_output",
     "quota_429",
     "auth_error",
     "transient_error",
@@ -1058,8 +1061,7 @@ class Reader:
         result: dict[str, Any] = {"verdict": verdict, "checked_sha": checked_sha}
         unverified = record.get("unverified_items")
         if isinstance(unverified, list):
-            safe_items = [item for item in unverified if _safe_label(item) is not None]
-            result["unverified_count"] = len(safe_items)
+            result["unverified_count"] = len(unverified)
         return result
 
     def _project_event(self, row: sqlite3.Row | None) -> dict | None:

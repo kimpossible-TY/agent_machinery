@@ -797,7 +797,7 @@ class ShadowEvaluator:
             decisions.append(decision)
             if not decision["display"]:
                 for row in self.store.active_for_run(generation, run_id):
-                    if row["occurrence"] == seq and decision["reason"] not in ("duplicate", "closed"):
+                    if row["occurrence"] == seq and decision["reason"] in ("not_actionable", "candidate_mismatch", "fingerprint_mismatch"):
                         self.store._close(row["display_id"], decision["reason"], now)
                 if decision["reason"] in ("duplicate", "closed", "not_actionable"):
                     self.store.finish_occurrence(generation, seq)
@@ -816,6 +816,9 @@ class ShadowEvaluator:
         try:
             view = self.reader.get_run(project, row["run_id"])
         except ObserverError as exc:
-            return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
+            if exc.code == "not_found":
+                self.store._close(display_id, exc.code, self._now())
+                return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
+            return {"state": "unavailable", "display_id": display_id, "error": exc.code}
         now = self._now()
         return self.store.refetch(display_id, view, evidence=self.provider.current(row["run_id"], now), now=now)

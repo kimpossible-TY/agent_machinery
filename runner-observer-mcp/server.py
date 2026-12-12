@@ -54,7 +54,6 @@ LIST_RUNS_SCHEMA = {
         "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": MAX_PAGE_SIZE,
             "description": "Page size. Default 25; values above 100 are clamped to 100.",
         },
     },
@@ -93,7 +92,6 @@ LIST_EVENTS_SCHEMA = {
         "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": MAX_PAGE_SIZE,
             "description": "Page size. Default 25; values above 100 are clamped to 100.",
         },
     },
@@ -148,6 +146,13 @@ class RpcServer:
             return _error(message.get("id"), -32600, "invalid_request")
         has_id = "id" in message
         request_id = message.get("id")
+        if has_id and type(request_id) not in (int, str):
+            return _error(None, -32600, "invalid_request")
+        if isinstance(request_id, str):
+            try:
+                request_id.encode("utf-8")
+            except UnicodeEncodeError:
+                return _error(None, -32600, "invalid_request")
         if not has_id:
             # Notifications never receive a response.
             return None
@@ -343,7 +348,7 @@ def serve(
         line = source.readline(MAX_REQUEST_BYTES + 1)
         if not line:
             return
-        if len(line) > MAX_REQUEST_BYTES and not line.endswith(b"\n"):
+        if len(line) > MAX_REQUEST_BYTES:
             # Drain so the next request starts at a message boundary.
             while line and not line.endswith(b"\n"):
                 line = source.readline(MAX_REQUEST_BYTES + 1)
@@ -351,7 +356,7 @@ def serve(
         else:
             try:
                 message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 response = _error(None, -32700, "parse_error")
             else:
                 try:
@@ -363,7 +368,7 @@ def serve(
                         "internal_error",
                     )
         if response is not None:
-            sink.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+            sink.write(json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n")
             sink.flush()
 
 

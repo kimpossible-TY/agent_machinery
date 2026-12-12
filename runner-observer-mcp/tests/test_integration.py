@@ -103,3 +103,58 @@ class IntegrationTests(ObserverTestBase):
         self.update_run("spec", context={"pending_spec_approval": {"sha": SHA_A, "fingerprint": FP_G}})
         self.assertEqual(store.refetch(display, reader.get_run("lagrangian", "spec"),
                                        now=NOW, evidence=proof)["state"], "closed")
+
+    def test_stdin_decoder_error_is_isolated_to_one_request(self):
+        from io import BytesIO, StringIO
+        from unittest.mock import patch
+        request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        output = StringIO()
+        with patch.object(server_mod.json, "loads", side_effect=[RecursionError(), request]):
+            server_mod.serve(server_mod.RpcServer(self.config), stdin=BytesIO(b"{}\n{}\n"), stdout=output)
+        failed, ping = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(failed["error"]["code"], -32700)
+        self.assertEqual(ping["result"], {})
+
+    def test_retryable_proof_loss_and_permanent_scope_revocation(self):
+        self.paused_run("recover")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "recover")["item"]
+        proof = events_mod.Evidence("recover", item["pause"]["occurrence"], item["current_sha"],
+                                    NOW, generation="gen-1", project="lagrangian")
+        provider = events_mod.StaticEvidenceProvider({"recover": proof})
+        evaluator = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+        identity = evaluator.observe("lagrangian")[0]["display_id"]
+        evaluator.provider = events_mod.StaticEvidenceProvider()
+        self.assertFalse(evaluator.observe("lagrangian")[0]["display"])
+        evaluator.provider = provider
+        self.assertEqual(evaluator.observe("lagrangian")[0]["display_id"], identity)
+        evaluator.acknowledge(identity)
+        evaluator.record_receipt(identity)
+        self.update_run("recover", canonical_repo_root="/outside")
+        self.assertEqual(evaluator.refetch(identity, "lagrangian")["state"], "closed")
+        self.assertEqual(store.get(identity)["state"], "closed")
+
+    def test_recorded_failures_and_redacted_unverified_count(self):
+        self.add_run("attempts", current_sha=SHA_A)
+        statuses = ["needs_input", "nonzero_exit", "invalid_output"]
+        for i, status in enumerate(statuses, start=1):
+            self.add_attempt("attempts", "exec", attempt=i, status=status)
+        self.add_attempt("attempts", "verify:spec", result={"verdict": "fail", "checked_sha": SHA_A,
+                         "unverified_items": ["검증 대기 경로", "/private/operator/path"]})
+        item = self.reader().get_run("lagrangian", "attempts")["item"]
+        self.assertEqual([a["status"] for a in item["attempts"][:3]], statuses)
+        self.assertEqual(item["verdict"]["unverified_count"], 2)
+        self.assertNotIn("/private/operator", json.dumps(item))
+
+    def test_request_id_and_tool_schema_match_runtime(self):
+        rpc = server_mod.RpcServer(self.config)
+        invalid = rpc.handle({"jsonrpc": "2.0", "id": chr(0xD800), "method": "ping"})
+        self.assertIsNone(invalid["id"])
+        self.assertEqual(invalid["error"]["code"], -32600)
+        self.assertEqual(rpc.handle({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"], {})
+        for tool in server_mod.TOOLS:
+            limit = tool["inputSchema"]["properties"].get("limit")
+            if limit is not None:
+                self.assertNotIn("maximum", limit)
+                page = self.call(rpc, tool["name"], project="lagrangian", limit=101)
+                self.assertEqual(page["page"]["limit"], 100)
