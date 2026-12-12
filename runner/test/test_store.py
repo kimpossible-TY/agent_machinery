@@ -43,6 +43,25 @@ class StoreTests(unittest.TestCase):
                 events = store.list_transition_events(conn, "run-1")
                 self.assertEqual([e["to_state"] for e in events], ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"])
 
+    def test_writer_upgrade_tracks_deletion_of_an_existing_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "runner.sqlite3"
+            with closing(store.connect(path)) as conn:
+                conn.execute("DROP TRIGGER mark_transition_deletion")
+                conn.execute("DROP TABLE transition_retention")
+                store.create_run(conn, run_id="legacy", plan_id="p", task_id="t",
+                                 repo_root=directory, base_sha="abc", context={},
+                                 authorized=True, now=1000)
+                store.commit_step(conn, "legacy", next_state="PLAN_VALIDATED",
+                                  reason="ok", context={}, now=1001)
+            with closing(store.connect(path)) as conn:
+                self.assertEqual(len(store.list_transition_events(conn, "legacy")), 1)
+                conn.execute("DELETE FROM transition_events WHERE run_id='legacy'")
+                marker = conn.execute("SELECT * FROM transition_retention").fetchone()
+                self.assertEqual(marker["canonical"], 1)
+                self.assertEqual(marker["project_root"], str(Path(directory).resolve()))
+                self.assertEqual(len(marker["marker"]), 32)
+
     def test_leases_conflict_expiry_and_release_on_pause_or_done(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "runner.sqlite3"
