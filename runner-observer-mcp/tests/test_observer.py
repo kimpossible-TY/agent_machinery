@@ -26,8 +26,11 @@ from omb_runner.store import SCHEMA_SQL  # noqa: E402
 import events as events_mod  # noqa: E402
 import reader as reader_mod  # noqa: E402
 import server as server_mod  # noqa: E402
-from events import Evidence, ShadowEvaluator, ShadowStore, evaluate_notification  # noqa: E402
+from functools import partial
+from events import ShadowEvaluator, ShadowStore, evaluate_notification  # noqa: E402
 from reader import ObserverConfig, ObserverError, Reader  # noqa: E402
+
+Evidence = partial(events_mod.Evidence, generation="gen-1", project="lagrangian")
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -1253,7 +1256,7 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
 
     def _evidence(self, run_id: str, view: dict, *, sha: str = SHA_A, fp: str | None = None) -> Evidence:
         pause = view["item"]["pause"]
-        return Evidence(run_id, pause["occurrence"], sha, NOW, fp)
+        return Evidence(run_id, pause["occurrence"], sha, NOW, fp, generation=view["source"]["generation"])
 
     def test_dedupe_only_after_acknowledgement_and_across_restart(self) -> None:
         self.paused_run("dedupe-run")
@@ -1312,7 +1315,7 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
         row = store.get(decision["display_id"])
         self.assertEqual(row["receipt_at"], NOW + 1)
         self.assertIsNone(row["refetched_at"])
-        refetched = store.refetch(decision["display_id"], view, now=NOW + 2)
+        refetched = store.refetch(decision["display_id"], view, evidence=evidence, now=NOW + 2)
         self.assertEqual(refetched["state"], "refetched")
         row = store.get(decision["display_id"])
         self.assertEqual(row["receipt_at"], NOW + 1)

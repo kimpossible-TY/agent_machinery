@@ -72,6 +72,9 @@ class Evidence:
     candidate_sha: str
     observed_at: int
     fingerprint: str | None = None
+    generation: str | None = None
+    project: str | None = None
+    recipient: str = AUTHORIZED_RECIPIENT
 
 
 class EvidenceProvider(Protocol):
@@ -144,11 +147,14 @@ def evaluate_notification(
         return _suppressed("not_actionable", item=item)
     if evidence is None:
         return _suppressed("missing_evidence", item=item)
-    if evidence.run_id != item.get("run_id"):
+    if (evidence.generation != _generation or evidence.project != view.get("source", {}).get("project")
+            or evidence.recipient != recipient or evidence.run_id != item.get("run_id")):
         return _suppressed("evidence_scope_mismatch", item=item)
     if evidence.occurrence != occurrence:
         return _suppressed("stale_occurrence", item=item)
     current_sha = _safe_sha(item.get("current_sha"))
+    if current_sha != item.get("candidate_sha"):
+        return _suppressed("candidate_mismatch", item=item)
     evidence_sha = _safe_sha(evidence.candidate_sha)
     if current_sha is None or evidence_sha is None or current_sha != evidence_sha:
         return _suppressed("candidate_mismatch", item=item)
@@ -227,6 +233,11 @@ class ShadowStore:
     );
     CREATE INDEX IF NOT EXISTS idx_shadow_run ON shadow_requests(run_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_shadow_gen ON shadow_requests(source_generation, state);
+    CREATE TABLE IF NOT EXISTS inbox (
+      generation TEXT NOT NULL, seq INTEGER NOT NULL, run_id TEXT NOT NULL,
+      state TEXT NOT NULL, disposition TEXT NOT NULL DEFAULT 'pending',
+      PRIMARY KEY (generation, seq)
+    );
     CREATE TABLE IF NOT EXISTS shadow_meta (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -243,6 +254,10 @@ class ShadowStore:
         self._time = time_fn
         self._conn = sqlite3.connect(str(self.path), timeout=2.0)
         self._conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if tables.difference({"shadow_requests", "shadow_meta", "inbox"}):
+            self._conn.close()
+            raise ObserverError("invalid_shadow_store")
         self._conn.executescript(self.SCHEMA)
         self._conn.commit()
 
@@ -385,6 +400,8 @@ class ShadowStore:
         before acknowledgement returns the same display identity.
         """
         ts = self._now() if now is None else int(now)
+        if recipient != AUTHORIZED_RECIPIENT:
+            return _suppressed("unauthorized_recipient")
         item, generation = _view_parts(view)
         decision = evaluate_notification(view, evidence, now=ts, recipient=recipient)
         if item is None:
@@ -543,13 +560,43 @@ class ShadowStore:
                 "WHERE display_id = ? AND acknowledged_at IS NULL",
                 (ts, display_id),
             )
-            self._set_cursor(row["source_generation"], row["occurrence"], ts, commit=False)
+            self.finish_occurrence(row["source_generation"], row["occurrence"], commit=False)
         return {
             "ack": "recorded",
             "display_id": display_id,
             "state": "acknowledged",
             "acknowledged_at": ts,
         }
+
+    def finish_occurrence(self, generation, seq, *, commit=True):
+        self._conn.execute("UPDATE inbox SET disposition='finished' WHERE generation=? AND seq=?", (generation, seq))
+        # A later acknowledgement cannot consume an earlier outstanding item.
+        frontier = self._conn.execute(
+            "SELECT MAX(seq) FROM inbox WHERE generation=? AND disposition='finished' "
+            "AND seq < COALESCE((SELECT MIN(seq) FROM inbox WHERE generation=? AND disposition='pending'), 9223372036854775807)",
+            (generation, generation)).fetchone()[0]
+        if frontier is not None:
+            self._set_cursor(generation, frontier, self._now(), commit=False)
+        if commit:
+            self._conn.commit()
+
+    def ingest(self, reader, project, limit):
+        scope = reader._source_key()
+        generation = reader.config.source_generation
+        key = "scan:" + scope
+        binding = "scope:" + generation
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("INSERT OR IGNORE INTO shadow_meta VALUES (?,?)", (binding, scope))
+            if self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (binding,)).fetchone()[0] != scope:
+                raise ObserverError("cursor_expired")
+            row = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", (key,)).fetchone()
+            page = reader.list_events(project, after=row[0] if row else None, limit=limit)
+            self._conn.executemany("INSERT OR IGNORE INTO inbox(generation,seq,run_id,state) VALUES (?,?,?,?)",
+                [(generation,e["seq"],e["run_id"],e["to_state"]) for e in page["items"]])
+            self._conn.execute("INSERT OR REPLACE INTO shadow_meta VALUES (?,?)", (key,page["page"]["next_cursor"]))
+        return self._conn.execute("SELECT * FROM inbox WHERE generation=? AND disposition='pending' ORDER BY seq",
+                                  (generation,)).fetchall()
 
     def record_receipt(self, display_id: str, *, now: int | None = None) -> dict:
         ts = self._now() if now is None else int(now)
@@ -579,6 +626,7 @@ class ShadowStore:
         display_id: str,
         view: dict,
         *,
+        evidence: Evidence | None = None,
         now: int | None = None,
     ) -> dict:
         ts = self._now() if now is None else int(now)
@@ -611,6 +659,12 @@ class ShadowStore:
         if _safe_sha(item.get("current_sha")) != row["candidate_sha"]:
             self._close(display_id, "candidate_changed", ts)
             return {"state": "closed", "display_id": display_id, "close_reason": "candidate_changed"}
+        if row["receipt_at"] is None:
+            raise ObserverError("not_receipted")
+        decision = evaluate_notification(view, evidence, now=ts)
+        if not decision["display"] or evidence.fingerprint != row["fingerprint"] or evidence.run_id != row["run_id"]:
+            self._close(display_id, "evidence_changed", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "evidence_changed"}
         with self._conn:
             self._conn.execute(
                 "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
@@ -713,22 +767,40 @@ class ShadowEvaluator:
         Observing never advances the cursor.  Only :meth:`acknowledge` does.
         """
         generation = self.reader.config.source_generation
-        after = self.store.last_acknowledged_cursor(generation)
-        page = self.reader.list_events(project, after=after, limit=limit)
-        decisions: list[dict] = []
-        for event in page["items"]:
-            if event.get("to_state") not in PAUSED_STATES and event.get("to_state") not in {
-                "DONE", "BLOCKED", "FAILED", "CANCELLED"
-            }:
-                continue
+        decisions = []
+        self.store.expire(now=self._now())
+        for event in self.store.ingest(self.reader, project, limit):
+            run_id, seq = event["run_id"], event["seq"]
             try:
-                view = self.reader.get_run(project, event["run_id"])
+                view = self.reader.get_run(project, run_id)
             except ObserverError as exc:
-                decisions.append({"display": False, "reason": exc.code, "run_id": event["run_id"]})
+                if exc.code == "not_found":
+                    self.store.finish_occurrence(generation, seq)
                 continue
+            item = view["item"]
             now = self._now()
-            evidence = self.provider.current(event["run_id"], now)
-            decisions.append(self.store.deliver(view, evidence, now=now))
+            if event["state"] not in PAUSED_STATES:
+                for row in self.store.active_for_run(generation, run_id):
+                    if row["occurrence"] < seq:
+                        self.store._close(row["display_id"], "superseded", now)
+                self.store.finish_occurrence(generation, seq)
+                continue
+            if (item.get("pause") or {}).get("occurrence") != seq or item["state"] != event["state"]:
+                for row in self.store.active_for_run(generation, run_id):
+                    if row["occurrence"] == seq:
+                        self.store._close(row["display_id"], "not_paused", now)
+                self.store.finish_occurrence(generation, seq)
+                decisions.append({"display": False, "reason": "historical", "run_id": run_id})
+                continue
+            proof = self.provider.current(run_id, now)
+            decision = self.store.deliver(view, proof, now=now)
+            decisions.append(decision)
+            if not decision["display"]:
+                for row in self.store.active_for_run(generation, run_id):
+                    if row["occurrence"] == seq and decision["reason"] not in ("duplicate", "closed"):
+                        self.store._close(row["display_id"], decision["reason"], now)
+                if decision["reason"] in ("duplicate", "closed", "not_actionable"):
+                    self.store.finish_occurrence(generation, seq)
         return decisions
 
     def acknowledge(self, display_id: str) -> dict:
@@ -745,4 +817,5 @@ class ShadowEvaluator:
             view = self.reader.get_run(project, row["run_id"])
         except ObserverError as exc:
             return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
-        return self.store.refetch(display_id, view, now=self._now())
+        now = self._now()
+        return self.store.refetch(display_id, view, evidence=self.provider.current(row["run_id"], now), now=now)

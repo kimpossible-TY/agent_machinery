@@ -64,20 +64,24 @@ ATTEMPT_STATUSES = frozenset({
     "paused",
     "running",
 })
-VERDICTS = frozenset({"pass", "blocked", "failed", "unverified", "not_applicable"})
+VERDICTS = frozenset({"pass", "fail", "blocked", "failed", "unverified", "not_applicable"})
 
 PAUSE_KINDS = {
     "quota_exhausted": "quota",
     "resource_conflict": "resource",
     "verifier_resource_conflict": "resource",
+    "worker_needs_input": "input",
+    "needs_review": "input",
+    "needs_decision": "input",
+    "needs_clarification": "input",
+    "awaiting_external_gui_verification": "external",
     "needs_input": "input",
     "awaiting_external_verification": "external",
 }
 AUTHORIZATION_PAUSE_REASONS = frozenset({
     "needs_approval",
     "dry_run_ready",
-    "needs_review",
-    "needs_decision",
+    "awaiting_authorization",
     "awaiting_live_gui_authorization",
     "spec_change_requires_approval",
 })
@@ -86,7 +90,7 @@ PAUSE_ACTIONS = {
     "spec_change_requires_approval": "approve_spec_change",
 }
 
-SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+/~-]{0,255}$")
+SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 STEP_RE = re.compile(r"^(?:init|model_select|exec|gate|verify:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
 REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
@@ -220,7 +224,7 @@ class _Snapshot:
     project: str
     principal: str
     state: str | None
-    run_ids: tuple[str, ...]
+    items: tuple[dict, ...]
 
 
 def _iso_z(ts: float) -> str:
@@ -235,6 +239,16 @@ def _safe_label(value: Any) -> str | None:
     if not isinstance(value, str) or not SAFE_LABEL_RE.fullmatch(value):
         return None
     return value
+
+
+def _safe_model(value):
+    if _safe_label(value):
+        return value
+    if not isinstance(value, str) or len(value) > 200:
+        return None
+    parts = value.split("/")
+    providers = {"opengateway", "openai", "opencode", "anthropic", "google", "deepseek", "xai", "openrouter"}
+    return value if len(parts) in (2, 3) and parts[0] in providers and all(_safe_label(p) for p in parts) else None
 
 
 def _safe_run_id(value: Any) -> str | None:
@@ -272,13 +286,13 @@ def _safe_bool(value: Any) -> bool | None:
 
 
 def _safe_reason(value: Any) -> str | None:
-    if not isinstance(value, str) or not REASON_RE.fullmatch(value):
+    if not isinstance(value, str) or value not in PAUSE_KINDS.keys() | AUTHORIZATION_PAUSE_REASONS:
         return None
     return value
 
 
 def _reason_code(value: Any) -> str:
-    return value if isinstance(value, str) and REASON_RE.fullmatch(value) else "other"
+    return _safe_reason(value) or "other"
 
 
 def _pid_alive(pid: Any) -> bool:
@@ -376,7 +390,20 @@ class Reader:
     def _sign(self, payload: bytes) -> str:
         return _b64encode(hmac.new(self.config.cursor_secret, payload, hashlib.sha256).digest())
 
+    def _source_key(self) -> str:
+        try:
+            info = self.config.db_path.stat()
+        except OSError:
+            raise ObserverError("source_unavailable") from None
+        parts = [self.config.source_generation, self.config.principal, self.config.project,
+                 self.config.project_root, info.st_dev, info.st_ino]
+        return self._sign(json.dumps(parts).encode())
+
+    def event_id(self, seq: int) -> str:
+        return self._sign(f"event/{self._source_key()}/{seq}".encode())
+
     def _encode_cursor(self, payload: dict) -> str:
+        payload = {**payload, "source_key": self._source_key()}
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return _b64encode(body) + "." + self._sign(body)
 
@@ -400,6 +427,7 @@ class Reader:
             raise ObserverError("cursor_expired")
         if (
             payload.get("v") != 1
+            or payload.get("source_key") != self._source_key()
             or payload.get("k") != kind
             or payload.get("g") != self.config.source_generation
             or payload.get("p") != self.config.project
@@ -419,7 +447,7 @@ class Reader:
         *,
         now: float,
         state: str | None,
-        run_ids: tuple[str, ...],
+        items: tuple[dict, ...],
     ) -> _Snapshot:
         self._prune_snapshots(now)
         snapshot_id = _b64encode(os.urandom(16))
@@ -430,7 +458,7 @@ class Reader:
             project=self.config.project,
             principal=self.config.principal,
             state=state,
-            run_ids=run_ids,
+            items=items,
         )
         self._snapshots[snapshot_id] = snapshot
         while len(self._snapshots) > SNAPSHOT_REGISTRY_LIMIT:
@@ -473,6 +501,7 @@ class Reader:
                 lambda: 1 if deadline.expired() else 0,
                 1000,
             )
+            conn.execute("BEGIN")
             self._check_schema(conn, deadline)
             yield conn
         finally:
@@ -644,65 +673,34 @@ class Reader:
             snapshot = self._load_snapshot(payload.get("s"), self._now())
             if snapshot.state != cursor_state:
                 raise ObserverError("cursor_expired")
-            page_ids = list(snapshot.run_ids[offset:offset + page_size])
-            next_offset = offset + len(page_ids)
-            has_more = next_offset < len(snapshot.run_ids)
-            next_cursor = None
-            if has_more:
-                next_cursor = self._encode_cursor({
-                    "v": 1,
-                    "k": "runs",
-                    "g": self.config.source_generation,
-                    "p": self.config.project,
-                    "pr": self.config.principal,
-                    "state": cursor_state,
-                    "s": snapshot.snapshot_id,
-                    "offset": next_offset,
-                    "limit": page_size,
-                })
+            page = snapshot.items[offset:offset + page_size]
+            next_offset = offset + len(page)
+            more = next_offset < len(snapshot.items)
+            token = self._encode_cursor({**payload, "offset": next_offset, "limit": page_size}) if more else None
+            # Revoke rows which no longer belong to the principal without
+            # replacing any values in the frozen projection with newer facts.
             with self._connect(deadline) as conn:
-                rows = self._fetch_runs_by_ids(conn, page_ids, deadline)
-                attempts = {
-                    run_id: self._attempt_rows(conn, run_id, deadline) for run_id in page_ids
-                }
-                last_events = self._last_event_rows(conn, page_ids, deadline)
-            items = self._project_runs(
-                page_ids, rows, attempts, last_events, deadline, observed_at
-            )
-            return self._page(observed_at, items, page_size, has_more, next_cursor)
+                allowed = self._fetch_runs_by_ids(conn, [r["run_id"] for r in page], deadline)
+            return self._page(_iso_z(snapshot.created_at), [r for r in page if r["run_id"] in allowed], page_size, more, token)
 
         state = _validate_state(state)
         page_size = _validate_limit(limit)
+        items = []
         with self._connect(deadline) as conn:
-            run_ids = self._scoped_run_ids(conn, deadline, state)
-            page_ids = run_ids[:page_size]
-            has_more = len(run_ids) > page_size
-            next_cursor = None
-            snapshot: _Snapshot | None = None
-            if has_more:
-                snapshot = self._create_snapshot(
-                    now=self._now(), state=state, run_ids=tuple(run_ids)
-                )
-                next_cursor = self._encode_cursor({
-                    "v": 1,
-                    "k": "runs",
-                    "g": self.config.source_generation,
-                    "p": self.config.project,
-                    "pr": self.config.principal,
-                    "state": state,
-                    "s": snapshot.snapshot_id,
-                    "offset": len(page_ids),
-                    "limit": page_size,
-                })
-            rows = self._fetch_runs_by_ids(conn, page_ids, deadline)
-            attempts = {
-                run_id: self._attempt_rows(conn, run_id, deadline) for run_id in page_ids
-            }
-            last_events = self._last_event_rows(conn, page_ids, deadline)
-        items = self._project_runs(
-            page_ids, rows, attempts, last_events, deadline, observed_at
-        )
-        return self._page(observed_at, items, page_size, has_more, next_cursor)
+            ids = self._scoped_run_ids(conn, deadline, state)
+            for start in range(0, len(ids), 100):
+                group = ids[start:start + 100]
+                rows = self._fetch_runs_by_ids(conn, group, deadline)
+                attempts = {rid: self._attempt_rows(conn, rid, deadline) for rid in group}
+                items.extend(self._project_runs(group, rows, attempts, self._last_event_rows(conn, group, deadline), deadline, observed_at))
+        more = len(items) > page_size
+        token = None
+        if more:
+            snapshot = self._create_snapshot(now=self._now(), state=state, items=tuple(items))
+            token = self._encode_cursor({"v": 1, "k": "runs", "g": self.config.source_generation,
+                "p": project, "pr": self.config.principal, "state": state,
+                "s": snapshot.snapshot_id, "offset": page_size, "limit": page_size})
+        return self._page(observed_at, items[:page_size], page_size, more, token)
 
     def get_run(self, project: Any, run_id: Any) -> dict:
         deadline = self._deadline()
@@ -871,7 +869,7 @@ class Reader:
         pause = self._project_pause(
             state=state,
             reason=pause_reason,
-            occurrence=last["seq"] if last else None,
+            occurrence=last["seq"] if last and last["to_state"] == state else None,
             context=context,
             attempts=attempts,
             current_sha=current_sha,
@@ -894,13 +892,15 @@ class Reader:
             "authorized": authorized,
             "base_sha": base_sha,
             "current_sha": current_sha,
-            "candidate_sha": current_sha,
+            "candidate_sha": (_safe_sha(context["merge_candidate"].get("candidate_sha"))
+                              if isinstance(context.get("merge_candidate"), dict) else current_sha),
             "resolved_catalog_sha": resolved_catalog_sha,
             "created_at": created_at,
             "updated_at": updated_at,
             "liveness": liveness,
             "selection": selection,
             "execution": attempt,
+            "attempts": [entry for row in attempts if (entry := self._project_latest_attempt([row], context)) is not None],
             "verdict": verdict,
             "pause": pause,
             "last_event": last,
@@ -945,7 +945,7 @@ class Reader:
             return None
         executor = _safe_label(row["executor"]) if row["executor"] is not None else None
         profile_id = _safe_label(row["profile_id"]) if row["profile_id"] is not None else None
-        model = _safe_label(row["model"]) if row["model"] is not None else None
+        model = _safe_model(row["model"]) if row["model"] is not None else None
         quota_group = (
             _safe_label(row["quota_group"]) if row["quota_group"] is not None else None
         )
@@ -985,7 +985,7 @@ class Reader:
             profile_id = (
                 _safe_label(row["profile_id"]) if row["profile_id"] is not None else None
             )
-            model = _safe_label(row["model"]) if row["model"] is not None else None
+            model = _safe_model(row["model"]) if row["model"] is not None else None
             quota_group = (
                 _safe_label(row["quota_group"])
                 if row["quota_group"] is not None
@@ -1129,7 +1129,7 @@ class Reader:
         if reason == "spec_change_requires_approval":
             pending = context.get("pending_spec_approval")
             pending = pending if isinstance(pending, dict) else {}
-            pending_sha = _safe_sha(pending.get("sha")) if pending.get("sha") is not None else current_sha
+            pending_sha = _safe_sha(pending.get("sha")) if pending.get("sha") is not None else None
             fingerprint = (
                 _safe_fingerprint(pending.get("fingerprint"))
                 if pending.get("fingerprint") is not None
@@ -1266,11 +1266,10 @@ class Reader:
         observed_at = self._observed_at()
         self._require_project(project)
 
+        payload = None
         if isinstance(after, str):
             payload = self._decode_cursor(after, kind="events")
-            after_seq = _safe_int(payload.get("after"), minimum=0)
-            if after_seq is None:
-                raise ObserverError("cursor_expired")
+            after_seq = 0
             cursor_limit = _validate_limit(payload.get("limit"))
             page_size = _validate_limit(limit) if limit is not None else cursor_limit
         elif after is None:
@@ -1284,34 +1283,21 @@ class Reader:
 
         scope_sql, scope_params = self._scope_sql()
         with self._connect(deadline) as conn:
-            if after_seq > 0:
-                marker = self._fetchone(
-                    conn,
-                    f"SELECT e.seq FROM transition_events e JOIN runs r ON r.run_id = e.run_id "
-                    f"WHERE e.seq = ? AND {scope_sql}",
-                    (after_seq, *scope_params),
-                    deadline,
-                )
-                if marker is None:
-                    # The acknowledged position no longer exists: retention
-                    # gap, source replacement, or a stale/foreign sequence.
+            anchor = payload.get("anchor") if payload else None
+            if anchor:
+                matches = self._fetchall(conn,
+                    f"SELECT e.seq FROM transition_events e JOIN runs r USING(run_id) WHERE (e.at=? OR ? IS NULL) AND {scope_sql}",
+                    (anchor["at"], anchor["at"], *scope_params), deadline)
+                for match in matches:
+                    if self.event_id(match["seq"]) == anchor["id"]:
+                        after_seq = match["seq"]
+                        break
+                else:
                     raise ObserverError("cursor_expired")
-                stats = self._fetchone(
-                    conn,
-                    "SELECT COUNT(*) AS total, MIN(seq) AS low, MAX(seq) AS high "
-                    "FROM transition_events WHERE seq > ?",
-                    (after_seq,),
-                    deadline,
-                )
-                total = _safe_int(stats["total"]) if stats is not None else 0
-                low = _safe_int(stats["low"], minimum=1) if stats is not None else None
-                high = _safe_int(stats["high"], minimum=1) if stats is not None else None
-                if total:
-                    # Sequence numbers are global and monotonic.  A missing
-                    # number in the range after the cursor means committed
-                    # history was removed, even if later rows still exist.
-                    if low != after_seq + 1 or high - low + 1 != total:
-                        raise ObserverError("cursor_expired")
+            elif after_seq:
+                if not self._fetchone(conn, f"SELECT seq FROM transition_events JOIN runs USING(run_id) WHERE seq=? AND {scope_sql}",
+                                      (after_seq, *scope_params), deadline):
+                    raise ObserverError("cursor_expired")
             rows = self._fetchall(
                 conn,
                 f"SELECT e.* FROM transition_events e JOIN runs r ON r.run_id = e.run_id "
@@ -1320,23 +1306,22 @@ class Reader:
                 deadline,
             )
         has_more = len(rows) > page_size
+        if payload and payload.get("next_id") and (not rows or self.event_id(rows[0]["seq"]) != payload["next_id"]):
+            raise ObserverError("cursor_expired")
+        next_id = self.event_id(rows[page_size]["seq"]) if has_more else None
         rows = rows[:page_size]
         items = [item for item in (self._project_event(row) for row in rows) if item]
-        # Advance over raw rows as well as projected items so a malformed row
-        # cannot wedge the poll loop.  The marker check on the next call still
-        # detects deletion/replacement of that sequence.
         if rows:
-            raw_seq = _safe_int(rows[-1]["seq"], minimum=1)
-            last_seq = raw_seq if raw_seq is not None else after_seq
-        else:
-            last_seq = after_seq
+            row = rows[-1]
+            anchor = {"at": _safe_int(row["at"]), "id": self.event_id(row["seq"])}
         next_cursor = self._encode_cursor({
             "v": 1,
             "k": "events",
             "g": self.config.source_generation,
             "p": self.config.project,
             "pr": self.config.principal,
-            "after": last_seq,
+            "anchor": anchor,
+            "next_id": next_id,
             "limit": page_size,
         })
         return {

@@ -86,11 +86,9 @@ LIST_EVENTS_SCHEMA = {
             "description": "Pinned project label from server startup configuration.",
         },
         "after": {
-            "description": "Integer transition sequence or opaque next_cursor.",
-            "oneOf": [
-                {"type": "integer", "minimum": 0},
-                {"type": "string", "maxLength": 8192},
-            ],
+            "description": "Opaque scoped event cursor.",
+            "type": "string",
+            "maxLength": 8192,
         },
         "limit": {
             "type": "integer",
@@ -209,6 +207,8 @@ class RpcServer:
             else:
                 if "project" not in arguments:
                     raise ObserverError("invalid_params")
+                if arguments.get("after") is not None and not isinstance(arguments["after"], str):
+                    raise ObserverError("invalid_params")
                 payload = self.reader.list_events(
                     arguments["project"],
                     arguments.get("after"),
@@ -218,7 +218,22 @@ class RpcServer:
             return self._result(request_id, self._tool_error(exc.code))
         except (TypeError, ValueError):
             return self._result(request_id, self._tool_error("invalid_params"))
-        return self._result(request_id, self._tool_ok(payload))
+        return self._result(request_id, self._tool_ok(self._public_view(payload)))
+
+    def _public_view(self, value):
+        if isinstance(value, list):
+            return [self._public_view(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        projected = {}
+        for key, item in value.items():
+            if key == "attempt_id":
+                continue
+            if key in {"seq", "occurrence"} and isinstance(item, int):
+                projected["event_id" if key == "seq" else key] = self.reader.event_id(item)
+            else:
+                projected[key] = self._public_view(item)
+        return projected
 
     @staticmethod
     def _tool_ok(payload: dict) -> dict:
