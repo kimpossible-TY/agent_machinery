@@ -109,7 +109,7 @@ class IntegrationTests(ObserverTestBase):
         from unittest.mock import patch
         request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         output = StringIO()
-        with patch.object(server_mod, "decode_json", side_effect=[RecursionError(), request]):
+        with patch("mcp_stdio.decode_json", side_effect=[RecursionError(), request]):
             server_mod.serve(server_mod.RpcServer(self.config), stdin=BytesIO(b"{}\n{}\n"), stdout=output)
         failed, ping = map(json.loads, output.getvalue().splitlines())
         self.assertEqual(failed["error"]["code"], -32700)
@@ -290,3 +290,33 @@ class IntegrationTests(ObserverTestBase):
             new.record_receipt(display)
         with self.assertRaisesRegex(ObserverError, "cursor_expired"):
             old.observe("lagrangian")
+
+    def test_replaced_file_invalidates_every_milestone(self):
+        self.paused_run("replaced")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "replaced")["item"]
+        proof = events_mod.Evidence("replaced", item["pause"]["occurrence"], item["current_sha"], NOW,
+                                    generation="gen-1", project="lagrangian")
+        host = ShadowEvaluator(reader, store, events_mod.StaticEvidenceProvider({"replaced": proof}),
+                               time_fn=self.clock.time)
+        display = host.observe("lagrangian")[0]["display_id"]
+        replacement = self.tmpdir / "clone.db"
+        with closing(sqlite3.connect(replacement)) as conn:
+            self.conn.backup(conn)
+        replacement.replace(self.db)
+        for call in (lambda: host.acknowledge(display), lambda: host.record_receipt(display),
+                     lambda: host.refetch(display, "lagrangian"), lambda: host.observe("lagrangian")):
+            with self.assertRaisesRegex(ObserverError, "cursor_expired"):
+                call()
+        self.assertEqual(store.get(display)["close_reason"], "source_replaced")
+
+    def test_single_file_revmux_embeds_identical_wire_policy(self):
+        import ast
+        from test_observer import REPO_ROOT
+        names = {"reject_constant", "unique_object", "decode_json", "request_frames"}
+        def definitions(path):
+            return {node.name: ast.dump(node) for node in ast.parse(path.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name in names}
+        shared = definitions(REPO_ROOT / "runner-observer-mcp/mcp_stdio.py")
+        self.assertEqual(set(shared), names)
+        self.assertEqual(shared, definitions(REPO_ROOT / "revmux-results-mcp/server.py"))

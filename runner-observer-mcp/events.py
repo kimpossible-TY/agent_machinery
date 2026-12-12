@@ -568,6 +568,18 @@ class ShadowStore:
             self._close(row["display_id"], reason, now)
 
     @atomic
+    def check_scope(self, scope, generation):
+        """Invalidate open displays when an operator replaces the underlying DB."""
+        bound = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", ("scope:" + generation,)).fetchone()
+        if bound is None or bound[0] == scope:
+            return True
+        self._conn.execute("UPDATE shadow_requests SET state='closed', closed_at=?, "
+                           "close_reason='source_replaced', resolution='source_replaced' "
+                           "WHERE source_generation=? AND state NOT IN ('closed','historical')",
+                           (self._now(), generation))
+        return False
+
+    @atomic
     def reset_scan(self, scope, generation):
         self.replace_source(generation)
         bound = self._conn.execute("SELECT value FROM shadow_meta WHERE key=?", ("scope:" + generation,)).fetchone()
@@ -759,8 +771,13 @@ class ShadowEvaluator:
     def _now(self) -> int:
         return int(self._time())
 
+    def _check_source(self):
+        if not self.store.check_scope(self.reader._source_key(), self.reader.config.source_generation):
+            raise ObserverError("cursor_expired")
+
     def resnapshot(self, project):
         """Explicitly recover a retention gap, keeping the inbox and receipt ledger."""
+        self._check_source()
         snapshot = self.reader.list_runs(project)
         self.store.reset_scan(self.reader._source_key(), self.reader.config.source_generation)
         return snapshot
@@ -770,6 +787,7 @@ class ShadowEvaluator:
 
         Observing never advances the cursor.  Only :meth:`acknowledge` does.
         """
+        self._check_source()
         generation = self.reader.config.source_generation
         decisions = []
         self.store.expire(now=self._now())
@@ -814,6 +832,7 @@ class ShadowEvaluator:
         return decisions
 
     def _recheck_target(self, display_id):
+        self._check_source()
         row = self.store.get(display_id)
         if row is None or row["source_generation"] != self.reader.config.source_generation or row["project"] != self.reader.config.project:
             raise ObserverError("not_found")
@@ -843,6 +862,7 @@ class ShadowEvaluator:
         return self.store.record_receipt(display_id, now=self._now())
 
     def refetch(self, display_id: str, project: str) -> dict:
+        self._check_source()
         row = self.store.get(display_id)
         if (row is None or project != self.reader.config.project or row["project"] != project
                 or row["source_generation"] != self.reader.config.source_generation):

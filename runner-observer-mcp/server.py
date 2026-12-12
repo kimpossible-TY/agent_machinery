@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 from typing import Any, BinaryIO, TextIO
 
+from mcp_stdio import request_frames
 from reader import (
     MAX_PAGE_SIZE,
     RUN_STATES,
@@ -336,19 +337,6 @@ def load_config(
         parser.error(str(exc))
 
 
-def _load_frame_decoder():
-    from importlib.util import module_from_spec, spec_from_file_location
-
-    path = Path(__file__).resolve().parents[1] / "revmux-results-mcp" / "server.py"
-    spec = spec_from_file_location("_omb_mcp_json", path)
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.decode_json
-
-
-decode_json = _load_frame_decoder()
-
-
 def serve(
     server: RpcServer,
     *,
@@ -357,31 +345,14 @@ def serve(
 ) -> None:
     source = stdin or sys.stdin.buffer
     sink = stdout or sys.stdout
-    while True:
-        line = source.readline(MAX_REQUEST_BYTES + 1)
-        if not line:
-            return
-        if len(line) > MAX_REQUEST_BYTES:
-            # Drain so the next request starts at a message boundary.
-            while line and not line.endswith(b"\n"):
-                line = source.readline(MAX_REQUEST_BYTES + 1)
-            response: dict | None = _error(None, -32600, "request_too_large")
+    for message, error in request_frames(source, MAX_REQUEST_BYTES):
+        if error is not None:
+            response = _error(None, error, "request_too_large" if error == -32600 else "parse_error")
         else:
             try:
-                if not line.endswith(b"\n"):
-                    raise ValueError("missing delimiter")
-                message = decode_json(line)
-            except (UnicodeError, ValueError, RecursionError):
-                response = _error(None, -32700, "parse_error")
-            else:
-                try:
-                    response = server.handle(message)
-                except Exception:
-                    response = _error(
-                        message.get("id") if isinstance(message, dict) else None,
-                        -32603,
-                        "internal_error",
-                    )
+                response = server.handle(message)
+            except Exception:
+                response = _error(None, -32603, "internal_error")
         if response is not None:
             sink.write(json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n")
             sink.flush()
