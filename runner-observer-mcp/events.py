@@ -122,6 +122,8 @@ def _suppressed(reason: str, *, item: dict | None = None) -> dict:
         "gui_pass": False,
         "real_wake_claimed": False,
     }
+    if reason == "historical":
+        result["historical"] = True
     return result
 
 
@@ -494,10 +496,7 @@ class ShadowStore:
                 and occurrence is not None
             ):
                 self.record_history(generation, project, run_id, occurrence, recipient, ts)
-                historical = dict(decision)
-                historical["reason"] = "historical"
-                historical["historical"] = True
-                return historical
+                return _suppressed("historical", item=item)
             return decision
 
         occurrence = decision["occurrence"]
@@ -703,15 +702,16 @@ class ShadowStore:
             return {"state": "closed", "display_id": display_id, "close_reason": reason}
         if row["receipt_at"] is None:
             raise ObserverError("not_receipted")
+        refetched_at = ts if row["refetched_at"] is None else row["refetched_at"]
         self._conn.execute(
-            "UPDATE shadow_requests SET refetched_at = COALESCE(refetched_at, ?), state = 'refetched' "
+            "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
             "WHERE display_id = ?",
-            (ts, display_id),
+            (refetched_at, display_id),
         )
         return {
             "state": "refetched",
             "display_id": display_id,
-            "refetched_at": ts,
+            "refetched_at": refetched_at,
             "occurrence_match": True,
         }
 
@@ -854,7 +854,7 @@ class ShadowEvaluator:
                         self.store._close(row["display_id"], "not_paused", now)
                 self.store.record_history(generation, project, run_id, seq, AUTHORIZED_RECIPIENT, now)
                 self.store.finish_occurrence(generation, seq)
-                decisions.append({"display": False, "reason": "historical", "run_id": run_id})
+                decisions.append(_suppressed("historical", item=item))
                 continue
             proof = self.provider.current(run_id, now)
             decision = self.store.deliver(view, proof, now=now)

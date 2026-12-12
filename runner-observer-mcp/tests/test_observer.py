@@ -1317,6 +1317,8 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
         self.assertIsNone(row["refetched_at"])
         refetched = store.refetch(decision["display_id"], view, evidence=evidence, now=NOW + 2)
         self.assertEqual(refetched["state"], "refetched")
+        repeated = store.refetch(decision["display_id"], view, evidence=evidence, now=NOW + 3)
+        self.assertEqual(repeated, refetched)
         row = store.get(decision["display_id"])
         self.assertEqual(row["receipt_at"], NOW + 1)
         self.assertEqual(row["refetched_at"], NOW + 2)
@@ -1507,6 +1509,10 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
         self.assertEqual(len(second), 1)
         self.assertFalse(second[0]["display"])
         self.assertEqual(second[0]["reason"], "historical")
+        self.assertTrue(second[0]["historical"])
+        self.assertFalse(second[0]["real_wake_claimed"])
+        self.assertFalse(second[0]["gui_pass"])
+        self.assertIsNone(second[0]["candidate_sha"])
         self.assertEqual(store.get(display_id)["close_reason"], "not_paused")
 
     def test_out_of_order_observe_after_ack_and_crash_restart(self) -> None:
