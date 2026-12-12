@@ -137,6 +137,30 @@ class IntegrationTests(ObserverTestBase):
         self.assertEqual(host.refetch(display, "lagrangian")["error"], "evidence_unavailable")
         self.assertIsNone(store.get(display)["refetched_at"])
 
+    def test_writer_composite_selector_id_preserves_public_run_and_shadow_pause(self):
+        from omb_runner.integrations import build_selector_input
+
+        self.paused_run("long-selector")
+        plan_id, task_id = "p" * 120, "t" * 120
+        selector = build_selector_input(
+            {"plan_id": plan_id, "goal": "plan", "project_root": self.root},
+            {"task_id": task_id, "goal": "task", "acceptance": ["done"], "required_tools": []})
+        self.update_run("long-selector", plan_id=plan_id, task_id=task_id,
+                        selector_task_id=selector["task_id"])
+        rpc = server_mod.RpcServer(self.config)
+        run = self.call(rpc, "get_run", run_id="long-selector")["item"]
+        self.assertEqual(run["selector_task_id"], selector["task_id"])
+        self.assertEqual(self.call(rpc, "list_runs", project="lagrangian")["items"], [run])
+        view = self.reader().get_run("lagrangian", "long-selector")
+        proof = events_mod.Evidence("long-selector", view["item"]["pause"]["occurrence"], SHA_A,
+                                    NOW, generation="gen-1", project="lagrangian")
+        host = ShadowEvaluator(self.reader(), self.store(),
+                               events_mod.StaticEvidenceProvider({"long-selector": proof}),
+                               time_fn=self.clock.time)
+        self.assertTrue(host.observe("lagrangian")[0]["display"])
+        self.update_run("long-selector", selector_task_id="/private/example")
+        self.assertNotIn("selector_task_id", self.call(rpc, "get_run", run_id="long-selector")["item"])
+
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)
         self.addCleanup(store.close)

@@ -851,14 +851,15 @@ class Reader:
             return None
         if row["resolved_catalog_sha"] is not None and resolved_catalog_sha is None:
             return None
-        selector_task_id = (
-            _safe_label(row["selector_task_id"])
-            if row["selector_task_id"] is not None
-            else None
-        )
+        raw_selector_id = row["selector_task_id"]
+        selector_task_id = _safe_label(raw_selector_id)
+        if selector_task_id is None and isinstance(raw_selector_id, str):
+            # build_selector_input joins the two validated IDs and its digest.
+            prefix = f"{plan_id}:{task_id}:"
+            if (len(raw_selector_id) == len(prefix) + 12 and raw_selector_id.startswith(prefix)
+                    and re.fullmatch("[0-9a-f]{12}", raw_selector_id[-12:])):
+                selector_task_id = raw_selector_id
         bead_id = _safe_label(row["bead_id"]) if row["bead_id"] is not None else None
-        if row["selector_task_id"] is not None and selector_task_id is None:
-            return None
         if row["bead_id"] is not None and bead_id is None:
             return None
         pause_reason = _safe_reason(row["pause_reason"]) if row["pause_reason"] is not None else None
