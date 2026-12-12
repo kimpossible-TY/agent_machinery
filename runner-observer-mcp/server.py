@@ -142,9 +142,6 @@ class RpcServer:
     def handle(self, message: Any) -> dict | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _error(None, -32600, "invalid_request")
-        method = message.get("method")
-        if not isinstance(method, str):
-            return _error(message.get("id"), -32600, "invalid_request")
         has_id = "id" in message
         request_id = message.get("id")
         if has_id and type(request_id) not in (int, str):
@@ -154,6 +151,9 @@ class RpcServer:
                 request_id.encode("utf-8")
             except UnicodeEncodeError:
                 return _error(None, -32600, "invalid_request")
+        method = message.get("method")
+        if not isinstance(method, str):
+            return _error(request_id, -32600, "invalid_request")
         if not has_id:
             # Notifications never receive a response.
             return None

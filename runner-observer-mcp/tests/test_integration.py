@@ -412,3 +412,28 @@ class IntegrationTests(ObserverTestBase):
             proof = events_mod.Evidence("types", invalid, item["current_sha"], NOW,
                                         generation="gen-1", project="lagrangian")
             self.assertFalse(events_mod.evaluate_notification(view, proof, now=NOW)["display"])
+
+    def test_invalid_ids_are_not_echoed_for_malformed_methods(self):
+        rpc = server_mod.RpcServer(self.config)
+        for ident in (True, {}, [], None):
+            result = rpc.handle({"jsonrpc": "2.0", "id": ident, "method": 3})
+            self.assertEqual((result["id"], result["error"]["code"]), (None, -32600))
+        self.assertEqual(rpc.handle({"jsonrpc": "2.0", "id": 2})["id"], 2)
+
+    def test_pending_spec_change_revokes_display_even_without_replacement_proof(self):
+        self.paused_run("spec", reason="spec_change_requires_approval", current_sha=SHA_A,
+                        context={"pending_spec_approval": {"sha": SHA_A, "fingerprint": FP_F}})
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "spec")["item"]
+        proof = events_mod.Evidence("spec", item["pause"]["occurrence"], SHA_A, NOW, FP_F,
+                                    generation="gen-1", project="lagrangian")
+        provider = events_mod.StaticEvidenceProvider({"spec": proof})
+        host = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+        display = host.observe("lagrangian")[0]["display_id"]
+        self.update_run("spec", context={"pending_spec_approval": {"sha": SHA_A, "fingerprint": FP_G}})
+        host.provider = events_mod.StaticEvidenceProvider()
+        host.observe("lagrangian")
+        self.assertEqual(store.get(display)["close_reason"], "evidence_changed")
+        self.update_run("spec", context={"pending_spec_approval": {"sha": SHA_A, "fingerprint": FP_F}})
+        host.provider = provider
+        self.assertFalse(host.observe("lagrangian")[0]["display"])

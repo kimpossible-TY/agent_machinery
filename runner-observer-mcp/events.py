@@ -334,9 +334,9 @@ class ShadowStore:
         row = self._row(display_id)
         return dict(row) if row is not None else None
 
-    def confirmed_active(self, generation):
+    def active_displays(self, generation):
         return self._conn.execute(
-            "SELECT display_id FROM shadow_requests WHERE source_generation=? AND acknowledged_at IS NOT NULL "
+            "SELECT display_id FROM shadow_requests WHERE source_generation=? "
             "AND state NOT IN ('closed','historical')", (generation,)).fetchall()
 
     def latest_for_key(
@@ -483,8 +483,9 @@ class ShadowStore:
             if newest is not None and newest > occurrence:
                 return _suppressed("stale_occurrence", item=item)
             for prior in self.active_for_run(generation, run_id):
-                if prior["occurrence"] < occurrence:
-                    self._close(prior["display_id"], "superseded", ts)
+                reason = display_recheck_reason(prior, view, evidence, ts)
+                if reason not in (None, "evidence_unavailable"):
+                    self._close(prior["display_id"], reason, ts)
 
         if not decision["display"]:
             if (
@@ -820,7 +821,7 @@ class ShadowEvaluator:
         decisions = []
         self.store.expire(now=self._now())
         pending = self.store.ingest(self.reader, project, limit)
-        for row in self.store.confirmed_active(generation):
+        for row in self.store.active_displays(generation):
             try:
                 self._recheck_target(row["display_id"])
             except ObserverError as exc:
@@ -858,12 +859,8 @@ class ShadowEvaluator:
             proof = self.provider.current(run_id, now)
             decision = self.store.deliver(view, proof, now=now)
             decisions.append(decision)
-            if not decision["display"]:
-                for row in self.store.active_for_run(generation, run_id):
-                    if row["occurrence"] == seq and decision["reason"] in ("not_actionable", "candidate_mismatch", "fingerprint_mismatch"):
-                        self.store._close(row["display_id"], decision["reason"], now)
-                if decision["reason"] in ("duplicate", "closed", "not_actionable"):
-                    self.store.finish_occurrence(generation, seq)
+            if decision["reason"] in ("duplicate", "closed", "not_actionable"):
+                self.store.finish_occurrence(generation, seq)
         return decisions
 
     def _recheck_target(self, display_id):

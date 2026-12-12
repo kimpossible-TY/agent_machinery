@@ -1418,7 +1418,7 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
         self.assertEqual(old["display_id"], new["display_id"])
         old_row = store.get(old["display_id"])
         self.assertEqual(old_row["state"], "closed")
-        self.assertEqual(old_row["close_reason"], "evidence_changed")
+        self.assertEqual(old_row["close_reason"], "candidate_changed")
 
         # Returning to the earlier evidence reuses the one identity instead of
         # failing a unique key and instead of minting a second identity.
