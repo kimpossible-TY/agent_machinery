@@ -208,6 +208,36 @@ def evaluate_notification(
     return result
 
 
+def display_recheck_reason(row, view, evidence, now):
+    """Classify the current display for every milestone and poll."""
+    if row["state"] == "closed":
+        return row["close_reason"]
+    if now - row["created_at"] > DISPLAY_TTL_SECONDS:
+        return "expired"
+    item, generation = _view_parts(view)
+    if item is None or generation != row["source_generation"] or view.get("source", {}).get("project") != row["project"]:
+        return "source_replaced"
+    if item.get("run_id") != row["run_id"]:
+        return "superseded"
+    if item.get("state") not in PAUSED_STATES:
+        return "not_paused"
+    pause = item.get("pause") or {}
+    if pause.get("occurrence") != row["occurrence"] or pause.get("action") != row["action"]:
+        return "superseded"
+    if item.get("candidate_sha") != row["candidate_sha"] or item.get("current_sha") != row["candidate_sha"]:
+        return "candidate_changed"
+    if row["action"] == "approve_spec_change":
+        pending = pause.get("pending_spec") or {}
+        if pending.get("sha") != row["candidate_sha"] or pending.get("fingerprint") != row["fingerprint"]:
+            return "evidence_changed"
+    decision = evaluate_notification(view, evidence, now=now)
+    if decision["reason"] in ("missing_evidence", "stale_evidence", "future_evidence"):
+        return "evidence_unavailable"
+    if not decision["display"] or evidence.fingerprint != row["fingerprint"]:
+        return "evidence_changed"
+    return None
+
+
 def atomic(method):
     """Serialize the read, decision, and write of one shadow transition."""
     @wraps(method)
@@ -664,31 +694,16 @@ class ShadowStore:
                 "close_reason": row["close_reason"],
                 "refetched_at": row["refetched_at"],
             }
-        if ts - int(row["created_at"]) > DISPLAY_TTL_SECONDS:
-            self._close(display_id, "expired", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "expired"}
-        item, generation = _view_parts(view)
-        if item is None or generation != row["source_generation"]:
-            self._close(display_id, "source_replaced", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "source_replaced"}
-        if item.get("state") not in PAUSED_STATES:
-            self._close(display_id, "not_paused", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "not_paused"}
-        occurrence = _safe_int((item.get("pause") or {}).get("occurrence"), minimum=0)
-        if occurrence != int(row["occurrence"]):
-            self._close(display_id, "superseded", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "superseded"}
-        if _safe_sha(item.get("current_sha")) != row["candidate_sha"]:
-            self._close(display_id, "candidate_changed", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "candidate_changed"}
+        reason = display_recheck_reason(row, view, evidence, ts)
+        if reason == "evidence_unavailable":
+            return {"state": "unavailable", "display_id": display_id, "error": reason}
+        if reason is not None:
+            self._close(display_id, reason, ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": reason}
         if row["receipt_at"] is None:
             raise ObserverError("not_receipted")
-        decision = evaluate_notification(view, evidence, now=ts)
-        if not decision["display"] or evidence.fingerprint != row["fingerprint"] or evidence.run_id != row["run_id"]:
-            self._close(display_id, "evidence_changed", ts)
-            return {"state": "closed", "display_id": display_id, "close_reason": "evidence_changed"}
         self._conn.execute(
-            "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
+            "UPDATE shadow_requests SET refetched_at = COALESCE(refetched_at, ?), state = 'refetched' "
             "WHERE display_id = ?",
             (ts, display_id),
         )
@@ -865,18 +880,11 @@ class ShadowEvaluator:
                 raise
             return
         now = self._now()
-        item = view["item"]
-        if ((item.get("pause") or {}).get("occurrence") != row["occurrence"]
-            or item["current_sha"] != row["candidate_sha"]):
-            self.store._close(display_id, "superseded", now)
-            return
-        evidence = self.provider.current(row["run_id"], now)
-        decision = evaluate_notification(view, evidence, now=now)
-        if decision["reason"] in ("missing_evidence", "stale_evidence", "future_evidence"):
-            raise ObserverError("evidence_unavailable")
-        if (not decision["display"] or decision["occurrence"] != row["occurrence"]
-                or not self.store._same_evidence(row, evidence)):
-            self.store._close(display_id, "superseded", now)
+        reason = display_recheck_reason(row, view, self.provider.current(row["run_id"], now), now)
+        if reason == "evidence_unavailable":
+            raise ObserverError(reason)
+        if reason is not None:
+            self.store._close(display_id, reason, now)
 
     def acknowledge(self, display_id: str) -> dict:
         self._recheck_target(display_id)

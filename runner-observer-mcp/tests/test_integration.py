@@ -361,3 +361,23 @@ class IntegrationTests(ObserverTestBase):
         observer.observe("lagrangian")
         self.assertEqual(store.get(fresh)["state"], "closed")
         self.assertIsNotNone(store.get(fresh)["acknowledged_at"])
+
+    def test_refetch_retries_missing_and_stale_proof_without_losing_receipt(self):
+        self.paused_run("retry")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "retry")["item"]
+        proof = events_mod.Evidence("retry", item["pause"]["occurrence"], item["current_sha"], NOW,
+                                    generation="gen-1", project="lagrangian")
+        provider = events_mod.StaticEvidenceProvider({"retry": proof})
+        host = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+        display = host.observe("lagrangian")[0]["display_id"]
+        host.acknowledge(display)
+        host.record_receipt(display)
+        for temporary in (None, dataclasses.replace(proof, observed_at=NOW-121),
+                          dataclasses.replace(proof, observed_at=NOW+1)):
+            host.provider = events_mod.StaticEvidenceProvider({"retry": temporary})
+            self.assertEqual(host.refetch(display, "lagrangian")["error"], "evidence_unavailable")
+            self.assertIsNone(store.get(display)["refetched_at"])
+            self.assertEqual(store.get(display)["state"], "receipted")
+        host.provider = provider
+        self.assertEqual(host.refetch(display, "lagrangian")["state"], "refetched")
