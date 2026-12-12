@@ -250,7 +250,7 @@ def _safe_model(value):
     if not isinstance(value, str) or len(value) > 200:
         return None
     parts = value.split("/")
-    providers = {"opengateway", "openai", "opencode", "anthropic", "google", "deepseek", "xai", "openrouter"}
+    providers = {"meta", "amazon-bedrock", "opengateway", "openai", "opencode", "anthropic", "google", "deepseek", "xai", "openrouter"}
     return value if len(parts) in (2, 3) and parts[0] in providers and all(_safe_label(p) for p in parts) else None
 
 
@@ -959,8 +959,6 @@ class Reader:
             return None
         if row["profile_id"] is not None and profile_id is None:
             return None
-        if row["model"] is not None and model is None:
-            return None
         if row["quota_group"] is not None and quota_group is None:
             return None
         exit_code = row["exit_code"]
@@ -998,8 +996,6 @@ class Reader:
                 else None
             )
             if row["profile_id"] is not None and profile_id is None:
-                return None
-            if row["model"] is not None and model is None:
                 return None
             if row["quota_group"] is not None and quota_group is None:
                 return None

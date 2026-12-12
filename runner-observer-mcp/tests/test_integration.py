@@ -12,6 +12,22 @@ from test_observer import (
 
 
 class IntegrationTests(ObserverTestBase):
+    def test_model_projection_preserves_execution_facts(self):
+        models = ["meta/muse-ember-1.1", "amazon-bedrock/global.amazon.ergo-1.0",
+                  "/private/credential", "unknown/model"]
+        for index, model in enumerate(models):
+            with self.subTest(model=model):
+                run_id = f"projection-{index}"
+                self.add_run(run_id, state="EXECUTING")
+                self.add_attempt(run_id, "model_select", model=model)
+                self.add_attempt(run_id, "exec", model=model, exit_code=7)
+                item = self.reader().get_run("lagrangian", run_id)["item"]
+                expected = model if index < 2 else None
+                self.assertEqual(item["selection"]["model"], expected)
+                self.assertEqual(item["execution"]["model"], expected)
+                self.assertEqual(item["attempts"][-1]["exit_code"], 7)
+                self.assertEqual(item["execution"]["finished_at"], 1000)
+
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)
         self.addCleanup(store.close)
