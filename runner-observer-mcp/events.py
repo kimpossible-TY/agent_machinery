@@ -1,0 +1,730 @@
+"""Offline shadow evaluator for runner pause notifications.
+
+This module owns the caller-owned shadow store and the pure decision function
+used before anything is shown to a human.  It never writes to the runner
+database, never starts a server and never claims a real wake-up.
+
+Contract summary
+----------------
+* A notification is displayable only for a *current* actionable pause with
+  trusted, fresh, matching host evidence.
+* Missing evidence defaults to suppression.  PM text is not an input at all.
+* Deliveries are deduplicated by ``(source generation, event id, recipient)``
+  only after acknowledgement.
+* Receiver receipt and supervisor refetch are separate milestones.
+* A newer occurrence, cancellation, source replacement, expiry or changed
+  evidence closes the earlier request.
+* A historical-only transition keeps its occurrence and resolution and never
+  reconstructs a historical candidate SHA from the current run row.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Callable, Protocol
+
+from reader import (
+    EVIDENCE_TTL_SECONDS,
+    PAUSED_STATES,
+    ObserverError,
+    _safe_fingerprint,
+    _safe_int,
+    _safe_label,
+    _safe_run_id,
+    _safe_sha,
+)
+
+AUTHORIZED_RECIPIENT = "Supervisor"
+DISPLAY_TTL_SECONDS = 5 * 60
+FALLBACK_POLL_INTERVAL_SECONDS = 15 * 60
+
+# Decision reason codes (stable; safe for display/logging).
+REASONS = frozenset({
+    "display",
+    "not_paused",
+    "not_actionable",
+    "missing_evidence",
+    "evidence_scope_mismatch",
+    "unauthorized_recipient",
+    "stale_occurrence",
+    "future_evidence",
+    "stale_evidence",
+    "candidate_mismatch",
+    "missing_fingerprint",
+    "fingerprint_mismatch",
+    "duplicate",
+    "historical",
+    "closed",
+    "invalid_run",
+})
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Current evidence supplied by a trusted host-side provider."""
+
+    run_id: str
+    occurrence: int
+    candidate_sha: str
+    observed_at: int
+    fingerprint: str | None = None
+
+
+class EvidenceProvider(Protocol):
+    def current(self, run_id: str, now: int) -> Evidence | None:
+        ...
+
+
+class StaticEvidenceProvider:
+    """Test/dev provider.  The trusted host owns the real implementation."""
+
+    def __init__(self, evidence: dict[str, Evidence] | None = None):
+        self._evidence = dict(evidence or {})
+
+    def set(self, evidence: Evidence) -> None:
+        self._evidence[evidence.run_id] = evidence
+
+    def current(self, run_id: str, now: int) -> Evidence | None:
+        return self._evidence.get(run_id)
+
+
+def _view_parts(view: dict) -> tuple[dict | None, str | None]:
+    if not isinstance(view, dict):
+        return None, None
+    if isinstance(view.get("item"), dict):
+        source = view.get("source") if isinstance(view.get("source"), dict) else {}
+        generation = source.get("generation")
+        return view["item"], generation if isinstance(generation, str) else None
+    generation = view.get("source_generation")
+    return view, generation if isinstance(generation, str) else None
+
+
+def _suppressed(reason: str, *, item: dict | None = None) -> dict:
+    result = {
+        "display": False,
+        "reason": reason,
+        "display_id": None,
+        "run_id": item.get("run_id") if item else None,
+        "occurrence": None,
+        "action": None,
+        "candidate_sha": None,
+        "may_change_foreground_focus": False,
+        "requires_real_screen_permission": False,
+        "gui_pass": False,
+        "real_wake_claimed": False,
+    }
+    return result
+
+
+def evaluate_notification(
+    view: dict,
+    evidence: Evidence | None,
+    *,
+    now: int,
+    recipient: str = AUTHORIZED_RECIPIENT,
+) -> dict:
+    """Pure decision function.  No PM/caller note argument exists on purpose."""
+    item, _generation = _view_parts(view)
+    if item is None or _safe_run_id(item.get("run_id")) is None:
+        return _suppressed("invalid_run")
+    if recipient != AUTHORIZED_RECIPIENT:
+        return _suppressed("unauthorized_recipient", item=item)
+    state = item.get("state")
+    if state not in PAUSED_STATES:
+        return _suppressed("not_paused", item=item)
+    pause = item.get("pause")
+    if not isinstance(pause, dict) or pause.get("actionable") is not True:
+        return _suppressed("not_actionable", item=item)
+    occurrence = _safe_int(pause.get("occurrence"), minimum=0)
+    if occurrence is None:
+        return _suppressed("not_actionable", item=item)
+    if evidence is None:
+        return _suppressed("missing_evidence", item=item)
+    if evidence.run_id != item.get("run_id"):
+        return _suppressed("evidence_scope_mismatch", item=item)
+    if evidence.occurrence != occurrence:
+        return _suppressed("stale_occurrence", item=item)
+    current_sha = _safe_sha(item.get("current_sha"))
+    evidence_sha = _safe_sha(evidence.candidate_sha)
+    if current_sha is None or evidence_sha is None or current_sha != evidence_sha:
+        return _suppressed("candidate_mismatch", item=item)
+    observed_at = _safe_int(evidence.observed_at, minimum=0)
+    if observed_at is None:
+        return _suppressed("missing_evidence", item=item)
+    if observed_at > now:
+        return _suppressed("future_evidence", item=item)
+    if now - observed_at > EVIDENCE_TTL_SECONDS:
+        return _suppressed("stale_evidence", item=item)
+
+    action = pause.get("action")
+    if pause.get("reason") == "spec_change_requires_approval":
+        pending = pause.get("pending_spec")
+        pending = pending if isinstance(pending, dict) else {}
+        required = _safe_fingerprint(pending.get("fingerprint"))
+        pending_sha = _safe_sha(pending.get("sha"))
+        if pending_sha is None or pending_sha != evidence_sha:
+            return _suppressed("candidate_mismatch", item=item)
+        if required is None or evidence.fingerprint is None:
+            return _suppressed("missing_fingerprint", item=item)
+        if not isinstance(evidence.fingerprint, str) or evidence.fingerprint != required:
+            return _suppressed("fingerprint_mismatch", item=item)
+
+    gui = pause.get("gui") if isinstance(pause.get("gui"), dict) else None
+    result = {
+        "display": True,
+        "reason": "display",
+        "display_id": None,
+        "run_id": item.get("run_id"),
+        "occurrence": occurrence,
+        "action": action,
+        "candidate_sha": current_sha,
+        "may_change_foreground_focus": bool(
+            gui and gui.get("may_change_foreground_focus") is True
+        ),
+        "requires_real_screen_permission": bool(
+            gui and gui.get("pending_real_screen_permission") is True
+        ),
+        # A pending live GUI pause can never be reported as a GUI pass.
+        "gui_pass": False,
+        "real_wake_claimed": False,
+        "evidence_observed_at": observed_at,
+        "evidence_ttl_seconds": EVIDENCE_TTL_SECONDS,
+    }
+    return result
+
+
+class ShadowStore:
+    """Caller-owned local store for receipt/refetch/dedupe state.
+
+    This path is separate from the runner database.  It is safe to keep on a
+    laptop or in an agent workspace and survives process restarts.
+    """
+
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS shadow_requests (
+      display_id              TEXT PRIMARY KEY,
+      source_generation       TEXT NOT NULL,
+      project                 TEXT NOT NULL,
+      recipient               TEXT NOT NULL,
+      run_id                  TEXT NOT NULL,
+      occurrence              INTEGER NOT NULL,
+      action                  TEXT,
+      candidate_sha           TEXT,
+      fingerprint             TEXT,
+      evidence_observed_at    INTEGER,
+      state                   TEXT NOT NULL,
+      resolution              TEXT,
+      created_at              INTEGER NOT NULL,
+      acknowledged_at         INTEGER,
+      receipt_at              INTEGER,
+      refetched_at            INTEGER,
+      closed_at               INTEGER,
+      close_reason            TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_shadow_run ON shadow_requests(run_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_shadow_gen ON shadow_requests(source_generation, state);
+    CREATE TABLE IF NOT EXISTS shadow_meta (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        time_fn: Callable[[], float] = time.time,
+    ):
+        self.path = Path(path)
+        self._time = time_fn
+        self._conn = sqlite3.connect(str(self.path), timeout=2.0)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(self.SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "ShadowStore":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    def _now(self) -> int:
+        return int(self._time())
+
+    def _row(self, display_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM shadow_requests WHERE display_id = ?", (display_id,)
+        ).fetchone()
+
+    def get(self, display_id: str) -> dict | None:
+        row = self._row(display_id)
+        return dict(row) if row is not None else None
+
+    def latest_for_key(
+        self, generation: str, occurrence: int, recipient: str
+    ) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM shadow_requests "
+            "WHERE source_generation = ? AND occurrence = ? AND recipient = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (generation, occurrence, recipient),
+        ).fetchone()
+
+    def open_for_run(self, generation: str, run_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM shadow_requests "
+            "WHERE source_generation = ? AND run_id = ? AND state != 'closed' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (generation, run_id),
+        ).fetchone()
+
+    def _insert(
+        self,
+        *,
+        display_id: str,
+        generation: str,
+        project: str,
+        recipient: str,
+        run_id: str,
+        occurrence: int,
+        action: str | None,
+        candidate_sha: str | None,
+        fingerprint: str | None,
+        observed_at: int | None,
+        state: str,
+        resolution: str | None,
+        now: int,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO shadow_requests ("
+                "display_id, source_generation, project, recipient, run_id, occurrence, "
+                "action, candidate_sha, fingerprint, evidence_observed_at, state, "
+                "resolution, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    display_id,
+                    generation,
+                    project,
+                    recipient,
+                    run_id,
+                    occurrence,
+                    action,
+                    candidate_sha,
+                    fingerprint,
+                    observed_at,
+                    state,
+                    resolution,
+                    now,
+                ),
+            )
+
+    def _close(self, display_id: str, reason: str, now: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+                "close_reason = ?, resolution = ? "
+                "WHERE display_id = ? AND state != 'closed'",
+                (now, reason, reason, display_id),
+            )
+
+    @staticmethod
+    def _display_id(
+        generation: str,
+        occurrence: int,
+        recipient: str,
+        candidate_sha: str | None,
+        fingerprint: str | None,
+    ) -> str:
+        digest = hashlib.sha256(
+            "\0".join([
+                generation,
+                str(occurrence),
+                recipient,
+                candidate_sha or "",
+                fingerprint or "",
+            ]).encode("utf-8")
+        ).hexdigest()
+        return digest[:32]
+
+    @staticmethod
+    def _same_evidence(row: sqlite3.Row, evidence: Evidence) -> bool:
+        return (
+            row["candidate_sha"] == evidence.candidate_sha
+            and row["fingerprint"] == evidence.fingerprint
+        )
+
+    def deliver(
+        self,
+        view: dict,
+        evidence: Evidence | None,
+        *,
+        now: int | None = None,
+        recipient: str = AUTHORIZED_RECIPIENT,
+    ) -> dict:
+        """Evaluate and persist one delivery attempt.
+
+        Dedupe is only consumed after :meth:`acknowledge`.  Repeated delivery
+        before acknowledgement returns the same display identity.
+        """
+        ts = self._now() if now is None else int(now)
+        item, generation = _view_parts(view)
+        decision = evaluate_notification(view, evidence, now=ts, recipient=recipient)
+        if item is None:
+            return decision
+        if generation is None:
+            # The evaluator requires an envelope carrying the source
+            # generation so dedupe can never cross generations.
+            return _suppressed("invalid_run", item=item)
+        run_id = item["run_id"]
+        project = (view.get("source") or {}).get("project") if isinstance(view.get("source"), dict) else None
+        project = project if isinstance(project, str) else "unknown"
+        occurrence = _safe_int((item.get("pause") or {}).get("occurrence"), minimum=0)
+        if occurrence is None:
+            occurrence = _safe_int((item.get("last_event") or {}).get("seq"), minimum=0)
+
+        if not decision["display"]:
+            if (
+                decision["reason"] == "not_paused"
+                and item.get("state") in {"DONE", "BLOCKED", "FAILED", "CANCELLED"}
+                and occurrence is not None
+            ):
+                prior = self.open_for_run(generation, run_id)
+                if prior is not None:
+                    self._close(prior["display_id"], "not_paused", ts)
+                existing = self.latest_for_key(generation, occurrence, recipient)
+                if existing is None or existing["state"] != "historical":
+                    display_id = self._display_id(generation, occurrence, recipient, None, None)
+                    if self._row(display_id) is None:
+                        self._insert(
+                            display_id=display_id,
+                            generation=generation,
+                            project=project,
+                            recipient=recipient,
+                            run_id=run_id,
+                            occurrence=occurrence,
+                            action=None,
+                            candidate_sha=None,
+                            fingerprint=None,
+                            observed_at=None,
+                            state="historical",
+                            resolution="historical",
+                            now=ts,
+                        )
+                historical = dict(decision)
+                historical["reason"] = "historical"
+                historical["historical"] = True
+                return historical
+            return decision
+
+        occurrence = decision["occurrence"]
+        assert evidence is not None
+        key_row = self.latest_for_key(generation, occurrence, recipient)
+        if key_row is not None:
+            if self._same_evidence(key_row, evidence):
+                if key_row["state"] == "closed":
+                    result = dict(decision)
+                    result.update({
+                        "display": False,
+                        "reason": "closed",
+                        "display_id": key_row["display_id"],
+                        "close_reason": key_row["close_reason"],
+                    })
+                    return result
+                if key_row["acknowledged_at"] is not None:
+                    result = dict(decision)
+                    result.update({
+                        "display": False,
+                        "reason": "duplicate",
+                        "display_id": key_row["display_id"],
+                        "duplicate": True,
+                    })
+                    return result
+                result = dict(decision)
+                result["display_id"] = key_row["display_id"]
+                result["duplicate"] = False
+                return result
+            # Changed evidence for the same occurrence replaces the request.
+            if key_row["state"] != "closed":
+                self._close(key_row["display_id"], "evidence_changed", ts)
+
+        prior = self.open_for_run(generation, run_id)
+        if prior is not None:
+            prior_occurrence = int(prior["occurrence"])
+            if prior_occurrence > occurrence:
+                return _suppressed("stale_occurrence", item=item)
+            if prior_occurrence < occurrence:
+                self._close(prior["display_id"], "superseded", ts)
+
+        fingerprint = evidence.fingerprint
+        display_id = self._display_id(
+            generation, occurrence, recipient, evidence.candidate_sha, fingerprint
+        )
+        existing_display = self._row(display_id)
+        if existing_display is not None:
+            # Returning to earlier evidence after a changed-evidence closure
+            # reuses the one identity for that occurrence/evidence pair.
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE shadow_requests SET state = 'pending', created_at = ?, "
+                    "acknowledged_at = NULL, receipt_at = NULL, refetched_at = NULL, "
+                    "closed_at = NULL, close_reason = NULL, resolution = NULL "
+                    "WHERE display_id = ?",
+                    (ts, display_id),
+                )
+        else:
+            self._insert(
+                display_id=display_id,
+                generation=generation,
+                project=project,
+                recipient=recipient,
+                run_id=run_id,
+                occurrence=occurrence,
+                action=decision.get("action"),
+                candidate_sha=evidence.candidate_sha,
+                fingerprint=fingerprint,
+                observed_at=evidence.observed_at,
+                state="pending",
+                resolution=None,
+                now=ts,
+            )
+        result = dict(decision)
+        result["display_id"] = display_id
+        result["duplicate"] = False
+        return result
+
+    def acknowledge(self, display_id: str, *, now: int | None = None) -> dict:
+        ts = self._now() if now is None else int(now)
+        row = self._row(display_id)
+        if row is None:
+            raise ObserverError("not_found")
+        if row["state"] == "closed":
+            return {
+                "ack": "closed",
+                "display_id": display_id,
+                "state": row["state"],
+                "close_reason": row["close_reason"],
+            }
+        if row["acknowledged_at"] is not None:
+            return {
+                "ack": "duplicate",
+                "display_id": display_id,
+                "state": row["state"],
+                "acknowledged_at": row["acknowledged_at"],
+            }
+        with self._conn:
+            self._conn.execute(
+                "UPDATE shadow_requests SET acknowledged_at = ?, state = 'acknowledged' "
+                "WHERE display_id = ? AND acknowledged_at IS NULL",
+                (ts, display_id),
+            )
+            self._set_cursor(row["source_generation"], row["occurrence"], ts, commit=False)
+        return {
+            "ack": "recorded",
+            "display_id": display_id,
+            "state": "acknowledged",
+            "acknowledged_at": ts,
+        }
+
+    def record_receipt(self, display_id: str, *, now: int | None = None) -> dict:
+        ts = self._now() if now is None else int(now)
+        row = self._row(display_id)
+        if row is None:
+            raise ObserverError("not_found")
+        if row["acknowledged_at"] is None:
+            raise ObserverError("not_acknowledged")
+        if row["state"] == "closed":
+            return {"receipt": "closed", "display_id": display_id, "close_reason": row["close_reason"]}
+        if row["receipt_at"] is not None:
+            return {
+                "receipt": "duplicate",
+                "display_id": display_id,
+                "receipt_at": row["receipt_at"],
+            }
+        with self._conn:
+            self._conn.execute(
+                "UPDATE shadow_requests SET receipt_at = ?, state = 'receipted' "
+                "WHERE display_id = ? AND receipt_at IS NULL",
+                (ts, display_id),
+            )
+        return {"receipt": "recorded", "display_id": display_id, "receipt_at": ts}
+
+    def refetch(
+        self,
+        display_id: str,
+        view: dict,
+        *,
+        now: int | None = None,
+    ) -> dict:
+        ts = self._now() if now is None else int(now)
+        row = self._row(display_id)
+        if row is None:
+            raise ObserverError("not_found")
+        if row["acknowledged_at"] is None:
+            raise ObserverError("not_acknowledged")
+        if row["state"] == "closed":
+            return {
+                "state": "closed",
+                "display_id": display_id,
+                "close_reason": row["close_reason"],
+                "refetched_at": row["refetched_at"],
+            }
+        if ts - int(row["created_at"]) > DISPLAY_TTL_SECONDS:
+            self._close(display_id, "expired", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "expired"}
+        item, generation = _view_parts(view)
+        if item is None or generation != row["source_generation"]:
+            self._close(display_id, "source_replaced", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "source_replaced"}
+        if item.get("state") not in PAUSED_STATES:
+            self._close(display_id, "not_paused", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "not_paused"}
+        occurrence = _safe_int((item.get("pause") or {}).get("occurrence"), minimum=0)
+        if occurrence != int(row["occurrence"]):
+            self._close(display_id, "superseded", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "superseded"}
+        if _safe_sha(item.get("current_sha")) != row["candidate_sha"]:
+            self._close(display_id, "candidate_changed", ts)
+            return {"state": "closed", "display_id": display_id, "close_reason": "candidate_changed"}
+        with self._conn:
+            self._conn.execute(
+                "UPDATE shadow_requests SET refetched_at = ?, state = 'refetched' "
+                "WHERE display_id = ?",
+                (ts, display_id),
+            )
+        return {
+            "state": "refetched",
+            "display_id": display_id,
+            "refetched_at": ts,
+            "occurrence_match": True,
+        }
+
+    def replace_source(self, new_generation: str, *, now: int | None = None) -> int:
+        ts = self._now() if now is None else int(now)
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+                "close_reason = 'source_replaced', resolution = 'source_replaced' "
+                "WHERE source_generation != ? AND state != 'closed'",
+                (ts, new_generation),
+            )
+        return cur.rowcount
+
+    def expire(self, *, now: int | None = None) -> int:
+        ts = self._now() if now is None else int(now)
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
+                "close_reason = 'expired', resolution = 'expired' "
+                "WHERE state NOT IN ('closed', 'historical') AND created_at < ?",
+                (ts, ts - DISPLAY_TTL_SECONDS),
+            )
+        return cur.rowcount
+
+    # --------------------------------------------------------------- meta
+    def _set_cursor(
+        self, generation: str, occurrence: int, now: int, *, commit: bool = True
+    ) -> None:
+        key = f"cursor:{generation}"
+        previous = self.last_acknowledged_cursor(generation)
+        if occurrence < previous:
+            return
+        statement = (
+            "INSERT INTO shadow_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        params = (key, json.dumps({"after": occurrence, "at": now}, sort_keys=True))
+        if commit:
+            with self._conn:
+                self._conn.execute(statement, params)
+        else:
+            self._conn.execute(statement, params)
+
+    def last_acknowledged_cursor(self, generation: str) -> int:
+        row = self._conn.execute(
+            "SELECT value FROM shadow_meta WHERE key = ?", (f"cursor:{generation}",)
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            value = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return 0
+        after = value.get("after") if isinstance(value, dict) else None
+        return after if isinstance(after, int) and not isinstance(after, bool) and after >= 0 else 0
+
+    def rows_for_run(self, run_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM shadow_requests WHERE run_id = ? ORDER BY created_at ASC, rowid ASC",
+            (run_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+class ShadowEvaluator:
+    """Offline observer loop: read events, recheck the run, decide, never wake."""
+
+    fallback_poll_interval_seconds = FALLBACK_POLL_INTERVAL_SECONDS
+
+    def __init__(
+        self,
+        reader: Any,
+        store: ShadowStore,
+        provider: EvidenceProvider,
+        *,
+        time_fn: Callable[[], float] = time.time,
+    ):
+        self.reader = reader
+        self.store = store
+        self.provider = provider
+        self._time = time_fn
+
+    def _now(self) -> int:
+        return int(self._time())
+
+    def observe(self, project: str, *, limit: int = 25) -> list[dict]:
+        """Return decisions for events after the last acknowledged cursor.
+
+        Observing never advances the cursor.  Only :meth:`acknowledge` does.
+        """
+        generation = self.reader.config.source_generation
+        after = self.store.last_acknowledged_cursor(generation)
+        page = self.reader.list_events(project, after=after, limit=limit)
+        decisions: list[dict] = []
+        for event in page["items"]:
+            if event.get("to_state") not in PAUSED_STATES and event.get("to_state") not in {
+                "DONE", "BLOCKED", "FAILED", "CANCELLED"
+            }:
+                continue
+            try:
+                view = self.reader.get_run(project, event["run_id"])
+            except ObserverError as exc:
+                decisions.append({"display": False, "reason": exc.code, "run_id": event["run_id"]})
+                continue
+            now = self._now()
+            evidence = self.provider.current(event["run_id"], now)
+            decisions.append(self.store.deliver(view, evidence, now=now))
+        return decisions
+
+    def acknowledge(self, display_id: str) -> dict:
+        return self.store.acknowledge(display_id, now=self._now())
+
+    def record_receipt(self, display_id: str) -> dict:
+        return self.store.record_receipt(display_id, now=self._now())
+
+    def refetch(self, display_id: str, project: str) -> dict:
+        row = self.store.get(display_id)
+        if row is None:
+            raise ObserverError("not_found")
+        try:
+            view = self.reader.get_run(project, row["run_id"])
+        except ObserverError as exc:
+            return {"state": "closed", "display_id": display_id, "close_reason": exc.code}
+        return self.store.refetch(display_id, view, now=self._now())
