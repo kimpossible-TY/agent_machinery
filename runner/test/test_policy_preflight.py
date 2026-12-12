@@ -3,6 +3,8 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import shlex
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -90,9 +92,10 @@ class PolicyPreflightTests(unittest.TestCase):
         profiles = self.state / "repo-profiles"
         profiles.mkdir(parents=True)
         candidate = self.git("rev-parse", "HEAD")
+        (self.repo / "preflight_fixture.py").write_text("value = 1\n")
         for name, path, command, expected_checks, expected_models in (
             ("failure", "code.py", "false", 1, 0),
-            ("pass", "code.py", "true", 1, 2),
+            ("pass", "code.py", f'{shlex.quote(sys.executable)} -c "import preflight_fixture"', 1, 2),
             ("unmatched", "other.py", "false", 0, 2),
         ):
             with self.subTest(name=name):

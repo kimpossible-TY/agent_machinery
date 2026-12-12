@@ -1963,11 +1963,14 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
     return attempt_records, needs_retry
 
 
-def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None):
+def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None, env_overrides=None):
     records = []
     failures = []
     rdir = _run_dir(config, run["run_id"])
-    command_options = {"env_overrides": {"OMB_DIFF_BASE": base_sha}} if base_sha else {}
+    command_env = dict(env_overrides or {})
+    if base_sha:
+        command_env["OMB_DIFF_BASE"] = base_sha
+    command_options = {"env_overrides": command_env} if command_env else {}
     for index, command in enumerate(commands):
         log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
         code, timed_out = integrations.run_verification_command(
@@ -2018,7 +2021,7 @@ def _policy_snapshot(repo: str, head: str) -> str | None:
         return None
 
 
-def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix):
+def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
     invariant_results = []
     warnings = []
     failures = []
@@ -2033,6 +2036,7 @@ def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, 
                 repo_root=run["repo_root"],
                 log_path=log_path,
                 timeout_sec=config.default_gate_timeout_sec,
+                env_overrides=env_overrides,
             )
             inv_rec = {
                 "rule": rule["name"],
@@ -2125,11 +2129,15 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
     if policy is None and not commands and not invariant_rules:
         return None
+    # Python imports can otherwise create untracked files during the check.
+    preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
     results, failures = _run_plan_commands(
-        config, run, ctx, commands, f"policy-preflight-{number}", base_sha=base_sha if policy is not None else None,
+        config, run, ctx, commands, f"policy-preflight-{number}",
+        base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
     )
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
         config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
+        env_overrides=preflight_env,
     )
     failures.extend(invariant_failures)
     if fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"]):
