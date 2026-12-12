@@ -330,10 +330,16 @@ def _run_egm_docs(
             return attempt_records, "retry", None
 
     unfinished = [lens for lens in lenses if lens not in lenses_done]
-    status_rows = "\n".join(
-        f"| `{l}` | {'incomplete' if l in unfinished else 'completed'} |"
-        for l in lenses
-    )
+    status_rows = []
+    for lens in lenses:
+        if lens in lenses_done:
+            status = "completed"
+        elif lens in not_run and lens not in partial_lenses:
+            status = "not run"
+        else:
+            status = "incomplete"
+        status_rows.append(f"| `{lens}` | {status} |")
+    status_rows = "\n".join(status_rows)
 
     if not_run or deadline_failure is not None:
         raw_findings = [f"[{l}] {f}" for l in lenses if l in lenses_done for f in lenses_done[l].get("findings", [])]

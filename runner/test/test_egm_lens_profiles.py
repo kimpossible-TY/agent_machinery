@@ -199,6 +199,8 @@ class EgmLensProfilesTest(unittest.TestCase):
         result = self.ctx["verification_results"]["docs-auditor"]
         self.assertEqual(result["verdict"], "unverified")
         self.assertIn("egm:comprehension:not_run", result["unverified_items"])
+        report = Path(result["evidence"][0]).read_text(encoding="utf-8")
+        self.assertIn("| `comprehension` | not run |", report)
 
     def test_codebase_deadline_report_bypasses_retry_and_synthesis(self):
         for verdict, status, detail in (
