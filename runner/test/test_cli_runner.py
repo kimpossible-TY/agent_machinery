@@ -54,16 +54,16 @@ class CliRunnerTests(unittest.TestCase):
             bin_path = _write_exec(root / "mock-opencode", (
                 "import time\n"
                 + "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in events)
-                + "time.sleep(0.5)\n" + followup + ("time.sleep(60)\n" if stop else "")
+                + "time.sleep(2)\n" + followup + ("time.sleep(60)\n" if stop else "")
             ))
             cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path, block_on_critical_memory_pressure=False)
             req = CliRequest(
                 run_id="egm-test", step_name="verify:code-reviewer:finder1" if finder else "verify:docs-auditor:egm:codebase-details",
                 repo_root=str(root), executor="opencode", model="test/model", effort=None, prompt="verify",
-                read_only=True, result_kind="verifier", timeout_sec=6 if early else 0.35,
+                read_only=True, result_kind="verifier", timeout_sec=6 if early else 1.5,
                 egm_checked_sha=None if finder else sha, egm_required_jobs=required, egm_observe_after_sec=midpoint,
             )
-            with patch("omb_runner.cli_runner.EGM_BACKGROUND_GRACE_SEC", 0.35):
+            with patch("omb_runner.cli_runner.EGM_BACKGROUND_GRACE_SEC", 1.5):
                 result = run_cli(req, cfg)
             log = Path(result.stderr_log_path).read_text()
             return result, log
