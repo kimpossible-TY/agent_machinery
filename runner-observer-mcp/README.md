@@ -109,7 +109,9 @@ current row plus its latest attempt, while `list_events` reports immutable
   `deadline_exceeded`.
 * Runs page default **25**, maximum **100**; values above 100 are clamped to
   100 consistently, while non-positive/non-integer limits are
-  `invalid_params`. Events use the same 25/100 bounds.
+  `invalid_params`. Events use the same 25/100 bounds. A cursor fixes the
+  scoped snapshot, position and generation; the caller may pass a different
+  valid page size when resuming.
 * Runs sort by `updated_at DESC, run_id ASC`; events sort by transition `seq
   ASC`. Equal timestamps therefore use `run_id` ascending for runs and
   sequence order for events.

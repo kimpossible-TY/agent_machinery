@@ -701,9 +701,9 @@ class Case3PaginationTest(ObserverTestBase):
             reader.list_runs("other", cursor=cursor)
         self.assertEqual(code_of(ctx.exception), "not_found")
 
-        with self.assertRaises(ObserverError) as ctx:
-            reader.list_runs("lagrangian", cursor=cursor, limit=10)
-        self.assertEqual(code_of(ctx.exception), "invalid_params")
+        resized = reader.list_runs("lagrangian", cursor=cursor, limit=10)
+        self.assertEqual(resized["page"]["limit"], 10)
+        self.assertEqual([item["run_id"] for item in resized["items"]], ["run-25"])
 
         wrong_principal = reader._encode_cursor({
             "v": 1,
@@ -779,13 +779,24 @@ class Case3PaginationTest(ObserverTestBase):
             restarted.list_events("lagrangian")["items"][0]["seq"], seqs[1]
         )
 
-    def test_event_cursor_rejects_generation_change_and_limit_change(self) -> None:
+    def test_event_cursor_detects_a_middle_retention_gap(self) -> None:
+        seqs = self._seed_events(5)
+        cursor = self.reader().list_events("lagrangian", limit=1)["page"]["next_cursor"]
+        self.conn.execute("DELETE FROM transition_events WHERE seq = ?", (seqs[1],))
+        self.conn.commit()
+        with self.assertRaises(ObserverError) as ctx:
+            self.reader().list_events("lagrangian", after=cursor)
+        self.assertEqual(code_of(ctx.exception), "cursor_expired")
+        fresh = self.reader().list_events("lagrangian", limit=100)
+        self.assertEqual([item["seq"] for item in fresh["items"]], [seqs[0], *seqs[2:]])
+
+    def test_event_cursor_rejects_generation_change_and_allows_page_resize(self) -> None:
         seqs = self._seed_events()
         reader = self.reader()
         cursor = reader.list_events("lagrangian", limit=1)["page"]["next_cursor"]
-        with self.assertRaises(ObserverError) as ctx:
-            reader.list_events("lagrangian", after=cursor, limit=2)
-        self.assertEqual(code_of(ctx.exception), "invalid_params")
+        resized = reader.list_events("lagrangian", after=cursor, limit=2)
+        self.assertEqual(resized["page"]["limit"], 2)
+        self.assertEqual([item["seq"] for item in resized["items"]], seqs[1:3])
         other_generation = ObserverConfig(
             db_path=self.db,
             project_root=self.root,
@@ -1470,6 +1481,8 @@ class Case6ShadowEvaluatorTest(ObserverTestBase):
         rows = store.rows_for_run("history-run")
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["candidate_sha"])
+        self.assertEqual(rows[0]["state"], "historical")
+        self.assertEqual(rows[0]["resolution"], "historical")
 
     def test_observe_rechecks_latest_run_and_cancel_closes_pending(self) -> None:
         self.paused_run("recheck-run")

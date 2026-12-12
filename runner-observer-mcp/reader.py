@@ -637,15 +637,14 @@ class Reader:
                 raise ObserverError("cursor_expired")
             cursor_state = payload.get("state")
             cursor_limit = _validate_limit(payload.get("limit"))
-            if limit is not None and _validate_limit(limit) != cursor_limit:
-                raise ObserverError("invalid_params")
+            page_size = _validate_limit(limit) if limit is not None else cursor_limit
             offset = _safe_int(payload.get("offset"), minimum=0)
             if offset is None:
                 raise ObserverError("cursor_expired")
             snapshot = self._load_snapshot(payload.get("s"), self._now())
             if snapshot.state != cursor_state:
                 raise ObserverError("cursor_expired")
-            page_ids = list(snapshot.run_ids[offset:offset + cursor_limit])
+            page_ids = list(snapshot.run_ids[offset:offset + page_size])
             next_offset = offset + len(page_ids)
             has_more = next_offset < len(snapshot.run_ids)
             next_cursor = None
@@ -659,7 +658,7 @@ class Reader:
                     "state": cursor_state,
                     "s": snapshot.snapshot_id,
                     "offset": next_offset,
-                    "limit": cursor_limit,
+                    "limit": page_size,
                 })
             with self._connect(deadline) as conn:
                 rows = self._fetch_runs_by_ids(conn, page_ids, deadline)
@@ -670,7 +669,7 @@ class Reader:
             items = self._project_runs(
                 page_ids, rows, attempts, last_events, deadline, observed_at
             )
-            return self._page(observed_at, items, cursor_limit, has_more, next_cursor)
+            return self._page(observed_at, items, page_size, has_more, next_cursor)
 
         state = _validate_state(state)
         page_size = _validate_limit(limit)
@@ -1187,13 +1186,12 @@ class Reader:
         for role in roles:
             record = results.get(role)
             verdict = record.get("verdict") if isinstance(record, dict) else None
-            checked_sha = (
-                _safe_sha(record.get("checked_sha"))
-                if isinstance(record, dict) and record.get("checked_sha") is not None
-                else None
-            )
+            checked_raw = record.get("checked_sha") if isinstance(record, dict) else None
+            checked_sha = _safe_sha(checked_raw) if checked_raw is not None else None
+            checked_valid = checked_raw is None or checked_sha is not None
             if (
                 verdict in VERDICTS
+                and checked_valid
                 and not (
                     checked_sha is not None
                     and recorded_sha is not None
@@ -1274,9 +1272,7 @@ class Reader:
             if after_seq is None:
                 raise ObserverError("cursor_expired")
             cursor_limit = _validate_limit(payload.get("limit"))
-            if limit is not None and _validate_limit(limit) != cursor_limit:
-                raise ObserverError("invalid_params")
-            page_size = cursor_limit
+            page_size = _validate_limit(limit) if limit is not None else cursor_limit
         elif after is None:
             after_seq = 0
             page_size = _validate_limit(limit)
@@ -1300,6 +1296,22 @@ class Reader:
                     # The acknowledged position no longer exists: retention
                     # gap, source replacement, or a stale/foreign sequence.
                     raise ObserverError("cursor_expired")
+                stats = self._fetchone(
+                    conn,
+                    "SELECT COUNT(*) AS total, MIN(seq) AS low, MAX(seq) AS high "
+                    "FROM transition_events WHERE seq > ?",
+                    (after_seq,),
+                    deadline,
+                )
+                total = _safe_int(stats["total"]) if stats is not None else 0
+                low = _safe_int(stats["low"], minimum=1) if stats is not None else None
+                high = _safe_int(stats["high"], minimum=1) if stats is not None else None
+                if total:
+                    # Sequence numbers are global and monotonic.  A missing
+                    # number in the range after the cursor means committed
+                    # history was removed, even if later rows still exist.
+                    if low != after_seq + 1 or high - low + 1 != total:
+                        raise ObserverError("cursor_expired")
             rows = self._fetchall(
                 conn,
                 f"SELECT e.* FROM transition_events e JOIN runs r ON r.run_id = e.run_id "

@@ -280,10 +280,20 @@ class ShadowStore:
     def open_for_run(self, generation: str, run_id: str) -> sqlite3.Row | None:
         return self._conn.execute(
             "SELECT * FROM shadow_requests "
-            "WHERE source_generation = ? AND run_id = ? AND state != 'closed' "
+            "WHERE source_generation = ? AND run_id = ? "
+            "AND state NOT IN ('closed', 'historical') "
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (generation, run_id),
         ).fetchone()
+
+    def active_for_run(self, generation: str, run_id: str) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM shadow_requests "
+            "WHERE source_generation = ? AND run_id = ? "
+            "AND state NOT IN ('closed', 'historical') "
+            "ORDER BY created_at ASC, rowid ASC",
+            (generation, run_id),
+        ).fetchall()
 
     def _insert(
         self,
@@ -396,27 +406,35 @@ class ShadowStore:
                 and item.get("state") in {"DONE", "BLOCKED", "FAILED", "CANCELLED"}
                 and occurrence is not None
             ):
-                prior = self.open_for_run(generation, run_id)
-                if prior is not None:
-                    self._close(prior["display_id"], "not_paused", ts)
-                existing = self.latest_for_key(generation, occurrence, recipient)
-                if existing is None or existing["state"] != "historical":
-                    display_id = self._display_id(generation, occurrence, recipient, None, None)
-                    if self._row(display_id) is None:
-                        self._insert(
-                            display_id=display_id,
-                            generation=generation,
-                            project=project,
-                            recipient=recipient,
-                            run_id=run_id,
-                            occurrence=occurrence,
-                            action=None,
-                            candidate_sha=None,
-                            fingerprint=None,
-                            observed_at=None,
-                            state="historical",
-                            resolution="historical",
-                            now=ts,
+                for active in self.active_for_run(generation, run_id):
+                    self._close(active["display_id"], "not_paused", ts)
+                display_id = self._display_id(generation, occurrence, recipient, None, None)
+                existing = self._row(display_id)
+                if existing is None:
+                    self._insert(
+                        display_id=display_id,
+                        generation=generation,
+                        project=project,
+                        recipient=recipient,
+                        run_id=run_id,
+                        occurrence=occurrence,
+                        action=None,
+                        candidate_sha=None,
+                        fingerprint=None,
+                        observed_at=None,
+                        state="historical",
+                        resolution="historical",
+                        now=ts,
+                    )
+                elif existing["state"] != "historical":
+                    with self._conn:
+                        self._conn.execute(
+                            "UPDATE shadow_requests SET state = 'historical', "
+                            "resolution = 'historical', created_at = ?, "
+                            "acknowledged_at = NULL, receipt_at = NULL, "
+                            "refetched_at = NULL, closed_at = NULL, "
+                            "close_reason = NULL WHERE display_id = ?",
+                            (ts, display_id),
                         )
                 historical = dict(decision)
                 historical["reason"] = "historical"
