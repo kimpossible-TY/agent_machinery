@@ -139,7 +139,7 @@ class RpcServer:
         self.reader = reader or Reader(config)
         self._initialized = False
 
-    def handle(self, message: Any) -> dict | None:
+    def handle(self, message: Any, *, deadline=None) -> dict | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _error(None, -32600, "invalid_request")
         has_id = "id" in message
@@ -179,14 +179,14 @@ class RpcServer:
         if method == "tools/list":
             return self._result(request_id, {"tools": TOOLS})
         if method == "tools/call":
-            return self._call_tool(request_id, params)
+            return self._call_tool(request_id, params, deadline or self.reader._deadline())
         return _error(request_id, -32601, "method_not_found")
 
     @staticmethod
     def _result(request_id: Any, result: dict) -> dict:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def _call_tool(self, request_id: Any, params: dict) -> dict:
+    def _call_tool(self, request_id: Any, params: dict, deadline) -> dict:
         name = params.get("name")
         arguments = params.get("arguments", {})
         if not isinstance(name, str) or name not in TOOL_ARGUMENTS:
@@ -206,12 +206,12 @@ class RpcServer:
                     arguments["project"],
                     arguments.get("state"),
                     arguments.get("cursor"),
-                    arguments.get("limit"),
+                    arguments.get("limit"), deadline=deadline,
                 )
             elif name == "get_run":
                 if "run_id" not in arguments:
                     raise ObserverError("invalid_params")
-                payload = self.reader.get_run(self.config.project, arguments["run_id"])
+                payload = self.reader.get_run(self.config.project, arguments["run_id"], deadline=deadline)
             else:
                 if "project" not in arguments:
                     raise ObserverError("invalid_params")
@@ -220,13 +220,15 @@ class RpcServer:
                 payload = self.reader.list_events(
                     arguments["project"],
                     arguments.get("after"),
-                    arguments.get("limit"),
+                    arguments.get("limit"), deadline=deadline,
                 )
+            response = self._result(request_id, self._tool_ok(self._public_view(payload)))
+            deadline.bind_source(self.reader)
+            return response
         except ObserverError as exc:
             return self._result(request_id, self._tool_error(exc.code))
         except (TypeError, ValueError):
             return self._result(request_id, self._tool_error("invalid_params"))
-        return self._result(request_id, self._tool_ok(self._public_view(payload)))
 
     def _public_view(self, value):
         if isinstance(value, list):
@@ -348,15 +350,24 @@ def serve(
     source = stdin or sys.stdin.buffer
     sink = stdout or sys.stdout
     for message, error in request_frames(source, MAX_REQUEST_BYTES):
+        deadline = None
         if error is not None:
             response = _error(None, error, "request_too_large" if error == -32600 else "parse_error")
         else:
             try:
-                response = server.handle(message)
+                if isinstance(message, dict) and message.get("method") == "tools/call":
+                    deadline = server.reader._deadline()
+                response = server.handle(message, deadline=deadline)
             except Exception:
                 response = _error(None, -32603, "internal_error")
         if response is not None:
-            sink.write(json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n")
+            wire = json.dumps(response, ensure_ascii=True, separators=(",", ":"))
+            if deadline is not None and not response.get("result", {}).get("isError") and "error" not in response:
+                try:
+                    deadline.bind_source(server.reader)
+                except ObserverError as exc:
+                    wire = json.dumps(server._result(response["id"], server._tool_error(exc.code)))
+            sink.write(wire + "\n")
             sink.flush()
 
 

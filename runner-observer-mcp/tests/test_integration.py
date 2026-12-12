@@ -45,6 +45,38 @@ class IntegrationTests(ObserverTestBase):
                 call("lagrangian", limit=1)
             self.assertEqual(error.exception.code, "deadline_exceeded")
 
+    def test_replaced_database_cannot_sign_old_run_snapshot(self):
+        self.paused_run("one")
+        self.paused_run("two")
+        reader = self.reader()
+        sign = reader._encode_cursor
+        replacement = self.tmpdir / "replacement.db"
+        with closing(sqlite3.connect(replacement)) as other:
+            self.conn.backup(other)
+
+        def replace_before_sign(payload):
+            replacement.replace(self.db)
+            return sign(payload)
+
+        reader._encode_cursor = replace_before_sign
+        with self.assertRaises(ObserverError) as error:
+            reader.list_runs("lagrangian", limit=1)
+        self.assertEqual(error.exception.code, "cursor_expired")
+
+    def test_public_response_generation_uses_original_deadline(self):
+        self.paused_run("slow")
+        reader = Reader(self.config, time_fn=self.clock.time, monotonic_fn=self.clock.time)
+        server = server_mod.RpcServer(self.config, reader=reader)
+        tool_ok = server._tool_ok
+
+        def late_response(payload):
+            self.clock.now += 3
+            return tool_ok(payload)
+
+        server._tool_ok = late_response
+        result = self.call(server, "get_run", run_id="slow")
+        self.assertEqual(result["error"]["code"], "deadline_exceeded")
+
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)
         self.addCleanup(store.close)

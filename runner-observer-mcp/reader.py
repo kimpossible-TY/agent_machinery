@@ -208,6 +208,13 @@ class Deadline:
         self._budget = float(budget)
         self._start = monotonic_fn()
 
+    def bind_source(self, reader):
+        key = reader._source_key()
+        if getattr(self, "source_key", key) != key:
+            raise ObserverError("cursor_expired")
+        self.source_key = key
+        self.check()
+
     def remaining(self) -> float:
         return max(0.0, self._budget - (self._monotonic() - self._start))
 
@@ -406,7 +413,7 @@ class Reader:
         return self._sign(f"event/{self._source_key()}/{seq}".encode())
 
     def _encode_cursor(self, payload: dict) -> str:
-        payload = {**payload, "source_key": self._source_key()}
+        payload = {"source_key": self._source_key(), **payload}
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return _b64encode(body) + "." + self._sign(body)
 
@@ -654,10 +661,12 @@ class Reader:
         state: Any = None,
         cursor: Any = None,
         limit: Any = None,
+        *, deadline: Deadline | None = None,
     ) -> dict:
-        deadline = self._deadline()
+        deadline = deadline or self._deadline()
         observed_at = self._observed_at()
         self._require_project(project)
+        deadline.bind_source(self)
 
         if cursor is not None:
             payload = self._decode_cursor(cursor, kind="runs")
@@ -700,15 +709,16 @@ class Reader:
         token = None
         if more:
             snapshot = self._create_snapshot(now=self._now(), state=state, items=tuple(items))
-            token = self._encode_cursor({"v": 1, "k": "runs", "g": self.config.source_generation,
+            token = self._encode_cursor({"source_key": deadline.source_key, "v": 1, "k": "runs", "g": self.config.source_generation,
                 "p": project, "pr": self.config.principal, "state": state,
                 "s": snapshot.snapshot_id, "offset": page_size, "limit": page_size})
         return self._page(observed_at, items[:page_size], page_size, more, token, deadline)
 
-    def get_run(self, project: Any, run_id: Any) -> dict:
-        deadline = self._deadline()
+    def get_run(self, project: Any, run_id: Any, *, deadline: Deadline | None = None) -> dict:
+        deadline = deadline or self._deadline()
         observed_at = self._observed_at()
         self._require_project(project)
+        deadline.bind_source(self)
         safe_id = _safe_run_id(run_id)
         if safe_id is None:
             raise ObserverError("invalid_params")
@@ -735,7 +745,7 @@ class Reader:
             # from a missing run to the caller.
             raise ObserverError("not_found")
         source = self._source()
-        deadline.check()
+        deadline.bind_source(self)
         return {
             "schema_version": SCHEMA_VERSION,
             "source": source,
@@ -779,7 +789,7 @@ class Reader:
         deadline: Deadline,
     ) -> dict:
         source = self._source()
-        deadline.check()
+        deadline.bind_source(self)
         return {
             "schema_version": SCHEMA_VERSION,
             "source": source,
@@ -1269,10 +1279,12 @@ class Reader:
         project: Any,
         after: Any = None,
         limit: Any = None,
+        *, deadline: Deadline | None = None,
     ) -> dict:
-        deadline = self._deadline()
+        deadline = deadline or self._deadline()
         observed_at = self._observed_at()
         self._require_project(project)
+        deadline.bind_source(self)
 
         payload = None
         if isinstance(after, str):
@@ -1334,6 +1346,7 @@ class Reader:
         next_cursor = self._encode_cursor({
             "v": 1,
             "k": "events",
+            "source_key": deadline.source_key,
             "g": self.config.source_generation,
             "p": self.config.project,
             "pr": self.config.principal,
