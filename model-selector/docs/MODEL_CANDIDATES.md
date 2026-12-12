@@ -1,11 +1,6 @@
-# Local execution candidates — 2026-12-09
+# Local execution candidates — 2026-12-12
 
-`config/catalog.local.json` defines 18 execution profiles (8 non-Gemini including
-`opencode-deepseek-ultrafast`, `opencode-ergo-ultrafast`, and fallback-only
-`opencode-ergo`, 6 Gemini Hydrogen, and 4 Gemini Neon) whose model IDs were
-observed against the installed tools (updated on 2026-12-09 to add Amazon Ergo
-1.0 UltraFast via OpenGateway alongside DeepSeek V4.1 Flash UltraFast, with
-dynamic effective-cost ordering during `resolve-catalog`).
+The local catalog defines 19 profiles. Meta Muse Ember 1.1 is the preferred eligible implementation profile. Tier 2 code reviewers use the resolved OpenGateway order.
 `docs/model-inventory.json` records model-list observations from Codex's local
 cache, `agy models`, and `opencode models`, while execution readiness across all
 listed executors remains `unknown`. Credentials, account identities, cache prompts,
@@ -30,7 +25,8 @@ use `effort: "model-defined"`.
 | `codex-terra` | `codex` / `gpt-6.1-terra` | `high` | 2 | Normal coding | `chatgpt-primary` |
 | `codex-sol` | `codex` / `gpt-6.1-sol` | `high` | 3 | Complex coding, review, math | `chatgpt-primary` |
 | `codex-sol-deep` | `codex` / `gpt-6.1-sol` | `xhigh` | 3 | Deep coding / reasoning | `chatgpt-primary` |
-| `opencode-deepseek-ultrafast` | `opencode` / `opengateway/deepseek/deepseek-v4.1-flash-ultrafast` | `default` | 2 | Primary Tier 1-2 implementation & lightweight fix worker via OpenGateway (dynamically ordered by effective cost; Tier 3 routes straight to Sol/Neon) | `opengateway` |
+| `opencode-ember` | `opencode` / `meta/muse-ember-1.1` | `default` | 2 | General implementation via Meta | `meta-api` |
+| `opencode-deepseek-ultrafast` | `opencode` / `opengateway/deepseek/deepseek-v4.1-flash-ultrafast` | `default` | 2 | Tier 1-2 implementation & lightweight fix worker via OpenGateway (dynamically ordered by effective cost; Tier 3 routes straight to Sol/Neon) | `opengateway` |
 | `opencode-ergo-ultrafast` | `opencode` / `opengateway/amazon/ergo-1.0-ultrafast` | `default` | 2 | Promo/dynamic Tier 1-2 implementation worker via OpenGateway (dynamically ordered by effective cost) | `opengateway` |
 | `opencode-ergo` | `opencode` / `amazon-bedrock/global.amazon.ergo-1.0` | `default` | 3 | Fallback-only implementation worker (`fallback_only: true`, cost-capped) | `aws-bedrock` |
 | `opencode-deepseek` | `opencode` / `opencode/deepseek-v4.1-flash-free` | `default` | 1 | Small documents/configuration | `opencode-free` |
@@ -73,7 +69,7 @@ is optional. These are the v3 preferences after hard eligibility and tier filter
 | Intent | Priority order |
 | --- | --- |
 | `routine` | `codex-luna` → `agy-hydrogen-low` → `opencode-deepseek` → `opencode-hydrogen-low` → `agy-hydrogen-medium` → `opencode-hydrogen-medium` |
-| `implementation` | `opencode-deepseek-ultrafast` ↔ `opencode-ergo-ultrafast` *(live OpenGateway cost order)* → `codex-terra` → `agy-hydrogen-high` → `opencode-deepseek` → `opencode-hydrogen-high` → `codex-sol` → `agy-neon-high` → `opencode-neon-high` → `opencode-ergo` (`fallback_only`) |
+| `implementation` | `opencode-ember` → `opencode-deepseek-ultrafast` ↔ `opencode-ergo-ultrafast` *(live OpenGateway cost order)* → `codex-terra` → `agy-hydrogen-high` → `opencode-deepseek` → `opencode-hydrogen-high` → `codex-sol` → `agy-neon-high` → `opencode-neon-high` → `opencode-ergo` (`fallback_only`) |
 | `deep_reasoning` | `agy-neon-xhigh` → `opencode-neon-xhigh` → `agy-neon-high` → `opencode-neon-high` |
 | `analysis` | `agy-neon-high` → `opencode-neon-high` → `codex-terra` → `agy-neon-xhigh` → `opencode-neon-xhigh` |
 | `review` | `codex-sol` → `agy-neon-high` → `opencode-neon-high` |
