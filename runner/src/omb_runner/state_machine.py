@@ -2147,6 +2147,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         "fingerprint": fingerprint, "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
     }
+    if policy is None:
+        evidence["invariant_rules"] = invariant_rules
+        evidence["missing_ledger"] = (profile or {}).get("missing_ledger", "warn")
     ctx["verification_preflight"] = evidence
     return store.commit_step(
         conn, run_id, next_state="GATING" if failures else "VERIFYING",
@@ -2843,11 +2846,17 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     else:
         sorted_touched = sorted(touched_paths_set)
-        if preflight and ("verification_policy" in ctx or preflight["base_sha"] == touched_base_sha):
+        matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+        if preflight and (
+            "verification_policy" in ctx or (
+                preflight["base_sha"] == touched_base_sha
+                and preflight.get("invariant_rules") == matched_invariants
+                and preflight.get("missing_ledger") == (profile or {}).get("missing_ledger", "warn")
+            )
+        ):
             invariant_results = preflight["invariant_results"]
             warnings.extend(preflight["warnings"])
         else:
-            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
             invariant_results, invariant_warnings, invariant_failures = _run_invariant_commands(
                 config, run, profile, matched_invariants, touched_base_sha, f"gate-attempt-{attempt}-invariant",
             )

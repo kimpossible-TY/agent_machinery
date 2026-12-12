@@ -97,12 +97,15 @@ class PolicyPreflightTests(unittest.TestCase):
             ("failure", "code.py", "false", 1, 0),
             ("pass", "code.py", f'{shlex.quote(sys.executable)} -c "import preflight_fixture"', 1, 2),
             ("unmatched", "other.py", "false", 0, 2),
+            ("profile-changed", "code.py", "true", 2, 2),
         ):
             with self.subTest(name=name):
-                (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+                profile_path = profiles / "repo.json"
+                rule = {
                     "name": "check-code", "when_paths": [path], "commands": [command],
                     "scope": "gating", "enforcement": "block",
-                }]}))
+                }
+                profile_path.write_text(json.dumps({"invariant_rules": [rule]}))
                 response = CliResult(
                     status="ok", exit_code=0, session_id=None, stdout_log_path=None,
                     stderr_log_path=None, error_detail=None, retry_after_sec=None,
@@ -110,14 +113,21 @@ class PolicyPreflightTests(unittest.TestCase):
                                        "checked_sha": candidate, "evidence": ["code.py"],
                                        "unverified_items": [], "next_action": None},
                 )
-                with patch.object(verifiers, "run_cli", return_value=response) as model, patch.object(
+                def review_model(request, config):
+                    if name == "profile-changed":
+                        profile_path.write_text(json.dumps({
+                            "invariant_rules": [dict(rule, commands=["false"])],
+                        }))
+                    return response
+
+                with patch.object(verifiers, "run_cli", side_effect=review_model) as model, patch.object(
                     state_machine.integrations, "run_verification_command",
                     wraps=state_machine.integrations.run_verification_command,
                 ) as check, redirect_stdout(io.StringIO()) as stdout:
                     rc = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
                                    "--base", "main", "--run-id", name, "--verify-deep-code"])
                 result = json.loads(stdout.getvalue())
-                self.assertEqual(rc, int(name == "failure"), result)
+                self.assertEqual(rc, int(name in ("failure", "profile-changed")), result)
                 self.assertEqual(check.call_count, expected_checks)
                 self.assertEqual(model.call_count, expected_models)
                 if name == "pass":
