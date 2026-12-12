@@ -336,6 +336,19 @@ def load_config(
         parser.error(str(exc))
 
 
+def _load_frame_decoder():
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    path = Path(__file__).resolve().parents[1] / "revmux-results-mcp" / "server.py"
+    spec = spec_from_file_location("_omb_mcp_json", path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.decode_json
+
+
+decode_json = _load_frame_decoder()
+
+
 def serve(
     server: RpcServer,
     *,
@@ -355,8 +368,10 @@ def serve(
             response: dict | None = _error(None, -32600, "request_too_large")
         else:
             try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError, RecursionError):
+                if not line.endswith(b"\n"):
+                    raise ValueError("missing delimiter")
+                message = decode_json(line)
+            except (UnicodeError, ValueError, RecursionError):
                 response = _error(None, -32700, "parse_error")
             else:
                 try:

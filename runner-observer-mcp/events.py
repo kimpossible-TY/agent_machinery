@@ -696,7 +696,7 @@ class ShadowStore:
         cur = self._conn.execute(
             "UPDATE shadow_requests SET state = 'closed', closed_at = ?, "
             "close_reason = 'source_replaced', resolution = 'source_replaced' "
-            "WHERE source_generation != ? AND state != 'closed'",
+            "WHERE source_generation != ? AND state NOT IN ('closed','historical')",
             (ts, new_generation),
         )
         return cur.rowcount

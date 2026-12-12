@@ -109,7 +109,7 @@ class IntegrationTests(ObserverTestBase):
         from unittest.mock import patch
         request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         output = StringIO()
-        with patch.object(server_mod.json, "loads", side_effect=[RecursionError(), request]):
+        with patch.object(server_mod, "decode_json", side_effect=[RecursionError(), request]):
             server_mod.serve(server_mod.RpcServer(self.config), stdin=BytesIO(b"{}\n{}\n"), stdout=output)
         failed, ping = map(json.loads, output.getvalue().splitlines())
         self.assertEqual(failed["error"]["code"], -32700)
@@ -223,3 +223,40 @@ class IntegrationTests(ObserverTestBase):
         self.assertEqual(observer.resnapshot("lagrangian")["items"][0]["run_id"], "review")
         self.assertEqual(observer.observe("lagrangian"), [])
         self.assertEqual(store.rows_for_run("review"), [record])
+
+    def test_scoped_backlog_gap_away_from_cursor(self):
+        self.add_run("run")
+        seqs = [self.add_event("run", "INIT", "PLAN_VALIDATED") for _ in range(5)]
+        first = self.reader().list_events("lagrangian", limit=1)
+        self.conn.execute("DELETE FROM transition_events WHERE seq=?", (seqs[2],))
+        self.conn.commit()
+        self.add_event("run", "PLAN_VALIDATED", "MODEL_SELECTED")
+        with self.assertRaisesRegex(ObserverError, "cursor_expired"):
+            self.reader().list_events("lagrangian", after=first["page"]["next_cursor"])
+
+    def test_malformed_verdict_does_not_hide_other_runs(self):
+        self.add_run("good")
+        self.add_run("bad", state="DONE", context={"verification_results": {"spec": {"verdict": []}}})
+        self.add_attempt("bad", "verify:spec", status="invalid_output", result={"verdict": []})
+        items = self.reader().list_runs("lagrangian")["items"]
+        self.assertEqual({r["run_id"] for r in items}, {"good", "bad"})
+        bad = next(r for r in items if r["run_id"] == "bad")
+        self.assertIsNone(bad["verdict"])
+        self.assertEqual(bad["coverage"]["missing_verdicts"], ["spec"])
+
+    def test_source_replacement_preserves_historical_resolution(self):
+        store = self.store()
+        store.record_history("old", "lagrangian", "historic", 3, "Supervisor", NOW)
+        before = store.rows_for_run("historic")
+        store.replace_source("new", now=NOW + 1)
+        self.assertEqual(store.rows_for_run("historic"), before)
+
+    def test_frame_requires_unique_keys_finite_json_and_delimiter(self):
+        from io import BytesIO, StringIO
+        chunks = [b'{"jsonrpc":"2.0","id":1,"method":"ping","n":NaN}\n',
+                  b'{"jsonrpc":"2.0","id":2,"method":"ping","method":"ping"}\n',
+                  b'{"jsonrpc":"2.0","id":3,"method":"ping"}']
+        output = StringIO()
+        server_mod.serve(server_mod.RpcServer(self.config), stdin=BytesIO(b"".join(chunks)), stdout=output)
+        self.assertEqual([json.loads(line)["error"]["code"] for line in output.getvalue().splitlines()],
+                         [-32700, -32700, -32700])

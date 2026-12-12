@@ -1049,7 +1049,7 @@ class Reader:
         if not isinstance(record, dict):
             return None
         verdict = record.get("verdict")
-        if verdict not in VERDICTS:
+        if not isinstance(verdict, str) or verdict not in VERDICTS:
             return None
         checked_sha = (
             _safe_sha(record.get("checked_sha"))
@@ -1151,7 +1151,7 @@ class Reader:
             status = row["status"] if row["status"] in ATTEMPT_STATUSES else None
             record = _json_loads(row["result_json"])
             verdict = record.get("verdict") if isinstance(record, dict) else None
-            if verdict not in VERDICTS:
+            if not isinstance(verdict, str) or verdict not in VERDICTS:
                 verdict = None
             return {"status": status, "verdict": verdict}
         return None
@@ -1192,7 +1192,7 @@ class Reader:
             checked_sha = _safe_sha(checked_raw) if checked_raw is not None else None
             checked_valid = checked_raw is None or checked_sha is not None
             if (
-                verdict in VERDICTS
+                isinstance(verdict, str) and verdict in VERDICTS
                 and checked_valid
                 and not (
                     checked_sha is not None
@@ -1300,6 +1300,16 @@ class Reader:
                 if not self._fetchone(conn, f"SELECT seq FROM transition_events JOIN runs USING(run_id) WHERE seq=? AND {scope_sql}",
                                       (after_seq, *scope_params), deadline):
                     raise ObserverError("cursor_expired")
+            tail_sql = f"FROM transition_events e JOIN runs r USING(run_id) WHERE e.seq > ? AND {scope_sql}"
+            tail_params = (after_seq, *scope_params)
+            if payload and payload.get("remaining"):
+                # Appends may extend the tail. Every previously observed
+                # scoped row must still precede the original high-water mark.
+                saved_last = self._fetchone(conn, "SELECT e.seq " + tail_sql +
+                    " ORDER BY e.seq LIMIT 1 OFFSET ?", (*tail_params, payload["remaining"] - 1), deadline)
+                if not saved_last or self.event_id(saved_last["seq"]) != payload["last_id"]:
+                    raise ObserverError("cursor_expired")
+            stats = self._fetchone(conn, "SELECT COUNT(*) AS total, MAX(e.seq) AS last " + tail_sql, tail_params, deadline)
             rows = self._fetchall(
                 conn,
                 f"SELECT e.* FROM transition_events e JOIN runs r ON r.run_id = e.run_id "
@@ -1308,9 +1318,6 @@ class Reader:
                 deadline,
             )
         has_more = len(rows) > page_size
-        if payload and payload.get("next_id") and (not rows or self.event_id(rows[0]["seq"]) != payload["next_id"]):
-            raise ObserverError("cursor_expired")
-        next_id = self.event_id(rows[page_size]["seq"]) if has_more else None
         rows = rows[:page_size]
         items = [item for item in (self._project_event(row) for row in rows) if item]
         if rows:
@@ -1323,7 +1330,8 @@ class Reader:
             "p": self.config.project,
             "pr": self.config.principal,
             "anchor": anchor,
-            "next_id": next_id,
+            "remaining": stats["total"] - len(rows),
+            "last_id": self.event_id(stats["last"]) if has_more else None,
             "limit": page_size,
         })
         return {
