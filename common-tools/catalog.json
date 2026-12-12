@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "entrypoint": "$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common",
   "commands": {
     "repo-status": "Read HEAD, branch, dirty state; optionally match expected revision",
@@ -12,6 +12,7 @@
   "existing_tools": [
     {"name": "Task Planner", "entrypoint": "~/Developer/task-planner/bin/task-planner", "purpose": "Existing DAG, catalog preflight, Beads and PM handoff; no duplicate implementation"},
     {"name": "Model Selector", "root": "$AGENT_MACHINERY_ROOT/model-selector", "purpose": "Reuse task_id/input assignment cache; no automatic live API call"},
+    {"name": "EGM Search", "entrypoint": "$AGENT_MACHINERY_ROOT/runner/bin/omb-runner egm-search", "purpose": "Read-only document path resolution and implementation/test candidates at a pinned Git commit"},
     {"name": "Review results MCP", "name_in_openmausbot": "revmux-results-approved", "purpose": "Existing approved snapshot only; not a general live review service"}
   ],
   "maintenance": "Version and test here; existing PM owns maintenance on request. No manager bot, daemon or automatic dispatch."

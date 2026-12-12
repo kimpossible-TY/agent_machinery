@@ -24,6 +24,9 @@ class CliRequest:
     result_kind: str = "worker"  # "worker" | "verifier"
     quota_group: str | None = None
     env_overrides: tuple[tuple[str, str], ...] = ()
+    egm_checked_sha: str | None = None
+    egm_observe_after_sec: int | None = None
+    egm_required_jobs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

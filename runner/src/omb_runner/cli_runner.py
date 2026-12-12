@@ -1,8 +1,11 @@
 """Process-isolated CLI runner with timeout group kill, 429/auth classification, and output validation."""
+from collections.abc import Callable
 from contextlib import contextmanager
 import ctypes
+from dataclasses import replace
 from datetime import datetime
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -10,8 +13,10 @@ import signal
 import subprocess
 import sys
 import time
+from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
+from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
@@ -19,6 +24,11 @@ NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
 MEMORY_PRESSURE_CRITICAL_LEVEL = 4
+EGM_BACKGROUND_GRACE_SEC = 120
+EGM_DEADLINE_FAIL = "egm_deadline_fail"
+EGM_DEADLINE_UNVERIFIED = "egm_deadline_unverified"
+EGM_REPORT_READY = "egm_report_ready"
+EGM_FINDING_REF = re.compile(r"`([^\n`]+?):([1-9]\d*)(?:[-,]\d+)*`")
 WORKER_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
 VERIFIER_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
 
@@ -221,13 +231,15 @@ def _wait_with_memory_guard(
     timeout_sec: float,
     max_rss_mb: int,
     poll_sec: float = RSS_POLL_INTERVAL_SEC,
+    *,
+    report_ready: Callable[[], bool] | None = None,
 ) -> tuple[int | None, str | None, float | None]:
     """Wait for `proc` while enforcing wall-clock timeout and sustained RSS cap.
 
     Returns (exit_code, kill_reason, observed_rss_mb) where kill_reason is
-    None, 'timeout', or 'rss_exceeded'.
+    None, 'timeout', 'rss_exceeded', or EGM_REPORT_READY.
     """
-    if max_rss_mb <= 0:
+    if max_rss_mb <= 0 and report_ready is None:
         try:
             return proc.wait(timeout=timeout_sec), None, None
         except subprocess.TimeoutExpired:
@@ -245,13 +257,121 @@ def _wait_with_memory_guard(
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 return None, "timeout", None
-            rss_mb = _process_group_rss_mb(proc.pid)
+            if report_ready is not None and report_ready():
+                return None, EGM_REPORT_READY, None
+            rss_mb = _process_group_rss_mb(proc.pid) if max_rss_mb > 0 else None
             if rss_mb is not None and rss_mb > max_rss_mb:
                 breach_streak += 1
                 if breach_streak >= RSS_BREACH_STREAK:
                     return None, "rss_exceeded", rss_mb
             else:
                 breach_streak = 0
+
+
+def _has_blocking_finding(report: dict, repo_root: str) -> bool:
+    repo = Path(repo_root).resolve()
+    for finding in report["findings"]:
+        if not finding.startswith(("[Blocker]", "[Major]")):
+            continue
+        for name, _ in EGM_FINDING_REF.findall(finding):
+            try:
+                path = (repo / name).resolve()
+                if path.is_relative_to(repo) and path.is_file():
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return False
+
+
+def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
+    line = json.dumps({"event": event, "timestamp": time.time(), **details})
+    stream.write(f"[omb-runner] {line}\n".encode())
+    stream.flush()
+
+
+def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> dict | None:
+    report = progress.report
+    if validate_verifier_result(report) or report["checked_sha"] != req.egm_checked_sha:
+        return None
+    return report
+
+
+def _can_keep_egm_failure(req: CliRequest, progress: OpenCodeReviewProgress, report: dict | None) -> bool:
+    # A wait event cannot prove any required child result was incorporated.
+    return (
+        not req.egm_required_jobs
+        and any(child in progress.launched_jobs for child in progress.waiting_jobs)
+        and progress.report_is_current and report is not None
+        and report["verdict"] == "fail" and any(item.strip() for item in report["evidence"])
+        and _has_blocking_finding(report, req.repo_root)
+    )
+
+
+def _with_pending_egm_jobs(report: dict, progress: OpenCodeReviewProgress) -> dict:
+    return {
+        **report,
+        "unverified_items": [
+            *report["unverified_items"],
+            *(f"Optional subagent pending at report: {title}" for title in sorted(set(progress.waiting_jobs.values()))),
+        ],
+    }
+
+
+def _egm_background_failure(req: CliRequest, stdout_path: Path, err_f: BinaryIO) -> dict | None:
+    # Avoid replaying a potentially large JSONL stream on ordinary exploration turns.
+    try:
+        tail = _read_tail(stdout_path, max_bytes=8192)
+        last_line = tail.rstrip("\n").rsplit("\n", 1)[-1]
+        if '"background_wait"' not in last_line:
+            return None
+        progress = read_review_progress(stdout_path)
+    except OSError:
+        return None
+    report = _checked_egm_report(req, progress)
+    if not _can_keep_egm_failure(req, progress, report):
+        return None
+    report = _with_pending_egm_jobs(report, progress)
+    _log_review_deadline(
+        err_f, EGM_REPORT_READY, session_id=progress.session_id, jobs=progress.waiting_jobs,
+        report_timestamp_ms=progress.report_timestamp, report=report,
+    )
+    return report
+
+
+def _review_deadline(
+    req: CliRequest, config: RunnerConfig, proc: subprocess.Popen,
+    stdout_path: Path, err_f: BinaryIO, deadline: float,
+) -> tuple[int | None, str | None, float | None, dict | None, str | None]:
+    progress = read_review_progress(stdout_path)
+    waiting = progress.waiting_jobs
+    required = set(req.egm_required_jobs)
+    pending_required = required.intersection(progress.launched_jobs.get(child) for child in waiting)
+    grace_deadline = deadline + EGM_BACKGROUND_GRACE_SEC
+    if pending_required and req.egm_observe_after_sec is None and time.monotonic() < grace_deadline:
+        _log_review_deadline(
+            err_f, "egm_grace_granted", reason="required_subagents_pending",
+            jobs=waiting, required=sorted(pending_required),
+            deadline=time.time() + grace_deadline - time.monotonic(),
+        )
+        exit_code, kill_reason, rss_mb = _wait_with_memory_guard(
+            proc, max(0.0, grace_deadline - time.monotonic()), config.max_subprocess_rss_mb,
+        )
+        if kill_reason != "timeout":
+            return exit_code, kill_reason, rss_mb, None, None
+        progress = read_review_progress(stdout_path)
+        waiting = progress.waiting_jobs
+
+    report = _checked_egm_report(req, progress)
+    confirmed_fail = _can_keep_egm_failure(req, progress, report)
+    result = EGM_DEADLINE_FAIL if confirmed_fail else EGM_DEADLINE_UNVERIFIED
+    if confirmed_fail:
+        report = _with_pending_egm_jobs(report, progress)
+    # Record the validated result before signaling the standalone CLI and its jobs.
+    _log_review_deadline(
+        err_f, result, session_id=progress.session_id, jobs=waiting,
+        report_timestamp_ms=progress.report_timestamp, report=report,
+    )
+    return None, "timeout", None, report, result
 
 
 @contextmanager
@@ -305,24 +425,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
     default_schema = config.verifier_schema_path if req.result_kind == "verifier" else config.worker_schema_path
     schema_path = req.output_schema_path or str(default_schema)
-    req_with_schema = CliRequest(
-        run_id=req.run_id,
-        step_name=req.step_name,
-        repo_root=req.repo_root,
-        executor=req.executor,
-        model=req.model,
-        effort=req.effort,
-        prompt=req.prompt,
-        resume_session_id=req.resume_session_id,
-        output_schema_path=schema_path,
-        timeout_sec=req.timeout_sec,
-        read_only=req.read_only,
-        log_dir=str(log_dir),
-        attempt=req.attempt,
-        result_kind=req.result_kind,
-        quota_group=req.quota_group,
-        env_overrides=req.env_overrides,
-    )
+    req_with_schema = replace(req, output_schema_path=schema_path, log_dir=str(log_dir))
     cmd = adapter.build_command(req_with_schema, config, str(last_msg_path))
 
     for p in (stdout_path, stderr_path):
@@ -330,6 +433,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         os.close(fd)
 
     timed_out = False
+    review_deadline_detail = None
+    review_deadline_report = None
     rss_exceeded_mb: float | None = None
     exit_code: int | None = None
     env = {**os.environ}
@@ -394,11 +499,54 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
+            watch_egm = (
+                req.egm_checked_sha and req.result_kind == "verifier"
+                and req.executor == "opencode" and req.read_only and not req.resume_session_id
+            )
+
+            def capture_egm_failure() -> bool:
+                nonlocal review_deadline_report
+                review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
+                return review_deadline_report is not None
+
+            started = time.monotonic()
+            deadline = started + req.timeout_sec
+            midpoint_logged = False
+
+            def observe_review() -> bool:
+                nonlocal midpoint_logged
+                elapsed = time.monotonic() - started
+                if not midpoint_logged and elapsed >= req.egm_observe_after_sec:
+                    midpoint_logged = True
+                    verdict = None
+                    if watch_egm:
+                        progress = read_review_progress(stdout_path)
+                        report = _checked_egm_report(req, progress)
+                        if report and progress.report_is_current:
+                            verdict = report["verdict"]
+                    _log_review_deadline(err_f, "egm_midpoint", elapsed_sec=round(elapsed, 1), verdict=verdict)
+                return False
+
+            poll_review = None
+            if req.egm_observe_after_sec is not None:
+                poll_review = observe_review
+            elif watch_egm and not req.egm_required_jobs:
+                poll_review = capture_egm_failure
             exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
                 proc,
                 req.timeout_sec,
                 config.max_subprocess_rss_mb,
+                report_ready=poll_review,
             )
+            if kill_reason == EGM_REPORT_READY:
+                review_deadline_detail = EGM_REPORT_READY
+            elif kill_reason == "timeout" and watch_egm:
+                try:
+                    exit_code, kill_reason, rss_exceeded_mb, review_deadline_report, review_deadline_detail = (
+                        _review_deadline(req, config, proc, stdout_path, err_f, deadline)
+                    )
+                except OSError:
+                    review_deadline_detail = EGM_DEADLINE_UNVERIFIED
             if kill_reason is not None:
                 timed_out = True
                 if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
@@ -409,11 +557,25 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     )
                 _terminate_process_group(proc)
                 exit_code = proc.returncode
+                if review_deadline_detail:
+                    _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
 
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+
+    if review_deadline_detail:
+        return CliResult(
+            status="timed_out" if review_deadline_detail == EGM_DEADLINE_UNVERIFIED else "ok",
+            exit_code=exit_code,
+            session_id=session_id,
+            structured_output=review_deadline_report,
+            stdout_log_path=str(stdout_path),
+            stderr_log_path=str(stderr_path),
+            error_detail=review_deadline_detail,
+            retry_after_sec=None,
+        )
 
     if timed_out:
         detail = (

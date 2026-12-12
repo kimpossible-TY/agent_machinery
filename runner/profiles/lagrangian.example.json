@@ -1,4 +1,8 @@
 {
+  "egm_30min_review_paths": [
+    "openspec/changes/add-reader-flow-drawer/**",
+    "openspec/specs/reader-flow-drawer/**"
+  ],
   "branch_base_ref": "origin/main",
   "missing_ledger": "warn",
   "companion_path_rules": [

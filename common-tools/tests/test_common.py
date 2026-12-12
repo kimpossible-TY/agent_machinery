@@ -39,7 +39,14 @@ class CommonTests(unittest.TestCase):
 
     def test_catalog_cli(self):
         p = subprocess.run([str(ROOT/'bin/omb-common'),'catalog'],capture_output=True,text=True)
-        self.assertEqual(p.returncode,0); self.assertEqual(json.loads(p.stdout)['tool_version'],m.VERSION)
+        self.assertEqual(p.returncode, 0)
+        catalog = json.loads(p.stdout)
+        self.assertEqual(catalog['tool_version'], m.VERSION)
+        tools = {tool['name']: tool for tool in catalog['result']['existing_tools']}
+        self.assertEqual(
+            tools['EGM Search']['entrypoint'],
+            '$AGENT_MACHINERY_ROOT/runner/bin/omb-runner egm-search',
+        )
 
     def test_clean_repo_and_mismatch(self):
         git, sha = self.repo()

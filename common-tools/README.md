@@ -1,8 +1,11 @@
-# OpenMausBots common tools 0.2.0
+# OpenMausBots common tools 0.2.1
 
 반복 조회·검증을 위한 Python 표준 라이브러리 CLI. 설치 의존성, 상주 서버, 모델 호출, 자동 스케줄러는 없다. 기존 프로젝트/사용자 권한 범위에서만 실행한다. 도구가 파일을 읽을 수 있다는 사실은 새로운 접근 허가가 아니다.
 
 진입점: `$AGENT_MACHINERY_ROOT/common-tools/bin/omb-common`
+
+공통 카탈로그에 등록된 문서·코드 대조 검색은 `runner/bin/omb-runner egm-search`에서 실행한다.
+고정 Git 커밋의 문서 인용 경로와 구현·테스트 후보의 위치를 조회한다.
 
 `catalog`로 공통 기능과 기존 도구 위치를 조회한다. 각 명령의 `--help`로 정확한 인자를 확인한다. 셸 예시에서 `C`는 위 실행 파일의 약어일 뿐 실제 명령/alias로 설치하지 않았다.
 
