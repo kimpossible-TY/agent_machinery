@@ -381,3 +381,34 @@ class IntegrationTests(ObserverTestBase):
             self.assertEqual(store.get(display)["state"], "receipted")
         host.provider = provider
         self.assertEqual(host.refetch(display, "lagrangian")["state"], "refetched")
+
+    def test_nested_attempt_cannot_override_final_role_verdict(self):
+        self.add_run("parent", current_sha=SHA_A)
+        self.add_attempt("parent", "verify:code-tester:isolated", result={"verdict": "pass"})
+        self.assertIsNone(self.reader().get_run("lagrangian", "parent")["item"]["verdict"])
+        self.update_run("parent", context={"verification_results":
+                        {"code-tester": {"verdict": "fail", "checked_sha": SHA_A}}})
+        verdict = self.reader().get_run("lagrangian", "parent")["item"]["verdict"]
+        self.assertEqual((verdict["verdict"], verdict["checked_sha"]), ("fail", SHA_A))
+
+    def test_malformed_owner_pid_is_isolated(self):
+        self.add_run("good")
+        self.add_run("bad", state="EXECUTING", owner_pid=2**40)
+        self.assertEqual([v["run_id"] for v in self.reader().list_runs("lagrangian")["items"]], ["good"])
+
+    def test_typed_wire_and_evidence_fields(self):
+        rpc = server_mod.RpcServer(self.config)
+        for value in ([], {}, True, None):
+            err = rpc.handle({"jsonrpc": "2.0", "id": 7, "method": "initialize",
+                              "params": {"protocolVersion": value}})
+            self.assertEqual((err["id"], err["error"]["code"]), (7, -32602))
+        for name, key in (("list_runs", "cursor"), ("list_events", "after")):
+            result = self.call(rpc, name, project="lagrangian", **{key: "e30.한글"})
+            self.assertEqual(result["error"]["code"], "cursor_expired")
+        self.paused_run("types")
+        view = self.reader().get_run("lagrangian", "types")
+        item = view["item"]
+        for invalid in (True, float(item["pause"]["occurrence"])):
+            proof = events_mod.Evidence("types", invalid, item["current_sha"], NOW,
+                                        generation="gen-1", project="lagrangian")
+            self.assertFalse(events_mod.evaluate_notification(view, proof, now=NOW)["display"])

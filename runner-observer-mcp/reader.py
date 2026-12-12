@@ -308,7 +308,7 @@ def _pid_alive(pid: Any) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -326,7 +326,7 @@ def _json_loads(raw: Any) -> dict | None:
         return None
     try:
         value = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -413,14 +413,14 @@ class Reader:
     def _decode_cursor(self, token: Any, *, kind: str) -> dict:
         if not isinstance(token, str) or not token or len(token) > MAX_CURSOR_LENGTH:
             raise ObserverError("cursor_expired")
-        if token.count(".") != 1:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", token):
             raise ObserverError("cursor_expired")
         body_b64, sig = token.split(".", 1)
         try:
             body = _b64decode(body_b64)
         except (ValueError, TypeError):
             raise ObserverError("cursor_expired")
-        if not hmac.compare_digest(self._sign(body), sig):
+        if _b64encode(body) != body_b64 or not hmac.compare_digest(self._sign(body), sig):
             raise ObserverError("cursor_expired")
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -853,7 +853,7 @@ class Reader:
         resume_after = (
             _safe_int(row["resume_after"]) if row["resume_after"] is not None else None
         )
-        owner_pid = _safe_int(row["owner_pid"]) if row["owner_pid"] is not None else None
+        owner_pid = _safe_int(row["owner_pid"], minimum=1, maximum=2**31-1) if row["owner_pid"] is not None else None
         heartbeat_at = (
             _safe_int(row["heartbeat_at"]) if row["heartbeat_at"] is not None else None
         )
@@ -1028,10 +1028,13 @@ class Reader:
             if row["finished_at"] is None:
                 # An open attempt cannot borrow an older recorded verdict.
                 return self._verdict_from_record(_json_loads(row["result_json"]))
-            role = step.split(":", 1)[1]
+            _, role, *substeps = step.split(":")
             results = context.get("verification_results")
             record = results.get(role) if isinstance(results, dict) else None
             if not isinstance(record, dict):
+                # A finder or isolated worker is not the final authority for its role.
+                if substeps:
+                    return None
                 record = _json_loads(row["result_json"])
             return self._verdict_from_record(record)
         if step == "gate":

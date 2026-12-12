@@ -155,7 +155,7 @@ def evaluate_notification(
     if (evidence.generation != _generation or evidence.project != view.get("source", {}).get("project")
             or evidence.recipient != recipient or evidence.run_id != item.get("run_id")):
         return _suppressed("evidence_scope_mismatch", item=item)
-    if evidence.occurrence != occurrence:
+    if _safe_int(evidence.occurrence, minimum=1) != occurrence:
         return _suppressed("stale_occurrence", item=item)
     current_sha = _safe_sha(item.get("current_sha"))
     if current_sha != item.get("candidate_sha"):

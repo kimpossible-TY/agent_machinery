@@ -165,6 +165,8 @@ class RpcServer:
 
         if method == "initialize":
             requested = params.get("protocolVersion")
+            if not isinstance(requested, str):
+                return _error(request_id, -32602, "invalid_params")
             protocol = requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
             self._initialized = True
             return self._result(request_id, {
