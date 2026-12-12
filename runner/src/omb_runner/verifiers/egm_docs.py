@@ -3,9 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import sys
 
 from ..config import RunnerConfig
+from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
+from ..egm_search import write_reference_report
 from .. import store
 
 def _pkg():
@@ -153,6 +156,8 @@ def _run_egm_docs(
     lenses_done = dict(sub.get("lenses") or {})
     lens_retries = dict(sub.get("lens_retries") or {})
     not_run = list(sub.get("not_run") or [])
+    partial_lenses = dict(sub.get("partial_lenses") or {})
+    deadline_failure = None
 
     uncompleted = [l for l in lenses if l not in lenses_done and l not in not_run]
     attempt_records: list[_pkg().store.AttemptRecord] = []
@@ -172,6 +177,7 @@ def _run_egm_docs(
         ctx_list_str = "\n".join(f"- {p}" for p in goldfish_ctx_paths) or "- (none)"
 
         for lens in uncompleted:
+            cand = candidates[lens_profiles.get(lens, spec.get("profile"))]
             persona_rel, std_rel = EGM_LENS_MAP[lens]
             persona_text = (egm_root / persona_rel).read_text(encoding="utf-8", errors="replace")
             if lens == "comprehension":
@@ -186,21 +192,94 @@ def _run_egm_docs(
                 ])
             else:
                 std_text = (egm_root / std_rel).read_text(encoding="utf-8", errors="replace") if std_rel else "(No extra standard)"
+                required_jobs = spec.get("codebase_required_jobs", []) if lens == "codebase-details" else []
+                job_instructions = []
+                if lens == "codebase-details" and spec.get("codebase_search", True):
+                    references_path = egm_report_dir / "document_references.json"
+                    try:
+                        aliases, prefetch = write_reference_report(
+                            repo, run["current_sha"],
+                            [p.relative_to(repo.resolve()).as_posix() for p in target_paths], references_path,
+                        )
+                    except (OSError, ValueError) as exc:
+                        print(f"EGM document references unavailable: {exc}", file=sys.stderr)
+                    else:
+                        alias_list = "\n".join(f"- {prefix}/ → {target}/" for prefix, target in aliases)
+                        alias_hint = f"Common document path prefixes at this SHA:\n{alias_list}\n" if aliases else ""
+                        search_command = shlex.join([
+                            config.python_bin, str(config.runner_root / "bin" / "omb-runner"),
+                            "egm-search", "--repo", str(repo), "--revision", run["current_sha"],
+                        ])
+                        candidate_rows = []
+                        for hit in prefetch["candidates"]:
+                            req = hit["requirement"]
+                            locations = [
+                                f"{kind}: {row['path']}:{row['matches'][0]['line']}"
+                                for kind in ("implementation", "tests") for row in hit[kind]
+                            ]
+                            candidate_rows.append(
+                                f"- {req['document']}:{req['line']} ({', '.join(hit['terms'])})"
+                                f" → {'; '.join(locations)}"
+                            )
+                        candidate_hint = (
+                            "Automatically matched identifiers at the checked SHA:\n" + "\n".join(candidate_rows) + "\n"
+                            if candidate_rows else ""
+                        )
+                        job_instructions.append(
+                            alias_hint +
+                            f"Resolved document references at the checked SHA: {references_path}\n"
+                            "This JSON maps each quoted path to its document line and tracked repository candidates. "
+                            "It also contains prefetched implementation and test excerpts. Start with these candidates "
+                            "where relevant and inspect missing coverage separately.\n" +
+                            candidate_hint +
+                            "To look up implementation and tests together for a requirement, run:\n"
+                            f"{search_command} --document PATH --line NUMBER --term 'literal'\n"
+                            "Use multiple --term arguments for symbols or literals and optional --path-prefix "
+                            "arguments for repository-relative directories. Verify the candidate lines in context "
+                            "before drawing a conclusion. An empty result does not prove absence."
+                        )
+                if required_jobs:
+                    job_instructions.append(
+                        f"Use these exact subagent descriptions for the required checks: {json.dumps(required_jobs)}. "
+                        "Launch each once and incorporate its result before giving the final verdict."
+                    )
+                if lens == "codebase-details" and cand["executor"] == "opencode":
+                    job_instructions.append(
+                        "Subagent handoff: give each delegated check a narrow, non-overlapping scope and ask it to "
+                        "return promptly once it has a substantiated finding or has checked the requested paths. "
+                        "Ask for a compact result with the document claim, implementation/test paths and line numbers, "
+                        "and any unchecked scope. Incorporate completion notifications as they arrive. "
+                        "Do not send follow-up messages to poll or hurry a running subagent. Continue independent "
+                        "checks while it works. Once all required checks have returned and the evidence supports "
+                        "a fail verdict, emit the final JSON with all substantiated findings. List still-pending "
+                        "optional scope in unverified_items."
+                    )
                 prompt = "\n\n".join([
                     f"Mode: REVIEW\nTargetFiles (checked_sha={run['current_sha']}):\n{target_list_str}\nGoldfishContext (bounded in-repo reading list):\n{ctx_list_str}",
+                    *job_instructions,
                     persona_text,
                     f"Target Standard:\n{std_text}",
                     "IMPORTANT: Strict read-only. Do NOT modify any file. Prefix each finding with [Blocker], [Major], or [Nit] and include exact file/line references. Set verdict='fail' if any Blocker or Major exists, else 'pass'.",
                     f"Output ONLY a raw JSON object matching: {_pkg()._verifier_schema_hint()}",
                 ])
             att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:{lens}")
-            cand = candidates[lens_profiles.get(lens, spec.get("profile"))]
             jobs.append((lens, att, cand, prompt))
+
+        extended_review = False
+        if "codebase-details" in uncompleted:
+            repo_profile = _pkg().repo_profile.load_run_profile(config, repo, ctx) or {}
+            paths = repo_profile.get("egm_30min_review_paths", [])
+            extended_review = any(_pkg().repo_profile.match_posix_glob(path, paths) for path in spec["target_files"])
 
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (lens, att, cand, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn))
+                (lens, att, cand, pool.submit(
+                    _pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:egm:{lens}", cand, pr, att, now_fn,
+                    **({"extended_egm_review": True} if lens == "codebase-details" and extended_review else {}),
+                    **({"egm_required_jobs": tuple(spec.get("codebase_required_jobs", []))}
+                       if lens == "codebase-details" and cand["executor"] == "opencode" else {}),
+                ))
                 for lens, att, cand, pr in jobs
             ]
             raw_outcomes = [(lens, att, cand, fut.result()) for lens, att, cand, fut in futs]
@@ -208,7 +287,17 @@ def _run_egm_docs(
         needs_retry = False
         for lens, att, cand, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:egm:{lens}", att, cand, st, fn, res))
-            if res.status == "ok":
+            if res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY):
+                deadline_failure = {
+                    **res.structured_output,
+                    "evidence": [*res.structured_output["evidence"], res.stdout_log_path, res.stderr_log_path],
+                }
+                lenses_done[lens] = deadline_failure
+            elif res.error_detail == EGM_DEADLINE_UNVERIFIED:
+                not_run.append(lens)
+                if res.structured_output:
+                    partial_lenses[lens] = res.structured_output
+            elif res.status == "ok":
                 lenses_done[lens] = res.structured_output
                 if lens == "comprehension":
                     para = "\n".join(res.structured_output.get("evidence") or [])
@@ -232,20 +321,26 @@ def _run_egm_docs(
         sub["lenses"] = lenses_done
         sub["lens_retries"] = lens_retries
         sub["not_run"] = not_run
+        if partial_lenses:
+            sub["partial_lenses"] = partial_lenses
         substeps[role] = sub
         ctx["verifier_substeps"] = substeps
 
-        if needs_retry:
+        if needs_retry and deadline_failure is None:
             return attempt_records, "retry", None
 
-    # All lenses either completed or marked not_run
+    unfinished = [lens for lens in lenses if lens not in lenses_done]
     status_rows = "\n".join(
-        f"| `{l}` | {'not run' if l in not_run else 'completed'} |"
+        f"| `{l}` | {'incomplete' if l in unfinished else 'completed'} |"
         for l in lenses
     )
 
-    if not_run:
+    if not_run or deadline_failure is not None:
         raw_findings = [f"[{l}] {f}" for l in lenses if l in lenses_done for f in lenses_done[l].get("findings", [])]
+        raw_findings.extend(
+            f"[{l}, provisional] {finding}"
+            for l in lenses if l in partial_lenses for finding in partial_lenses[l]["findings"]
+        )
         findings_md = "\n".join(f"- {x}" for x in raw_findings) or "- (none)"
         final_report_path.write_text(
             f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
@@ -256,12 +351,18 @@ def _run_egm_docs(
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
-            "verdict": "unverified",
+            "verdict": "fail" if deadline_failure else "unverified",
             "findings": raw_findings or ["one or more EGM lenses marked not run"],
             "checked_sha": run["current_sha"],
-            "evidence": [str(final_report_path), *([str(comp_report_path)] if comp_report_path.is_file() else [])],
-            "unverified_items": [f"egm:{l}:not_run" for l in not_run],
-            "next_action": "re-run failed EGM lenses",
+            "evidence": [
+                str(final_report_path), *([str(comp_report_path)] if comp_report_path.is_file() else []),
+                *((deadline_failure or {}).get("evidence") or []),
+            ],
+            "unverified_items": [
+                *(f"egm:{l}:not_run" for l in unfinished),
+                *((deadline_failure or {}).get("unverified_items") or []),
+            ],
+            "next_action": deadline_failure["next_action"] if deadline_failure else "re-run failed EGM lenses",
         }
         ctx["verification_results"] = results
         return attempt_records, "done", None

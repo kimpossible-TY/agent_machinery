@@ -298,6 +298,35 @@ EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지
 }
 ```
 
+OpenCode의 `codebase-details` 렌즈는 기본 CLI 마감에 도달하면 부모 세션의 마지막 대기 상태를 확인합니다.
+검수 대상 SHA가 일치하고 근거와 파일 위치가 포함된 Blocker 또는 Major 지적을 담은 최종 `fail`
+판정이 있고 필수 하위 작업 지정이 없으면, 이를 로그에 먼저 저장한 뒤 독립 CLI 프로세스 그룹을 종료합니다.
+`codebase_required_jobs`에 필수 하위 작업의 설명을 문자열 배열로 지정할 수 있습니다.
+그 작업을 실제로 시작했고 마감 시 기다리고 있으면 최대 120초를 한 번 추가합니다.
+마감까지 판정을 확정하지 못하면 기존 지적을 보존하고 검수를 `unverified`로 기록합니다.
+
+`codebase-details`는 검수 SHA에서 문서가 인용한 경로를 찾아 `reports/egm/document_references.json`에 저장합니다.
+모델을 호출하기 전에 문서에 인용된 식별자를 검색하고, 구현·테스트 후보의 위치와 발췌를 같은 파일에 저장합니다.
+후보 위치는 검수 프롬프트에도 포함됩니다.
+저장소 프로필의 `egm_30min_review_paths`에 일치하는 대상 문서가 있으면
+`codebase-details`에 30분 상한을 적용합니다. 진행 중인 검수는 15분에 stderr 로그로
+`egm_midpoint`를 남기고 선택 하위 검수도 상한까지 기다립니다. Lagrangian 프로필에는
+Flow Drawer 변경 문서와 정식 명세 경로가 등록돼 있습니다.
+
+하위 검수는 좁은 범위와 파일·줄 번호를 포함한 결과를 요청하고, 완료 알림으로 회수합니다.
+OpenCode가 근거를 갖춘 최종 실패 판정을 내고 선택 하위 검수만 기다리면 runner는 판정을 저장한 뒤
+프로세스 그룹을 종료하고 대기 중이던 범위를 미검증 항목에 기록합니다.
+검색어를 지정하면 해당 요구사항의 문서 줄과 구현·테스트 후보의 파일, 줄 번호, 발췌를 함께 조회할 수 있습니다.
+이 검색을 켜고 끄는 비교 실험에는 검수 명세의 `codebase_search`를 사용합니다. 기본값은 `true`입니다.
+
+```sh
+omb-runner egm-search --repo /path/to/repo --revision COMMIT_SHA \
+  --document docs/design.md --line 42 --term 'keydown' --term 'NumpadAdd' --path-prefix tools
+```
+
+`--line`과 검색 인자를 생략하면 하나 이상의 `--document`에 인용된 경로를 조회합니다. 여러 후보가 일치하거나
+경로를 확인할 수 없는 경우 JSON에 그 상태가 표시됩니다.
+
 #### 보호된 `main` 병합 후보
 
 저장소가 신뢰하는 CI에서 정확한 기준 SHA와 깨끗하게 체크아웃한 후보 SHA를 넘깁니다.

@@ -14,6 +14,7 @@ from . import __version__
 from . import bootstrap
 from .config import RunnerConfig
 from . import dashboard
+from .egm_search import RevisionSearch
 from . import lifecycle
 from . import state_machine as sm
 from . import store
@@ -197,7 +198,32 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_check.add_argument("name", help="Built-in check name")
     p_check.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed through to the check script")
 
+    p_search = sub.add_parser("egm-search", help="Find document references and code candidates at a Git commit")
+    p_search.add_argument("--repo", required=True, type=Path)
+    p_search.add_argument("--revision", required=True)
+    p_search.add_argument("--document", required=True, action="append")
+    p_search.add_argument("--line", type=int)
+    p_search.add_argument("--term", action="append", default=[])
+    p_search.add_argument("--path-prefix", action="append", default=[])
+    p_search.add_argument("--limit", type=int, default=5)
+
     args = parser.parse_args(argv)
+    if args.command == "egm-search":
+        try:
+            search = RevisionSearch(args.repo, args.revision)
+            if args.line is None:
+                if args.term or args.path_prefix:
+                    raise ValueError("--term and --path-prefix require --line")
+                result = search.references(args.document)
+            else:
+                if len(args.document) != 1:
+                    raise ValueError("--line requires exactly one --document")
+                result = search.search(args.document[0], args.line, args.term, args.path_prefix, args.limit)
+        except (OSError, ValueError) as exc:
+            print(f"egm-search: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2))
+        return 0
     config = RunnerConfig.from_env(
         state_dir=Path(args.state_dir) if args.state_dir else None,
         db_path=Path(args.db) if args.db else None,

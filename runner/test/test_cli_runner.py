@@ -7,9 +7,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from omb_runner.adapters import CliRequest
-from omb_runner.cli_runner import parse_retry_after_sec, run_cli
+from omb_runner.cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY, parse_retry_after_sec, run_cli
 from omb_runner.config import RunnerConfig
 
 
@@ -20,6 +21,98 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def test_egm_deadline_requires_a_current_wait_and_bounds_grace(self):
+        def event(kind, **data):
+            return {"type": kind, "sessionID": "parent", **data}
+
+        sha = "a" * 40
+        report = {
+            "role": "Codebase Details Goldfish", "verdict": "fail", "checked_sha": sha,
+            "findings": ["[Major] `guide.md:1` disagrees with the implementation."],
+            "evidence": ["Compared the documented behavior with the code."],
+            "unverified_items": [], "next_action": None,
+        }
+        start = event("step_start")
+        launch = event("tool_use", part={
+            "tool": "subagent",
+            "state": {"status": "completed", "input": {"description": "check docs"},
+                      "metadata": {"metadata": {"sessionID": "child"}}},
+        })
+        wait = event("background_wait", jobs=[{"id": "child", "title": "check docs", "kind": "subagent"}])
+
+        def reply(payload):
+            return [
+                event("text", part={"messageID": "m", "text": json.dumps(payload)}),
+                event("step_finish", part={"messageID": "m", "reason": "stop"}),
+            ]
+
+        def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None):
+            # The child emits a new wait event inside the grace period. It must
+            # not reset the absolute deadline.
+            later_events = reply(report) if finish_after_grace else [wait]
+            followup = "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in later_events)
+            bin_path = _write_exec(root / "mock-opencode", (
+                "import time\n"
+                + "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in events)
+                + "time.sleep(0.5)\n" + followup + ("time.sleep(60)\n" if stop else "")
+            ))
+            cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path, block_on_critical_memory_pressure=False)
+            req = CliRequest(
+                run_id="egm-test", step_name="verify:code-reviewer:finder1" if finder else "verify:docs-auditor:egm:codebase-details",
+                repo_root=str(root), executor="opencode", model="test/model", effort=None, prompt="verify",
+                read_only=True, result_kind="verifier", timeout_sec=6 if early else 0.35,
+                egm_checked_sha=None if finder else sha, egm_required_jobs=required, egm_observe_after_sec=midpoint,
+            )
+            with patch("omb_runner.cli_runner.EGM_BACKGROUND_GRACE_SEC", 0.35):
+                result = run_cli(req, cfg)
+            log = Path(result.stderr_log_path).read_text()
+            return result, log
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "guide.md").write_text("Example\n")
+            result, log = run_case(root, [start, launch, *reply(report), wait])
+            self.assertEqual((result.status, result.error_detail), ("ok", EGM_DEADLINE_FAIL))
+            self.assertEqual(result.structured_output, report)
+            self.assertLess(log.index(EGM_DEADLINE_FAIL), log.index("egm_standalone_termination"))
+
+            result, log = run_case(root, [start, launch, *reply(report), wait], early=True)
+            self.assertEqual((result.status, result.error_detail), ("ok", EGM_REPORT_READY))
+            self.assertEqual(result.structured_output["findings"], report["findings"])
+            self.assertEqual(result.structured_output["unverified_items"], ["Optional subagent pending at report: check docs"])
+            self.assertLess(log.index(EGM_REPORT_READY), log.index("egm_standalone_termination"))
+
+            result, log = run_case(root, [start, launch, *reply(report), wait], early=True, midpoint=1)
+            self.assertEqual(result.error_detail, EGM_DEADLINE_FAIL)
+            self.assertEqual(log.count("egm_midpoint"), 1)
+            self.assertNotIn(EGM_REPORT_READY, log)
+
+            for events, required in (
+                ([start, launch, wait, start], ("check docs",)),
+                ([start, wait], ("check docs",)),
+                ([start, launch, *reply({**report, "checked_sha": "b" * 40}), wait], ()),
+                ([start, launch, *reply({**report, "verdict": "pass"}), wait], ()),
+            ):
+                with self.subTest(events=events):
+                    result, log = run_case(root, events, required)
+                    self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
+                    self.assertNotIn("egm_grace_granted", log)
+
+            result, log = run_case(root, [start, launch, *reply(report), wait], ("check docs",))
+            self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
+            self.assertEqual(result.structured_output, report)
+            self.assertEqual(log.count("egm_grace_granted"), 1)
+
+            result, log = run_case(root, [start, launch, wait], ("check docs",), stop=False, finish_after_grace=True)
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(result.structured_output, report)
+            self.assertEqual(log.count("egm_grace_granted"), 1)
+
+            result, log = run_case(root, [start, launch, *reply(report), wait], finder=True)
+            self.assertEqual(result.error_detail, "cli_timeout_expired")
+            self.assertNotIn("egm_grace_granted", log)
+
     def test_codex_write_readonly_and_resume_argv_and_last_message_parsing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

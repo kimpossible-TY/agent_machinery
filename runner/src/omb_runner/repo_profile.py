@@ -140,6 +140,12 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     if "require_branch_review_on_push" in data and type(data["require_branch_review_on_push"]) is not bool:
         raise ValueError(f"require_branch_review_on_push must be a boolean: {source}")
 
+    extended_paths = data.get("egm_30min_review_paths", [])
+    if not isinstance(extended_paths, list) or any(
+        not isinstance(path, str) or not path.strip() for path in extended_paths
+    ):
+        raise ValueError(f"egm_30min_review_paths must be a list of non-empty strings: {source}")
+
     review_files = data.get("review_context_files")
     if review_files is not None:
         if not isinstance(review_files, list) or any(

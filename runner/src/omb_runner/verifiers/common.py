@@ -315,7 +315,10 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
             disabled.append(cand["id"])
         ctx["disabled_profiles"] = disabled
 
-def _run_fresh_verifier_cli(config: RunnerConfig, run: dict, step_name: str, cand: dict, prompt: str, attempt: int, now_fn) -> tuple[int, int, object]:
+def _run_fresh_verifier_cli(
+    config: RunnerConfig, run: dict, step_name: str, cand: dict, prompt: str,
+    attempt: int, now_fn, *, egm_required_jobs: tuple[str, ...] | None = None, extended_egm_review: bool = False,
+) -> tuple[int, int, object]:
     started_at = int(now_fn())
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
     res = _pkg().run_cli(
@@ -329,12 +332,15 @@ def _run_fresh_verifier_cli(config: RunnerConfig, run: dict, step_name: str, can
             prompt=prompt,
             resume_session_id=None,
             output_schema_path=str(config.verifier_schema_path),
-            timeout_sec=config.default_cli_timeout_sec,
+            timeout_sec=1800 if extended_egm_review else config.default_cli_timeout_sec,
+            egm_observe_after_sec=900 if extended_egm_review else None,
             read_only=True,
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
             quota_group=cand.get("quota_group"),
+            egm_checked_sha=run["current_sha"] if egm_required_jobs is not None else None,
+            egm_required_jobs=egm_required_jobs or (),
         ),
         config,
     )
