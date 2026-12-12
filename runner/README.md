@@ -257,7 +257,10 @@ omb-runner check <name> [extra args...]
 
 저장소 프로필의 `verification_policy`로 단계별 테스트와 독립 검수를 지정합니다.
 `start`의 기본 단계는 `slice`이고, `review`의 기본 단계는 `pr`입니다.
-정책이 없는 저장소의 기존 명령은 기존 기본값을 사용합니다.
+정책이 없는 저장소에서도 독립 검수 전에 작업의 `verification` 명령과 변경 경로에
+해당하는 gating 불변식을 실행합니다. 필수 검사에 실패하면 해당 후보의 검수 모델
+호출을 건너뛰고 gate 결과에 실패 로그를 남깁니다. 경고 규칙만 실패하거나 적용할
+검사가 없으면 요청한 독립 검수를 진행합니다.
 
 ```sh
 omb-runner start --repo "$repo" --plan "$plan" --task-id "$task" --stage slice --preview-policy

@@ -86,6 +86,61 @@ class PolicyPreflightTests(unittest.TestCase):
             ])
         return status, json.loads(stdout.getvalue())
 
+    def test_review_without_policy_checks_matching_invariants_before_finders(self):
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True)
+        candidate = self.git("rev-parse", "HEAD")
+        for name, path, command, expected_checks, expected_models in (
+            ("failure", "code.py", "false", 1, 0),
+            ("pass", "code.py", "true", 1, 2),
+            ("unmatched", "other.py", "false", 0, 2),
+        ):
+            with self.subTest(name=name):
+                (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+                    "name": "check-code", "when_paths": [path], "commands": [command],
+                    "scope": "gating", "enforcement": "block",
+                }]}))
+                response = CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                    stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                    structured_output={"role": "finder", "verdict": "pass", "findings": [],
+                                       "checked_sha": candidate, "evidence": ["code.py"],
+                                       "unverified_items": [], "next_action": None},
+                )
+                with patch.object(verifiers, "run_cli", return_value=response) as model, patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    wraps=state_machine.integrations.run_verification_command,
+                ) as check, redirect_stdout(io.StringIO()) as stdout:
+                    rc = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                                   "--base", "main", "--run-id", name, "--verify-deep-code"])
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(rc, int(name == "failure"), result)
+                self.assertEqual(check.call_count, expected_checks)
+                self.assertEqual(model.call_count, expected_models)
+                if name == "pass":
+                    for call in model.call_args_list:
+                        self.assertIn("policy-invariant-1-0.log", call.args[0].prompt)
+
+    def test_task_command_without_policy_blocks_before_review(self):
+        head = self.git("rev-parse", "HEAD")
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        context = {
+            "task_snapshot": {"verification": ["exit 7"], "write_paths": ["code.py"]},
+            "verification_roles": ["code-reviewer"],
+        }
+        with closing(store.connect(config.db_path)) as conn:
+            run = store.create_run(conn, run_id="plan-only", plan_id="p", task_id="t",
+                                   repo_root=str(self.repo), base_sha=head, context=context,
+                                   max_retries=0, now=1)
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                run = store.commit_step(conn, run["run_id"], next_state=state, reason="fixture",
+                                        current_sha=head, context=context, now=1)
+            with patch.object(state_machine, "run_cli", side_effect=AssertionError("model invoked")):
+                run = state_machine._handle_verifying(conn, config, run, lambda: 2)
+        self.assertEqual(run["state"], "GATING")
+        failure, = run["context"]["verification_preflight"]["failures"]
+        self.assertEqual((failure["command"], failure["exit_code"]), ("exit 7", 7))
+
     def test_failed_policy_command_blocks_before_required_model_verification(self):
         self.set_policy(pr_commands=["false"])
         verify_spec = self.root / "verify.json"

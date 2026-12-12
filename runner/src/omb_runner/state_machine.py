@@ -2051,11 +2051,21 @@ def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, 
     return invariant_results, warnings, failures
 
 
-def _policy_preflight(conn, config, run, ctx, now_fn):
+def _verification_preflight(conn, config, run, ctx, now_fn):
     now = int(now_fn())
     run_id = run["run_id"]
     number = store.next_attempt_number(conn, run_id, "verify:preflight")
-    stage = ctx["verification_plan"]["stage"]
+    policy = ctx.get("verification_policy")
+    commands = list(ctx["task_snapshot"].get("verification", []))
+    try:
+        profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+    except (ValueError, OSError) as exc:
+        ctx["verification_plan_error"] = str(exc)
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_repo_profile",
+                                 context=ctx, now=now)
+    if policy is None and not commands and not (profile or {}).get("invariant_rules"):
+        return None
+    stage = ctx.get("verification_plan", {}).get("stage")
     base_sha = (ctx.get("review_base_sha") if stage != "slice" else None) or run["base_sha"]
     rc, status, _ = integrations.repo_status(config, run["repo_root"])
     if rc or not status or status.get("status") != "ok":
@@ -2087,24 +2097,21 @@ def _policy_preflight(conn, config, run, ctx, now_fn):
             path for change in snapshot.get("changes", [])
             for key in ("path", "original_path") if (path := change.get(key))
         )
-    try:
-        plan = _verification_plan(
-            ctx["verification_policy"], stage, paths, ctx["explicit_verification_specs"], base_sha,
-        )
-    except (ValueError, RunnerError) as exc:
-        ctx["verification_plan_error"] = str(exc)
-        return store.commit_step(
-            conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
-            context=ctx, now=now,
-        )
-    ctx["verification_plan"] = plan
-    ctx["verification_specs"] = plan["verification_specs"]
-    ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
-    commands = list(dict.fromkeys([*ctx["task_snapshot"].get("verification", []), *plan["test_commands"]]))
-    results, failures = _run_plan_commands(
-        config, run, ctx, commands, f"policy-preflight-{number}", base_sha=base_sha,
-    )
-    profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+    if policy is not None:
+        try:
+            plan = _verification_plan(
+                policy, ctx["verification_plan"]["stage"], paths, ctx["explicit_verification_specs"], base_sha,
+            )
+        except (ValueError, RunnerError) as exc:
+            ctx["verification_plan_error"] = str(exc)
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
+                context=ctx, now=now,
+            )
+        ctx["verification_plan"] = plan
+        ctx["verification_specs"] = plan["verification_specs"]
+        ctx["verification_roles"] = [spec["role"] for spec in plan["verification_specs"]]
+        commands = list(dict.fromkeys([*commands, *plan["test_commands"]]))
     invariant_paths = paths
     if invariant_paths is not None:
         invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
@@ -2115,6 +2122,11 @@ def _policy_preflight(conn, config, run, ctx, now_fn):
         [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]
         if invariant_paths is None else
         repo_profile.match_invariant_rules(profile, invariant_paths, scope="gating")
+    )
+    if policy is None and not commands and not invariant_rules:
+        return None
+    results, failures = _run_plan_commands(
+        config, run, ctx, commands, f"policy-preflight-{number}", base_sha=base_sha if policy is not None else None,
     )
     invariant_results, warnings, invariant_failures = _run_invariant_commands(
         config, run, profile, invariant_rules, base_sha, f"policy-invariant-{number}",
@@ -2144,8 +2156,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
-    if "verification_policy" in ctx and not ctx.get("verification_preflight"):
-        return _policy_preflight(conn, config, run, ctx, now_fn)
+    if not ctx.get("verification_preflight"):
+        transition = _verification_preflight(conn, config, run, ctx, now_fn)
+        if transition is not None:
+            return transition
     preflight = ctx.get("verification_preflight")
     if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
         return store.commit_step(
@@ -2821,7 +2835,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     else:
         sorted_touched = sorted(touched_paths_set)
-        if preflight:
+        if preflight and ("verification_policy" in ctx or preflight["base_sha"] == touched_base_sha):
             invariant_results = preflight["invariant_results"]
             warnings.extend(preflight["warnings"])
         else:
