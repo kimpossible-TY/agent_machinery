@@ -6,7 +6,7 @@ import dataclasses
 import json
 
 from test_observer import (
-    ObserverTestBase, ObserverError, NOW, SHA_A, SHA_B, FP_F, FP_G,
+    Reader, ObserverTestBase, ObserverError, NOW, SHA_A, SHA_B, FP_F, FP_G,
     ShadowEvaluator, events_mod, server_mod,
 )
 
@@ -27,6 +27,23 @@ class IntegrationTests(ObserverTestBase):
                 self.assertEqual(item["execution"]["model"], expected)
                 self.assertEqual(item["attempts"][-1]["exit_code"], 7)
                 self.assertEqual(item["execution"]["finished_at"], 1000)
+
+    def test_cursor_signing_counts_toward_call_deadline(self):
+        self.paused_run("first")
+        self.paused_run("second")
+        reader = Reader(self.config, time_fn=self.clock.time, monotonic_fn=self.clock.time)
+        sign = reader._encode_cursor
+
+        def slow_sign(payload):
+            token = sign(payload)
+            self.clock.now += 3
+            return token
+
+        reader._encode_cursor = slow_sign
+        for call in (reader.list_events, reader.list_runs):
+            with self.subTest(call=call.__name__), self.assertRaises(ObserverError) as error:
+                call("lagrangian", limit=1)
+            self.assertEqual(error.exception.code, "deadline_exceeded")
 
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)

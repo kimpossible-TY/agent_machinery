@@ -684,7 +684,7 @@ class Reader:
             # replacing any values in the frozen projection with newer facts.
             with self._connect(deadline) as conn:
                 allowed = self._fetch_runs_by_ids(conn, [r["run_id"] for r in page], deadline)
-            return self._page(_iso_z(snapshot.created_at), [r for r in page if r["run_id"] in allowed], page_size, more, token)
+            return self._page(_iso_z(snapshot.created_at), [r for r in page if r["run_id"] in allowed], page_size, more, token, deadline)
 
         state = _validate_state(state)
         page_size = _validate_limit(limit)
@@ -703,7 +703,7 @@ class Reader:
             token = self._encode_cursor({"v": 1, "k": "runs", "g": self.config.source_generation,
                 "p": project, "pr": self.config.principal, "state": state,
                 "s": snapshot.snapshot_id, "offset": page_size, "limit": page_size})
-        return self._page(observed_at, items[:page_size], page_size, more, token)
+        return self._page(observed_at, items[:page_size], page_size, more, token, deadline)
 
     def get_run(self, project: Any, run_id: Any) -> dict:
         deadline = self._deadline()
@@ -734,10 +734,11 @@ class Reader:
             # A scoped but malformed row fails closed and is indistinguishable
             # from a missing run to the caller.
             raise ObserverError("not_found")
+        source = self._source()
         deadline.check()
         return {
             "schema_version": SCHEMA_VERSION,
-            "source": self._source(),
+            "source": source,
             "observed_at": observed_at,
             "item": item,
         }
@@ -775,10 +776,13 @@ class Reader:
         limit: int,
         has_more: bool,
         next_cursor: str | None,
+        deadline: Deadline,
     ) -> dict:
+        source = self._source()
+        deadline.check()
         return {
             "schema_version": SCHEMA_VERSION,
-            "source": self._source(),
+            "source": source,
             "observed_at": observed_at,
             "items": items,
             "page": {
@@ -1338,14 +1342,4 @@ class Reader:
             "last_id": self.event_id(stats["last"]) if has_more else None,
             "limit": page_size,
         })
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "source": self._source(),
-            "observed_at": observed_at,
-            "items": items,
-            "page": {
-                "limit": page_size,
-                "has_more": has_more,
-                "next_cursor": next_cursor,
-            },
-        }
+        return self._page(observed_at, items, page_size, has_more, next_cursor, deadline)
