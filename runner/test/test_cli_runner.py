@@ -73,7 +73,8 @@ class CliRunnerTests(unittest.TestCase):
             (root / "guide.md").write_text("Example\n")
             result, log = run_case(root, [start, launch, *reply(report), wait])
             self.assertEqual((result.status, result.error_detail), ("ok", EGM_DEADLINE_FAIL))
-            self.assertEqual(result.structured_output, report)
+            self.assertEqual(result.structured_output["findings"], report["findings"])
+            self.assertEqual(result.structured_output["unverified_items"], ["Optional subagent pending at report: check docs"])
             self.assertLess(log.index(EGM_DEADLINE_FAIL), log.index("egm_standalone_termination"))
 
             result, log = run_case(root, [start, launch, *reply(report), wait], early=True)
@@ -84,6 +85,7 @@ class CliRunnerTests(unittest.TestCase):
 
             result, log = run_case(root, [start, launch, *reply(report), wait], early=True, midpoint=1)
             self.assertEqual(result.error_detail, EGM_DEADLINE_FAIL)
+            self.assertEqual(result.structured_output["unverified_items"], ["Optional subagent pending at report: check docs"])
             self.assertEqual(log.count("egm_midpoint"), 1)
             self.assertNotIn(EGM_REPORT_READY, log)
 

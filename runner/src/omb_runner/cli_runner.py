@@ -307,6 +307,16 @@ def _can_keep_egm_failure(req: CliRequest, progress: OpenCodeReviewProgress, rep
     )
 
 
+def _with_pending_egm_jobs(report: dict, progress: OpenCodeReviewProgress) -> dict:
+    return {
+        **report,
+        "unverified_items": [
+            *report["unverified_items"],
+            *(f"Optional subagent pending at report: {title}" for title in sorted(set(progress.waiting_jobs.values()))),
+        ],
+    }
+
+
 def _egm_background_failure(req: CliRequest, stdout_path: Path, err_f: BinaryIO) -> dict | None:
     # Avoid replaying a potentially large JSONL stream on ordinary exploration turns.
     try:
@@ -320,13 +330,7 @@ def _egm_background_failure(req: CliRequest, stdout_path: Path, err_f: BinaryIO)
     report = _checked_egm_report(req, progress)
     if not _can_keep_egm_failure(req, progress, report):
         return None
-    report = {
-        **report,
-        "unverified_items": [
-            *report["unverified_items"],
-            *(f"Optional subagent pending at report: {title}" for title in sorted(set(progress.waiting_jobs.values()))),
-        ],
-    }
+    report = _with_pending_egm_jobs(report, progress)
     _log_review_deadline(
         err_f, EGM_REPORT_READY, session_id=progress.session_id, jobs=progress.waiting_jobs,
         report_timestamp_ms=progress.report_timestamp, report=report,
@@ -360,6 +364,8 @@ def _review_deadline(
     report = _checked_egm_report(req, progress)
     confirmed_fail = _can_keep_egm_failure(req, progress, report)
     result = EGM_DEADLINE_FAIL if confirmed_fail else EGM_DEADLINE_UNVERIFIED
+    if confirmed_fail:
+        report = _with_pending_egm_jobs(report, progress)
     # Record the validated result before signaling the standalone CLI and its jobs.
     _log_review_deadline(
         err_f, result, session_id=progress.session_id, jobs=waiting,
