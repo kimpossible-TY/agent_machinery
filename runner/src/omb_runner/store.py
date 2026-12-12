@@ -89,6 +89,23 @@ CREATE TABLE IF NOT EXISTS transition_events (
   attempt_id       INTEGER REFERENCES step_attempts(id)
 );
 
+-- A deletion rotates only the owning project's retention marker. Legacy
+-- repo_root keys stay distinct from canonical paths, matching reader scope.
+CREATE TABLE IF NOT EXISTS transition_retention (
+  canonical INTEGER NOT NULL,
+  project_root TEXT NOT NULL,
+  marker TEXT NOT NULL,
+  PRIMARY KEY (canonical, project_root)
+);
+CREATE TRIGGER IF NOT EXISTS mark_transition_deletion
+AFTER DELETE ON transition_events
+BEGIN
+  INSERT INTO transition_retention(canonical, project_root, marker)
+    SELECT canonical_repo_root IS NOT NULL, COALESCE(canonical_repo_root, repo_root), hex(randomblob(16))
+    FROM runs WHERE run_id = OLD.run_id
+    ON CONFLICT(canonical, project_root) DO UPDATE SET marker = excluded.marker;
+END;
+
 CREATE TABLE IF NOT EXISTS resource_leases (
   resource_key     TEXT PRIMARY KEY,
   run_id           TEXT NOT NULL REFERENCES runs(run_id),

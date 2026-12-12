@@ -96,7 +96,13 @@ current row plus its latest attempt, while `list_events` reports immutable
   takes a fresh scoped snapshot.
 * Event cursors are signed and stateless, survive restart with the same secret
   and source, can be used after an empty poll, and yield `cursor_expired` on a
-  retention gap or source replacement. Callers resnapshot by omitting `after`.
+  retention gap or source replacement. The runner writer rotates a project-scoped
+  retention marker in the event deletion transaction. Any committed deletion in
+  scope expires previous cursors, including a deletion between two empty polls.
+  Rolled-back and other-project deletes preserve the cursor. The observer returns
+  `unsupported_schema` for event replay until the upgraded writer installs the
+  tracker. Start a fresh scoped scan on upgrade. Earlier deleted history cannot
+  be reconstructed. Callers resnapshot by omitting `after`.
 * Liveness: terminal runs are `historical`; paused runs are `paused`; an active
   run with a dead owner PID is `stale`; a missing/stale/weak heartbeat or no
   matching open attempt is `unknown`; a live owner with heartbeat under **300

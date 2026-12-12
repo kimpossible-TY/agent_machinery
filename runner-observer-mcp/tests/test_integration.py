@@ -77,6 +77,36 @@ class IntegrationTests(ObserverTestBase):
         result = self.call(server, "get_run", run_id="slow")
         self.assertEqual(result["error"]["code"], "deadline_exceeded")
 
+    def test_unseen_deletion_expires_only_the_committed_project_cursor(self):
+        self.paused_run("mine")
+        reader = self.reader()
+        cursor = reader.list_events("lagrangian")["page"]["next_cursor"]
+        cursor = reader.list_events("lagrangian", after=cursor)["page"]["next_cursor"]
+        self.add_run("other", canonical="/other")
+        other = self.add_event("other", "EXECUTING", "PAUSED_APPROVAL")
+        self.conn.execute("DELETE FROM transition_events WHERE seq=?", (other,))
+        self.conn.commit()
+        missed = self.add_event("mine", "EXECUTING", "PAUSED_APPROVAL")
+        self.add_event("mine", "PAUSED_APPROVAL", "EXECUTING")
+        self.conn.execute("DELETE FROM transition_events WHERE seq=?", (missed,))
+        self.conn.rollback()
+        self.assertEqual(reader.list_events("lagrangian", after=cursor)["items"][0]["seq"], missed)
+        self.conn.execute("DELETE FROM transition_events WHERE seq=?", (missed,))
+        self.conn.commit()
+        with self.assertRaisesRegex(ObserverError, "cursor_expired"):
+            self.reader().list_events("lagrangian", after=cursor)
+        fresh = reader.list_events("lagrangian")
+        self.assertEqual(reader.list_events("lagrangian", after=fresh["page"]["next_cursor"])["items"], [])
+
+    def test_legacy_database_requires_writer_upgrade_for_event_replay(self):
+        self.paused_run("legacy")
+        self.conn.execute("DROP TRIGGER mark_transition_deletion")
+        self.conn.commit()
+        reader = self.reader()
+        self.assertEqual(reader.get_run("lagrangian", "legacy")["item"]["run_id"], "legacy")
+        with self.assertRaisesRegex(ObserverError, "unsupported_schema"):
+            reader.list_events("lagrangian")
+
     def store(self):
         store = events_mod.ShadowStore(self.tmpdir / "shadow.db", time_fn=self.clock.time)
         self.addCleanup(store.close)

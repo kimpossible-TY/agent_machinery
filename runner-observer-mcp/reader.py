@@ -207,10 +207,11 @@ class Deadline:
         self._monotonic = monotonic_fn
         self._budget = float(budget)
         self._start = monotonic_fn()
+        self.source_key: str | None = None
 
-    def bind_source(self, reader):
+    def bind_source(self, reader: Reader) -> None:
         key = reader._source_key()
-        if getattr(self, "source_key", key) != key:
+        if self.source_key is not None and self.source_key != key:
             raise ObserverError("cursor_expired")
         self.source_key = key
         self.check()
@@ -1303,6 +1304,20 @@ class Reader:
 
         scope_sql, scope_params = self._scope_sql()
         with self._connect(deadline) as conn:
+            tracker = self._fetchone(conn,
+                "SELECT COUNT(*) AS n FROM sqlite_master WHERE "
+                "(type='table' AND name='transition_retention') OR "
+                "(type='trigger' AND name='mark_transition_deletion' AND tbl_name='transition_events')",
+                (), deadline)
+            if tracker["n"] != 2:
+                raise ObserverError("unsupported_schema")
+            markers = self._fetchall(conn,
+                "SELECT canonical, project_root, marker FROM transition_retention WHERE "
+                "(canonical=1 AND project_root IN (?,?)) OR (canonical=0 AND project_root=?) "
+                "ORDER BY canonical, project_root", scope_params, deadline)
+            retention = self._sign(json.dumps([tuple(row) for row in markers]).encode())
+            if payload is not None and payload.get("retention") != retention:
+                raise ObserverError("cursor_expired")
             anchor = payload.get("anchor") if payload else None
             if anchor:
                 matches = self._fetchall(conn,
@@ -1346,6 +1361,7 @@ class Reader:
         next_cursor = self._encode_cursor({
             "v": 1,
             "k": "events",
+            "retention": retention,
             "source_key": deadline.source_key,
             "g": self.config.source_generation,
             "p": self.config.project,
