@@ -1578,9 +1578,18 @@ class Case7RepositoryContractTest(ObserverTestBase):
                 self.assertIn(needle.lower(), lowered)
 
     def test_git_diff_check_passes(self) -> None:
+        # Merge preflight mounts only the candidate tree. Stage its delivered
+        # sources in a temporary index so this also checks a clean checkout
+        # without depending on the host worktree's private Git directory.
+        repo = self.tmpdir / "hygiene"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        git = ["git", "--git-dir", str(repo / ".git"), "--work-tree", str(REPO_ROOT)]
+        paths = [str(p.relative_to(REPO_ROOT)) for p in sorted(PACKAGE_ROOT.rglob("*"))
+                 if p.is_file() and p.suffix in {".md", ".py"}]
+        subprocess.run([*git, "add", "--", *paths], cwd=REPO_ROOT, check=True)
         proc = subprocess.run(
-            ["git", "diff", "--check"],
-            cwd=str(REPO_ROOT),
+            [*git, "diff", "--cached", "--check"],
+            cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
