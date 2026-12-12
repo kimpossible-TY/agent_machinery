@@ -320,3 +320,44 @@ class IntegrationTests(ObserverTestBase):
         shared = definitions(REPO_ROOT / "runner-observer-mcp/mcp_stdio.py")
         self.assertEqual(set(shared), names)
         self.assertEqual(shared, definitions(REPO_ROOT / "revmux-results-mcp/server.py"))
+
+    def test_empty_trusted_integer_poll_preserves_position(self):
+        self.add_run("run")
+        seq = self.add_event("run", "INIT", "PLAN_VALIDATED")
+        reader = self.reader()
+        cursor = reader.list_events("lagrangian", after=seq)["page"]["next_cursor"]
+        self.assertEqual(reader.list_events("lagrangian", after=cursor)["items"], [])
+
+    def test_new_occurrence_invalidates_old_before_new_proof(self):
+        self.paused_run("moving")
+        view = self.reader().get_run("lagrangian", "moving")
+        item = view["item"]
+        proof = events_mod.Evidence("moving", item["pause"]["occurrence"], item["current_sha"], NOW,
+                                    generation="gen-1", project="lagrangian")
+        store = self.store()
+        display = store.deliver(view, proof)["display_id"]
+        self.add_event("moving", "PAUSED_APPROVAL", "VERIFYING")
+        self.add_event("moving", "VERIFYING", "PAUSED_APPROVAL")
+        self.assertFalse(store.deliver(self.reader().get_run("lagrangian", "moving"), None)["display"])
+        self.assertEqual(store.acknowledge(display)["ack"], "closed")
+
+    def test_expired_unacknowledged_lease_can_retry_but_ack_stays_deduped(self):
+        self.paused_run("lease")
+        reader, store = self.reader(), self.store()
+        item = reader.get_run("lagrangian", "lease")["item"]
+        proof = events_mod.Evidence("lease", item["pause"]["occurrence"], item["current_sha"], NOW,
+                                    generation="gen-1", project="lagrangian")
+        provider = events_mod.StaticEvidenceProvider({"lease": proof})
+        observer = ShadowEvaluator(reader, store, provider, time_fn=self.clock.time)
+        old = observer.observe("lagrangian")[0]["display_id"]
+        self.clock.now += 901
+        provider.set(dataclasses.replace(proof, observed_at=self.clock.now))
+        fresh = observer.observe("lagrangian")[0]["display_id"]
+        self.assertNotEqual(fresh, old)
+        self.assertEqual(store.acknowledge(old)["ack"], "closed")
+        self.assertEqual(observer.acknowledge(fresh)["ack"], "recorded")
+        self.assertEqual(observer.observe("lagrangian"), [])
+        provider.set(dataclasses.replace(proof, candidate_sha=SHA_B, observed_at=self.clock.now))
+        observer.observe("lagrangian")
+        self.assertEqual(store.get(fresh)["state"], "closed")
+        self.assertIsNotNone(store.get(fresh)["acknowledged_at"])

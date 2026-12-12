@@ -26,6 +26,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 from typing import Any, Callable, Protocol
 
 from reader import (
@@ -303,6 +304,11 @@ class ShadowStore:
         row = self._row(display_id)
         return dict(row) if row is not None else None
 
+    def confirmed_active(self, generation):
+        return self._conn.execute(
+            "SELECT display_id FROM shadow_requests WHERE source_generation=? AND acknowledged_at IS NOT NULL "
+            "AND state NOT IN ('closed','historical')", (generation,)).fetchall()
+
     def latest_for_key(
         self, generation: str, occurrence: int, recipient: str
     ) -> sqlite3.Row | None:
@@ -440,6 +446,16 @@ class ShadowStore:
         if occurrence is None:
             occurrence = _safe_int((item.get("last_event") or {}).get("seq"), minimum=0)
 
+        if occurrence is not None:
+            newest = self._conn.execute(
+                "SELECT MAX(occurrence) FROM shadow_requests WHERE source_generation=? AND run_id=?",
+                (generation, run_id)).fetchone()[0]
+            if newest is not None and newest > occurrence:
+                return _suppressed("stale_occurrence", item=item)
+            for prior in self.active_for_run(generation, run_id):
+                if prior["occurrence"] < occurrence:
+                    self._close(prior["display_id"], "superseded", ts)
+
         if not decision["display"]:
             if (
                 decision["reason"] == "not_paused"
@@ -456,7 +472,9 @@ class ShadowStore:
         occurrence = decision["occurrence"]
         assert evidence is not None
         key_row = self.latest_for_key(generation, occurrence, recipient)
-        if key_row is not None:
+        renew = (key_row is not None and key_row["close_reason"] == "expired"
+                 and key_row["acknowledged_at"] is None and self._same_evidence(key_row, evidence))
+        if key_row is not None and not renew:
             display_id = key_row["display_id"]
             if key_row["acknowledged_at"] is not None:
                 if not self._same_evidence(key_row, evidence):
@@ -472,18 +490,13 @@ class ShadowStore:
                         "display_id": display_id, "close_reason": "evidence_changed"}
             return {**decision, "display_id": display_id, "duplicate": False}
 
-        prior = self.open_for_run(generation, run_id)
-        if prior is not None:
-            prior_occurrence = int(prior["occurrence"])
-            if prior_occurrence > occurrence:
-                return _suppressed("stale_occurrence", item=item)
-            if prior_occurrence < occurrence:
-                self._close(prior["display_id"], "superseded", ts)
-
         fingerprint = evidence.fingerprint
         display_id = self._display_id(
             generation, occurrence, recipient, evidence.candidate_sha, fingerprint
         )
+        if renew:
+            # Late acknowledgements for the expired lease must stay closed.
+            display_id = uuid.uuid4().hex
         self._insert(
             display_id=display_id,
             generation=generation,
@@ -791,7 +804,14 @@ class ShadowEvaluator:
         generation = self.reader.config.source_generation
         decisions = []
         self.store.expire(now=self._now())
-        for event in self.store.ingest(self.reader, project, limit):
+        pending = self.store.ingest(self.reader, project, limit)
+        for row in self.store.confirmed_active(generation):
+            try:
+                self._recheck_target(row["display_id"])
+            except ObserverError as exc:
+                if exc.code not in ("evidence_unavailable", "source_unavailable", "deadline_exceeded"):
+                    raise
+        for event in pending:
             run_id, seq = event["run_id"], event["seq"]
             try:
                 view = self.reader.get_run(project, run_id)
@@ -845,6 +865,11 @@ class ShadowEvaluator:
                 raise
             return
         now = self._now()
+        item = view["item"]
+        if ((item.get("pause") or {}).get("occurrence") != row["occurrence"]
+            or item["current_sha"] != row["candidate_sha"]):
+            self.store._close(display_id, "superseded", now)
+            return
         evidence = self.provider.current(row["run_id"], now)
         decision = evaluate_notification(view, evidence, now=now)
         if decision["reason"] in ("missing_evidence", "stale_evidence", "future_evidence"):

@@ -1300,9 +1300,11 @@ class Reader:
                 else:
                     raise ObserverError("cursor_expired")
             elif after_seq:
-                if not self._fetchone(conn, f"SELECT seq FROM transition_events JOIN runs USING(run_id) WHERE seq=? AND {scope_sql}",
-                                      (after_seq, *scope_params), deadline):
+                marker = self._fetchone(conn, f"SELECT at FROM transition_events JOIN runs USING(run_id) WHERE seq=? AND {scope_sql}",
+                                        (after_seq, *scope_params), deadline)
+                if marker is None:
                     raise ObserverError("cursor_expired")
+                anchor = {"at": _safe_int(marker["at"]), "id": self.event_id(after_seq)}
             tail_sql = f"FROM transition_events e JOIN runs r USING(run_id) WHERE e.seq > ? AND {scope_sql}"
             tail_params = (after_seq, *scope_params)
             if payload and payload.get("remaining"):
