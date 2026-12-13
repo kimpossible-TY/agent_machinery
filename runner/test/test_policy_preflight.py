@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shlex
+import sys
 import tempfile
 import time
 import unittest
@@ -93,16 +95,20 @@ class PolicyPreflightTests(unittest.TestCase):
         profiles = self.state / "repo-profiles"
         profiles.mkdir(parents=True)
         candidate = self.git("rev-parse", "HEAD")
+        (self.repo / "preflight_fixture.py").write_text("value = 1\n")
         for name, path, command, expected_checks, expected_models in (
             ("failure", "code.py", "false", 1, 0),
-            ("pass", "code.py", "true", 1, 2),
+            ("pass", "code.py", f'{shlex.quote(sys.executable)} -c "import preflight_fixture"', 1, 2),
             ("unmatched", "other.py", "false", 0, 2),
+            ("profile-changed", "code.py", "true", 2, 2),
         ):
             with self.subTest(name=name):
-                (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+                profile_path = profiles / "repo.json"
+                rule = {
                     "name": "check-code", "when_paths": [path], "commands": [command],
                     "scope": "gating", "enforcement": "block",
-                }]}))
+                }
+                profile_path.write_text(json.dumps({"invariant_rules": [rule]}))
                 response = CliResult(
                     status="ok", exit_code=0, session_id=None, stdout_log_path=None,
                     stderr_log_path=None, error_detail=None, retry_after_sec=None,
@@ -110,19 +116,78 @@ class PolicyPreflightTests(unittest.TestCase):
                                        "checked_sha": candidate, "evidence": ["code.py"],
                                        "unverified_items": [], "next_action": None},
                 )
-                with patch.object(verifiers, "run_cli", return_value=response) as model, patch.object(
+                def review_model(request, config):
+                    if name == "profile-changed":
+                        profile_path.write_text(json.dumps({
+                            "invariant_rules": [dict(rule, commands=["false"])],
+                        }))
+                    return response
+
+                with patch.object(verifiers, "run_cli", side_effect=review_model) as model, patch.object(
                     state_machine.integrations, "run_verification_command",
                     wraps=state_machine.integrations.run_verification_command,
                 ) as check, redirect_stdout(io.StringIO()) as stdout:
                     rc = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
                                    "--base", "main", "--run-id", name, "--verify-deep-code"])
                 result = json.loads(stdout.getvalue())
-                self.assertEqual(rc, int(name == "failure"), result)
+                self.assertEqual(rc, int(name in ("failure", "profile-changed")), result)
                 self.assertEqual(check.call_count, expected_checks)
                 self.assertEqual(model.call_count, expected_models)
                 if name == "pass":
                     for call in model.call_args_list:
                         self.assertIn("policy-invariant-1-0.log", call.args[0].prompt)
+
+    def test_writable_verifier_rechecks_ignored_input_without_policy(self):
+        self.assert_writable_verifier_rechecks_ignored_input("standard")
+
+    def test_gui_build_rechecks_ignored_input_without_policy(self):
+        self.assert_writable_verifier_rechecks_ignored_input("gui-background")
+
+    def assert_writable_verifier_rechecks_ignored_input(self, strategy):
+        (self.repo / ".git" / "info" / "exclude").write_text("generated.txt\n")
+        (self.repo / "generated.txt").write_text("old input\n")
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+            "name": "check-code", "when_paths": ["code.py"], "commands": ["cat generated.txt"],
+            "scope": "gating", "enforcement": "block",
+        }]}))
+        spec = self.root / "writable.json"
+        spec.write_text(json.dumps([{
+            "role": "code-tester", "read_only": False, "profile": "test-profile", "strategy": strategy,
+        }]))
+        candidate = self.git("rev-parse", "HEAD")
+
+        def review_model(request, config):
+            (self.repo / "generated.txt").write_text("new input\n")
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={"role": "code-tester", "verdict": "pass", "findings": [],
+                                   "checked_sha": candidate, "evidence": ["code.py"],
+                                   "unverified_items": [], "next_action": None},
+            )
+
+        def gui_verifier(conn, config, run, ctx, spec, **kwargs):
+            result = review_model(None, config)
+            ctx["verification_results"][spec["role"]] = result.structured_output
+            return [], "done", None
+
+        with patch.object(state_machine, "run_cli", side_effect=review_model) as model, patch.object(
+            verifiers, "run_specialized_verifier", side_effect=gui_verifier,
+        ) as gui, patch.object(
+            state_machine.integrations, "run_verification_command",
+            wraps=state_machine.integrations.run_verification_command,
+        ) as check, redirect_stdout(io.StringIO()) as stdout:
+            rc = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                           "--base", "main", "--verify-spec", str(spec)])
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(model.call_count, int(strategy == "standard"))
+        self.assertEqual(gui.call_count, int(strategy == "gui-background"))
+        self.assertEqual(check.call_count, 2)
+        evidence, = result["gate_summary"]["checks"]["repo_invariants"]
+        self.assertEqual(Path(evidence["log_path"]).read_text().strip(), "new input")
 
     def test_task_command_without_policy_blocks_before_review(self):
         head = self.git("rev-parse", "HEAD")

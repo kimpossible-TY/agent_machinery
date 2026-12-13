@@ -97,6 +97,7 @@ STAGED_TOOL = {
 }
 
 
+# Embedded from runner-observer-mcp/mcp_stdio.py for standalone distribution.
 def reject_constant(_):
     raise ValueError("Non-JSON number")
 
@@ -127,6 +128,27 @@ def decode_json(raw):
                 check(child)
     check(value)
     return value
+
+
+def request_frames(reader, max_bytes):
+    """Yield (request, None) or (None, JSON-RPC error code) per input frame."""
+    while True:
+        raw = reader.readline(max_bytes + 1)
+        if not raw:
+            return
+        if len(raw) > max_bytes:
+            while raw and not raw.endswith(b"\n"):
+                raw = reader.readline(max_bytes + 1)
+            yield None, -32600
+            continue
+        try:
+            if not raw.endswith(b"\n"):
+                raise ValueError("Missing delimiter")
+            request = decode_json(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            yield None, -32700
+        else:
+            yield request, None
 
 
 def encoded(value):
@@ -705,24 +727,11 @@ class Server:
 
 def serve(reader, writer, *, generated_mock=False, approved_only=False, staged_root=None):
     server = Server(generated_mock=generated_mock, approved_only=approved_only, staged_root=staged_root)
-    while True:
-        raw = reader.readline(MAX_MESSAGE_BYTES + 1)
-        if not raw:
-            return
-        if len(raw) > MAX_MESSAGE_BYTES:
-            # Drain one oversize frame without retaining the untrusted payload.
-            while raw and not raw.endswith(b"\n"):
-                raw = reader.readline(MAX_MESSAGE_BYTES + 1)
-            response = rpc_error(None, -32600, "Message too large")
+    for message, error in request_frames(reader, MAX_MESSAGE_BYTES):
+        if error is not None:
+            response = rpc_error(None, error, "Message too large" if error == -32600 else "Parse error")
         else:
-            try:
-                if not raw.endswith(b"\n"):
-                    raise ValueError("Missing delimiter")
-                message = decode_json(raw)
-            except (ValueError, UnicodeError, RecursionError):
-                response = rpc_error(None, -32700, "Parse error")
-            else:
-                response = server.handle(message)
+            response = server.handle(message)
         if response is not None:
             writer.write((encoded(response) + "\n").encode("utf-8"))
             writer.flush()
