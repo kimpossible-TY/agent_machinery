@@ -108,3 +108,14 @@ def test_multiline_ref_is_not_a_second_theorem_definition(book, capsys):
     assert json.loads(capsys.readouterr().out)["changes"] == []
     baseline = (book / "rules/math-wiki.json").read_bytes()
     assert inspect_cards(book, baseline=baseline)["changes"] == []
+
+
+def test_statement_suffix_cannot_certify_a_theorem(book):
+    path = book / "rules/math-wiki.json"
+    cards = json.loads(path.read_text())
+    full = cards[0]["statement"]
+    cards[0]["statement"] = "for a minimum.]"
+    path.write_text(json.dumps(cards))
+    with pytest.raises(ValueError, match="stale theorem card"):
+        load_cards(book)
+    assert inspect_cards(book)["changes"][0]["statement"] == full

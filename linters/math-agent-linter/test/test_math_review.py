@@ -507,3 +507,31 @@ def test_multiline_native_reference_is_not_a_duplicate_definition(book):
     p = impact(book)
     assert p["scope"]["total"] == 2 and not p["changes"][0]["problem"]
     assert {u["consumer"] for u in p["changes"][0]["uses"]} == {None, "new"}
+
+
+def test_cache_never_mixes_review_packets_or_sends_partial_questions(tmp_path, passages, monkeypatch):
+    from math_agent_linter.engine.cache import DecisionCache, review_packet_keys
+
+    fake = Fake()
+    opts = dict(live=True, cache_dir=tmp_path / "cache", resource=fake)
+    compare(*passages, checks=["style"], **opts)
+    full = compare(*passages, **opts)
+    assert full["cache_hits"] == 0 and full["call_count"] == 3
+    expected = fake.calls[-3:]
+    assert compare(*passages, **opts)["call_count"] == 0
+    model, data, questions = expected[0]
+    packet = dict(model=model, input=data, questions=questions)
+    reversed_packet = dict(packet, questions=dict(reversed(list(questions.items()))))
+    assert review_packet_keys(packet) != review_packet_keys(reversed_packet)
+
+    original = DecisionCache.get_many
+
+    def partial(cache, keys):
+        answers = original(cache, keys)
+        answers.pop(next(iter(answers)))
+        return answers
+
+    monkeypatch.setattr(DecisionCache, "get_many", partial)
+    retried = compare(*passages, **opts)
+    assert retried["cache_hits"] == 0 and retried["call_count"] == 3
+    assert fake.calls[-3:] == expected

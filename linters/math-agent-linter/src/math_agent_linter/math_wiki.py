@@ -60,12 +60,16 @@ def _label_offsets(text: str) -> dict[str, list[int]]:
     return offsets
 
 
-def _statement_matches(card: TheoremCard, text: str, anchors: list[int]) -> bool:
+def _statement_at(text: str, anchors: list[int]) -> tuple[int, str] | None:
     if len(anchors) != 1:
-        return False
-    # Check the text immediately before the actual label, allowing line wrapping.
-    before_label = " ".join(text[:anchors[0]].split())
-    return before_label.endswith(" ".join(card.statement.split()))
+        return None
+    end = len(text[:anchors[0]].rstrip())
+    start = _find_enclosing_macro_start(text, 0, end)
+    return None if start is None else (start, text[start:end])
+
+
+def _statement_matches(card: TheoremCard, statement: tuple[int, str] | None) -> bool:
+    return statement is not None and statement[1].split() == card.statement.split()
 
 
 def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCard]:
@@ -81,7 +85,7 @@ def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCar
             text = source.read_text(encoding="utf-8")
             sources[source] = (text, _label_offsets(text))
         text, offsets = sources[source]
-        if not _statement_matches(card, text, offsets.get(card.label, [])):
+        if not _statement_matches(card, _statement_at(text, offsets.get(card.label, []))):
             raise ValueError(
                 f"Review stale theorem card {card.label} in {path}. "
                 f"Run math-runner wiki propose --repo-root {shlex.quote(str(root))} to prepare a refresh."
@@ -119,18 +123,16 @@ def inspect_cards(root: Path, *, baseline: bytes | None = None,
         else:
             text, offsets = snapshot
             anchors = offsets.get(card.label, [])
-            if _statement_matches(card, text, anchors):
+            statement = _statement_at(text, anchors)
+            if _statement_matches(card, statement):
                 continue
             if len(anchors) != 1:
                 change["problem"] = "missing_label" if not anchors else "ambiguous_label"
+            elif statement is None:
+                change["problem"] = "unsupported_statement"
             else:
-                end = len(text[:anchors[0]].rstrip())
-                start = _find_enclosing_macro_start(text, 0, end)
-                if start is None:
-                    change["problem"] = "unsupported_statement"
-                else:
-                    change["statement"] = text[start:end]
-                    change["line"] = text.count("\n", 0, start) + 1
+                start, change["statement"] = statement
+                change["line"] = text.count("\n", 0, start) + 1
         changes.append(change)
     return {
         "wiki_sha256": hashlib.sha256(data).hexdigest(),
