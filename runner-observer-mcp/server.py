@@ -131,26 +131,31 @@ def _error(request_id: Any, code: int, message: str) -> dict:
     }
 
 
-def rpc_envelope(message: Any) -> tuple[bool, dict | None]:
-    """Return whether to dispatch and the immediate reply for errors or notifications."""
+def rpc_envelope(message: Any) -> tuple[dict | None, dict | None]:
+    """Return validated parameters or an immediate error/no-response notification."""
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return False, _error(None, -32600, "invalid_request")
+        return None, _error(None, -32600, "invalid_request")
     has_id = "id" in message
     request_id = message.get("id")
     if has_id and type(request_id) not in (int, str):
-        return False, _error(None, -32600, "invalid_request")
+        return None, _error(None, -32600, "invalid_request")
     if isinstance(request_id, str):
         try:
             request_id.encode("utf-8")
         except UnicodeEncodeError:
-            return False, _error(None, -32600, "invalid_request")
+            return None, _error(None, -32600, "invalid_request")
     method = message.get("method")
     if not isinstance(method, str):
-        return False, _error(request_id, -32600, "invalid_request")
+        return None, _error(request_id, -32600, "invalid_request")
     if not has_id:
         # Notifications never receive a response.
-        return False, None
-    return True, None
+        return None, None
+    params = message.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return None, _error(request_id, -32602, "invalid_params")
+    return params, None
 
 
 class RpcServer:
@@ -162,17 +167,11 @@ class RpcServer:
         self._initialized = False
 
     def handle(self, message: Any, *, deadline=None) -> dict | None:
-        dispatch_request, reply = rpc_envelope(message)
-        if not dispatch_request:
+        params, reply = rpc_envelope(message)
+        if params is None:
             return reply
         method = message["method"]
         request_id = message["id"]
-        params = message.get("params", {})
-        if params is None:
-            params = {}
-        if not isinstance(params, dict):
-            return _error(request_id, -32602, "invalid_params")
-
         if method == "initialize":
             requested = params.get("protocolVersion")
             if not isinstance(requested, str):

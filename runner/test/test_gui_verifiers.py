@@ -153,6 +153,21 @@ def _make_design_acceptance_plan(root: Path, cases: list[dict], features: list[d
 
 
 class GuiBackendsUnitTest(unittest.TestCase):
+    def test_required_merge_live_still_requests_authorization_after_background_pass(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repo_profile, "load_run_profile", return_value={}):
+            run = dict(run_id="review", task_id="t", current_sha="a"*40, repo_root=tmp)
+            ctx = dict(task_snapshot={}, merge_candidate={"candidate_sha": run["current_sha"]},
+                       gui_background_completed=True, gui_deferred_cases=[], gui_passed_cases={"open": {}})
+            result = _run_gui_verify(None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                                     dict(role="gui-live", strategy="gui-live"),
+                                     pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
+            self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+
+
     def test_agent_desktop_background_shim_blocks_headed_and_physical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

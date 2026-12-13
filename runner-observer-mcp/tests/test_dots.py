@@ -13,6 +13,11 @@ from dots_webhook import PublicHTTPS
 
 
 class DotsTests(ObserverTestBase):
+    def test_invalid_rpc_params_preserve_request_id(self):
+        reply = self.request("events/list", 123)
+        self.assertEqual(reply["id"], 5)
+        self.assertEqual(reply["error"]["code"], -32602)
+
     def setUp(self):
         super().setUp()
         self.enabled = True

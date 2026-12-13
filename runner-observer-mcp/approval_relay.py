@@ -136,14 +136,11 @@ class Relay:
         return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
 
     def rpc(self, request):
-        dispatch_request, reply = rpc_envelope(request)
-        if not dispatch_request:
+        params, reply = rpc_envelope(request)
+        if params is None:
             return reply
         method = request["method"]
         ident = request["id"]
-        params = request.get("params", {})
-        if not isinstance(params, dict):
-            return _error(None, -32600, "invalid_request")
         if method == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {"events": {}, "tools": {}},
                       "serverInfo": {"name": "runner-recheck-relay", "version": "0.1.0"}}

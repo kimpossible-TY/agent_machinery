@@ -41,6 +41,11 @@ class PairTests(ObserverTestBase):
             message = dict(jsonrpc="2.0", method=method, params={})
             self.assertIsNone(self.app.rpc(message))
 
+    def test_invalid_rpc_params_preserve_request_id(self):
+        reply = self.call("events/list", 123)
+        self.assertEqual(reply["id"], 1)
+        self.assertEqual(reply["error"]["code"], -32602)
+
     def setUp(self):
         super().setUp()
         self.sent=[]

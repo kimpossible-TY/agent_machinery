@@ -242,8 +242,8 @@ class Dots:
                 db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?)", (sid, eid, count, due, status))
 
     def handle(self, message):
-        dispatch_request, reply = rpc_envelope(message)
-        if not dispatch_request:
+        params, reply = rpc_envelope(message)
+        if params is None:
             return reply
         method = message["method"]
         ident = message["id"]
@@ -251,7 +251,7 @@ class Dots:
             if method == "events/list":
                 result = {"events": [EVENT]}
             elif method in ("events/subscribe", "events/unsubscribe"):
-                result = self.subscribe(message.get("params"), method == "events/unsubscribe")
+                result = self.subscribe(params, method == "events/unsubscribe")
             else:
                 reply = self.rpc.handle(message)
                 if method == "initialize" and "result" in reply:
