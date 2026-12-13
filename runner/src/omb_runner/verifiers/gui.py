@@ -914,7 +914,11 @@ def _run_gui_verify(
         "gui_mode": mode,
     }
     if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
-            and artifact_rel and trace_audit.observation_calls and trace_audit.action_calls
+            and artifact_rel and trace_audit.observation_calls
+            and (trace_audit.action_calls or all(
+                case.get("mode") in ("native_visual", "web_visual")
+                for case in bound_plan["cases"] if case.get("required", True)
+            ))
             and out.get("checked_sha") == run["current_sha"] and not unverified_items):
         # Stored by the verifier, never taken from model-supplied proof fields.
         results[role]["gui_receipt"] = {

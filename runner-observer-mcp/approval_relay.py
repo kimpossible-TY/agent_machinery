@@ -89,7 +89,7 @@ class Relay:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
 
-    def subscribe(self, params, remove):
+    def validate_subscription(self, params, remove):
         delivery = params.get("delivery")
         if (params.get("arguments") != FILTER or params.get("name") != NAME
                 or not isinstance(delivery, dict) or delivery.get("mode") != "webhook"
@@ -97,19 +97,30 @@ class Relay:
                 or set(delivery) - {"mode", "url", "secret"} or params.get("cursor") is not None):
             raise ValueError
         url = delivery.get("url")
-        target(url, self.host)
+        if not isinstance(url, str):
+            raise ValueError
+        ttl = params.get("ttlMs")
+        if ttl is None:
+            ttl = 86400000
+        if type(ttl) is not int or ttl < 1:
+            raise ValueError
+        if not remove:
+            signing_key(delivery.get("secret"))
+        return delivery, ttl
+
+    def subscribe(self, params, remove):
+        delivery, ttl = self.validate_subscription(params, remove)
+        target(delivery["url"], self.host)
+        return self._subscribe(delivery, ttl, remove)
+
+    def _subscribe(self, delivery, ttl, remove):
+        url = delivery["url"]
         sid = "sub_" + hashlib.sha256(encode([self.principal, NAME, FILTER, url])).hexdigest()
         with self.lock() as db:
             if remove:
                 db.execute("DELETE FROM subscription WHERE sid=?", (sid,))
                 return {}
-            ttl = params.get("ttlMs")
-            if ttl is None:
-                ttl = 86400000
-            if type(ttl) is not int or ttl < 1:
-                raise ValueError
-            secret = delivery.get("secret")
-            signing_key(secret)
+            secret = delivery["secret"]
             now = self.clock()
             row = db.execute("SELECT * FROM subscription WHERE expires>?", (now,)).fetchone()
             if row and row["sid"] != sid:

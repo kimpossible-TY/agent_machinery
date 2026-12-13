@@ -139,9 +139,19 @@ class MergeGuiTest(unittest.TestCase):
         self.assertNotIn("merge_gui", out["gate_summary"]["checks"])
 
     def test_registered_runner_check_requires_audited_gui_run(self):
+        self._check_registered_gui("browser_interaction")
+
+    def test_registered_visual_only_review_needs_no_click(self):
+        self._check_registered_gui("web_visual")
+
+    def _check_registered_gui(self, mode):
         import hashlib
         import test_gui_verifiers as gui
         self.git("switch", "-q", "-c", "local-base", self.base_sha)
+        if mode == "web_visual":
+            self.plan["features"][0]["required_modes"] = [mode]
+            self.plan["cases"][0]["mode"] = mode
+            self.commit("plan.json", json.dumps(self.plan))
         self.git("rm", "-q", ".omb-runner.json")
         self.git("commit", "-qm", "Remove general profile")
         self.base_sha = self.git("rev-parse", "HEAD")
@@ -165,9 +175,10 @@ class MergeGuiTest(unittest.TestCase):
         agy = gui.GuiVerifiersE2ETest()._build_mock_agy(self.state / "mock", mode_script="""
 shot = artifacts_dir / "open.png"
 subprocess.run(["agent-desktop","snapshot","--app","Demo","-i"],check=True)
-subprocess.run(["agent-desktop","click","--app","Demo","@1"],check=True)
+if bound_plan["cases"][0]["mode"] == "browser_interaction":
+    subprocess.run(["agent-desktop","click","--app","Demo","@1"],check=True)
 subprocess.run(["agent-desktop","screenshot","--app","Demo","-o",str(shot)],check=True)
-row = dict(id="open", status="passed", owner="dogfood-eater", mode="browser_interaction",
+row = dict(id="open", status="passed", owner="dogfood-eater", mode=bound_plan["cases"][0]["mode"],
            revision=cur_sha, artifact_id=artifact_id, contract_sha256=contracts["open"],
            assignment_ref="fixture", result_ref="fixture", observed="Page displayed",
            observed_at="2026-12-13T00:00:00Z", evidence=[str(shot)])

@@ -72,19 +72,40 @@ class Local:
             return await respond(401, headers=[(b"www-authenticate", b"Bearer")])
         if scope["method"] != "POST":
             return await respond(405, headers=[(b"allow", b"POST")])
+        if not self.endpoint.active():
+            return await respond(403)
+        headers = dict(scope["headers"])
+        content_type = headers.get(b"content-type", b"").decode("latin1")
+        if content_type.split(";")[0] != "application/json":
+            return await respond(400)
+        length = headers.get(b"content-length")
+        if length is not None:
+            if not length.isdigit() or b"transfer-encoding" in headers:
+                return await respond(400)
+            if len(length) > 20 or int(length) > MAX_REQUEST_BYTES:
+                return await respond(413)
+            if not int(length):
+                return await respond(400)
+        deadline = asyncio.get_running_loop().time() + 8
         body = bytearray()
         while True:
-            event = await receive()
+            try:
+                remaining = deadline - asyncio.get_running_loop().time()
+                event = await asyncio.wait_for(receive(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return await respond(408)
             if event["type"] == "http.disconnect":
                 return
-            body.extend(event["body"])
-            if len(body) > MAX_REQUEST_BYTES:
+            if len(body) + len(event["body"]) > MAX_REQUEST_BYTES:
                 return await respond(413)
+            body.extend(event["body"])
             if not event.get("more_body"):
                 break
+        if length is not None and len(body) != int(length):
+            return await respond(400)
         env = {"REMOTE_USER": self.endpoint.owner, "wsgi.url_scheme": "https",
                "REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(len(body)),
-               "CONTENT_TYPE": dict(scope["headers"]).get(b"content-type", b"").decode("latin1"),
+               "CONTENT_TYPE": content_type,
                "wsgi.input": io.BytesIO(body)}
         response = {}
 
@@ -93,6 +114,13 @@ class Local:
             response["headers"] = [(name.lower().encode(), value.encode()) for name, value in headers]
 
         async with self.serial:
+            try:
+                current_key = self.key_path.read_bytes().strip()
+            except OSError:
+                return await respond(503)
+            if not authorized(scope, self.host, self.sources, current_key):
+                return await respond(401)
+            # Dots checks the subject again under the serial lock.
             parts = await asyncio.to_thread(self.endpoint, env, start)
         await respond(response["status"], b"".join(parts), response["headers"])
 

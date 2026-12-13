@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from approval_relay import Relay, encode, NAME, FILTER
 from dispatch import dispatch
-from dots_webhook import signed_request, target, signing_key
+from dots_webhook import signed_request, target
 from dots_gateway import iso
 from mcp_stdio import decode_json
 from relay_client import MacPublisher
@@ -70,12 +70,7 @@ class PairedEvents(Relay):
             return super().rpc(dict(request,params=params))
 
     def subscribe(self, params, remove):
-        delivery = params.get('delivery')
-        if (not isinstance(delivery,dict) or params.get('name') != NAME or params.get('arguments') != FILTER
-                or delivery.get('mode') != 'webhook' or not isinstance(delivery.get('url'),str)):
-            raise ValueError
-        if not remove:
-            signing_key(delivery.get('secret'))
+        delivery, ttl = self.validate_subscription(params, remove)
         url = delivery['url']
         host = urlsplit(url).hostname
         if not host or not any(host == d or host.endswith('.'+d) for d in ('chatgpt.com','openai.com')):
@@ -98,7 +93,7 @@ class PairedEvents(Relay):
         if rotated:
             raise ValueError
         self.host = host
-        reply = super().subscribe(params,remove)
+        reply = self._subscribe(delivery, ttl, remove)
         if remove or not sub:
             (self.root/'enroll').unlink(missing_ok=True)
             with self.lock() as db:

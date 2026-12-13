@@ -196,3 +196,42 @@ class DotsTests(ObserverTestBase):
         for url in ["https://chatgpt.com.example/a", "https://evilopenai.com/a", "http://openai.com/a"]:
             with self.assertRaises(ValueError):
                 self.app.destination(url)
+
+    def test_local_rejects_revocation_before_and_after_upload(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from dots_local import Local
+
+        local = Local.__new__(Local)
+        local.host = "dots.example"
+        local.sources = {b"local"}
+        local.endpoint = self.app
+        local.serial = asyncio.Lock()
+        local.key_path = self.tmpdir / "key"
+        key = b"x" * 43
+        local.key_path.write_bytes(key)
+        scope = {"type": "http", "path": "/", "method": "POST", "client": ("127.0.0.1", 1),
+                 "headers": [(b"host", b"dots.example"), (b"x-forwarded-proto", b"https"),
+                             (b"x-forwarded-for", b"local"), (b"authorization", b"Bearer " + key),
+                             (b"content-type", b"application/json")]}
+
+        def invoke(receive):
+            send = AsyncMock()
+            asyncio.run(local(scope, receive, send))
+            return send.await_args_list[0].args[0]["status"]
+
+        receive = AsyncMock()
+        self.enabled = False
+        self.assertEqual(invoke(receive), 403)
+        self.enabled = True
+        scope["headers"].append((b"content-length", b"999999999"))
+        self.assertEqual(invoke(receive), 413)
+        receive.assert_not_awaited()
+        scope["headers"].pop()
+        self.assertEqual(invoke(AsyncMock(side_effect=asyncio.TimeoutError)), 408)
+
+        async def revoke():
+            self.enabled = False
+            return {"type": "http.request", "body": b"{}"}
+
+        self.assertEqual(invoke(revoke), 403)

@@ -110,3 +110,11 @@ class PairTests(ObserverTestBase):
         self.clock.now+=1
         self.assertIsNone(self.app.bound())
         self.assertIn('error',self.call('events/subscribe'))
+
+    def test_invalid_rotation_preserves_confirmed_pairing(self):
+        self.app.confirm(self.enroll())
+        original = self.app.bound()
+        rotated = self.params | {"delivery": self.params["delivery"] | {"secret": self.new()}}
+        for invalid in ({"ttlMs": 0}, {"cursor": "invalid"}, {"unknown": True}):
+            self.assertIn("error", self.call("events/subscribe", rotated | invalid))
+            self.assertEqual(self.app.bound(), original)
