@@ -1,11 +1,14 @@
 """Source-backed theorem cards shared by mathematical authors and section checks."""
 import hashlib
+import os
+import stat
 import re
 import shlex
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .catalog import make_question_key
 from .models import ParsedDocument, QuestionSpec
@@ -35,21 +38,58 @@ class TheoremCard(BaseModel):
         return False
 
 
+MAX_WIKI_BYTES = 2 * 1024 * 1024
+
+
+def read_project_file(root: Path, relative: Path) -> bytes:
+    """Open each component relative to its verified parent, without following links."""
+    if relative.is_absolute() or ".." in relative.parts or not relative.name:
+        raise ValueError("Expected a project-local wiki path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with ExitStack() as stack:
+        parent = os.open(root, flags | os.O_DIRECTORY)
+        stack.callback(os.close, parent)
+        for component in relative.parts[:-1]:
+            parent = os.open(component, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(relative.name, flags, dir_fd=parent)
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Expected a regular wiki or Typst file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_WIKI_BYTES + 1)
+    if len(raw) > MAX_WIKI_BYTES:
+        raise ValueError("Wiki or Typst file exceeds 2 MiB")
+    return raw
+
+
+def read_project_wiki(root: Path) -> bytes | None:
+    try:
+        return read_project_file(root, WIKI_PATH)
+    except FileNotFoundError:
+        return None
+
+
 def _parse_cards(data: bytes) -> list[TheoremCard]:
-    cards = TypeAdapter(list[TheoremCard]).validate_json(data)
+    if len(data) > MAX_WIKI_BYTES:
+        raise ValueError("Wiki exceeds 2 MiB")
+    try:
+        cards = TypeAdapter(list[TheoremCard]).validate_json(data)
+    except ValidationError:
+        raise ValueError("Invalid theorem card JSON or schema") from None
     labels = set()
     for card in cards:
         if card.label in labels:
-            raise ValueError(f"Duplicate wiki label: {card.label}")
+            raise ValueError("Duplicate wiki label")
         labels.add(card.label)
     return cards
 
 
 def _source_path(root: Path, card: TheoremCard) -> Path:
-    source = (root / card.source).resolve()
-    if Path(card.source).is_absolute() or not source.is_relative_to(root) or source.suffix != ".typ":
-        raise ValueError(f"Invalid wiki source: {card.source}")
-    return source
+    relative = Path(card.source)
+    if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".typ":
+        raise ValueError("Invalid wiki source")
+    return root / relative
 
 
 def _label_offsets(text: str) -> dict[str, list[int]]:
@@ -75,14 +115,15 @@ def _statement_matches(card: TheoremCard, statement: tuple[int, str] | None) -> 
 def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCard]:
     root = root.resolve()
     path = root / WIKI_PATH
-    if candidate is None and not path.exists():
+    data = read_project_wiki(root) if candidate is None else candidate
+    if data is None:
         return []
-    cards = _parse_cards(candidate if candidate is not None else path.read_bytes())
+    cards = _parse_cards(data)
     sources: dict[Path, tuple[str, dict[str, list[int]]]] = {}
     for card in cards:
         source = _source_path(root, card)
         if source not in sources:
-            text = source.read_text(encoding="utf-8")
+            text = read_project_file(root, source.relative_to(root)).decode("utf-8")
             sources[source] = (text, _label_offsets(text))
         text, offsets = sources[source]
         if not _statement_matches(card, _statement_at(text, offsets.get(card.label, []))):
@@ -97,10 +138,9 @@ def inspect_cards(root: Path, *, baseline: bytes | None = None,
                   source_reader: Callable[[Path], bytes] | None = None) -> dict:
     """Return the old cards and exact current statements for changed, resolvable anchors."""
     root = root.resolve()
-    path = root / WIKI_PATH
-    if baseline is None and not path.exists():
+    data = read_project_wiki(root) if baseline is None else baseline
+    if data is None:
         return {"wiki_sha256": None, "source_sha256": {}, "cards": [], "changes": []}
-    data = path.read_bytes() if baseline is None else baseline
     cards = _parse_cards(data)
     sources: dict[Path, tuple[str, dict[str, list[int]]] | None] = {}
     digests = {}
@@ -109,7 +149,7 @@ def inspect_cards(root: Path, *, baseline: bytes | None = None,
         source = _source_path(root, card)
         if source not in sources:
             try:
-                raw = source_reader(source) if source_reader else source.read_bytes()
+                raw = source_reader(source) if source_reader else read_project_file(root, source.relative_to(root))
             except FileNotFoundError:
                 sources[source] = None
             else:

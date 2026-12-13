@@ -119,3 +119,28 @@ def test_statement_suffix_cannot_certify_a_theorem(book):
     with pytest.raises(ValueError, match="stale theorem card"):
         load_cards(book)
     assert inspect_cards(book)["changes"][0]["statement"] == full
+
+
+@pytest.mark.parametrize("entry", ["rules", "rules/math-wiki.json", "main.typ"])
+def test_reject_linked_wiki_components(book, entry):
+    original = book / entry
+    moved = original.rename(book / "moved")
+    original.symlink_to(moved)
+    for read in (load_cards, inspect_cards):
+        with pytest.raises((ValueError, OSError)):
+            read(book)
+
+
+def test_reject_large_or_special_wiki_and_hide_invalid_values(book, capsys):
+    import os
+    path = book / "rules/math-wiki.json"
+    path.write_text('["private-field-value"]')
+    assert main(["wiki-inspect", "--repo-root", str(book)]) == 2
+    assert "private-field-value" not in capsys.readouterr().err
+    path.write_bytes(b"[]" + b" " * (2 * 1024 * 1024))
+    with pytest.raises(ValueError, match="2 MiB"):
+        load_cards(book)
+    path.unlink()
+    os.mkfifo(path)
+    with pytest.raises(ValueError, match="regular"):
+        inspect_cards(book)

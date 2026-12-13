@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 
-from ..math_wiki import WIKI_PATH, inspect_cards
+from ..math_wiki import inspect_cards, read_project_file, read_project_wiki
 from ..parser.blocks import LineIndex, extract_blocks, parse_macro_call
 from ..parser.references import _SKIP_DIRS, _scan_label_definitions, _scan_reference_occurrences
 from .engine import Plan, ReviewError, digest, read_bytes, verdict
@@ -59,7 +59,7 @@ def _snapshot(root):
             source = base / name
             if not name.endswith(".typ") or name.startswith(".") or source.is_symlink():
                 continue
-            raw = read_bytes(source)
+            raw = read_project_file(root, source.relative_to(root))
             size += len(raw)
             if size > 32 * 1024 * 1024 or len(files) >= 2000:
                 raise ReviewError("Project exceeds the 2000 file or 32 MiB review limit")
@@ -183,11 +183,10 @@ def impact(root: Path, *, baseline=None, labels=(), include_aliases=False, offse
     root = root.resolve(strict=True)
     if not root.is_dir() or not 1 <= limit <= 20 or offset < 0:
         raise ReviewError("Select a project directory, a nonnegative offset and a limit from 1 to 20")
-    wiki = baseline or root / WIKI_PATH
-    if baseline is None and wiki.parent.is_symlink():
-        raise ReviewError("Expected a project-local rules directory")
-    missing = baseline is None and not wiki.exists()
-    raw = b"[]" if missing else read_bytes(wiki)
+    raw = read_project_wiki(root) if baseline is None else read_bytes(baseline)
+    missing = raw is None
+    if missing:
+        raw = b"[]"
     files = {} if missing else _snapshot(root)
 
     def from_snapshot(source):

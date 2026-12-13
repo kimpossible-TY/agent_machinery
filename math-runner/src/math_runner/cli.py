@@ -22,6 +22,17 @@ from . import store, wiki
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
+    review_prefix: tuple[str, ...] | None = None
+
+    def parse_known_args(self, args=None, namespace=None):
+        # Only the selected leaf delegates its remaining argv, including --help.
+        if self.review_prefix is not None:
+            tail = sys.argv[1:] if args is None else args
+            parsed = namespace if namespace is not None else argparse.Namespace()
+            parsed.review_args = [*self.review_prefix, *tail]
+            return parsed, []
+        return super().parse_known_args(args, namespace)
+
     def error(self, message: str):
         raise ValueError(message)
 
@@ -68,11 +79,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("review", help="Preview math advice or evaluate explicitly. See review --help.")
+    review = sub.add_parser("review", help="Preview math advice or evaluate explicitly. See review --help.")
+    review.review_prefix = ()
     p_wiki = sub.add_parser("wiki", help="Inspect, propose, or apply theorem card updates.")
     _add_shared_state_flags(p_wiki)
     wiki_commands = p_wiki.add_subparsers(dest="wiki_command", required=True)
-    wiki_commands.add_parser("impact", help="Trace changed theorem applications. Alias of review impact.")
+    impact = wiki_commands.add_parser("impact", help="Trace changed theorem applications. Alias of review impact.")
+    impact.review_prefix = ("impact",)
     for name, help_text in (
         ("status", "Inspect changed source statements without running an agent."),
         ("propose", "Generate and review updates while leaving the book untouched."),
@@ -257,21 +270,6 @@ def _emit(payload: dict, *, as_json: bool, human_text: str | None = None) -> Non
         print(human_text)
 
 
-def _review_args(argv):
-    """Leave review flag parsing to the linter. No runner state is required."""
-    start = 0
-    while start < len(argv):
-        flag, eq, _ = argv[start].partition("=")
-        if flag not in ("--db", "--state-dir"):
-            break
-        start += 1 if eq else 2
-    if argv[start:start+1] == ["review"]:
-        return argv[start+1:]
-    if argv[start:start+2] == ["wiki", "impact"]:
-        return argv[start+1:]
-    return None
-
-
 def _review(args):
     try:
         config = MathRunnerConfig.from_env()
@@ -297,22 +295,12 @@ def _review(args):
 
 def main(argv=None, *, now_fn=time.time) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    review_args = _review_args(raw_argv)
-    if review_args is not None:
-        return _review(review_args)
     json_requested = "--json" in raw_argv
-
-    # Let `-h` / `--help` / `--version` use standard argparse printing and exit 0
-    if any(a in ("-h", "--help", "--version") for a in raw_argv):
-        std_parser = build_arg_parser()
-        try:
-            std_parser.parse_args(raw_argv)
-        except SystemExit as exc:
-            return int(exc.code or 0)
-
     parser = build_arg_parser()
     try:
         args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
     except ValueError as exc:
         err_payload = {
             "schema_version": 1,
@@ -325,6 +313,9 @@ def main(argv=None, *, now_fn=time.time) -> int:
         else:
             print(f"math-runner error: {exc}", file=sys.stderr)
         return 2
+
+    if hasattr(args, "review_args"):
+        return _review(args.review_args)
 
     config = MathRunnerConfig.from_env(
         state_dir=Path(args.state_dir) if getattr(args, "state_dir", None) else None,

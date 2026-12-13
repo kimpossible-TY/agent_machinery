@@ -232,6 +232,8 @@ the Typst macro, excluding the trailing label), a list of `assumptions`, a
 direction established in the cited source. Review the assumptions and conclusion
 when the source changes. A stale or ambiguous statement requires review and
 causes exit 2. Moving the same statement within its file preserves the card.
+Wiki files and referenced Typst sources must be regular files within the project.
+Each file is limited to 2 MiB. Symbolic links and parent traversal are rejected.
 
 Run `math-agent-linter wiki-context --repo-root BOOK` before writing. Add
 `--query "first variation"` to select cards by label or alias. The result is JSON.

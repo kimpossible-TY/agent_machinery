@@ -35,7 +35,7 @@ from math_agent_linter.lexicon import (
     discover_lexicon_path,
     load_project_lexicon,
 )
-from math_agent_linter.math_wiki import application_questions, inspect_cards, load_cards
+from math_agent_linter.math_wiki import MAX_WIKI_BYTES, application_questions, inspect_cards, load_cards
 from math_agent_linter.parser.references import infer_repo_root
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
@@ -817,7 +817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "wiki-inspect":
         try:
             if args.candidate:
-                cards = load_cards(args.repo_root, candidate=sys.stdin.buffer.read())
+                cards = load_cards(args.repo_root, candidate=sys.stdin.buffer.read(MAX_WIKI_BYTES + 1))
                 report = {"card_count": len(cards)}
             else:
                 report = inspect_cards(args.repo_root)

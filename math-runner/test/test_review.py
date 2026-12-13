@@ -56,3 +56,16 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(body)["status"], "error")
             self.assertNotIn("secret", body)
+
+    def test_wiki_state_options_are_parsed_before_impact_forwarding(self):
+        tail = ["--repo-root", "book", "--json"]
+        code, cmd, _ = self.invoke(["wiki", "--state-dir", str(self.state), "--db=test.db", "impact", *tail])
+        self.assertEqual((code, cmd), (0, ["/tool with spaces", "review", "impact", *tail]))
+        _, cmd, _ = self.invoke(["review", "--help"], body="Help")
+        self.assertEqual(cmd[1:], ["review", "--help"])
+
+    def test_invalid_runner_arguments_never_launch_review(self):
+        with patch("math_runner.cli.subprocess.run") as run, redirect_stdout(io.StringIO()):
+            for prefix in ([], ["wiki"]):
+                self.assertEqual(main([*prefix, "--state-dir", "--db", "review", "read", "file", "--json"]), 2)
+            run.assert_not_called()
