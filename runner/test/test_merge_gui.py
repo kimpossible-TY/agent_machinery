@@ -127,6 +127,30 @@ class MergeGuiTest(unittest.TestCase):
         self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
         self.blocked(self.commit("docs/next.md", "new SHA"))
 
+    def test_restored_evidence_retries_only_the_changed_evidence_failure(self):
+        from omb_runner import merge_gui
+        self.sign(self.report)
+        original = merge_gui.check
+        artifact = self.folder / "artifact-id"
+        saved = artifact.read_bytes()
+
+        def withdraw_after_check(*args, **kwargs):
+            checks = original(*args, **kwargs)
+            artifact.unlink(missing_ok=True)
+            return checks
+
+        with patch.object(self, "runner", fixtures.MergePolicyGateTest.runner.__get__(self)):
+            with patch.object(merge_gui, "check", side_effect=withdraw_after_check):
+                code, failed = self.merge_review(self.sha)
+            self.assertEqual(code, 1, failed)
+            self.assertEqual(failed["gate_summary"]["failures"], [
+                {"gate": "merge_gui", "reason": "merge_gui_evidence_changed"}])
+            artifact.write_bytes(saved)
+            code, restored = self.merge_review(self.sha)
+            self.assertEqual(code, 0, restored)
+            self.assertNotEqual(failed["run_id"], restored["run_id"])
+            self.assertEqual(self.merge_review(self.sha)[1]["run_id"], restored["run_id"])
+
     def test_untrusted_signer_and_withdrawn_build(self):
         self.sign(self.report)
         signers = self.state / "merge-gui/allowed_signers"

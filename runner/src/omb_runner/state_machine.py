@@ -683,6 +683,20 @@ def start_review_run(
         context["merge_candidate"] = merge_candidate
         key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
+        # Preserve each failed audit. Concurrent retries converge on the same
+        # next run ID, and unrelated gate failures remain cached.
+        while checks and all(check.get("verdict") == "pass" for check in checks.values()):
+            try:
+                previous = store.load_run(conn, run_id)
+            except store.RunNotFoundError:
+                break
+            prior_ctx = previous["context"]
+            if (previous["state"] != "BLOCKED" or prior_ctx.get("merge_candidate") != merge_candidate
+                    or (prior_ctx.get("gate_summary") or {}).get("failures") != [
+                        {"gate": "merge_gui", "reason": "merge_gui_evidence_changed"}]):
+                break
+            context["retry_of_gui_run"] = run_id
+            run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
     try:
         store.create_run(
             conn,
