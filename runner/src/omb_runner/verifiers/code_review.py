@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from ..config import RunnerConfig
+from ..preflight import review_evidence_lines
 from .. import store
 
 def _pkg():
@@ -102,26 +103,9 @@ def _run_code_review_deep(
         f"{review_spec_context}"
     ) if review_spec_context else None
 
-    preflight = ctx.get("verification_preflight") or {}
-    preflight_context = []
-    if (
-        preflight.get("candidate_sha") == run["current_sha"]
-        and preflight.get("base_sha") == effective_base_sha
-        and not preflight.get("failures")
-    ):
-        passed_checks = [
-            {"command": check["command"], "log_path": check["log_path"]}
-            for check in [*preflight.get("results", []), *preflight.get("invariant_results", [])]
-            if check.get("exit_code") == 0 and not check.get("timed_out")
-        ]
-        if passed_checks:
-            preflight_context = [
-                f"동일 기준·후보 SHA에서 runner가 직접 통과시킨 검사: {json.dumps(passed_checks, ensure_ascii=False)}",
-                "위 검사 로그는 읽기 전용으로 확인할 수 있다. 이미 통과한 검사를 모델이 직접 재실행하지 "
-                "않았다는 이유로 unverified_items에 중복 기록하지 말라. 그 외 리뷰 범위의 실제 검증 누락이나 "
-                "필수 검사의 공백은 근거와 함께 보고하라. 정책에서 요구하지 않는 도구나 별도 환경의 "
-                "테스트 실행 여부는 코드 리뷰의 필수 검증 범위에 포함하지 않는다.",
-            ]
+    preflight_context = review_evidence_lines(
+        ctx.get("verification_preflight"), effective_base_sha, run["current_sha"],
+    )
 
     pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []

@@ -1,6 +1,7 @@
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import cli, state_machine, verifiers
+from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 
 
@@ -115,6 +116,22 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertRegex(first["merge_candidate"]["policy_sha256"], r"^[a-f0-9]{64}$")
         self.assertEqual(second["merge_candidate"], first["merge_candidate"])
 
+    def test_shared_merge_review_links_registered_items_on_reuse(self):
+        candidate = self.commit("docs/README.md", "# Candidate")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            for item in ("reader", "undo"):
+                store.register_work_item(conn, work_item_id=item, project_id="studio",
+                                         title=item, acceptance=["Review passes"])
+            first_code, first = self.merge_review(candidate, "--work-item-id", "reader")
+            second_code, second = self.merge_review(candidate, "--work-item-id", "undo")
+            self.assertEqual(first_code, 0, first)
+            self.assertEqual(second_code, 0, second)
+            self.assertEqual(first["run_id"], second["run_id"])
+            self.assertEqual(self.merge_review(candidate, "--work-item-id", "unknown")[0], 2)
+            rows = conn.execute("SELECT work_item_id, run_id FROM work_item_runs ORDER BY work_item_id")
+            self.assertEqual([tuple(r) for r in rows], [("reader", first["run_id"]), ("undo", first["run_id"])])
+            self.assertEqual(self.test_marker.read_text(), "x")
+
     def test_duplicate_merge_while_initial_run_active_returns_non_success(self):
         candidate = self.commit("docs/README.md", "# Candidate")
         with patch.object(
@@ -213,7 +230,10 @@ class MergePolicyGateTest(unittest.TestCase):
                 },
             )
 
-        with patch.object(verifiers, "run_cli", side_effect=fake_cli) as verifier:
+        # The fixture catalog must not inherit this machine's provider cooldowns.
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness.json")}), patch.object(
+            verifiers, "run_cli", side_effect=fake_cli,
+        ) as verifier:
             first_code, first = self.merge_review(candidate, "--catalog", str(catalog))
             second_code, second = self.merge_review(candidate, "--catalog", str(catalog))
 

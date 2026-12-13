@@ -544,6 +544,11 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                     },
                 )
 
+            goal_args = ["--state-dir", str(state_dir), "--db", str(db_path), "work-item"]
+            rc, goal = self._run_cli([*goal_args, "register", "--id", "reader", "--project", "pilot",
+                                      "--title", "Reader Studio", "--acceptance", "Candidate reviewed",
+                                      "--require-role", "code-reviewer", "--candidate-sha", c2])
+            self.assertEqual(rc, 0, goal)
             # 2. Dirty working tree `omb-runner review` completes DONE locally, but MUST NOT satisfy verify-push!
             (repo / "README.md").write_text("# Dirty\n", encoding="utf-8")
             with patch.object(
@@ -554,10 +559,11 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 rc_dirty, out_dirty = self._run_cli([
                     "--state-dir", str(state_dir), "--db", str(db_path),
                     "review", "--repo", str(repo), "--base", "main",
-                    "--readiness", str(readiness), "--run-id", "branch-rev-dirty",
+                    "--readiness", str(readiness), "--run-id", "branch-rev-dirty", "--work-item-id", "reader",
                 ])
             self.assertEqual(rc_dirty, 0)
             self.assertEqual(out_dirty["state"], "DONE")
+            self.assertEqual(self._run_cli([*goal_args, "status", "--id", "reader"])[1]["state"], "in_progress")
             self.assertTrue(out_dirty["gate_summary"]["checks"]["repo_status"]["dirty"])
 
             code, out = self._run_cli([
@@ -577,13 +583,17 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 rc_clean, out_clean = self._run_cli([
                     "--state-dir", str(state_dir), "--db", str(db_path),
                     "review", "--repo", str(repo), "--base", "main",
-                    "--readiness", str(readiness), "--run-id", "branch-rev-clean",
+                    "--readiness", str(readiness), "--run-id", "branch-rev-clean", "--work-item-id", "reader",
                 ])
             self.assertEqual(rc_clean, 0)
             self.assertEqual(out_clean["state"], "DONE")
             self.assertEqual(out_clean["base_sha"], main_sha)
             self.assertEqual(out_clean["current_sha"], c2)
             self.assertEqual(out_clean["verification_results"]["code-reviewer"]["review_base_sha"], main_sha)
+
+            _, goal = self._run_cli([*goal_args, "status", "--id", "reader"])
+            self.assertEqual(goal["state"], "reached", goal)
+            self.assertEqual(goal["last_reached"]["evidence"][0]["run_id"], "branch-rev-clean")
 
             # 4. Now verify-push passes AND executes the branch-wide `core-push-check` invariant (from commit 1!)
             code, out = self._run_cli([

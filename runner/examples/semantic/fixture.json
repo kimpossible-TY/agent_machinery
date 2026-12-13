@@ -1,0 +1,47 @@
+{
+  "request_sha256": "90c9e15bfdf07d846d0cc1a4893270ae6cd992fefeb71eed5b293c35d2d501b0",
+  "answers": {
+    "plan_0": {
+      "type": "choice",
+      "choice": "covered",
+      "confidence": 0.96,
+      "probabilities": {
+        "covered": 0.96,
+        "partial": 0.01,
+        "missing": 0.01,
+        "contradicted": 0.01,
+        "unclear": 0.01
+      }
+    },
+    "case_0": {
+      "type": "choice",
+      "choice": "c0",
+      "confidence": 0.96,
+      "probabilities": {
+        "c0": 0.96,
+        "none": 0.04
+      }
+    },
+    "plan_1": {
+      "type": "choice",
+      "choice": "missing",
+      "confidence": 0.96,
+      "probabilities": {
+        "covered": 0.01,
+        "partial": 0.01,
+        "missing": 0.96,
+        "contradicted": 0.01,
+        "unclear": 0.01
+      }
+    },
+    "case_1": {
+      "type": "choice",
+      "choice": "none",
+      "confidence": 0.96,
+      "probabilities": {
+        "c0": 0.04,
+        "none": 0.96
+      }
+    }
+  }
+}

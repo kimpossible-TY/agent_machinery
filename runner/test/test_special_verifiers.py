@@ -11,9 +11,10 @@ import unittest
 from omb_runner import state_machine as sm
 from omb_runner import store
 from omb_runner.cli import main as runner_main
+from omb_runner.config import RunnerConfig
 
 MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
-EGM_PLUGIN_ROOT = Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1"
+EGM_PLUGIN_ROOT = RunnerConfig.from_env().egm_plugin_root
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -365,7 +366,7 @@ print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
 
     def test_egm_docs_comprehension_isolation_and_retry_once_not_run(self):
         if not EGM_PLUGIN_ROOT.is_dir():
-            self.skipTest("EGM 0.1.1 plugin not present")
+            self.skipTest("EGM plugin not present")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"

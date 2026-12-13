@@ -56,6 +56,10 @@ A Python standard-library-first monorepo for deterministic coding-agent orchestr
 | [`revmux-manual-runner/`](./revmux-manual-runner/README.md) | `revmux-manual-runner` | Manual revmux contract runner and envelope producer |
 | [`revmux-results-mcp/`](./revmux-results-mcp/README.md) | `revmux-results-mcp` | MCP server for reading approved snapshots and staged revmux results |
 
+## Decision support
+
+[Selector v4](model-selector/docs/POLICY_V4.md) explains review holds and measures diagnostic accuracy on labeled task summaries. [Acceptance coverage and EGM search](runner/SEMANTIC_REVIEWS.md) compare independent requirements with checklists and prioritize document claims against pinned code and tests. Both review commands have offline previews. External classification requires explicit opt-in and cannot authorize execution or satisfy a gate.
+
 ## Quick Start (`omb-runner`)
 
 Requirements: **Python 3.11+**, **git**, and at least one supported local coding CLI (`codex`, `agy`, `opencode`, or `cursor`).

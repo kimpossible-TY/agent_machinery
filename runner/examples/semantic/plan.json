@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "project_id": "reader-demo",
+  "plan_id": "resume-reading",
+  "task_id": "resume-coverage",
+  "stage": "design",
+  "target_surface": "native",
+  "features": [{"id": "resume", "required_modes": ["native_interaction"]}],
+  "cases": [{
+    "id": "same-device",
+    "task_ref": "qa-reopen",
+    "feature_id": "resume",
+    "role": "native tester",
+    "mode": "native_interaction",
+    "preconditions": ["기기 A에서 책 42쪽을 읽고 있다."],
+    "steps": ["앱을 완전히 종료한다.", "기기 A에서 앱을 다시 열고 같은 책을 연다."],
+    "expected": ["책이 42쪽에서 열린다."]
+  }]
+}

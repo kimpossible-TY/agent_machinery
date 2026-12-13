@@ -1,4 +1,5 @@
 """OpenCode (`opencode run`) CLI adapter."""
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,87 @@ from .base import (
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
 _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
+
+
+@dataclass
+class OpenCodeReviewProgress:
+    session_id: str | None = None
+    waiting_jobs: dict[str, str] = field(default_factory=dict)
+    launched_jobs: dict[str, str] = field(default_factory=dict)
+    report: dict | None = None
+    report_timestamp: int | None = None
+    report_is_current: bool = False
+
+
+def _object(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def read_review_progress(path: Path) -> OpenCodeReviewProgress:
+    """Read a snapshot of complete events from the standalone parent session."""
+    progress = OpenCodeReviewProgress()
+    chunks: list[str] = []
+    message_id = None
+    with path.open("rb") as stream:
+        remaining = os.fstat(stream.fileno()).st_size
+        while remaining > 0:
+            line = stream.readline(remaining)
+            if not line.endswith(b"\n"):
+                break
+            remaining -= len(line)
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind, sid = event.get("type"), event.get("sessionID")
+            if not progress.session_id and kind == "step_start" and isinstance(sid, str):
+                progress.session_id = sid
+            if not progress.session_id or sid != progress.session_id:
+                continue
+            if kind == "background_wait":
+                jobs = event.get("jobs")
+                progress.waiting_jobs = {
+                    job["id"]: job["title"] for job in jobs
+                    if isinstance(job, dict) and job.get("kind") == "subagent"
+                    and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
+                } if isinstance(jobs, list) else {}
+                continue
+            progress.waiting_jobs.clear()
+            part = event.get("part")
+            if kind in ("step_start", "tool_use", "retry", "error"):
+                chunks.clear()
+                message_id = None
+                progress.report_is_current = False
+            if not isinstance(part, dict):
+                continue
+            if kind == "tool_use" and part.get("tool") == "subagent":
+                state = _object(part.get("state"))
+                metadata = _object(_object(state.get("metadata")).get("metadata"))
+                child = metadata.get("sessionID")
+                title = _object(state.get("input")).get("description")
+                if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
+                    progress.launched_jobs.setdefault(child, title)
+            if kind == "text" and isinstance(part.get("text"), str):
+                progress.report_is_current = False
+                if part.get("messageID") != message_id:
+                    chunks.clear()
+                    message_id = part.get("messageID")
+                chunks.append(part["text"])
+            if kind == "step_finish" and message_id and part.get("messageID") == message_id:
+                if part.get("reason") == "stop":
+                    try:
+                        report = json.loads("".join(chunks))
+                    except ValueError:
+                        report = None
+                    if isinstance(report, dict):
+                        progress.report = report
+                        progress.report_timestamp = event.get("timestamp")
+                        progress.report_is_current = True
+                chunks.clear()
+                message_id = None
+    return progress
 
 
 def _read_json_dict(config_path: Path) -> dict | None:

@@ -462,6 +462,9 @@ class InternalVerifierParallelismCapTests(unittest.TestCase):
         self.db_path = self.state_dir / "runner.sqlite3"
 
     def _seed_verifying_run(self, conn, run_id: str, specs: list[dict]) -> dict:
+        context = _make_run_context(self.repo, specs=specs)
+        # These tests step the verifier dispatch once to observe concurrency.
+        context["task_snapshot"]["verification"] = []
         store.create_run(
             conn,
             run_id=run_id,
@@ -469,7 +472,7 @@ class InternalVerifierParallelismCapTests(unittest.TestCase):
             task_id="t1",
             repo_root=str(self.repo),
             base_sha=self.head_sha,
-            context=_make_run_context(self.repo, specs=specs),
+            context=context,
             authorized=True,
             now=1000,
         )

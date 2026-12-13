@@ -257,6 +257,20 @@ def normalize_verification_specs(
             normalized["preset"] = preset
             normalized["lenses"] = list(lenses) if lenses is not None else None
             normalized["goldfish_context"] = list(gctx)
+            if "codebase_search" in item:
+                if type(item["codebase_search"]) is not bool:
+                    raise VerifierSpecError("invalid_egm_codebase_search")
+                normalized["codebase_search"] = item["codebase_search"]
+            if "codebase_required_jobs" in item:
+                jobs = item["codebase_required_jobs"]
+                if (
+                    "codebase-details" not in (lenses or EGM_PRESETS[preset])
+                    or not isinstance(jobs, list)
+                    or any(not isinstance(job, str) or not job.strip() for job in jobs)
+                    or len(set(job.strip() for job in jobs)) != len(jobs)
+                ):
+                    raise VerifierSpecError("invalid_egm_codebase_required_jobs")
+                normalized["codebase_required_jobs"] = [job.strip() for job in jobs]
             if "lens_profiles" in item:
                 lens_profiles = item["lens_profiles"]
                 allowed_lenses = set(lenses or EGM_PRESETS[preset]) | {"synth"}

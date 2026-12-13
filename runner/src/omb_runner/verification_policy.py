@@ -14,7 +14,8 @@ _GUI_KEYS = {"backend", "artifact_path", "build_cmd", "launch_cmd"}
 _STRATEGY_KEYS = {
     "code-review-deep": {"use_jscpd", "verify_uncertain"},
     "code-test-isolated": {"test_paths", "test_commands", "copy_ignored_paths", "export_test_patch"},
-    "egm-docs": {"target_files", "preset", "lenses", "goldfish_context", "lens_profiles"},
+    "egm-docs": {"target_files", "preset", "lenses", "goldfish_context", "lens_profiles",
+                 "codebase_required_jobs", "codebase_search"},
     "gui-background": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-live": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-design": _GUI_KEYS | {"design_skills"},
