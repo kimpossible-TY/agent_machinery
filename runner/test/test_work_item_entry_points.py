@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import cli, state_machine, store
+from omb_runner import cli, integrations, state_machine, store
 from test_branch_review_and_hardening import _commit_file, _git, _init_git_repo
 
 
@@ -36,14 +36,32 @@ class WorkItemEntryPointTests(unittest.TestCase):
         }))
 
     def invoke(self, *args, expected_code=0):
-        # Exercise CLI, persistence and real Planner preflight up to the worker boundary.
+        # Exercise CLI and persistence through INIT without depending on installed tools.
+        def repo_status(config, repo_root):
+            head = _git(Path(repo_root), "rev-parse", "HEAD").stdout.strip()
+            return 0, {"status": "ok", "result": {"head": head}}, ""
+
+        def validate_plan(config, plan_path, *, catalog_path):
+            plan = json.loads(Path(plan_path).read_text())
+            tasks = [
+                {"task_id": task["task_id"],
+                 "selector_task_id": integrations.build_selector_input(plan, task)["task_id"]}
+                for task in plan["tasks"]
+            ]
+            return 0, {"status": "valid", "selector_contract": {"tasks": tasks}}, ""
+
         def initialize(conn, config, run_id, *, now_fn):
             run = store.load_run(conn, run_id)
             state_machine._handle_init(conn, config, run, now_fn)
             return state_machine.build_summary(conn, run_id)
 
         buf = io.StringIO()
-        with redirect_stdout(buf), patch.object(state_machine, "drive", initialize):
+        with (
+            redirect_stdout(buf),
+            patch.object(state_machine, "drive", initialize),
+            patch.object(integrations, "repo_status", repo_status),
+            patch.object(integrations, "validate_plan", validate_plan),
+        ):
             code = cli.main(["--db", str(self.db), "--state-dir", str(self.state), *args])
         result = json.loads(buf.getvalue())
         self.assertEqual(code, expected_code, result)
