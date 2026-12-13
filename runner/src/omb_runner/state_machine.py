@@ -2563,11 +2563,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             and (
                 not ctx.get("live_gui_authorized")
                 or bool(ctx.get("gui_background_failed"))
-                or (
-                    spec.get("only_unresolved", True)
-                    and ctx.get("gui_background_completed")
-                    and not (ctx.get("gui_deferred_cases") or [])
-                )
+                or verifiers.skip_live_after_background(ctx, spec)
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []

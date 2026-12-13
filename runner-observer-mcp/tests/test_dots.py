@@ -87,6 +87,17 @@ class DotsTests(ObserverTestBase):
         expected = base64.b64encode(hmac.digest(b"x" * 32, signed, "sha256")).decode()
         self.assertEqual(headers["webhook-signature"], "v1," + expected)
 
+    def test_future_event_waits_without_consuming_delivery(self):
+        self.subscribe()
+        self.paused_run("future", updated_at=NOW + 5)
+        self.app.tick()
+        self.assertEqual(len(self.sent), 1)
+        self.clock.now += 5
+        self.app.tick()
+        self.app.tick()
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.sent[-1][0]["data"]["run_id"], "future")
+
     def test_retry_rotation_and_unsubscribe(self):
         self.paused_run("retry")
         sid = self.subscribe()

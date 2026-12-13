@@ -911,6 +911,21 @@ print(json.dumps({
             self.assertIn("gui_status=skipped_all_passed_in_background", live_rep)
 
     def test_gui_live_enforces_foreground_focus_lease_conflict(self):
+        self._check_foreground_conflict()
+
+    def test_required_live_merge_after_background_respects_foreground_lock(self):
+        from unittest.mock import patch
+        verify = sm._handle_verifying
+
+        def with_background_pass(conn, config, run, now_fn):
+            ctx = dict(run["context"], merge_candidate={"candidate_sha": run["current_sha"]},
+                       gui_background_completed=True, gui_deferred_cases=[])
+            return verify(conn, config, dict(run, context=ctx), now_fn)
+
+        with patch.object(sm, "_handle_verifying", with_background_pass):
+            self._check_foreground_conflict()
+
+    def _check_foreground_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"

@@ -348,6 +348,16 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
+def reuse_background_cases(ctx, spec):
+    return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
+            and not (ctx.get("merge_candidate") and spec.get("required", True)))
+
+
+def skip_live_after_background(ctx, spec):
+    return (reuse_background_cases(ctx, spec) and ctx.get("gui_background_completed")
+            and not ctx.get("gui_deferred_cases"))
+
+
 def _run_gui_verify(
     conn,
     config: RunnerConfig,
@@ -411,40 +421,36 @@ def _run_gui_verify(
         return [], "done", None
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
-    reuse_background = (mode == "live" and spec.get("only_unresolved", True)
-                        and not (ctx.get("merge_candidate") and spec.get("required", True)))
-    if reuse_background and ctx.get("gui_background_completed"):
-        deferred = list(ctx.get("gui_deferred_cases") or [])
-        if not deferred:
-            bg_res = ctx.get("gui_background_results_path")
-            report_path.write_text(
-                "\n".join([
-                    "# GUI Live Verification Report",
-                    "",
-                    "gui_status=skipped_all_passed_in_background",
-                    f"task_id={run['task_id']}",
-                    f"revision={run['current_sha']}",
-                    "verdict=pass",
-                    f"background_results={bg_res or 'none'}",
-                ])
-                + "\n",
-                encoding="utf-8",
-            )
-            results = dict(ctx.get("verification_results") or {})
-            ev = [str(report_path)]
-            if bg_res:
-                ev.append(str(bg_res))
-            results[role] = {
-                "role": role,
-                "verdict": "pass",
-                "findings": [],
-                "checked_sha": run["current_sha"],
-                "evidence": ev,
-                "unverified_items": [],
-                "next_action": None,
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
+    if skip_live_after_background(ctx, spec):
+        bg_res = ctx.get("gui_background_results_path")
+        report_path.write_text(
+            "\n".join([
+                "# GUI Live Verification Report",
+                "",
+                "gui_status=skipped_all_passed_in_background",
+                f"task_id={run['task_id']}",
+                f"revision={run['current_sha']}",
+                "verdict=pass",
+                f"background_results={bg_res or 'none'}",
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        ev = [str(report_path)]
+        if bg_res:
+            ev.append(str(bg_res))
+        results[role] = {
+            "role": role,
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": run["current_sha"],
+            "evidence": ev,
+            "unverified_items": [],
+            "next_action": None,
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
@@ -613,7 +619,7 @@ def _run_gui_verify(
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
 
-    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background else {}
+    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(ctx, spec) else {}
     target_case_ids: list[str] | None = None
     if bound_plan:
         all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]

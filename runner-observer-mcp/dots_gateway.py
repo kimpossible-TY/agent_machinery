@@ -52,6 +52,43 @@ def validate_subscription(params, remove):
     return delivery, ttl
 
 
+def event_due(at, now, ttl=None):
+    return at <= now and (ttl is None or now - at < ttl)
+
+
+def renew_subscription(sid, delivery, ttl, old, verified, host, send, clock):
+    """Verify the destination and compute key overlap and expiration before storage."""
+    url, secret = delivery["url"], delivery["secret"]
+    now = clock()
+    sub = {"id": sid, "secret": secret, "url": url}
+    changed = old.get("secret") != secret
+    if old and changed:
+        sub.update(previous=old["secret"], rotate_until=now + 300)
+    elif old.get("rotate_until", 0) > now:
+        sub.update(previous=old["previous"], rotate_until=old["rotate_until"])
+    if verified is None or changed or not 0 <= now - verified < 300:
+        challenge = secrets.token_urlsafe(32)
+        raw, headers = signed_request({"id": sid, "secret": secret},
+                                      {"type": "verification", "challenge": challenge},
+                                      "verify_" + secrets.token_hex(16), now)
+        status, body = send(host, url, raw, headers)
+        try:
+            reply = decode_json(body) if len(body) <= 4096 else None
+        except (ValueError, RecursionError):
+            reply = None
+        if (not 200 <= status < 300 or not 0 <= clock() - now < 30
+                or not isinstance(reply, dict) or not isinstance(reply.get("challenge"), str)
+                or not hmac.compare_digest(reply["challenge"].encode(), challenge.encode())):
+            raise OSError
+        verified = clock()
+    expires = clock() + min(ttl, 86400000) / 1000
+    return sub, verified, expires
+
+
+def subscription_result(sid, expires):
+    return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
+
+
 def is_json_type(content_type):
     return isinstance(content_type, str) and content_type.split(";")[0].strip().lower() == "application/json"
 
@@ -163,37 +200,15 @@ class Dots:
             if remove:
                 db.execute("DELETE FROM subscriptions WHERE id=?", (sid,))
                 return {}
-            secret = delivery["secret"]
             row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
-            now = self.clock()
-            verified = row["verified"] if row else None
-            changed = row is not None and secret != row["secret"]
-            if verified is None or changed or not 0 <= now - verified < 300:
-                challenge = secrets.token_urlsafe(32)
-                body = {"type": "verification", "challenge": challenge}
-                raw, headers = signed_request({"id": sid, "secret": secret}, body,
-                                              "verify_" + secrets.token_hex(16), now)
-                status, data = self.send(host, url, raw, headers)
-                try:
-                    echo = decode_json(data) if len(data) <= 4096 else None
-                except (ValueError, RecursionError):
-                    echo = None
-                if (not 200 <= status < 300 or not 0 <= self.clock() - now < 30
-                        or not isinstance(echo, dict) or not isinstance(echo.get("challenge"), str)
-                        or not hmac.compare_digest(echo["challenge"].encode(), challenge.encode())):
-                    raise OSError("challenge_failed")
-                verified = self.clock()
-            previous = row["previous"] if row else None
-            rotate = row["rotate_until"] if row else 0
-            if changed:
-                previous = row["secret"]
-                rotate = self.clock() + 300
-            expires = self.clock() + min(ttl, 86400000) / 1000
+            sub, verified, expires = renew_subscription(
+                sid, delivery, ttl, dict(row) if row else {}, row["verified"] if row else None,
+                host, self.send, self.clock)
             db.execute("""INSERT INTO subscriptions VALUES (?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, previous=excluded.previous,
                 rotate_until=excluded.rotate_until, verified=excluded.verified, expires=excluded.expires""",
-                       (sid, url, secret, previous, rotate, verified, expires))
-            return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
+                       (sid, url, sub["secret"], sub.get("previous"), sub.get("rotate_until", 0), verified, expires))
+            return subscription_result(sid, expires)
 
     def tick(self):
         if not self.active():
@@ -226,7 +241,7 @@ class Dots:
                 body = {"eventId": eid, "timestamp": iso(hint.timestamp), "cursor": None, "name": NAME,
                         "data": {"project": hint.project, "run_id": hint.run_id, "occurrence": hint.occurrence}}
                 now = self.clock()
-                if sub["expires"] <= now:
+                if sub["expires"] <= now or not event_due(hint.timestamp, now):
                     continue
                 raw, headers = signed_request(dict(sub), body, eid, now)
                 try:

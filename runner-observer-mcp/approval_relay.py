@@ -1,14 +1,13 @@
 """Private prototype. Mount only behind a trusted OAuth and mTLS terminator."""
 from contextlib import closing, contextmanager
 import hashlib
-import hmac
 import json
 import re
-import secrets
 import sqlite3
 import time
 
-from dots_gateway import NAME, FILTER, iso, validate_subscription, read_body
+from dots_gateway import (NAME, FILTER, iso, validate_subscription, read_body,
+                          renew_subscription, event_due, subscription_result)
 from dots_webhook import signed_request, target
 from mcp_stdio import decode_json
 from reader import _safe_run_id
@@ -101,39 +100,16 @@ class Relay:
         if remove:
             db.execute("DELETE FROM subscription WHERE sid=?", (sid,))
             return {}
-        secret = delivery["secret"]
         now = self.clock()
         row = db.execute("SELECT * FROM subscription WHERE expires>?", (now,)).fetchone()
         if row and row["sid"] != sid:
             raise ValueError
         old = decode_json(self.vault.open(sid, row["sealed"])) if row else {}
-        sub = {"id": sid, "secret": secret, "url": url}
-        changed = old.get("secret") != secret
-        if row and changed:
-            sub.update(previous=old["secret"], rotate_until=now + 300)
-        elif old.get("rotate_until", 0) > now:
-            sub.update(previous=old["previous"], rotate_until=old["rotate_until"])
-        if not row or changed or not 0 <= now - row["verified"] < 300:
-            challenge = secrets.token_urlsafe(32)
-            raw, headers = signed_request({"id": sid, "secret": secret},
-                                          {"type": "verification", "challenge": challenge},
-                                          "verify_" + secrets.token_hex(16), now)
-            status, body = self.send(self.host, url, raw, headers)
-            try:
-                reply = decode_json(body) if len(body) <= 4096 else None
-            except (ValueError, RecursionError):
-                reply = None
-            if (not 200 <= status < 300 or not 0 <= self.clock() - now < 30
-                    or not isinstance(reply, dict) or not isinstance(reply.get("challenge"), str)
-                    or not hmac.compare_digest(reply["challenge"].encode(), challenge.encode())):
-                raise OSError
-            verified = self.clock()
-        else:
-            verified = row["verified"]
-        expires = self.clock() + min(ttl, 86400000) / 1000
+        sub, verified, expires = renew_subscription(
+            sid, delivery, ttl, old, row["verified"] if row else None, self.host, self.send, self.clock)
         db.execute("INSERT OR REPLACE INTO subscription VALUES(1,?,?,?,?)",
                    (sid, self.vault.seal(sid, encode(sub)), verified, expires))
-        return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
+        return subscription_result(sid, expires)
 
     def rpc(self, request):
         params, reply = rpc_envelope(request)
@@ -173,7 +149,7 @@ class Relay:
             db.execute("DELETE FROM deliveries WHERE expires<=?", (now,))
             db.execute("DELETE FROM subscription WHERE expires<=?", (now,))
             row = db.execute("SELECT * FROM subscription").fetchone()
-            if not row or not 0 <= now - at < TTL or not self.enabled(self.principal):
+            if not row or not event_due(at, now, TTL) or not self.enabled(self.principal):
                 return 204
             prior = db.execute("SELECT * FROM deliveries WHERE eid=?", (eid,)).fetchone()
             if prior and (prior["expires"] != at + TTL or prior["retry_at"] is None
@@ -182,7 +158,7 @@ class Relay:
             sub = decode_json(self.vault.open(row["sid"], row["sealed"]))
             target(sub["url"], self.host)
             now = self.clock()
-            if row["expires"] <= now or not 0 <= now - at < TTL:
+            if row["expires"] <= now or not event_due(at, now, TTL):
                 return 204
             event = {"eventId": eid, "timestamp": iso(at), "cursor": None, "name": NAME, "data": data}
             raw, headers = signed_request(sub, event, eid, now)
