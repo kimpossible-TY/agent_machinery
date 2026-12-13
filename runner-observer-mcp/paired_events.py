@@ -88,15 +88,15 @@ class PairedEvents(Relay):
                 arm = self.root/'enroll'
                 if not arm.is_file() or arm.is_symlink() or not 0 <= self.clock()-arm.stat().st_mtime < 600:
                     raise ValueError
-        if rotated:
-            raise ValueError
-        self.host = host
-        reply = self._subscribe(delivery, ttl, remove)
-        if remove or not sub:
-            (self.root/'enroll').unlink(missing_ok=True)
-            with self.lock() as db:
-                db.execute('DELETE FROM pairing')
-        return reply
+            if not rotated:
+                self.host = host
+                reply = self._subscribe(db, delivery, ttl, remove)
+                if remove or not sub:
+                    (self.root/'enroll').unlink(missing_ok=True)
+                    db.execute('DELETE FROM pairing')
+                return reply
+        # Commit the invalidation before reporting the rejected key change.
+        raise ValueError
 
     def probe(self):
         with self.guard, self.lock() as db:
@@ -128,12 +128,15 @@ class PairedEvents(Relay):
 
     def bound(self):
         with self.lock() as db:
-            sub = self.active_sub(db)
-            row = db.execute('SELECT * FROM pairing WHERE since IS NOT NULL').fetchone()
-            if sub and row and hmac.compare_digest(row['pin'],self.pin(sub)):
-                self.host = urlsplit(sub['url']).hostname
-                return row['since']
-            return None
+            return self._bound(db)
+
+    def _bound(self, db):
+        sub = self.active_sub(db)
+        row = db.execute('SELECT * FROM pairing WHERE since IS NOT NULL').fetchone()
+        if sub and row and hmac.compare_digest(row['pin'],self.pin(sub)):
+            self.host = urlsplit(sub['url']).hostname
+            return row['since']
+        return None
 
     def publish(self, raw, headers):
         with self.guard:

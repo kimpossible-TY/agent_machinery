@@ -92,48 +92,48 @@ class Relay:
     def subscribe(self, params, remove):
         delivery, ttl = validate_subscription(params, remove)
         target(delivery["url"], self.host)
-        return self._subscribe(delivery, ttl, remove)
+        with self.lock() as db:
+            return self._subscribe(db, delivery, ttl, remove)
 
-    def _subscribe(self, delivery, ttl, remove):
+    def _subscribe(self, db, delivery, ttl, remove):
         url = delivery["url"]
         sid = "sub_" + hashlib.sha256(encode([self.principal, NAME, FILTER, url])).hexdigest()
-        with self.lock() as db:
-            if remove:
-                db.execute("DELETE FROM subscription WHERE sid=?", (sid,))
-                return {}
-            secret = delivery["secret"]
-            now = self.clock()
-            row = db.execute("SELECT * FROM subscription WHERE expires>?", (now,)).fetchone()
-            if row and row["sid"] != sid:
-                raise ValueError
-            old = decode_json(self.vault.open(sid, row["sealed"])) if row else {}
-            sub = {"id": sid, "secret": secret, "url": url}
-            changed = old.get("secret") != secret
-            if row and changed:
-                sub.update(previous=old["secret"], rotate_until=now + 300)
-            elif old.get("rotate_until", 0) > now:
-                sub.update(previous=old["previous"], rotate_until=old["rotate_until"])
-            if not row or changed or not 0 <= now - row["verified"] < 300:
-                challenge = secrets.token_urlsafe(32)
-                raw, headers = signed_request({"id": sid, "secret": secret},
-                                              {"type": "verification", "challenge": challenge},
-                                              "verify_" + secrets.token_hex(16), now)
-                status, body = self.send(self.host, url, raw, headers)
-                try:
-                    reply = decode_json(body) if len(body) <= 4096 else None
-                except (ValueError, RecursionError):
-                    reply = None
-                if (not 200 <= status < 300 or not 0 <= self.clock() - now < 30
-                        or not isinstance(reply, dict) or not isinstance(reply.get("challenge"), str)
-                        or not hmac.compare_digest(reply["challenge"].encode(), challenge.encode())):
-                    raise OSError
-                verified = self.clock()
-            else:
-                verified = row["verified"]
-            expires = self.clock() + min(ttl, 86400000) / 1000
-            db.execute("INSERT OR REPLACE INTO subscription VALUES(1,?,?,?,?)",
-                       (sid, self.vault.seal(sid, encode(sub)), verified, expires))
-            return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
+        if remove:
+            db.execute("DELETE FROM subscription WHERE sid=?", (sid,))
+            return {}
+        secret = delivery["secret"]
+        now = self.clock()
+        row = db.execute("SELECT * FROM subscription WHERE expires>?", (now,)).fetchone()
+        if row and row["sid"] != sid:
+            raise ValueError
+        old = decode_json(self.vault.open(sid, row["sealed"])) if row else {}
+        sub = {"id": sid, "secret": secret, "url": url}
+        changed = old.get("secret") != secret
+        if row and changed:
+            sub.update(previous=old["secret"], rotate_until=now + 300)
+        elif old.get("rotate_until", 0) > now:
+            sub.update(previous=old["previous"], rotate_until=old["rotate_until"])
+        if not row or changed or not 0 <= now - row["verified"] < 300:
+            challenge = secrets.token_urlsafe(32)
+            raw, headers = signed_request({"id": sid, "secret": secret},
+                                          {"type": "verification", "challenge": challenge},
+                                          "verify_" + secrets.token_hex(16), now)
+            status, body = self.send(self.host, url, raw, headers)
+            try:
+                reply = decode_json(body) if len(body) <= 4096 else None
+            except (ValueError, RecursionError):
+                reply = None
+            if (not 200 <= status < 300 or not 0 <= self.clock() - now < 30
+                    or not isinstance(reply, dict) or not isinstance(reply.get("challenge"), str)
+                    or not hmac.compare_digest(reply["challenge"].encode(), challenge.encode())):
+                raise OSError
+            verified = self.clock()
+        else:
+            verified = row["verified"]
+        expires = self.clock() + min(ttl, 86400000) / 1000
+        db.execute("INSERT OR REPLACE INTO subscription VALUES(1,?,?,?,?)",
+                   (sid, self.vault.seal(sid, encode(sub)), verified, expires))
+        return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
 
     def rpc(self, request):
         ident = request.get("id")

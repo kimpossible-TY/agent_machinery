@@ -163,16 +163,25 @@ def _prepare_bound_acceptance_plan(
         contracts = {}
     return effective_path, bound_plan, {str(k): str(v) for k, v in contracts.items()}, None
 
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
 def capture_digest(rows, artifacts_dir):
-    """Bind successful cases to their local screenshots without following external paths."""
+    """Bind GUI screenshots and non-GUI evidence files to the verified results."""
     digest = hashlib.sha256()
     for row in rows:
         if row.get("status") != "passed":
             continue
+        needs_image = row.get("mode") not in ("automated_test", "code_review", "document_review")
         found = False
         for ref in row.get("evidence", []):
+            if not isinstance(ref, str) or "://" in ref:
+                continue
+            ref = ref.strip()
             path = (artifacts_dir / ref).resolve()
-            if path.is_relative_to(artifacts_dir.resolve()) and path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            if needs_image and path.suffix.lower() not in _IMAGE_EXTS:
+                continue
+            if path.is_relative_to(artifacts_dir.resolve()) and (path.exists() or path.suffix.lower() in _IMAGE_EXTS):
                 if not path.is_file() or not path.stat().st_size:
                     return None
                 digest.update(hashlib.sha256(path.read_bytes()).digest())
@@ -185,7 +194,6 @@ def capture_digest(rows, artifacts_dir):
 def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[str]:
     """Ensure local screenshot/artifact references cited by passed cases actually exist and are non-empty."""
     errors: list[str] = []
-    image_exts = (".png", ".jpg", ".jpeg", ".webp")
     for row in cases:
         if not isinstance(row, dict) or row.get("status") != "passed":
             continue
@@ -199,7 +207,7 @@ def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[s
             ref_s = ref.strip()
             low = ref_s.lower()
             is_abs = ref_s.startswith("/")
-            is_img = low.endswith(image_exts)
+            is_img = low.endswith(_IMAGE_EXTS)
             if not (is_abs or is_img):
                 continue
             candidate = Path(ref_s) if is_abs else (artifacts_dir / ref_s)

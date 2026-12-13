@@ -13,6 +13,26 @@ import test_merge_policy_gate as fixtures
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class EvidenceTest(unittest.TestCase):
+    def test_mixed_evidence_binds_log_and_screenshot(self):
+        from tempfile import TemporaryDirectory
+        from omb_runner.verifiers.gui import capture_digest
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [dict(status="passed", mode="browser_interaction", evidence=["page.png"]),
+                    dict(status="passed", mode="automated_test", evidence=["test.log"])]
+            (root / "page.png").write_bytes(b"image")
+            log = root / "test.log"
+            log.write_text("ok")
+            before = capture_digest(rows, root)
+            self.assertTrue(before)
+            log.write_text("changed")
+            self.assertNotEqual(before, capture_digest(rows, root))
+            rows[0]["evidence"] = ["test.log"]
+            self.assertIsNone(capture_digest(rows, root))
+
+
 class MergeGuiTest(unittest.TestCase):
     git = fixtures.MergePolicyGateTest.git
     commit = fixtures.MergePolicyGateTest.commit

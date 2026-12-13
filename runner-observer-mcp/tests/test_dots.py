@@ -224,7 +224,7 @@ class DotsTests(ObserverTestBase):
         scope = {"type": "http", "path": "/", "method": "POST", "client": ("127.0.0.1", 1),
                  "headers": [(b"host", b"dots.example"), (b"x-forwarded-proto", b"https"),
                              (b"x-forwarded-for", b"local"), (b"authorization", b"Bearer " + key),
-                             (b"content-type", b"application/json")]}
+                             (b"content-type", b"Application/JSON ; charset=utf-8")]}
 
         def invoke(receive):
             send = AsyncMock()

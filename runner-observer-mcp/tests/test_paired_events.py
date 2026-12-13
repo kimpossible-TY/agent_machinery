@@ -71,6 +71,26 @@ class PairTests(ObserverTestBase):
         self.app.probe()
         return self.sent.pop()['run_id']
 
+    def test_refresh_holds_write_lock_from_authorization_through_update(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+
+        self.app.confirm(self.enroll())
+        update = self.app._subscribe
+
+        def checked_update(db, *args):
+            self.assertTrue(db.in_transaction)
+            with closing(sqlite3.connect(self.app.path, timeout=0)) as other:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    other.execute("DELETE FROM subscription")
+            return update(db, *args)
+
+        with patch.object(self.app, "_subscribe", side_effect=checked_update) as check:
+            self.assertIn("result", self.call("events/subscribe"))
+            check.assert_called_once()
+        self.assertIsNotNone(self.app.bound())
+
     def test_binding(self):
         self.assertIn('error',self.call('events/subscribe'))
         marker=self.enroll()

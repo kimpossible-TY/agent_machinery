@@ -52,8 +52,12 @@ def validate_subscription(params, remove):
     return delivery, ttl
 
 
+def is_json_type(content_type):
+    return isinstance(content_type, str) and content_type.split(";")[0].strip().lower() == "application/json"
+
+
 def json_length(length, content_type, limit):
-    if not isinstance(content_type, str) or content_type.split(";")[0].strip().lower() != "application/json":
+    if not is_json_type(content_type):
         raise ValueError
     if not isinstance(length, str) or not length.isascii() or not length.isdigit():
         raise ValueError

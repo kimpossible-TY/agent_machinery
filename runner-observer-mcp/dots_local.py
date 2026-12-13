@@ -7,7 +7,7 @@ import logging
 import os
 from pathlib import Path
 
-from dots_gateway import create_app
+from dots_gateway import create_app, is_json_type
 from server import MAX_REQUEST_BYTES
 
 
@@ -76,7 +76,7 @@ class Local:
             return await respond(403)
         headers = dict(scope["headers"])
         content_type = headers.get(b"content-type", b"").decode("latin1")
-        if content_type.split(";")[0] != "application/json":
+        if not is_json_type(content_type):
             return await respond(400)
         length = headers.get(b"content-length")
         if length is not None:

@@ -140,19 +140,21 @@ def main(op):
     if op=='run':
         return run(app,tunnel)
     if op=='enroll':
-        (ROOT/'enroll').touch()
+        with app.lock():
+            (ROOT/'enroll').touch()
     elif op=='probe':
         print(app.probe())
     elif op=='confirm':
         app.confirm(input().strip())
     elif op=='enable':
-        if app.bound() is None:
-            raise ValueError
-        (ROOT/'enabled').touch()
-    elif op=='revoke':
-        for name in ('enabled','enroll'):
-            (ROOT/name).unlink(missing_ok=True)
         with app.lock() as db:
+            if app._bound(db) is None:
+                raise ValueError
+            (ROOT/'enabled').touch()
+    elif op=='revoke':
+        with app.lock() as db:
+            for name in ('enabled','enroll'):
+                (ROOT/name).unlink(missing_ok=True)
             db.execute('DELETE FROM pairing')
             db.execute('DELETE FROM subscription')
     elif op!='status':
