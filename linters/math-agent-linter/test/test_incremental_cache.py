@@ -635,7 +635,10 @@ def test_cli_cache_dir_no_cache_env_and_dry_run_flags(
     rdr_total = rdr_out1["cache_stats"]["total"]
     assert rdr_total > 0
     assert rdr_out1["cache_stats"] == {"hits": 0, "misses": rdr_total, "total": rdr_total}
-    assert len(mock_genai.decisions.calls) == 1
+    advisory_total = rdr_out1["reader_tool_advisory"]["cache_stats"]["total"]
+    assert advisory_total > 0
+    assert rdr_out1["reader_tool_advisory"]["cache_stats"]["misses"] == advisory_total
+    assert len(mock_genai.decisions.calls) == 2  # independent scored and advisory batches
 
     mock_genai.decisions.calls.clear()
     rc_rdr2 = cli_main(
@@ -652,6 +655,7 @@ def test_cli_cache_dir_no_cache_env_and_dry_run_flags(
     assert rc_rdr2 == 0
     rdr_out2 = json.loads(capsys.readouterr().out)
     assert rdr_out2["cache_stats"] == {"hits": rdr_total, "misses": 0, "total": rdr_total}
+    assert rdr_out2["reader_tool_advisory"]["cache_stats"]["hits"] == advisory_total
     assert mock_genai.decisions.calls == []
 
 
@@ -751,3 +755,23 @@ def test_live_decisions_api_incremental_cache_zero_jitter_and_fast_hit(tmp_path:
         assert elapsed < 0.25
         assert rep2.overall_score == rep1.overall_score
         assert rep2.defects == rep1.defects
+
+
+def test_reader_reuse_check_invalidates_when_other_application_changes(tmp_path: Path):
+    # Even a lines-only recheck must not reuse a verdict based on an older proof.
+    text = MULTI_BLOCK_SUBSECTION_TYP
+    line = next(i for i, s in enumerate(text.splitlines(), 1) if "apply Plancherel's theorem" in s)
+
+    def contrast_key(source):
+        doc = parse_typst_text(
+            source, target_path=str(tmp_path / "sec.typ"), repo_root=tmp_path, mode="reader-check",
+            subsection_id="S01", line_range=(line, line),
+        )
+        questions = build_questions(doc, include_multimodal=False)
+        spec = next(q for q in questions if q.template_id == "P_repeated_tool_no_contrast")
+        assert "first proof paragraph" in spec.instructions
+        return compute_question_cache_key(doc, spec, model="test")
+
+    assert contrast_key(text) != contrast_key(text.replace(
+        "completes the estimate.", "uses the same identity in reverse.",
+    ))

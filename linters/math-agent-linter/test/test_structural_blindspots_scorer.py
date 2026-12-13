@@ -504,6 +504,7 @@ def test_reader_check_discourse_role_skips_simple_definition_and_activates_deriv
     assert by_pid["P02"]["reader_discourse_candidate"] is True
     assert by_pid["P02"]["discourse_activated"] is False
     assert by_pid["P02"]["skipped"] is True
+    assert by_pid["P02"]["score"] is None
     assert by_pid["P02"]["passed"] is True
     assert by_pid["P02"]["defect_count"] == 0
     assert by_pid["P03"]["reader_discourse_candidate"] is True

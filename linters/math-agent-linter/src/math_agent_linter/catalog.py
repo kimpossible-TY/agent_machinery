@@ -15,7 +15,7 @@ Defines all 37 templates across the 6 semantic groups (S, B, E, P, R, V):
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from math_agent_linter.models import (
@@ -1463,6 +1463,33 @@ TEMPLATES_BY_GROUP: dict[BlockKind, tuple[QuestionTemplate, ...]] = {
 }
 
 
+_READER_TOOL_CONTRAST = replace(
+    TEMPLATES_BY_ID["P_repeated_tool_no_contrast"],
+    instructions_template=(
+        "Read the surrounding argument, including the adjacent paragraphs. At the "
+        "point where [{block_id}] REUSES an earlier theorem, identity or operator "
+        "for a different job, is the change in role left unexplained? Assign this "
+        "defect only to the paragraph containing the second application. A first "
+        "application needs no prediction of a later one. Determine the roles from "
+        "the mathematics; count distinct applications, not repeated symbols."
+    ),
+    criteria={
+        "true_description": (
+            "The marked paragraph performs a second application in a different "
+            "direction or for a different goal. The text around that application "
+            "merely says to apply the tool again, without explaining how its job "
+            "differs from its first use."
+        ),
+        "false_description": (
+            "The marked paragraph contains only the first use, or the applications "
+            "serve the same purpose, or the text in this or an adjacent paragraph "
+            "explains how the second use changes the goal or direction. A contrast "
+            "given when returning from an auxiliary space suffices for both uses."
+        ),
+    },
+)
+
+
 def build_reader_questions(doc: ParsedDocument) -> list[QuestionSpec]:
     """Build lightweight Sequential Reader Pass questions (plus post-result transition checks) for `reader-check`."""
     questions: list[QuestionSpec] = []
@@ -1480,7 +1507,26 @@ def build_reader_questions(doc: ParsedDocument) -> list[QuestionSpec]:
             run_core_reader = is_in_proof or is_discourse or (not is_transition)
             for tpl in TEMPLATES_BY_GROUP.get("P", ()):
                 if tpl.template_id in READER_CHECK_TEMPLATE_IDS and run_core_reader:
-                    spec = tpl.instantiate(block.block_id)
+                    reader_tpl = _READER_TOOL_CONTRAST if tpl.template_id == "P_repeated_tool_no_contrast" else tpl
+                    spec = reader_tpl.instantiate(block.block_id)
+                    if reader_tpl is _READER_TOOL_CONTRAST and is_in_proof:
+                        index = block.metadata.get("proof_paragraph_index")
+                        if index == 1:
+                            spec.instructions += (
+                                " This is the first proof paragraph. Judge a reuse here "
+                                "only if this paragraph itself performs both jobs."
+                            )
+                        elif index is not None:
+                            spec.instructions += (
+                                " Compare this application with the earlier proof paragraphs. "
+                                "Distinguish the purpose of this tool from the purpose of "
+                                "other tools in the paragraph. An equation "
+                                "alone does not explain a change of role: a bare 'apply the "
+                                "identity again' with no prose linking the roles is a defect. "
+                                "Score the contrast independently of the purpose-before-operation "
+                                "check. A reader being able to infer the two jobs from the formulas "
+                                "does not count as the author explaining their relationship."
+                            )
                 elif tpl.template_id in READER_TRANSITION_TEMPLATE_IDS and is_transition:
                     spec = tpl.instantiate(block.block_id)
                 else:

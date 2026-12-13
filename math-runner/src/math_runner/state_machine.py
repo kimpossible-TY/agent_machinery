@@ -21,6 +21,7 @@ from .gate import (
     _strip_raw_for_public,
     consolidate_defects_and_repair_targets,
     resolve_lexicon_file,
+    run_scoped_compile,
     run_gate,
     run_lexicon_preflight,
     run_pending_subsections_gate,
@@ -349,6 +350,7 @@ def start_run(
     lexicon: str | None = None,
     all_proof_paragraphs: bool = False,
     compile_mode: str | None = None,
+    check_compile: bool = False,
     dry_run: bool = False,
     authorized: bool = False,
     now_fn=time.time,
@@ -426,6 +428,7 @@ def start_run(
         "lexicon": lexicon,
         "all_proof_paragraphs": bool(all_proof_paragraphs),
         "compile_mode": compile_mode,
+        "check_compile": check_compile,
         "output_pdf": eff_output_pdf,
         "output_dark_pdf": eff_output_dark,
         "dry_run": bool(dry_run),
@@ -1581,6 +1584,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             document_flag=bool(sc_args.get("document_flag")),
         )
         ctx["scope"] = live_scope.to_dict()
+        check_compile = bool(ctx.get("authoring_prompt") or ctx.get("check_compile"))
 
         # Case A: Single-subsection `--lines` or `--subsection` WITHOUT `--document`
         if (
@@ -1605,10 +1609,14 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 lexicon=ctx.get("lexicon"),
                 all_proof_paragraphs=bool(ctx.get("all_proof_paragraphs")),
                 compile_mode=ctx.get("compile_mode"),
+                check_compile=check_compile,
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
             cur_sha = sha256_file(target_path)
+            compile_result = gate_report.get("compile_check")
+            if compile_result and compile_result["target_sha256"] != cur_sha:
+                raise GateInputError("Target changed after compile verification.")
             ctx["subsection_results"] = gate_report["subsection_results"]
             ctx["document_result"] = gate_report["document_result"]
             ctx["output_pdfs"] = gate_report["output_pdfs"]
@@ -1622,6 +1630,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 status="passed" if gate_report["passed"] else "failed",
                 exit_code=0 if gate_report["passed"] else 1,
                 result_json={
+                    **({"compile_check": compile_result} if compile_result else {}),
                     "passed": gate_report["passed"],
                     "failed_stage": gate_report["failed_stage"],
                     "defect_count": gate_report["defect_count"],
@@ -1710,7 +1719,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         sub_map = dict(ctx.get("subsection_results_map") or {})
         pending_subs = [sid for sid in live_scope.subsection_ids if sid not in completed]
 
-        if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage):
+        batch_compile_sha = None
+        if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage or check_compile):
             s1_ok, s1_defects, s1_targets, s1_summary = run_scope_stage1_preflight(
                 config,
                 target_path,
@@ -1719,6 +1729,18 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 lexicon=ctx.get("lexicon"),
                 reports_dir=reports_dir,
             )
+            if s1_ok and check_compile:
+                batch_compile_sha = sha256_file(target_path)
+                compile_defects = run_scoped_compile(
+                    config, target_path, repo_root, live_scope, ctx.get("replace_in_repo"), ctx.get("compile_mode"),
+                )
+                if sha256_file(target_path) != batch_compile_sha:
+                    raise GateInputError("Target changed during compile verification.")
+                if compile_defects:
+                    s1_ok = False
+                    s1_defects, s1_targets = consolidate_defects_and_repair_targets(compile_defects)
+                    s1_summary["failed_stage"] = "typst-compile"
+                    s1_summary["affected_subsections"] = sorted({rt["subsection_id"] for rt in s1_targets})
             if not s1_ok:
                 s1_failed_stage = str(s1_summary.get("failed_stage") or "typst-lint")
                 # If only one subsection is pending and every Stage-1 defect belongs strictly
@@ -1728,6 +1750,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 single_sid = pending_subs[0]
                 all_in_single_pending = (
                     only_single_pending
+                    and s1_failed_stage != "typst-compile"
                     and bool(s1_targets)
                     and all(
                         str(rt.get("subsection_id") or "FILE") == single_sid
@@ -1836,6 +1859,9 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 )
                 finished_at = int(now_fn())
                 cur_sha = sha256_file(target_path)
+
+                if batch_compile_sha and batch_compile_sha != cur_sha:
+                    raise GateInputError("Target changed after compile verification.")
 
                 for item in scanned:
                     if item["subsection_results"]:
@@ -2027,6 +2053,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             )
             finished_at = int(now_fn())
             cur_sha = sha256_file(target_path)
+            if batch_compile_sha and batch_compile_sha != cur_sha:
+                raise GateInputError("Target changed after compile verification.")
             if sub_gate["subsection_results"]:
                 sub_map[sid] = sub_gate["subsection_results"][0]
             ctx["subsection_results_map"] = sub_map

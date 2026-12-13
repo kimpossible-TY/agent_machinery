@@ -241,3 +241,16 @@ scope. Model findings include the passage, labeled source and expected
 implication. A paragraph without a matching label or alias gets no additional
 questions. In multi-section books select the subsection with `--subsection`
 when checking a specific line window.
+
+### 수학 원고의 선택 검수
+
+`math-agent-linter review`는 독립적인 검수 보고서를 생성한다. `math-runner review`가 같은 명령을 전달한다. `section-check`, `reader-check`, `document-check`의 채점과 수정 범위는 그대로 유지한다. 검수 입력에는 `math-review` 모드를 사용하고 순서와 문맥을 포함한 전체 요청 본문을 캐시 키에 반영한다.
+
+- `compare BEFORE AFTER`는 A·B를 가린 두 방향에서 증명 전략과 문체를 평가한다. 회귀 검사는 방향을 알려 준 별도 입력으로 가정, 결론, 논증과 설명을 비교한다.
+- `read FILE`은 현재 줄 앞의 정보와 명시된 선수지식을 바탕으로 판단한다. 다음 도구의 필요성을 묻는 요청과 실제 도입 문단을 포함하는 요청은 서로 독립이다.
+- `impact --repo-root BOOK`은 현재 정리문과 옛 위키의 차이를 찾아 직접 인용을 검수한다. 간접 인용은 후속 검토용이다.
+- `calibrate-style --cases FILE`은 2026년 12월 12일의 편집 25건 중 사전 확인한 원문과 수정문 9쌍만 사용한다. 해당 장에 근거한 문체 기준을 제외하고 두 방향에서 평가한다.
+
+기본 동작은 미리보기다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
+
+[실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)

@@ -1096,7 +1096,7 @@ def score_document(
                             round(discourse_w, 4) if discourse_w is not None else None
                         ),
                         "skipped": True,
-                        "score": 1.0,
+                        "score": None,
                         "passed": True,
                         "defect_count": 0,
                         "checks": {
@@ -1161,6 +1161,8 @@ def score_document(
                     ),
                     "skipped": False,
                     "score": p_score,
+                    "pass_threshold": cfg.pass_threshold,
+                    "check_floor": cfg.reader_check_floor,
                     "passed": p_passed,
                     "defect_count": p_defects,
                     "checks": checks_dict,

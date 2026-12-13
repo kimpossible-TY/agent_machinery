@@ -10,6 +10,9 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
   1. **Engine 1 — `typst-linter` (`typst-lint check-authoring`)**: deterministic Typst AST syntax/parse check and authoring-structure rules (`authoring.no-list-in-proof`, `authoring.no-scaffolding-label`, `authoring.clean-block-title`, `authoring.require-block-title`) — **fails fast with 0 Gemini API calls** on any syntax or authoring violation.
   2. **Engine 2 — `math-agent-linter` (`section-check` & `document-check --theme both`)**: Tier-1 mathematical reliability, exposition structure, reference grounding, and multimodal light/dark rendered PDF legibility.
   3. **Engine 3 — `math-agent-linter` (`reader-check`)**: Lightweight Sequential Reader Pass over `#paragraph_tab` sub-proof paragraphs inside `#proof[...]` blocks (opening state-gap + transfer roadmap, purpose-before-operation, and repeated-tool role contrast; cleanly records `skipped_no_proof_paragraphs` when a target scope has 0 proof paragraphs).
+     The reader also checks whether the text explains why a new mathematical tool is needed. It reads the target prose and up to 2,400 preceding characters from the local lead-in. A missing explanation appears as a non-blocking `P_tool_introduction` warning. Paragraph-level results in `reader_tool_advisory` include the advisory verdict and whether the ordinary checks scored, skipped, or did not select that paragraph. A skipped paragraph has a null score. Advisory failures are reported as unavailable and do not produce repair targets.
+- Runs with an authoring prompt compile the candidate after the syntax and lexicon checks, before the subsection semantic pass. Use `--check-compile` on `gate` or on a repair-only `run` for the same check. A book uses its project renderer and verifies the candidate appears in Typst's input dependencies. Standalone drafts compile directly. An in-scope compiler diagnostic supplies the file and line for a local repair. An external dependency or out-of-scope error stops the run with the compiler message. The read-only `gate --check-compile --dry-run` performs a real compile and uses offline semantic checks.
+- For repeated-tool contrast, the reader judges the paragraph where the second application occurs and reads the surrounding proof. A later explanation of the reverse direction can satisfy the check; the first use does not need to anticipate it.
 - **Architecture — Pure Reducer + Two-Tier Repair + In-Memory Span-Splicing ACI**:
   - **Pure State-Transition Reducer (`src/math_runner/reducer.py`)**: 100% pure, zero-I/O, deterministic functions and frozen `TransitionDecision` dataclasses (`classify_repair_tier`, `compute_allowed_aci_spans`, `reduce_gate_outcome`, `reduce_repair_outcome`) decouple control-flow and retry-budget logic from SQLite and subprocess activities.
   - **Two-Tier Repair Routing (`ARCHITECT_REWRITE` vs `SCOPED_FIX_LOOP`)**:
@@ -29,6 +32,17 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
 ---
 
 ## CLI Commands
+
+### Manuscript review
+
+Run `math-runner review --help` to preview advisory checks for proof strategy,
+editing regressions, personal style, prerequisites and motivation. Use
+`math-runner wiki impact --repo-root BOOK` before refreshing a changed theorem
+to trace direct applications and downstream references. All review commands
+default to an offline preview. Only `--live` can send passages to Gemini.
+Review never starts the runner, advances a gate, edits a manuscript or applies
+a theorem card. For examples and limits, see the [Korean guide](examples/review/README.md)
+and [evaluation results](validation/2026-12-13-math-review/README.md).
 
 ### 1. Read-Only 4-Stage Hard Gate (`gate`)
 

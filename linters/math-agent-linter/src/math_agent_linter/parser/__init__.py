@@ -178,12 +178,34 @@ def parse_typst_text(
             key=lambda b: (b.line_start, 0 if b.kind == "P" else 1, b.line_end),
         )
 
+        # Give the advisory the local lead-in even on single-line rechecks.
+        # Keep these passages separate from the hard gate's question selection.
+        lines = text.splitlines()
+        starts = {b.subsection_id: b.line_start for b in s_blocks}
+        previous = {}
+        advisory_passages = []
+        for block in sorted((b for b in all_blocks if b.kind == "P"), key=lambda b: b.line_start):
+            sid = block.subsection_id
+            first = previous.get(sid, starts.get(sid, 1))
+            previous[sid] = block.line_start
+            if subsection_id is not None and sid != subsection_id:
+                continue
+            if line_range and (block.line_end < line_range[0] or block.line_start > line_range[1]):
+                continue
+            if block.metadata.get("in_statement") and not block.metadata.get("in_proof"):
+                continue
+            lead_in = "\n".join(lines[first - 1:block.line_start - 1])[-2400:]
+            advisory_passages.append(block.model_copy(update={
+                "metadata": {**block.metadata, "reader_lead_in": lead_in},
+            }))
+
         if not selected_p:
             return ParsedDocument(
                 target_path=target_path,
                 mode=mode,
                 tagged_text="",
                 blocks=[],
+                reader_advisory_passages=advisory_passages,
                 references=[],
                 glossary_summary="",
                 lexicon_summary=lexicon_summary,
@@ -280,6 +302,7 @@ def parse_typst_text(
             mode=mode,
             tagged_text=tagged_text,
             blocks=reader_blocks,
+            reader_advisory_passages=advisory_passages,
             references=filtered_refs,
             glossary_summary=glossary_summary,
             lexicon_summary=lexicon_summary,

@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "review": "impact",
+  "request_sha256": "de10f8e41ac944dc8a1d8c3595912d53bfceaa8c7457b69a0be7eb19f260617a",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 1,
+  "max_calls": 1,
+  "request_count": 1,
+  "question_count": 3,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 959,
+    "total_output_tokens": 0,
+    "total_tokens": 959
+  },
+  "scope": {
+    "baseline_sha256": "659ea40a448ed82fddd12b812c8a0dd9856208140c8fea6066085a3c139d5455",
+    "snapshot_sha256": "3f53ab5dcd5210509faa4b61c338f69c5ec9036922aae61644752b2915df0d0b",
+    "file_count": 1,
+    "include_aliases": false,
+    "labels": [],
+    "offset": 0,
+    "total": 2,
+    "selected": 2,
+    "next_offset": null
+  },
+  "changes": [
+    {
+      "label": "neighbors",
+      "source": "results.typ",
+      "line": 3,
+      "problem": null,
+      "direct_count": 2,
+      "uses": [
+        {
+          "source": "results.typ",
+          "line": 8,
+          "column": 48,
+          "consumer": "unrestricted",
+          "match": "reference",
+          "truncated": false,
+          "question": "Q0001__M_application",
+          "choice": "uncertain",
+          "confidence": 0.722212238517041,
+          "priority": "inspect"
+        },
+        {
+          "source": "results.typ",
+          "line": 13,
+          "column": 9,
+          "consumer": "positive",
+          "match": "reference",
+          "truncated": false,
+          "question": "Q0002__M_application",
+          "choice": "supported",
+          "confidence": 0.8179526280922597,
+          "priority": "lower"
+        }
+      ],
+      "indirect": [
+        {
+          "source": "results.typ",
+          "line": 17,
+          "column": 29,
+          "consumer": "parity",
+          "match": "reference",
+          "truncated": false,
+          "via": [
+            "neighbors",
+            "unrestricted"
+          ],
+          "distance": 2
+        }
+      ],
+      "change": {
+        "choice": "uncertain",
+        "confidence": 0.639346543376083,
+        "question": "Q0000__M_change"
+      }
+    }
+  ]
+}

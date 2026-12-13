@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "review": "read",
+  "request_sha256": "c25a59410171461fc7f5e6d67283052f3dbceaa5b74c5120310df1a82e2c83b4",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 2,
+  "max_calls": 2,
+  "request_count": 2,
+  "question_count": 3,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 921,
+    "total_output_tokens": 0,
+    "total_tokens": 921
+  },
+  "scope": {
+    "sha256": "9776b2f47595721728809e593755ed44fa3ee3b05cb33e92aeafb5c8c628f92b",
+    "prior_sha256": [],
+    "subsection": null,
+    "range": "5:5",
+    "total": 1,
+    "offset": 0,
+    "selected": 1,
+    "next_offset": null
+  },
+  "passages": [
+    {
+      "block": null,
+      "lines": [
+        5,
+        5
+      ],
+      "lead_in_truncated": false,
+      "forward_references": [],
+      "questions": {
+        "before": "Q0000__M_need",
+        "bridge": "Q0001__M_bridge",
+        "prerequisites": "Q0002__M_prerequisites"
+      },
+      "before": {
+        "choice": "uncertain",
+        "confidence": 0.5116318308870345
+      },
+      "bridge": {
+        "choice": "uncertain",
+        "confidence": 0.7828954258798129
+      },
+      "prerequisites": {
+        "choice": "uncertain",
+        "confidence": 0.5047714617529895
+      },
+      "anticipation": "uncertain"
+    }
+  ]
+}

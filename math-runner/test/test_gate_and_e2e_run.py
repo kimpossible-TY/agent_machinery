@@ -146,7 +146,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
                 p = argparse.ArgumentParser()
                 sub = p.add_subparsers(dest="mode", required=True)
-                for name in ("section-check", "reader-check", "document-check"):
+                for name in ("section-check", "reader-check", "document-check", "render-excerpt"):
                     sp = sub.add_parser(name)
                     sp.add_argument("file")
                     sp.add_argument("--subsection", default="S01")
@@ -158,10 +158,15 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                     sp.add_argument("--output-pdf", default=None)
                     sp.add_argument("--output-dark-pdf", default=None)
                     sp.add_argument("--theme", default="light")
+                    sp.add_argument("--verify-input", action="store_true")
                     sp.add_argument("--dry-run", action="store_true")
                     sp.add_argument("--json", action="store_true")
                 args = p.parse_args()
 
+                if args.mode == "render-excerpt":
+                    Path(args.output_pdf).write_bytes(b"%PDF-1.4 mock excerpt")
+                    print(json.dumps({"output_pdf": args.output_pdf}))
+                    sys.exit(0)
                 text = Path(args.file).read_text(encoding="utf-8")
                 is_compressed = "Next, we verify completeness. Let $(u_(m))$ be Cauchy" in text
 
@@ -663,7 +668,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
 
                 p = argparse.ArgumentParser()
                 sub = p.add_subparsers(dest="mode", required=True)
-                for name in ("section-check", "reader-check", "document-check"):
+                for name in ("section-check", "reader-check", "document-check", "render-excerpt"):
                     sp = sub.add_parser(name)
                     sp.add_argument("file")
                     sp.add_argument("--subsection", default="S01")

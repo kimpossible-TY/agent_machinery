@@ -708,8 +708,9 @@ def _count_prose_words(text: str) -> int:
 class _TypstExtractor:
     """Walks Typst content regions to collect S, B, E, P, V structural blocks."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, include_offsets: bool = False) -> None:
         self.text = text
+        self.include_offsets = include_offsets
         self.n = len(text)
         self.li = LineIndex(text)
         self.headings: list[tuple[int, int, int, str]] = []  # (level, start, line, title)
@@ -1433,7 +1434,8 @@ class _TypstExtractor:
                         line_start=rb.line_start,
                         line_end=rb.line_end,
                         text=rb.text,
-                        metadata=rb.metadata,
+                        metadata=({**rb.metadata, "start_offset": rb.start, "end_offset": rb.end}
+                                  if self.include_offsets else rb.metadata),
                     )
                 )
 
@@ -1630,9 +1632,9 @@ class _TypstExtractor:
         return blocks
 
 
-def extract_blocks(text: str) -> list[BlockSpan]:
+def extract_blocks(text: str, *, include_offsets: bool = False) -> list[BlockSpan]:
     """Extract all structural blocks ([S], [B], [E], [P], [V]) from Typst source."""
-    return _TypstExtractor(text).run()
+    return _TypstExtractor(text, include_offsets=include_offsets).run()
 
 
 def build_tagged_text(
@@ -1722,12 +1724,13 @@ def build_tagged_text(
     return "\n".join(out_lines)
 
 
-def extract_glossary_summary(prior_text: str) -> str:
+def extract_glossary_summary(prior_text: str, *, multilingual: bool = False) -> str:
     """Summarize defined terms, named results, and symbol definitions from prior subsections."""
     if not prior_text.strip():
         return ""
 
     prior_blocks = extract_blocks(prior_text)
+    term_pattern = (r"[^\W\d_][\w ,/’'()-]{0,48}" if multilingual else r"[A-Za-z][A-Za-z0-9 ,/'()-]{1,48}")
     named_blocks: list[str] = []
     defined_terms: list[str] = []
     symbol_defs: list[str] = []
@@ -1742,9 +1745,11 @@ def extract_glossary_summary(prior_text: str) -> str:
             if title:
                 label_part = f" ({tag})" if tag else ""
                 named_blocks.append(f"- {btype}: {title}{label_part}")
+            elif multilingual and tag:
+                named_blocks.append(f"- {btype}: ({tag})")
             # Bold *term* inside definition bodies
             if btype == "definition":
-                for m in re.finditer(r"\*([A-Za-z][A-Za-z0-9 ,/'()-]{1,48})\*", blk.text):
+                for m in re.finditer(rf"\*({term_pattern})\*", blk.text):
                     term = m.group(1).strip()
                     key = term.lower()
                     if key not in seen_terms:
@@ -1753,7 +1758,7 @@ def extract_glossary_summary(prior_text: str) -> str:
 
     # Bold defined terms introduced in prose ("call ... *term*", "is the *term*", etc.)
     for m in re.finditer(
-        r"\b(?:call|called|termed|named|yields the|is an|is a|the)\s+\*([A-Za-z][A-Za-z0-9 ,/'()-]{1,48})\*",
+        rf"\b(?:call|called|termed|named|yields the|is an|is a|the)\s+\*({term_pattern})\*",
         prior_text,
         re.IGNORECASE,
     ):

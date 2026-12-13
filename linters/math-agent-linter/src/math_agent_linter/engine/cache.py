@@ -597,9 +597,13 @@ class DocumentDependencyIndex:
     def compute_key(self, spec: QuestionSpec, *, model: str) -> str:
         """Compute the SHA-256 content-addressed cache key for one `QuestionSpec`."""
         ctx = dict(self.scoped_context_for_block(spec.block_id))
-        if spec.template_id.startswith("P_wiki_"):
-            # A distant hypothesis in this section can justify the local application.
+        if spec.template_id.startswith("P_wiki_") or (
+            self.doc.mode == "reader-check" and spec.template_id == "P_repeated_tool_no_contrast"
+        ):
+            # These judgments depend on evidence beyond the selected paragraph.
             ctx["section"] = self.section_digest
+        if self.doc.mode == "math-review" or spec.template_id == "P_tool_introduction":
+            ctx["advisory_input"] = self.section_digest
         if spec.template_id == "P_register_shorthand":
             ctx["lexicon"] = self.effective_lexicon
         elif spec.template_id == "B_definition_rationale":

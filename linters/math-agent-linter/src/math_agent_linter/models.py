@@ -50,12 +50,13 @@ class ParsedDocument(BaseModel):
     """Output of the Typst AST/block parser consumed by the evaluation engine."""
 
     target_path: str
-    mode: EvaluationMode
+    mode: EvaluationMode | Literal["math-review"]
     tagged_text: str
     blocks: list[BlockSpan] = Field(default_factory=list)
     references: list[ResolvedReference] = Field(default_factory=list)
     glossary_summary: str = ""
     lexicon_summary: str = ""
+    reader_advisory_passages: list[BlockSpan] = Field(default_factory=list)
     deterministic_defects: list[DefectItem] = Field(default_factory=list)
     quantitative_signals: QuantitativeSignals = Field(
         default_factory=QuantitativeSignals
@@ -122,6 +123,7 @@ class EvaluationReport(BaseModel):
     scoped_passed: bool | None = None
     scoped_defects: list[DefectItem] = Field(default_factory=list)
     reader_paragraphs: list[dict[str, Any]] = Field(default_factory=list)
+    reader_tool_advisory: dict[str, Any] = Field(default_factory=dict)
     gate_verdict: dict[str, Any] = Field(default_factory=dict)
     cache_stats: dict[str, int] = Field(default_factory=dict)
 

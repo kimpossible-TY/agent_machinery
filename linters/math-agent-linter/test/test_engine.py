@@ -1326,7 +1326,7 @@ def test_cli_reader_check_dry_run_scoping_and_errors(
     assert rc_human == 0
     human = capsys.readouterr().out
     assert "math-agent-linter [reader-check]" in human
-    assert "Proof Paragraphs (1):" in human
+    assert "Reader paragraphs: 1 scored, 0 skipped" in human
     assert "roadmap=" in human and "purpose=" in human and "contrast=" in human
 
     # 4. File with no #proof[...] passes cleanly with 0 questions

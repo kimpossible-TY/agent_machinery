@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any
 
 from . import __version__
 from .config import MathRunnerConfig
 from .typst_scope import ResolvedScope, extract_structure, infer_repo_root, resolve_scope
+from .workspace_guard import sha256_file
 
 TIER1_TEMPLATE_IDS = frozenset({
     "B_hypotheses_complete",
@@ -467,6 +469,59 @@ def parse_typst_compile_diagnostics(
             str(d["path"]), target_file, repo_root=repo_root, replace_in_repo=replace_in_repo
         )
     return diags
+
+
+def run_scoped_compile(
+    config: MathRunnerConfig,
+    target: Path,
+    repo_root: Path,
+    scope: ResolvedScope,
+    replace_in_repo: str | None,
+    compile_mode: str | None,
+) -> list[dict[str, Any]]:
+    """Compile the actual candidate, routing only diagnostics owned by the requested scope."""
+    main = repo_root / "main.typ"
+    use_book = main.is_file() and (target != main or replace_in_repo is not None)
+    with tempfile.TemporaryDirectory(prefix="math-runner-compile-") as tmp:
+        pdf = Path(tmp) / "check.pdf"
+        if use_book:
+            argv = [
+                config.math_agent_linter_bin, "render-excerpt", str(target),
+                "--repo-root", str(repo_root), "--output-pdf", str(pdf), "--verify-input", "--json",
+            ]
+            if replace_in_repo:
+                argv.extend(["--replace-in-repo", replace_in_repo])
+            if compile_mode:
+                argv.extend(["--compile-mode", compile_mode])
+        else:
+            argv = ["typst", "compile", "--root", str(repo_root), str(target), str(pdf)]
+        rc, payload, stdout, stderr = _run_json_command(
+            argv, cwd=repo_root, timeout_sec=config.default_gate_timeout_sec,
+        )
+        if rc == 0:
+            if not pdf.is_file() or not pdf.stat().st_size:
+                raise GateInputError("Compile check produced no PDF.")
+            return []
+
+    message = stderr or stdout
+    compiler_target = (payload or {}).get("compiler_target") if use_book else str(target)
+    diagnostics = parse_typst_compile_diagnostics(
+        message, target, repo_root=repo_root, replace_in_repo=replace_in_repo,
+    )
+    if not compiler_target or not diagnostics:
+        raise GateInputError(f"Compile check failed (exit {rc}): {message[:1600]}")
+    spans = [sub for sub in scope.all_subsections if sub.subsection_id in scope.subsection_ids]
+    for diagnostic in diagnostics:
+        line = diagnostic.get("line")
+        location = diagnostic.get("path")
+        diagnostic["in_target"] = bool(location) and (repo_root / location).resolve() == Path(compiler_target)
+        if (
+            not diagnostic["in_target"] or line is None
+            or not any(sub.line_start <= line <= sub.line_end for sub in spans)
+            or (scope.lines and not scope.lines[0] <= line <= scope.lines[1])
+        ):
+            raise GateInputError(f"Compile error outside the repair scope: {message[:1600]}")
+    return _build_compile_error_defects(diagnostics, target, all_subsections=spans, raw_message=message)
 
 
 def _build_compile_error_defects(
@@ -1041,10 +1096,21 @@ def run_stage3_reader_check(
     assert payload is not None
 
     reader_paragraphs = payload.get("reader_paragraphs") or []
+    advisory = payload.get("reader_tool_advisory") or {}
+    advisory_called = not dry_run and bool((advisory.get("cache_stats") or {}).get("misses"))
+    scored_count = sum(not rp.get("skipped", False) for rp in reader_paragraphs)
+    coverage = {
+        "scored_paragraph_count": scored_count,
+        "skipped_paragraph_count": len(reader_paragraphs) - scored_count,
+        "advisory_only_count": sum(row["hard_check_status"] == "not_selected"
+                                   for row in advisory.get("paragraphs", [])),
+        "reader_tool_advisory": advisory,
+    }
     # In dry-run mode on empty proof scope, question_count == 0 and reader_paragraphs == []
     if not reader_paragraphs and int(payload.get("question_count") or len(payload.get("raw_answers") or {})) == 0:
         return (
             {
+                **coverage,
                 "status": "skipped_no_proof_paragraphs",
                 "passed": True,
                 "score": None,
@@ -1055,10 +1121,10 @@ def run_stage3_reader_check(
                 "raw": payload,
             },
             [],
-            False,
+            advisory_called,
         )
 
-    api_called = (not dry_run) and bool(payload.get("raw_answers"))
+    api_called = advisory_called or ((not dry_run) and bool(payload.get("raw_answers")))
     if line_range is not None and payload.get("scoped_passed") is not None:
         raw_defects = payload.get("scoped_defects") or []
         passed = bool(payload["scoped_passed"])
@@ -1123,8 +1189,11 @@ def run_stage3_reader_check(
                 if ck in READER_CHECK_SYNTHESIS_MAP and isinstance(cv, (int, float))
             ]
             if numeric_checks:
+                threshold = float(rp.get("pass_threshold", READER_PASS_THRESHOLD))
+                check_floor = float(rp.get("check_floor", threshold))
+                sub_threshold = check_floor if rp_score >= threshold else threshold
                 sub_thresh = sorted(
-                    [(ck, cv) for ck, cv in numeric_checks if cv < READER_PASS_THRESHOLD],
+                    [(ck, cv) for ck, cv in numeric_checks if cv < sub_threshold],
                     key=lambda kv: kv[1],
                 )
                 chosen = sub_thresh if sub_thresh else [min(numeric_checks, key=lambda kv: kv[1])]
@@ -1143,8 +1212,8 @@ def run_stage3_reader_check(
                             "defect_probability": prob,
                             "confidence": round(max(0.5, cv), 4),
                             "prescription": (
-                                f"{base_rx} (Paragraph {rp_bid} reader-check score={rp_score:.3f} < "
-                                f"{READER_PASS_THRESHOLD:.2f}; {ck}={cv:.3f}.)"
+                                f"{base_rx} (Paragraph {rp_bid}: {ck}={cv:.3f}, check floor={check_floor:.2f}, "
+                                f"overall score={rp_score:.3f}, overall threshold={threshold:.2f}.)"
                             ),
                         }
                     )
@@ -1163,7 +1232,7 @@ def run_stage3_reader_check(
                         "confidence": 0.75,
                         "prescription": (
                             f"{base_rx} Also state the mathematical purpose before any display equations "
-                            f"in paragraph {rp_bid} (reader-check score={rp_score:.3f} < {READER_PASS_THRESHOLD:.2f})."
+                            f"in paragraph {rp_bid} (reader-check score={rp_score:.3f})."
                         ),
                     }
                 )
@@ -1189,15 +1258,16 @@ def run_stage3_reader_check(
                     "confidence": 0.75,
                     "prescription": (
                         f"{base_rx} Also state the mathematical purpose before each display equation "
-                        f"in {subsection_id} (reader-check score={score:.3f} < {READER_PASS_THRESHOLD:.2f})."
+                        f"in {subsection_id} (reader-check score={score:.3f})."
                     ),
                 }
             )
 
     summary = {
-        "status": "passed" if passed else "failed",
+        "status": ("passed" if scored_count else "skipped") if passed else "failed",
         "passed": passed,
-        "score": round(score, 4),
+        **coverage,
+        "score": round(score, 4) if scored_count else None,
         "paragraph_count": len(reader_paragraphs),
         "gate_verdict": payload.get("gate_verdict"),
         "defect_count": len(defects),
@@ -1749,6 +1819,15 @@ def _run_subsections_stage2_stage3_parallel(
             collected_defects.extend(s2_defects)
         elif s2_defects:
             collected_warnings.extend(s2_defects)
+        for row in s3_summary.get("reader_tool_advisory", {}).get("paragraphs", []):
+            if row["verdict"] == "missing":
+                collected_warnings.append({
+                    "subsection_id": sid, "block_id": row["block_id"],
+                    "line_start": row["line_start"], "line_end": row["line_end"],
+                    "engine": "reader-check", "template_id": "P_tool_introduction", "severity": "minor",
+                    "defect_probability": row.get("missing_probability", row["confidence"]), "confidence": row["confidence"],
+                    "prescription": row["suggestion"],
+                })
         if not s3_summary["passed"]:
             collected_defects.extend(s3_defects)
         elif s3_defects:
@@ -1967,6 +2046,7 @@ def run_gate(
     lexicon: str | None = None,
     all_proof_paragraphs: bool = False,
     compile_mode: str | None = None,
+    check_compile: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -2043,8 +2123,18 @@ def run_gate(
         per_sub_meta.append((sid, sub_ls, sub_le, sub_eff_lines, s1_summary))
 
     collected_warnings: list[dict[str, Any]] = []
-    if any_s1_failed or any_lex_failed:
-        failed_stage = "typst-lint" if any_s1_failed else "math-lexicon"
+    compile_result = None
+    if check_compile and not (any_s1_failed or any_lex_failed):
+        compiled_sha = sha256_file(resolved_target)
+        compile_defects = run_scoped_compile(
+            config, resolved_target, repo_root, scope, replace_in_repo, compile_mode,
+        )
+        compile_result = {"passed": not compile_defects, "defect_count": len(compile_defects), "target_sha256": compiled_sha}
+        if compile_defects:
+            collected_defects.extend(compile_defects)
+            failed_stage = "typst-compile"
+    if any_s1_failed or any_lex_failed or failed_stage:
+        failed_stage = failed_stage or ("typst-lint" if any_s1_failed else "math-lexicon")
         for sid, sub_ls, sub_le, sub_eff_lines, s1_summary in per_sub_meta:
             entry: dict[str, Any] = {
                 "subsection_id": sid,
@@ -2133,7 +2223,7 @@ def run_gate(
                 failed_stage = "typst-compile" if s4_summary.get("compile_error") else "document-check"
 
     overall_passed = all_subs_passed and (doc_public["passed"] if doc_public is not None else True)
-    if dry_run and failed_stage not in ("typst-lint", "math-lexicon"):
+    if dry_run and failed_stage not in ("typst-lint", "math-lexicon", "typst-compile"):
         overall_passed = True
 
     # Hard invariant: run_gate MUST NEVER return passed=False with empty repair_targets.
@@ -2193,6 +2283,10 @@ def run_gate(
         "warnings": deduped_warnings,
         "repair_targets": repair_targets,
     }
+    if compile_result is not None:
+        if sha256_file(resolved_target) != compile_result["target_sha256"]:
+            raise GateInputError("Target changed during compile verification; run the gate again.")
+        report["compile_check"] = compile_result
     if reports_dir is not None:
         (reports_dir / "gate-summary.json").write_text(
             json.dumps(report, indent=2, ensure_ascii=False),
@@ -2223,6 +2317,12 @@ def format_gate_human(report: dict[str, Any]) -> str:
         s3_sc = st["reader_check"].get("score")
         s2_txt = f"{s2} ({s2_sc:.3f})" if isinstance(s2_sc, (int, float)) else s2
         s3_txt = f"{s3} ({s3_sc:.3f})" if isinstance(s3_sc, (int, float)) else s3
+        if "scored_paragraph_count" in st["reader_check"]:
+            reader = st["reader_check"]
+            s3_txt += (f" [{reader['scored_paragraph_count']} scored, {reader['skipped_paragraph_count']} skipped, "
+                       f"{reader['advisory_only_count']} advisory only]")
+            if reader["reader_tool_advisory"].get("error"):
+                s3_txt += " [tool introduction advisory unavailable]"
         lines.append(
             f"  - {sub['subsection_id']} (L{sub['line_start']}-L{sub['line_end']}): "
             f"{'PASS' if sub['passed'] else 'FAIL'} | typst-lint={s1}, section-check={s2_txt}, reader-check={s3_txt}"

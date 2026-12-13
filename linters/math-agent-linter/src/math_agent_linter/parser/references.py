@@ -32,6 +32,7 @@ _PROJECT_REF_RE = re.compile(
     r'#project-ref\(\s*"([^"]+)"\s*,\s*<([A-Za-z][A-Za-z0-9_:-]*)>\s*,?\s*\)'
 )
 _AT_REF_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]*)")
+_NATIVE_REF_RE = re.compile(r"#ref\(\s*<([A-Za-z][A-Za-z0-9_:-]*)>\s*(?=[,)])")
 _LOCAL_TAG_DEF_RE = re.compile(
     r'#?\(\s*([A-Za-z_][A-Za-z0-9_]*)\.tag\s*\)\(\s*"([^"]+)"\s*\)'
 )
@@ -265,6 +266,8 @@ def _extract_snippet_around_offset(
 
 def _scan_label_definitions(
     text: str,
+    *,
+    skip_multiline_refs: bool = False,
 ) -> list[tuple[str, int, int, str]]:
     """Scan Typst text for `#(s.tag)(\"...\")` and `<label>` definitions.
 
@@ -305,6 +308,12 @@ def _scan_label_definitions(
         if ch == "\\":
             i += 2 if (i + 1 < n and text[i + 1] != "\n") else 1
             continue
+
+        if skip_multiline_refs and ch == "#":
+            ref = _NATIVE_REF_RE.match(text, i) or _PROJECT_REF_RE.match(text, i)
+            if ref:
+                i = ref.end()
+                continue
 
         if ch in ("#", "("):
             m_tag = _LOCAL_TAG_DEF_RE.match(text, i)
@@ -582,6 +591,9 @@ def _extract_usage_context(text: str, li: LineIndex, start: int, end: int) -> st
 
 def _scan_reference_occurrences(
     text: str,
+    *,
+    include_native: bool = False,
+    named_terms: re.Pattern[str] | None = None,
 ) -> list[tuple[int, int, str, str, str | None]]:
     """Scan Typst text for references, skipping comments, strings, and #import lines.
 
@@ -644,6 +656,14 @@ def _scan_reference_occurrences(
                 i = m_proj.end()
                 continue
 
+        # Opt in for manuscript reviews without changing the gate's reference set.
+        if include_native and ch == "#":
+            native = _NATIVE_REF_RE.match(text, i)
+            if native:
+                found.append((i, native.end(), native.group(), native.group(1), None))
+                i = native.end()
+                continue
+
         # 2. #(s.ref)("local-name") or (sk.ref)("local-name")
         if ch in ("#", "("):
             m_loc = _LOCAL_REF_RE.match(text, i)
@@ -682,6 +702,14 @@ def _scan_reference_occurrences(
                     )
                     i = m_at.end()
                     continue
+
+        # A review may also flag unlinked names for manual inspection.
+        if named_terms is not None:
+            term = named_terms.match(text, i)
+            if term and term.end() > i:
+                found.append((i, term.end(), term.group(), term.group(), None))
+                i = term.end()
+                continue
 
         # Skip `#link("https://...")` URL string safely (handled by `"` check above),
         # while still descending into `#footnote[...]` and `#annot(...)[...]` and math `$...$`

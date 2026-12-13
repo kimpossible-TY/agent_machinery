@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "review": "compare",
+  "request_sha256": "cfdabbeabb54105c6f8ef95869988463c0306f8feb89a5a61a93230e6139915a",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 1,
+  "max_calls": 1,
+  "request_count": 1,
+  "question_count": 4,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 1002,
+    "total_output_tokens": 0,
+    "total_tokens": 1002
+  },
+  "sources": {
+    "original": {
+      "sha256": "8c93a18be0b4564e4e303f62e81b442c3767a88b6905dfbf27ee6ec31931aa7c",
+      "lines": [
+        1,
+        5
+      ]
+    },
+    "revised": {
+      "sha256": "2272a5a9c9392e2291b1e50babb6f459cbaa6e41d4ee0c74d26c5e7b5ab6aa0d",
+      "lines": [
+        1,
+        2
+      ]
+    }
+  },
+  "seed": 20261213,
+  "regression": {
+    "assumptions": {
+      "choice": "uncertain",
+      "confidence": 0.5790098955963627,
+      "question": "Q0000__M_assumptions"
+    },
+    "conclusion": {
+      "choice": "uncertain",
+      "confidence": 0.47217583387686696,
+      "question": "Q0001__M_conclusion"
+    },
+    "derivation": {
+      "choice": "uncertain",
+      "confidence": 0.6199448151358493,
+      "question": "Q0002__M_derivation"
+    },
+    "explanation": {
+      "choice": "lost",
+      "confidence": 0.8810552039279081,
+      "question": "Q0003__M_explanation"
+    }
+  },
+  "review_axes": [
+    "assumptions",
+    "conclusion",
+    "derivation",
+    "explanation"
+  ]
+}

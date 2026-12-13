@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "review": "compare",
+  "request_sha256": "c9aae6fe8268b1c7d348660f090a95e20e78307d536776bb0292b510c7dc2cf5",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 3,
+  "max_calls": 3,
+  "request_count": 3,
+  "question_count": 8,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 2684,
+    "total_output_tokens": 0,
+    "total_tokens": 2684
+  },
+  "sources": {
+    "original": {
+      "sha256": "8c93a18be0b4564e4e303f62e81b442c3767a88b6905dfbf27ee6ec31931aa7c",
+      "lines": [
+        1,
+        5
+      ]
+    },
+    "revised": {
+      "sha256": "66c0a3b9a77fc369651a8425d40aef57e148e2b16fbe1e689f89c50365de0715",
+      "lines": [
+        1,
+        5
+      ]
+    }
+  },
+  "seed": 20261213,
+  "style": {
+    "choice": "uncertain",
+    "orientations": [
+      {
+        "question": "Q0000__M_style",
+        "a_is": "revised",
+        "raw_choice": "b",
+        "mapped": "original",
+        "confidence": 0.34433695273687503,
+        "uncertain": true
+      },
+      {
+        "question": "Q0002__M_style",
+        "a_is": "original",
+        "raw_choice": "a",
+        "mapped": "original",
+        "confidence": 0.3907726197688409,
+        "uncertain": true
+      }
+    ]
+  },
+  "strategy": {
+    "choice": "uncertain",
+    "orientations": [
+      {
+        "question": "Q0001__M_strategy",
+        "a_is": "revised",
+        "raw_choice": "different",
+        "mapped": "different",
+        "confidence": 0.7249470446554659,
+        "uncertain": true
+      },
+      {
+        "question": "Q0003__M_strategy",
+        "a_is": "original",
+        "raw_choice": "different",
+        "mapped": "different",
+        "confidence": 0.7315781872185733,
+        "uncertain": true
+      }
+    ]
+  },
+  "regression": {
+    "assumptions": {
+      "choice": "preserved",
+      "confidence": 0.8034028943300446,
+      "question": "Q0004__M_assumptions"
+    },
+    "conclusion": {
+      "choice": "preserved",
+      "confidence": 0.9050548632879715,
+      "question": "Q0005__M_conclusion"
+    },
+    "derivation": {
+      "choice": "uncertain",
+      "confidence": 0.6155192544103173,
+      "question": "Q0006__M_derivation"
+    },
+    "explanation": {
+      "choice": "uncertain",
+      "confidence": 0.5135864554359363,
+      "question": "Q0007__M_explanation"
+    }
+  },
+  "review_axes": [
+    "derivation",
+    "explanation"
+  ]
+}

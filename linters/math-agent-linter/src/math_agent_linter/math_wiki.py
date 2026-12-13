@@ -2,6 +2,7 @@
 import hashlib
 import re
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -51,9 +52,9 @@ def _source_path(root: Path, card: TheoremCard) -> Path:
     return source
 
 
-def _label_offsets(text: str) -> dict[str, list[int]]:
+def _label_offsets(text: str, *, skip_multiline_refs: bool = False) -> dict[str, list[int]]:
     offsets: dict[str, list[int]] = {}
-    for kind, start, _, label in _scan_label_definitions(text):
+    for kind, start, _, label in _scan_label_definitions(text, skip_multiline_refs=skip_multiline_refs):
         if kind == "angle_label":
             offsets.setdefault(label, []).append(start)
     return offsets
@@ -88,13 +89,14 @@ def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCar
     return cards
 
 
-def inspect_cards(root: Path) -> dict:
+def inspect_cards(root: Path, *, baseline: bytes | None = None,
+                  source_reader: Callable[[Path], bytes] | None = None) -> dict:
     """Return the old cards and exact current statements for changed, resolvable anchors."""
     root = root.resolve()
     path = root / WIKI_PATH
-    if not path.exists():
+    if baseline is None and not path.exists():
         return {"wiki_sha256": None, "source_sha256": {}, "cards": [], "changes": []}
-    data = path.read_bytes()
+    data = path.read_bytes() if baseline is None else baseline
     cards = _parse_cards(data)
     sources: dict[Path, tuple[str, dict[str, list[int]]] | None] = {}
     digests = {}
@@ -103,12 +105,12 @@ def inspect_cards(root: Path) -> dict:
         source = _source_path(root, card)
         if source not in sources:
             try:
-                raw = source.read_bytes()
+                raw = source_reader(source) if source_reader else source.read_bytes()
             except FileNotFoundError:
                 sources[source] = None
             else:
                 text = raw.decode("utf-8")
-                sources[source] = (text, _label_offsets(text))
+                sources[source] = (text, _label_offsets(text, skip_multiline_refs=baseline is not None))
                 digests[str(source.relative_to(root))] = hashlib.sha256(raw).hexdigest()
         snapshot = sources[source]
         change = {"label": card.label, "source": card.source}
