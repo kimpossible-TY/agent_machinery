@@ -14,6 +14,8 @@ import time
 
 from paired_events import PairedEvents
 from dots_webhook import post
+from approval_relay import MAX_BODY
+from dots_gateway import read_body
 from mcp_stdio import decode_json
 from reader import Reader
 from server import load_config
@@ -55,10 +57,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         try:
-            n = int(self.headers.get('Content-Length',0))
-            if not 0 < n <= 16384 or self.headers.get('Transfer-Encoding'):
+            lengths = self.headers.get_all("Content-Length", [])
+            types = self.headers.get_all("Content-Type", [])
+            if len(lengths) != 1 or len(types) != 1 or "Transfer-Encoding" in self.headers:
                 raise ValueError
-            obj = decode_json(self.rfile.read(n))
+            obj = decode_json(read_body(self.rfile, lengths[0], types[0], MAX_BODY))
             reply = self.server.agent.rpc(obj)
             raw = json.dumps(reply).encode() if reply is not None else b''
         except Exception:

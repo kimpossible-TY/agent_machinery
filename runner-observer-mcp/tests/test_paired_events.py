@@ -8,6 +8,34 @@ from paired_events import PairedEvents, NAME, FILTER, encode
 
 
 class PairTests(ObserverTestBase):
+    def test_invalid_http_body_never_reaches_rpc(self):
+        import io
+        from email.message import Message
+        from unittest.mock import Mock
+        from paired_service import Handler
+
+        for lengths, mime, chunked in [(["3"], "application/json", False),
+                                       (["2", "3"], "application/json", False),
+                                       (["2"], "text/plain", False),
+                                       (["2"], "application/json", True)]:
+            with self.subTest(lengths=lengths, mime=mime, chunked=chunked):
+                handler = Handler.__new__(Handler)
+                handler.server = Mock(link="test")
+                handler.connection = Mock()
+                handler.path = "/mcp"
+                handler.headers = Message()
+                handler.headers["X-Runner-Link"] = "test"
+                handler.headers["Content-Type"] = mime
+                for length in lengths:
+                    handler.headers["Content-Length"] = length
+                if chunked:
+                    handler.headers["Transfer-Encoding"] = "chunked"
+                handler.rfile = io.BytesIO(b"{}")
+                handler.send_error = Mock()
+                handler.do_POST()
+                handler.send_error.assert_called_once_with(400)
+                handler.server.agent.rpc.assert_not_called()
+
     def setUp(self):
         super().setUp()
         self.sent=[]

@@ -8,8 +8,8 @@ import secrets
 import sqlite3
 import time
 
-from dots_gateway import NAME, FILTER, iso
-from dots_webhook import signed_request, signing_key, target
+from dots_gateway import NAME, FILTER, iso, validate_subscription, read_body
+from dots_webhook import signed_request, target
 from mcp_stdio import decode_json
 from reader import _safe_run_id
 from server import _error
@@ -89,27 +89,8 @@ class Relay:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
 
-    def validate_subscription(self, params, remove):
-        delivery = params.get("delivery")
-        if (params.get("arguments") != FILTER or params.get("name") != NAME
-                or not isinstance(delivery, dict) or delivery.get("mode") != "webhook"
-                or set(params) - {"name", "arguments", "delivery", "ttlMs", "cursor"}
-                or set(delivery) - {"mode", "url", "secret"} or params.get("cursor") is not None):
-            raise ValueError
-        url = delivery.get("url")
-        if not isinstance(url, str):
-            raise ValueError
-        ttl = params.get("ttlMs")
-        if ttl is None:
-            ttl = 86400000
-        if type(ttl) is not int or ttl < 1:
-            raise ValueError
-        if not remove:
-            signing_key(delivery.get("secret"))
-        return delivery, ttl
-
     def subscribe(self, params, remove):
-        delivery, ttl = self.validate_subscription(params, remove)
+        delivery, ttl = validate_subscription(params, remove)
         target(delivery["url"], self.host)
         return self._subscribe(delivery, ttl, remove)
 
@@ -234,12 +215,8 @@ class Relay:
         if env.get("REQUEST_METHOD") != "POST":
             return response("405 Method Not Allowed")
         try:
-            length = int(env.get("CONTENT_LENGTH") or 0)
-            if not 0 < length <= MAX_BODY or env.get("CONTENT_TYPE", "").split(";")[0] != "application/json":
-                raise ValueError
-            raw = env["wsgi.input"].read(length)
-            data = decode_json(raw)
-            if len(raw) != length or not isinstance(data, dict):
+            data = decode_json(read_body(env["wsgi.input"], env.get("CONTENT_LENGTH"), env.get("CONTENT_TYPE"), MAX_BODY))
+            if not isinstance(data, dict):
                 raise ValueError
             if route == "/ingest":
                 status = self.ingest(data, env.get("HTTP_X_RUNNER_OCCURRED", ""))

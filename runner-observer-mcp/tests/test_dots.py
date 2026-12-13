@@ -42,6 +42,17 @@ class DotsTests(ObserverTestBase):
         reply = self.app(env, lambda code, headers: self.assertEqual(code, status))
         return json.loads(reply[0]) if reply else None
 
+    def test_invalid_unsubscribe_preserves_subscription(self):
+        sid = self.subscribe()
+        params = self.params
+        for extra in ({"ttlMs": 0}, {"cursor": "unsupported"}, {"unknown": True},
+                      {"delivery": dict(params["delivery"], extra=True)}, {"_meta": False}):
+            with self.subTest(extra=list(extra)):
+                reply = self.request("events/unsubscribe", dict(params, **extra))
+                self.assertEqual(reply["error"]["code"], -32602)
+                self.assertEqual(self.subscribe(), sid)
+        self.assertEqual(self.request("events/unsubscribe", dict(params, _meta={}))["result"], {})
+
     def subscribe(self):
         return self.request("events/subscribe", self.params)["result"]["id"]
 

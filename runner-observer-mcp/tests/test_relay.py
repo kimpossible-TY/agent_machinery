@@ -95,6 +95,17 @@ class RelayTests(ObserverTestBase):
                 "delivery": {"mode": "webhook", "url": self.url,
                              "secret": "whsec_" + base64.b64encode(self.key).decode()}}
 
+    def test_invalid_unsubscribe_preserves_subscription(self):
+        sid = self.subscribe()
+        params = self.params()
+        for extra in ({"ttlMs": 0}, {"cursor": "unsupported"}, {"unknown": True},
+                      {"delivery": dict(params["delivery"], extra=True)}, {"_meta": False}):
+            with self.subTest(extra=list(extra)):
+                reply = self.mcp("events/unsubscribe", dict(params, **extra))
+                self.assertEqual(reply["error"]["code"], -32602)
+                self.assertEqual(self.subscribe(), sid)
+        self.assertEqual(self.mcp("events/unsubscribe", dict(params, _meta={}))["result"], {})
+
     def subscribe(self):
         return self.mcp("events/subscribe", self.params())["result"]["id"]
 

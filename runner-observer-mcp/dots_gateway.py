@@ -30,6 +30,47 @@ EVENT = {
 }
 
 
+def validate_subscription(params, remove):
+    if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+        raise ValueError
+    delivery = params.get("delivery")
+    if (params.get("arguments") != FILTER or params.get("name") != NAME
+            or not isinstance(delivery, dict) or delivery.get("mode") != "webhook"
+            or set(params) - {"name", "arguments", "delivery", "ttlMs", "cursor", "_meta"}
+            or set(delivery) - {"mode", "url", "secret"} or params.get("cursor") is not None):
+        raise ValueError
+    url = delivery.get("url")
+    if not isinstance(url, str):
+        raise ValueError
+    ttl = params.get("ttlMs")
+    if ttl is None:
+        ttl = 86400000
+    if type(ttl) is not int or ttl < 1:
+        raise ValueError
+    if not remove:
+        signing_key(delivery.get("secret"))
+    return delivery, ttl
+
+
+def json_length(length, content_type, limit):
+    if not isinstance(content_type, str) or content_type.split(";")[0].strip().lower() != "application/json":
+        raise ValueError
+    if not isinstance(length, str) or not length.isascii() or not length.isdigit():
+        raise ValueError
+    size = int(length)
+    if not 0 < size <= limit:
+        raise ValueError
+    return size
+
+
+def read_body(stream, length, content_type, limit):
+    size = json_length(length, content_type, limit)
+    raw = stream.read(size)
+    if len(raw) != size:
+        raise ValueError
+    return raw
+
+
 def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -110,25 +151,15 @@ class Dots:
         return host
 
     def subscribe(self, params, remove):
-        if not isinstance(params, dict) or params.get("name") != NAME or params.get("arguments") != FILTER:
-            raise ValueError
-        delivery = params.get("delivery")
-        if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
-            raise ValueError
-        url = delivery.get("url")
+        delivery, ttl = validate_subscription(params, remove)
+        url = delivery["url"]
         host = self.destination(url)
         sid = "sub_" + self.digest([self.owner, NAME, FILTER, url])
         with self.transaction() as db:
             if remove:
                 db.execute("DELETE FROM subscriptions WHERE id=?", (sid,))
                 return {}
-            secret = delivery.get("secret")
-            signing_key(secret)
-            ttl = params.get("ttlMs")
-            if ttl is None:
-                ttl = 86400000
-            if type(ttl) is not int or ttl < 1 or params.get("cursor") is not None:
-                raise ValueError
+            secret = delivery["secret"]
             row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
             now = self.clock()
             verified = row["verified"] if row else None
@@ -243,15 +274,13 @@ class Dots:
             if env.get("REQUEST_METHOD") != "POST":
                 start("405 Method Not Allowed", [("Allow", "POST")])
                 return []
-            length = int(env.get("CONTENT_LENGTH") or 0)
-            if not 0 < length <= MAX_REQUEST_BYTES or env.get("CONTENT_TYPE", "").split(";")[0] != "application/json":
+            try:
+                message = read_body(env["wsgi.input"], env.get("CONTENT_LENGTH"),
+                                         env.get("CONTENT_TYPE"), MAX_REQUEST_BYTES)
+            except ValueError:
                 start("400 Bad Request", [])
                 return []
-            raw = env["wsgi.input"].read(length)
-            if len(raw) != length:
-                raise ValueError
-            message = decode_json(raw)
-            reply = self.handle(message)
+            reply = self.handle(decode_json(message))
         except (ValueError, RecursionError):
             reply = _error(None, -32700, "parse_error")
         except (sqlite3.Error, ObserverError, OSError):

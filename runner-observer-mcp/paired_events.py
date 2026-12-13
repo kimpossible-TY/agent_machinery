@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from approval_relay import Relay, encode, NAME, FILTER
 from dispatch import dispatch
 from dots_webhook import signed_request, target
-from dots_gateway import iso
+from dots_gateway import iso, validate_subscription
 from mcp_stdio import decode_json
 from relay_client import MacPublisher
 from server import _error
@@ -65,12 +65,10 @@ class PairedEvents(Relay):
                           'events/list','events/subscribe','events/unsubscribe'):
             return _error(request.get('id'), -32601, 'method_not_found')
         with self.guard:
-            params = dict(request.get('params') or {})
-            params.pop('_meta',None)
-            return super().rpc(dict(request,params=params))
+            return super().rpc(request)
 
     def subscribe(self, params, remove):
-        delivery, ttl = self.validate_subscription(params, remove)
+        delivery, ttl = validate_subscription(params, remove)
         url = delivery['url']
         host = urlsplit(url).hostname
         if not host or not any(host == d or host.endswith('.'+d) for d in ('chatgpt.com','openai.com')):
