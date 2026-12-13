@@ -163,6 +163,10 @@ class GuiBackendsUnitTest(unittest.TestCase):
                 def valid(*events):
                     return gui_backends.trace_supports_receipt(events, backend, [{"mode": "native_interaction"}])
 
+                if backend == "cua":
+                    batch = dict(event("run_steps", 0), argv=["call", "run_steps",
+                                 json.dumps({"steps": [{"tool": observe}]})])
+                    self.assertFalse(valid(batch, event(observe, 0)))
                 action = event("click", 0)
                 seen = event(observe, 0)
                 self.assertFalse(valid(event("click", 1), event(observe, 1)))
@@ -294,7 +298,7 @@ class GuiBackendsUnitTest(unittest.TestCase):
             audit = backend.audit_trace(session)
             self.assertEqual(audit.total_calls, 7)
             self.assertEqual(audit.observation_calls, 2)
-            self.assertEqual(audit.action_calls, 3)
+            self.assertEqual(audit.action_calls, 2)
             self.assertIn("background_forbids_cua_tool:bring_to_front", audit.policy_violations)
             self.assertIn("background_forbids_foreground_delivery_mode", audit.policy_violations)
 

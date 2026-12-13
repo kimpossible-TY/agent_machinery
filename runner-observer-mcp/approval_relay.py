@@ -139,6 +139,9 @@ class Relay:
             return _error(ident, -32601, "method_not_found")
         return {"jsonrpc": "2.0", "id": ident, "result": result}
 
+    def accepts_delivery(self, db, data, at):
+        return self.enabled(self.principal)
+
     def ingest(self, data, occurred):
         if not valid(data) or not occurred.isascii() or not occurred.isdecimal() or len(occurred) > 11:
             raise ValueError
@@ -149,7 +152,7 @@ class Relay:
             db.execute("DELETE FROM deliveries WHERE expires<=?", (now,))
             db.execute("DELETE FROM subscription WHERE expires<=?", (now,))
             row = db.execute("SELECT * FROM subscription").fetchone()
-            if not row or not event_due(at, now, TTL) or not self.enabled(self.principal):
+            if not row or not event_due(at, now, TTL) or not self.accepts_delivery(db, data, at):
                 return 204
             prior = db.execute("SELECT * FROM deliveries WHERE eid=?", (eid,)).fetchone()
             if prior and (prior["expires"] != at + TTL or prior["retry_at"] is None

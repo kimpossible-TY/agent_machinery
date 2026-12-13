@@ -1276,6 +1276,17 @@ class Reader:
         return False
 
     # ----------------------------------------------------------------- events
+    def transition_watermark(self) -> int:
+        """Latest transition visible to this project, for local pairing only."""
+        deadline = self._deadline()
+        deadline.bind_source(self)
+        scope, params = self._scope_sql()
+        with self._connect(deadline) as conn:
+            row = self._fetchone(conn, "SELECT COALESCE(MAX(e.seq), 0) AS seq "
+                                 f"FROM transition_events e JOIN runs r USING(run_id) WHERE {scope}",
+                                 params, deadline)
+            return row["seq"]
+
     def list_events(
         self,
         project: Any,

@@ -16,6 +16,7 @@ from dots_webhook import signed_request, target
 from dots_gateway import iso, validate_subscription
 from mcp_stdio import decode_json
 from relay_client import MacPublisher
+from reader import ObserverError
 
 
 class PairedEvents(Relay):
@@ -40,6 +41,9 @@ class PairedEvents(Relay):
                 raise ValueError('separate state required')
             db.execute('''CREATE TABLE IF NOT EXISTS pairing
                 (slot INTEGER PRIMARY KEY, pin TEXT, marker TEXT, deadline REAL, since REAL)''')
+
+            if "confirmed_seq" not in {row["name"] for row in db.execute("PRAGMA table_info(pairing)")}:
+                db.execute("ALTER TABLE pairing ADD COLUMN confirmed_seq INTEGER")
 
     def active_sub(self, db):
         row = db.execute('SELECT * FROM subscription WHERE expires>?',(self.clock(),)).fetchone()
@@ -105,7 +109,7 @@ class PairedEvents(Relay):
             status,_ = self.send(urlsplit(sub['url']).hostname,sub['url'],raw,headers)
             if not 200 <= status < 300:
                 raise OSError
-            db.execute('INSERT OR REPLACE INTO pairing VALUES(1,?,?,?,NULL)',
+            db.execute('INSERT OR REPLACE INTO pairing(slot,pin,marker,deadline,since) VALUES(1,?,?,?,NULL)',
                        (self.pin(sub),marker,now+300))
             return status
 
@@ -117,7 +121,8 @@ class PairedEvents(Relay):
                     or not hmac.compare_digest(row['marker'],observed)
                     or not hmac.compare_digest(row['pin'],self.pin(sub))):
                 raise ValueError
-            db.execute('UPDATE pairing SET since=?,marker=NULL',(self.clock(),))
+            watermark = self.reader.transition_watermark()
+            db.execute('UPDATE pairing SET since=?,confirmed_seq=?,marker=NULL', (self.clock(), watermark))
 
     def bound(self):
         with self.lock() as db:
@@ -131,12 +136,27 @@ class PairedEvents(Relay):
             return row['since']
         return None
 
+    def accepts_delivery(self, db, data, at):
+        # Check the current binding under the same lock as the actual send.
+        since = self._bound(db)
+        if since is None or not self.live():
+            return False
+        boundary = db.execute("SELECT confirmed_seq FROM pairing WHERE slot=1").fetchone()[0]
+        if boundary is None:  # Existing pairings predate sequence tracking.
+            return at >= since
+        try:
+            item = self.reader.get_run(FILTER["project"], data["run_id"])["item"]
+        except ObserverError as exc:
+            if exc.code == "not_found":
+                return False
+            raise
+        seq = (item.get("pause") or {}).get("occurrence")
+        return (type(seq) is int and seq > boundary
+                and hmac.compare_digest(self.reader.event_id(seq), data["occurrence"]))
+
     def publish(self, raw, headers):
         with self.guard:
-            since = self.bound()
-            at = headers['X-Runner-Occurred']
-            if since is not None and int(at) >= since and self.live():
-                return self.ingest(decode_json(raw),at)
+            return self.ingest(decode_json(raw), headers['X-Runner-Occurred'])
 
     def tick(self):
         with self.guard:

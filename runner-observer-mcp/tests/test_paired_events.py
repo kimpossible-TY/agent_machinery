@@ -101,6 +101,18 @@ class PairTests(ObserverTestBase):
             check.assert_called_once()
         self.assertIsNotNone(self.app.bound())
 
+    def test_same_second_confirmation_uses_transition_order_across_restart(self):
+        marker = self.enroll()
+        self.paused_run("before", updated_at=NOW)
+        self.clock.now = NOW + 0.25
+        self.app.confirm(marker)
+        self.clock.now = NOW + 0.75
+        self.paused_run("after", updated_at=NOW)
+        self.app = self.make()
+        self.app.tick()
+        self.app.tick()
+        self.assertEqual([event["run_id"] for event in self.sent], ["after"])
+
     def test_binding(self):
         self.assertIn('error',self.call('events/subscribe'))
         marker=self.enroll()

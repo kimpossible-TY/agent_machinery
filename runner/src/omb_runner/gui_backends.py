@@ -111,7 +111,6 @@ CUA_ACTION_TOOLS = frozenset({
     "launch_app",
     "kill_app",
     "set_window_frame",
-    "run_steps",
     "run_script",
     "browser_click",
     "browser_type",
@@ -187,6 +186,13 @@ def trace_supports_receipt(events, backend, cases):
             continue
         if type(code) is not int or not isinstance(command, str):
             return False
+        if backend == "cua" and command == "run_steps":
+            # The wrapper has no per-step results. A batch can consist entirely
+            # of observations, so require independent proof of the interaction.
+            observed = False
+            if code != 0:
+                acted = False
+            continue
         if code != 0:
             observed = False
             if command in actions:
@@ -935,7 +941,7 @@ class CuaDriverBackend:
             return (
                 "GUI Backend: `cua-driver` (STRICT BACKGROUND NON-INTRUSIVE MODE)\n"
                 f"- Use `cua-driver call <tool> '<json>'` from PATH (policy+audit shim pre-configured for session `{handle.session_id}`).\n"
-                "- Prefer `launch_app` (background), `agent_display` (virtual off-screen display + `set_window_frame`), `get_window_state --screenshot-out-file <path>`, AX `element_token` clicks, and `delivery_mode: \"background\"` with `run_steps`.\n"
+                "- Prefer `launch_app` (background), `agent_display` (virtual off-screen display + `set_window_frame`), `get_window_state --screenshot-out-file <path>`, AX `element_token` clicks, and `delivery_mode: \"background\"` with standalone action calls. A `run_steps` batch cannot prove individual step success for merge evidence.\n"
                 "- FORBIDDEN in background mode: `bring_to_front`, `get_desktop_state`, `move_cursor`, and `delivery_mode: \"foreground\"`. The shim will refuse them.\n"
                 "- If a case genuinely requires physical foreground focus/interaction, do NOT escalate; mark that case `status: \"blocked\"` with `blocker.reason` mentioning `requires_headed_live_screen`.\n"
                 f"- Save all window screenshots into `{artifacts_dir}` and inspect them visually before marking any visual/UI case `passed`."
