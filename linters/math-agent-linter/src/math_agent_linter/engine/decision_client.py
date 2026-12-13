@@ -275,6 +275,7 @@ class DecisionClient:
         self._cache = cache
         self._rendered = rendered
         self._no_cache = no_cache
+        self.last_request_attempted = False
         self.last_cache_stats: dict[str, int] = {
             "hits": 0,
             "misses": 0,
@@ -360,6 +361,7 @@ class DecisionClient:
         no_cache: bool | None = None,
     ) -> dict[str, DecisionAnswer]:
         """Evaluate all QuestionSpecs with content-addressed incremental caching and batching."""
+        self.last_request_attempted = False
         question_list = list(questions)
         if not question_list:
             self.last_cache_stats = {"hits": 0, "misses": 0, "total": 0}
@@ -417,6 +419,7 @@ class DecisionClient:
 
         def _eval_batch(batch: Sequence[QuestionSpec]) -> dict[str, DecisionAnswer]:
             api_questions = to_api_questions(batch)
+            self.last_request_attempted = True
             response = decisions_resource.create(
                 model=self.model,
                 input=shared_input,

@@ -48,3 +48,40 @@ class ScopedCompileTests(unittest.TestCase):
                           subsection_id="S01", check_compile=True, dry_run=True)
         self.assertEqual(report["failed_stage"], "typst-compile")
         self.assertEqual(report["repair_targets"][0]["line_start"], 3)
+
+    def test_repaired_lines_compile_before_semantic_checks(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from math_runner import gate, state_machine as sm
+
+        self.target.write_text("== Notes\n=== One\n$ unknownsymbol $\n")
+        cfg = replace(self.cfg, state_dir=self.repo / "state")
+        for policy in ({"check_compile": True}, {"authoring_prompt": "Write the proof"}):
+            run = dict(run_id="recheck", target_file=str(self.target), repo_root=str(self.repo),
+                       max_retries=1, retry_count=0, context={
+                           "scope": {"mode": "subsection"},
+                           "pending_recheck_lines": dict(subsection_id="S01", line_start=3, line_end=3),
+                           **policy})
+            with (self.subTest(policy=policy),
+                  patch.object(sm.store, "next_attempt_number", return_value=1),
+                  patch.object(sm.store, "commit_step") as commit,
+                  patch.object(gate, "_run_subsections_stage2_stage3_parallel",
+                               side_effect=AssertionError("semantic check ran before compile"))):
+                sm._handle_gating(None, cfg, run, lambda: 10)
+                result = commit.call_args.kwargs["attempt_record"].result_json
+                self.assertEqual(result["failed_stage"], "typst-compile")
+                self.assertFalse(result["compile_check"]["passed"])
+
+    def test_advisory_timeout_records_call_even_without_scored_prose(self):
+        from unittest.mock import patch
+        from math_runner import gate
+
+        for attempted in (True, False):
+            payload = {"reader_tool_advisory": {"error": "TimeoutError", "request_attempted": attempted,
+                                               "cache_stats": {"misses": 0}}}
+            with patch.object(gate, "_run_json_command", return_value=(0, payload, "", "")):
+                report, defects, called = gate.run_stage3_reader_check(
+                    self.cfg, self.target, subsection_id="S01", repo_root=self.repo)
+                self.assertTrue(report["passed"])
+                self.assertFalse(defects)
+                self.assertEqual(called, attempted)

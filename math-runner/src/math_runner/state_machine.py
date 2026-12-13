@@ -1480,6 +1480,12 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
     target_path = Path(run["target_file"])
     repo_root = Path(run["repo_root"])
 
+    compile_options = {
+        "check_compile": bool(ctx.get("authoring_prompt") or ctx.get("check_compile")),
+        "replace_in_repo": ctx.get("replace_in_repo"),
+        "compile_mode": ctx.get("compile_mode"),
+    }
+
     try:
         # Step 0: If returning from a semantic SCOPED_FIX_LOOP on subsection/section, re-verify repaired --lines window FIRST
         recheck = ctx.get("pending_recheck_lines")
@@ -1506,9 +1512,13 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 lexicon=ctx.get("lexicon"),
                 all_proof_paragraphs=bool(ctx.get("all_proof_paragraphs")),
                 reports_dir=reports_dir,
+                **compile_options,
             )
             finished_at = int(now_fn())
             cur_sha = sha256_file(target_path)
+            compile_result = recheck_report.get("compile_check")
+            if compile_result and compile_result["target_sha256"] != cur_sha:
+                raise GateInputError("Target changed after compile verification.")
             att_rec = store.AttemptRecord(
                 step_name=step_name,
                 attempt=att_num,
@@ -1516,6 +1526,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 status="passed" if recheck_report["passed"] else "failed",
                 exit_code=0 if recheck_report["passed"] else 1,
                 result_json={
+                    **({"compile_check": compile_result} if compile_result else {}),
                     "passed": recheck_report["passed"],
                     "failed_stage": recheck_report["failed_stage"],
                     "defect_count": recheck_report["defect_count"],
@@ -1584,7 +1595,6 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             document_flag=bool(sc_args.get("document_flag")),
         )
         ctx["scope"] = live_scope.to_dict()
-        check_compile = bool(ctx.get("authoring_prompt") or ctx.get("check_compile"))
 
         # Case A: Single-subsection `--lines` or `--subsection` WITHOUT `--document`
         if (
@@ -1602,14 +1612,12 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 subsection_id=only_sid,
                 document_flag=False,
                 repo_root_arg=repo_root,
-                replace_in_repo=ctx.get("replace_in_repo"),
                 output_pdf=ctx.get("output_pdf"),
                 output_dark_pdf=ctx.get("output_dark_pdf"),
                 glossary=ctx.get("glossary"),
                 lexicon=ctx.get("lexicon"),
                 all_proof_paragraphs=bool(ctx.get("all_proof_paragraphs")),
-                compile_mode=ctx.get("compile_mode"),
-                check_compile=check_compile,
+                **compile_options,
                 reports_dir=reports_dir,
             )
             finished_at = int(now_fn())
@@ -1720,7 +1728,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         pending_subs = [sid for sid in live_scope.subsection_ids if sid not in completed]
 
         batch_compile_sha = None
-        if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage or check_compile):
+        if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage or compile_options["check_compile"]):
             s1_ok, s1_defects, s1_targets, s1_summary = run_scope_stage1_preflight(
                 config,
                 target_path,
@@ -1729,7 +1737,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 lexicon=ctx.get("lexicon"),
                 reports_dir=reports_dir,
             )
-            if s1_ok and check_compile:
+            if s1_ok and compile_options["check_compile"]:
                 batch_compile_sha = sha256_file(target_path)
                 compile_defects = run_scoped_compile(
                     config, target_path, repo_root, live_scope, ctx.get("replace_in_repo"), ctx.get("compile_mode"),

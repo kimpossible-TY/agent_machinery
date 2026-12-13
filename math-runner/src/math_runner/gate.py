@@ -1097,7 +1097,10 @@ def run_stage3_reader_check(
 
     reader_paragraphs = payload.get("reader_paragraphs") or []
     advisory = payload.get("reader_tool_advisory") or {}
-    advisory_called = not dry_run and bool((advisory.get("cache_stats") or {}).get("misses"))
+    # Older linters only reported cache misses after successful evaluation.
+    advisory_called = not dry_run and bool(advisory.get(
+        "request_attempted", (advisory.get("cache_stats") or {}).get("misses"),
+    ))
     scored_count = sum(not rp.get("skipped", False) for rp in reader_paragraphs)
     coverage = {
         "scored_paragraph_count": scored_count,
@@ -2129,6 +2132,8 @@ def run_gate(
         compile_defects = run_scoped_compile(
             config, resolved_target, repo_root, scope, replace_in_repo, compile_mode,
         )
+        if sha256_file(resolved_target) != compiled_sha:
+            raise GateInputError("Target changed during compile verification.")
         compile_result = {"passed": not compile_defects, "defect_count": len(compile_defects), "target_sha256": compiled_sha}
         if compile_defects:
             collected_defects.extend(compile_defects)

@@ -35,6 +35,7 @@ def assess_tool_introductions(
     criteria = TOOL_INTRODUCTION.criteria
     rows = []
     cache_stats = {"hits": 0, "misses": 0, "total": 0}
+    request_attempted = False
     error = None
     # Bound the shared Decisions input on whole-subsection runs.
     for offset in range(0, len(passages), 8):
@@ -55,6 +56,8 @@ def assess_tool_introductions(
             except Exception as exc:
                 # A failed advisory request must not veto an already computed gate.
                 error = type(exc).__name__
+            finally:
+                request_attempted |= client.last_request_attempted
         for b, spec in zip(batch, questions):
             answer = answers.get(spec.key)
             verdict = answer.choice if answer and answer.choice in criteria else "unavailable"
@@ -72,4 +75,5 @@ def assess_tool_introductions(
                 row["confidence"] = answer.confidence
                 row["missing_probability"] = (answer.probabilities or {}).get("missing", answer.confidence)
             rows.append(row)
-    return {"paragraphs": rows, "cache_stats": cache_stats, "error": error}
+    return {"paragraphs": rows, "cache_stats": cache_stats, "error": error,
+            "request_attempted": request_attempted}

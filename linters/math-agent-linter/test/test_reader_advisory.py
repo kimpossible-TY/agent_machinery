@@ -49,3 +49,15 @@ def test_advisory_failure_leaves_core_verdict_and_marks_unavailable(tmp_path, mo
     assert result.passed and not result.defects
     assert result.reader_tool_advisory["error"] == "TimeoutError"
     assert result.reader_tool_advisory["paragraphs"][0]["verdict"] == "unavailable"
+
+
+def test_failed_transport_records_attempt_without_claiming_a_success(tmp_path):
+    class SlowTransport:
+        def create(self, **kwargs):
+            raise TimeoutError("advisory failed")
+
+    client = DecisionClient(client=SlowTransport(), no_cache=True)
+    report = evaluate_document(parse(tmp_path, "A known basis."), decision_client=client)
+    assert report.passed
+    assert report.reader_tool_advisory["request_attempted"] is True
+    assert report.reader_tool_advisory["error"] == "TimeoutError"
