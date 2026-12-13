@@ -452,14 +452,14 @@ omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$b
 목록에서 참조하는 커밋을 보존하도록 merge commit만 허용합니다. 예외 사용자는 없습니다.
 이 검사는 코드 리뷰나 최종 병합 승인을 부여하지 않습니다.
 
-`com.taeyoung.omb-lagrangian-gui` LaunchAgent가 로그인 중 120초마다 초안이 아닌
+`com.omb.lagrangian-gui` LaunchAgent가 로그인 중 120초마다 초안이 아닌
 열린 PR을 확인합니다. 검사 결과가 없으면 GitHub에서 병합을 기다립니다. Mac이 잠들거나
 `gh` 인증, 인터넷, 개발 디스크를 사용할 수 없을 때 새 결과가 지연될 수 있습니다.
 인증된 운영자만 GitHub 상태 쓰기 권한과 로컬 운영 상태의 쓰기 권한을 갖도록 관리합니다.
 GitHub의 필수 검사 출처는 특정 GitHub App에 고정되어 있지 않습니다.
 
 ```sh
-launchctl print "gui/$(id -u)/com.taeyoung.omb-lagrangian-gui"
+launchctl print "gui/$(id -u)/com.omb.lagrangian-gui"
 python3 -IB runner/bin/omb-lagrangian-gui-gate --pr "$number"
 ```
 
@@ -469,7 +469,7 @@ SHA에 독립 검수와 빌드 등록을 완료합니다. GUI 실행은 이 게�
 `--publish`를 붙이면 현재 기준과 양쪽 부모 및 동일 트리를 확인하고 GitHub 테스트 병합
 커밋과 PR head 양쪽에 결과를 게시합니다. 변경된 SHA에 이전 증빙을 복사하지 않습니다.
 로그는 `~/Library/Logs/omb-lagrangian-gui{,.err}.log`에 기록됩니다.
-LaunchAgent를 다시 설치할 때는 `runner/launchd/com.taeyoung.omb-lagrangian-gui.plist.template`
+LaunchAgent를 다시 설치할 때는 `runner/launchd/com.omb.lagrangian-gui.plist.template`
 의 `__HOME__`을 실제 홈 경로로 치환해 사용합니다.
 
 #### `agent_machinery` 파일럿
