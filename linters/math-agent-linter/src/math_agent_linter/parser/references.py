@@ -266,8 +266,6 @@ def _extract_snippet_around_offset(
 
 def _scan_label_definitions(
     text: str,
-    *,
-    skip_multiline_refs: bool = False,
 ) -> list[tuple[str, int, int, str]]:
     """Scan Typst text for `#(s.tag)(\"...\")` and `<label>` definitions.
 
@@ -309,7 +307,7 @@ def _scan_label_definitions(
             i += 2 if (i + 1 < n and text[i + 1] != "\n") else 1
             continue
 
-        if skip_multiline_refs and ch == "#":
+        if ch == "#":
             ref = _NATIVE_REF_RE.match(text, i) or _PROJECT_REF_RE.match(text, i)
             if ref:
                 i = ref.end()

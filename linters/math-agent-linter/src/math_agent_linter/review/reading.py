@@ -64,7 +64,7 @@ def _prior(path, prior, glossary):
 def _forward_labels(text, passages):
     """Global labels only. Scope-local keys and cross-project targets may be homonyms."""
     labels = defaultdict(list)
-    for kind, start, _, name in _scan_label_definitions(text, skip_multiline_refs=True):
+    for kind, start, _, name in _scan_label_definitions(text):
         if kind == "angle_label":
             labels[name].append(start)
     findings = []

@@ -4,7 +4,7 @@ import pytest
 
 from math_agent_linter.cli import main
 from math_agent_linter.engine.cache import DocumentDependencyIndex
-from math_agent_linter.math_wiki import application_questions, load_cards
+from math_agent_linter.math_wiki import application_questions, inspect_cards, load_cards
 from math_agent_linter.models import BlockSpan, ParsedDocument
 
 
@@ -98,3 +98,13 @@ def test_wiki_inspect_requires_unambiguous_statement_anchor(book, source, proble
     change, = json.loads(capsys.readouterr().out)["changes"]
     assert change["problem"] == problem
     assert "statement" not in change
+
+
+def test_multiline_ref_is_not_a_second_theorem_definition(book, capsys):
+    source = book / "main.typ"
+    source.write_text(source.read_text() + "#ref(\n  <stationary>\n)\n")
+    assert load_cards(book)[0].label == "stationary"
+    assert main(["wiki-inspect", "--repo-root", str(book)]) == 0
+    assert json.loads(capsys.readouterr().out)["changes"] == []
+    baseline = (book / "rules/math-wiki.json").read_bytes()
+    assert inspect_cards(book, baseline=baseline)["changes"] == []

@@ -110,7 +110,7 @@ def _references(root, files, aliases):
     definitions, uses = Counter(), defaultdict(list)
     for source, raw in files.items():
         text = raw.decode("utf-8")
-        labels_in_file = _scan_label_definitions(text, skip_multiline_refs=True)
+        labels_in_file = _scan_label_definitions(text)
         definitions.update(name for kind, _, _, name in labels_in_file if kind == "angle_label")
         refs = _scan_reference_occurrences(text, include_native=True, named_terms=pattern)
         if not refs:

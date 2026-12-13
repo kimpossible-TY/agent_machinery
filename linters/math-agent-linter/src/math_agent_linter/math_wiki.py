@@ -52,9 +52,9 @@ def _source_path(root: Path, card: TheoremCard) -> Path:
     return source
 
 
-def _label_offsets(text: str, *, skip_multiline_refs: bool = False) -> dict[str, list[int]]:
+def _label_offsets(text: str) -> dict[str, list[int]]:
     offsets: dict[str, list[int]] = {}
-    for kind, start, _, label in _scan_label_definitions(text, skip_multiline_refs=skip_multiline_refs):
+    for kind, start, _, label in _scan_label_definitions(text):
         if kind == "angle_label":
             offsets.setdefault(label, []).append(start)
     return offsets
@@ -110,7 +110,7 @@ def inspect_cards(root: Path, *, baseline: bytes | None = None,
                 sources[source] = None
             else:
                 text = raw.decode("utf-8")
-                sources[source] = (text, _label_offsets(text, skip_multiline_refs=baseline is not None))
+                sources[source] = (text, _label_offsets(text))
                 digests[str(source.relative_to(root))] = hashlib.sha256(raw).hexdigest()
         snapshot = sources[source]
         change = {"label": card.label, "source": card.source}
