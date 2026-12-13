@@ -163,10 +163,10 @@ class GuiBackendsUnitTest(unittest.TestCase):
                 def valid(*events):
                     return gui_backends.trace_supports_receipt(events, backend, [{"mode": "native_interaction"}])
 
-                if backend == "cua":
-                    batch = dict(event("run_steps", 0), argv=["call", "run_steps",
-                                 json.dumps({"steps": [{"tool": observe}]})])
-                    self.assertFalse(valid(batch, event(observe, 0)))
+                opaque = ("run_steps", "run_script", "agent_display", "launch_app") if backend == "cua" else ("batch", "launch")
+                for command in opaque:
+                    batch = dict(event(command, 0), argv=[command, json.dumps({"steps": [{"tool": observe}]})])
+                    self.assertFalse(valid(batch, event(observe, 0)), command)
                 action = event("click", 0)
                 seen = event(observe, 0)
                 self.assertFalse(valid(event("click", 1), event(observe, 1)))

@@ -77,7 +77,6 @@ AGENT_DESKTOP_ACTION_COMMANDS = frozenset({
     "minimize",
     "maximize",
     "restore",
-    "batch",
 })
 
 CUA_FORBIDDEN_BACKGROUND_TOOLS = frozenset({
@@ -156,6 +155,14 @@ class GuiTraceAudit:
     raw_events: tuple[dict, ...]
 
 
+_OPAQUE_GUI_CALLS = {"agent-desktop": {"batch"}, "cua": {"run_steps", "run_script"}}
+_GUI_SETUP_CALLS = {
+    "agent-desktop": {"launch", "close-app", "focus-window", "resize-window", "move-window",
+                      "minimize", "maximize", "restore"},
+    "cua": {"launch_app", "kill_app", "set_window_frame", "agent_display", "browser_prepare"},
+}
+
+
 def trace_supports_receipt(events, backend, cases):
     """Require successful GUI evidence after the last failure or interaction."""
     if backend == "agent-desktop":
@@ -186,9 +193,8 @@ def trace_supports_receipt(events, backend, cases):
             continue
         if type(code) is not int or not isinstance(command, str):
             return False
-        if backend == "cua" and command == "run_steps":
-            # The wrapper has no per-step results. A batch can consist entirely
-            # of observations, so require independent proof of the interaction.
+        if command in _OPAQUE_GUI_CALLS[backend] or command in _GUI_SETUP_CALLS[backend]:
+            # Neither environment setup nor opaque batches prove user interaction.
             observed = False
             if code != 0:
                 acted = False
