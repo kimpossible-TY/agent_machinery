@@ -2261,12 +2261,24 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
-    if conn.execute("SELECT 1 FROM work_item_epochs WHERE run_id=?", (run_id,)).fetchone():
+    # Never carry a previous batch's clean checkout proof into this attempt.
+    ctx.pop("work_item_verified_checkout", None)
+    linked = conn.execute("SELECT 1 FROM work_item_epochs WHERE run_id=?", (run_id,)).fetchone()
+
+    def clean_candidate():
         rc, snapshot, _ = integrations.repo_status(config, run["repo_root"])
         result = (snapshot or {}).get("result", {})
-        ctx["work_item_verified_checkout"] = (
-            result.get("head") if rc == 0 and result.get("dirty") is False else None
-        )
+        return (rc == 0 and result.get("dirty") is False
+                and result.get("head") == run["current_sha"])
+
+    started_clean = linked and clean_candidate()
+
+    def bind_work_item_evidence():
+        if linked:
+            ctx["work_item_verified_checkout"] = (
+                run["current_sha"] if started_clean and clean_candidate() else None
+            )
+
     specs = list(ctx.get("verification_specs") or [])
     if not specs and ctx.get("verification_roles"):
         specs = [{"role": r, "read_only": True, "resources": [], "profile": None, "required": True} for r in ctx["verification_roles"]]
@@ -2346,6 +2358,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             outcomes = [fut.result() for fut in futures]
 
         attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, outcomes)
+        bind_work_item_evidence()
         end_now = int(now_fn())
 
         if needs_retry:
@@ -2468,6 +2481,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     no_cand_specs.append(spec_item)
 
             ctx["verification_results"] = results_map
+            bind_work_item_evidence()
             ctx["verifier_substeps"] = substeps_map
             ctx["blocked_quota_groups"] = blocked_groups
             ctx["disabled_profiles"] = disabled_profiles
@@ -2576,6 +2590,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 store.release_resource_keys(conn, run_id, res_keys)
 
         _invalidate_preflight_after_writable_verifier(ctx, spec)
+        bind_work_item_evidence()
         end_now = int(now_fn())
         if outcome_kind == "paused_approval":
             ctx["pending_approval_step"] = "VERIFYING"
@@ -2696,6 +2711,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     _invalidate_preflight_after_writable_verifier(ctx, spec)
 
     attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, [outcome])
+    bind_work_item_evidence()
     end_now = int(now_fn())
     if needs_retry:
         if _pick_verifier_candidate(ctx, spec) is not None:

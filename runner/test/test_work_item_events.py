@@ -128,3 +128,33 @@ class ReaderStudioTest(unittest.TestCase):
             self.assertEqual(progress()['current'], 'implement')
             move('EXECUTING', 'fix', 1, 'ok')
             self.assertIsNone(progress()['retry'])
+
+    def test_only_clean_unchanged_checkout_can_complete_goal(self):
+        from unittest.mock import patch
+        from omb_runner import state_machine
+        from omb_runner.config import RunnerConfig
+
+        def verify(conn, config, run, ctx, spec, **kwargs):
+            ctx["verification_results"] = {"gui": {"checked_sha": A, "verdict": "pass"}}
+            return [store.AttemptRecord("verify:gui", 1, "ok", 10, 11, exit_code=0)], "ok", None
+
+        self.run_for("review", A)
+        self.result("review", "code", A)
+        clean = (0, {"result": {"head": A, "dirty": False}}, "")
+        for name, after in [
+            ("dirty", (0, {"result": {"head": A, "dirty": True}}, "")),
+            ("moved", (0, {"result": {"head": B, "dirty": False}}, "")),
+            ("unknown", (1, None, "status failed")),
+            ("clean", clean),
+        ]:
+            self.run_for(name, A)
+            with self.subTest(name=name), closing(store.connect(self.db)) as conn:
+                run = store.load_run(conn, name)
+                run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
+                                      verification_specs=[dict(role="gui", strategy="gui-background",
+                                                               read_only=False, resources=[])])
+                with (patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
+                      patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
+                    state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)
+                goal = self.cli("status", "--id", self.item)
+                self.assertEqual(goal["state"], "reached" if name == "clean" else "in_progress")
