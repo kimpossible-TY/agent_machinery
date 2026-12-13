@@ -650,10 +650,14 @@ def compute_question_cache_key(
     return index.compute_key(spec, model=model)
 
 
-def review_packet_keys(payload: Mapping[str, Any]) -> dict[str, str]:
+def review_packet_digest(payload: Mapping[str, Any]) -> str:
     """Preserve API question and choice order in the identity of a review packet."""
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    digest = hashlib.sha256(data.encode()).hexdigest()
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def review_packet_keys(payload: Mapping[str, Any]) -> dict[str, str]:
+    digest = review_packet_digest(payload)
     return {
         key: hashlib.sha256(f"{CACHE_SCHEMA_VERSION}:math-review:{digest}:{key}".encode()).hexdigest()
         for key in payload["questions"]

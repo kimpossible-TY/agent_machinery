@@ -13,7 +13,7 @@ import re
 import stat
 
 from ..catalog import make_question_key
-from ..engine.cache import resolve_decision_cache
+from ..engine.cache import resolve_decision_cache, review_packet_digest
 from ..engine.decision_client import DECISIONS_API_VERSION, DEFAULT_DECISION_MODEL, DecisionClient, load_dotenv
 from ..models import DecisionAnswer, ParsedDocument, QuestionSpec
 
@@ -169,7 +169,8 @@ class Plan:
         payloads = self.payloads()
         if any(len(json.dumps(p, ensure_ascii=False).encode()) > MAX_INPUT_BYTES for p in payloads):
             raise ReviewError("Review packet too large. Narrow the line range")
-        binding = {"kind": self.kind, "sources": self.binding, "requests": payloads, "version": 1}
+        binding = {"kind": self.kind, "sources": self.binding, "version": 2,
+                   "requests": [review_packet_digest(packet) for packet in payloads]}
         source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
         if live and resource is not None:
             source = "injected"

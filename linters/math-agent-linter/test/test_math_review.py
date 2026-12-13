@@ -535,3 +535,19 @@ def test_cache_never_mixes_review_packets_or_sends_partial_questions(tmp_path, p
     retried = compare(*passages, **opts)
     assert retried["cache_hits"] == 0 and retried["call_count"] == 3
     assert fake.calls[-3:] == expected
+
+
+def test_preview_and_replay_bind_question_order(tmp_path):
+    plan = Plan("test")
+    plan.add({"proof": "Example"}, [("style", "First?", pairs.STYLE), ("style", "Second?", pairs.STYLE)])
+    preview, _ = plan.evaluate()
+    saved = fixture(tmp_path, preview, ["tie", "tie"])
+    plan.evaluate(decision_file=saved)
+    plan.batches[0][1].reverse()
+    assert plan.evaluate()[0]["request_sha256"] != preview["request_sha256"]
+    with pytest.raises(ReviewError, match="Fixture does not match"):
+        plan.evaluate(decision_file=saved)
+    fake = Fake()
+    with pytest.raises(ReviewError, match="reviewed preview"):
+        plan.evaluate(live=True, resource=fake, expect_request_sha256=preview["request_sha256"])
+    assert not fake.calls

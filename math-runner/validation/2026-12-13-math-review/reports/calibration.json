@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
   "review": "calibrate-style",
-  "request_sha256": "c77cb3354ede99f1a6489d872024ce77184182cd0147989f0a9948dbb200dbf6",
+  "legacy_request_sha256": "c77cb3354ede99f1a6489d872024ce77184182cd0147989f0a9948dbb200dbf6",
+  "request_sha256": "091a90b9cc39136e2e05265745a61f6021a49bf54513d1204dd8463a8997d49f",
   "model": "gemini-decision-1",
   "advisory_only": true,
   "execution_authorized": false,
