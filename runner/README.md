@@ -497,3 +497,5 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 `work-item attach --id ID --run-id RUN_ID`로 하나를 명시합니다. 현재 후보 SHA가 일치해야 하며,
 구버전 프로세스가 기록한 결과는 같은 명령을 다시 호출해 반영할 수 있습니다.
 소급 반영에는 깨끗한 후보의 preflight, 실제 시도와 해당 SHA의 검증 결과가 필요합니다.
+각 역할의 검수 전후에 같은 커밋과 깨끗한 작업 트리를 확인합니다. 구버전 실행에
+저장소 확인 기록이 없으면 기존 preflight를 사용하며, 명시적인 확인 실패는 재연결해도 반영하지 않습니다.

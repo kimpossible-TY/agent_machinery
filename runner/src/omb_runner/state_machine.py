@@ -2261,8 +2261,6 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
-    # Never carry a previous batch's clean checkout proof into this attempt.
-    ctx.pop("work_item_verified_checkout", None)
     linked = conn.execute("SELECT 1 FROM work_item_epochs WHERE run_id=?", (run_id,)).fetchone()
 
     def clean_candidate():
@@ -2271,13 +2269,19 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         return (rc == 0 and result.get("dirty") is False
                 and result.get("head") == run["current_sha"])
 
-    started_clean = linked and clean_candidate()
+    # A preflight-backed run may be attached after verification.
+    track_checkout = linked or (preflight and preflight.get("dirty") is False)
+    started_clean = track_checkout and clean_candidate()
 
     def bind_work_item_evidence():
-        if linked:
-            ctx["work_item_verified_checkout"] = (
-                run["current_sha"] if started_clean and clean_candidate() else None
-            )
+        if track_checkout:
+            # A later clean batch must never certify a different role's dirty attempt.
+            sha = run["current_sha"] if started_clean and clean_candidate() else None
+            proofs = dict(ctx.get("work_item_role_checkouts", {}))
+            for role in ctx.get("verification_results", {}):
+                if role not in completed_roles:
+                    proofs[role] = sha
+            ctx["work_item_role_checkouts"] = proofs
 
     specs = list(ctx.get("verification_specs") or [])
     if not specs and ctx.get("verification_roles"):
@@ -3117,6 +3121,8 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
+    ctx.pop("work_item_role_checkouts", None)
+    ctx.pop("work_item_verified_checkout", None)
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
     ctx["gui_background_completed"] = False

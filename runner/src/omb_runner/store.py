@@ -616,11 +616,11 @@ def commit_step(
             ),
         )
 
-        if (from_state == "VERIFYING" and context.get("verification_results")
-                and context.get("work_item_verified_checkout") == new_current_sha and not context.get("dry_run")):
-            previous = json.loads(row["context_json"]).get("verification_results", {})
-            work_items.record_results(conn, run_id, new_current_sha, records,
-                                      context["verification_results"], previous, ts)
+        if from_state == "VERIFYING" and context.get("verification_results"):
+            results = work_items.eligible_results(context, new_current_sha)
+            if results:
+                previous = json.loads(row["context_json"]).get("verification_results", {})
+                work_items.record_results(conn, run_id, new_current_sha, records, results, previous, ts)
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
 

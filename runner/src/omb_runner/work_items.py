@@ -243,6 +243,26 @@ def bind(conn, item, run):
         WHERE work_item_id=? AND kind IN ('started','reopened') ORDER BY seq DESC LIMIT 1""", (run, item))
 
 
+def eligible_results(ctx, sha, *, replay=False):
+    """Use the same role-specific checkout proofs for live and replayed evidence."""
+    if not sha or ctx.get("dry_run"):
+        return {}
+    results = ctx.get("verification_results") or {}
+    if replay:
+        proof = ctx.get("verification_preflight") or {}
+        gate = (ctx.get("gate_summary") or {}).get("checks", {}).get("repo_status") or {}
+        if proof.get("candidate_sha") != sha or proof.get("dirty") is not False:
+            return {}
+        if gate and (gate.get("head") != sha or gate.get("dirty") is not False):
+            return {}
+        if "work_item_role_checkouts" not in ctx:
+            # Preserve preflight-only replay for legacy runs without a checkout field.
+            # An explicit failed checkout must never fall back to preflight.
+            return results if ctx.get("work_item_verified_checkout", sha) == sha else {}
+    proofs = ctx.get("work_item_role_checkouts") or {}
+    return {role: result for role, result in results.items() if proofs.get(role) == sha}
+
+
 def record_results(conn, run, sha, records, results, previous, now, only_item=None):
     if not results:
         return
@@ -296,14 +316,8 @@ def attach_existing(conn, item, run_id, now):
         raise ValueError("run SHA differs from work item candidate")
     store.link_work_item(conn, item, run_id)
     ctx = run["context"]
-    proof = ctx.get("verification_preflight") or {}
-    gate = (ctx.get("gate_summary") or {}).get("checks", {}).get("repo_status") or {}
-    if ctx.get("dry_run") or proof.get("candidate_sha") != sha or proof.get("dirty") is not False:
-        return
-    if gate and (gate.get("head") != sha or gate.get("dirty") is not False):
-        return
     # Use the stored attempt timestamp even when adoption happens much later.
-    for role, result in (ctx.get("verification_results") or {}).items():
+    for role, result in eligible_results(ctx, sha, replay=True).items():
         prefix = "verify:" + role
         rec = conn.execute("""SELECT step_name, attempt, status, started_at, finished_at, exit_code
                   FROM step_attempts WHERE run_id=? AND (step_name=? OR instr(step_name,?)=1)

@@ -40,7 +40,7 @@ class ReaderStudioTest(unittest.TestCase):
         vr = dict(checked_sha=sha, verdict='pass', **extra)
         with closing(store.connect(self.db)) as conn:
             store.commit_step(conn, run, next_state='VERIFYING', reason='verified',
-                              context={'work_item_verified_checkout': store.load_run(conn, run)['current_sha'],
+                              context={'work_item_role_checkouts': {role: store.load_run(conn, run)['current_sha']},
                                        'verification_results': {role: vr}}, attempt_record=record)
 
     def test_reader_studio_cycle_and_cursor(self):
@@ -151,10 +151,28 @@ class ReaderStudioTest(unittest.TestCase):
             with self.subTest(name=name), closing(store.connect(self.db)) as conn:
                 run = store.load_run(conn, name)
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
+                                      verification_preflight={"candidate_sha": A, "dirty": False,
+                                                              "fingerprint": "fixture"},
+                                      verification_policy={},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
                                                                read_only=False, resources=[])])
-                with (patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
+                with (patch.object(state_machine, "_policy_snapshot", return_value="fixture"),
+                      patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
                       patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
                     state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)
                 goal = self.cli("status", "--id", self.item)
                 self.assertEqual(goal["state"], "reached" if name == "clean" else "in_progress")
+                replay = self.cli("attach", "--id", self.item, "--run-id", name)
+                self.assertEqual(replay["state"], goal["state"])
+
+    def test_later_clean_role_cannot_certify_an_earlier_dirty_result(self):
+        from omb_runner.work_items import eligible_results
+        ctx = {"verification_preflight": {"candidate_sha": A, "dirty": False},
+               "verification_results": {"gui": {"checked_sha": A}, "code": {"checked_sha": A}},
+               "work_item_role_checkouts": {"gui": None, "code": A}}
+        for replay in (True, False):
+            self.assertEqual(list(eligible_results(ctx, A, replay=replay)), ["code"])
+        del ctx["work_item_role_checkouts"]
+        ctx["work_item_verified_checkout"] = None
+        ctx["gate_summary"] = {"checks": {"repo_status": {"head": A, "dirty": False}}}
+        self.assertFalse(eligible_results(ctx, A, replay=True))
