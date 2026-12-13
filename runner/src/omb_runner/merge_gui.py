@@ -6,7 +6,7 @@ import re
 import subprocess
 import tempfile
 
-from . import integrations, repo_profile, store, verifiers
+from . import gui_backends, integrations, repo_profile, store, verifiers
 from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
 
 
@@ -64,8 +64,12 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     trace = root / "logs" / f"gui-{role}-attempt-{a['attempt']}.audit.jsonl"
     report = root / "reports" / f"gui-{role}-acceptance-results.json"
     data = report.read_bytes()
-    if (report.resolve() != report or trace.resolve() != trace or not trace.stat().st_size
-            or integrations.sha256_file(trace) != receipt.get("trace_sha256")
+    trace_bytes = trace.read_bytes() if trace.resolve() == trace else b""
+    if (report.resolve() != report or trace.resolve() != trace or not trace_bytes
+            or hashlib.sha256(trace_bytes).hexdigest() != receipt.get("trace_sha256")
+            or not gui_backends.trace_supports_receipt(
+                (json.loads(line) for line in trace_bytes.splitlines() if line.strip()),
+                vr.get("gui_backend"), plan["cases"])
             or hashlib.sha256(data).hexdigest() != receipt.get("results_sha256")):
         raise ValueError("gui_record_changed")
     artifacts = root / "reports" / "gui-artifacts" / role

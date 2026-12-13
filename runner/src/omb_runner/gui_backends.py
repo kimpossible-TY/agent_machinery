@@ -151,6 +151,39 @@ class GuiTraceAudit:
     raw_events: tuple[dict, ...]
 
 
+def trace_supports_receipt(events, backend, cases):
+    """Require successful GUI evidence after the last failure or interaction."""
+    if backend == "agent-desktop":
+        key, actions = "command", AGENT_DESKTOP_ACTION_COMMANDS
+        observations = {"snapshot", "screenshot", "get", "is", "find"}
+    elif backend == "cua":
+        key, actions = "tool", CUA_ACTION_TOOLS
+        observations = {"get_window_state", "get_browser_state", "parse_visual_regions", "page"}
+    else:
+        return False
+    needs_action = any(case.get("mode") in ("native_interaction", "browser_interaction", "headless_interaction")
+                       for case in cases if case.get("required", True))
+    observed = acted = False
+    for event in events:
+        if (not isinstance(event, dict) or event.get("backend") != backend
+                or event.get("mode") != "background" or event.get("headed") or event.get("policy_violation")):
+            return False
+        code = event.get("exit_code")
+        command = event.get(key)
+        if type(code) is not int or not isinstance(command, str):
+            return False
+        if code != 0:
+            observed = False
+            if command in actions:
+                acted = False
+        elif command in actions:
+            acted = True
+            observed = False
+        elif command in observations:
+            observed = True
+    return observed and (acted or not needs_action)
+
+
 class GuiBackend(Protocol):
     name: str
 

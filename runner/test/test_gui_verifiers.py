@@ -153,6 +153,25 @@ def _make_design_acceptance_plan(root: Path, cases: list[dict], features: list[d
 
 
 class GuiBackendsUnitTest(unittest.TestCase):
+    def test_receipt_requires_successful_action_and_post_action_observation(self):
+        for backend, key, observe in (("cua", "tool", "get_window_state"),
+                                      ("agent-desktop", "command", "snapshot")):
+            with self.subTest(backend=backend):
+                def event(command, code):
+                    return {"backend": backend, "mode": "background", key: command, "exit_code": code}
+
+                def valid(*events):
+                    return gui_backends.trace_supports_receipt(events, backend, [{"mode": "native_interaction"}])
+
+                action = event("click", 0)
+                seen = event(observe, 0)
+                self.assertFalse(valid(event("click", 1), event(observe, 1)))
+                self.assertFalse(valid(event("click", 1), seen))
+                self.assertFalse(valid(seen, action))
+                self.assertFalse(valid(action, seen, event(observe, 1)))
+                self.assertTrue(valid(action, event(observe, 1), seen))
+
+
     def test_required_merge_live_still_requests_authorization_after_background_pass(self):
         from types import SimpleNamespace
         from unittest.mock import patch
