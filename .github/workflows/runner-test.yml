@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "runner/**"
+      - "common-tools/**"
       - ".github/workflows/runner-test.yml"
   pull_request:
     paths:
       - "runner/**"
+      - "common-tools/**"
       - ".github/workflows/runner-test.yml"
 
 jobs:
