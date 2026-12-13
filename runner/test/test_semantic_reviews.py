@@ -54,6 +54,25 @@ class SemanticTests(unittest.TestCase):
 
 
 class AcceptanceTests(SemanticTests):
+    def test_order_changes_invalidate_both_fixture_and_checkpoint(self):
+        questions = {key: semantic.question(key, {"yes": "Yes", "no": "No"}) for key in ("a", "b")}
+        choices = dict.fromkeys(questions, "yes")
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        saved = self.save("ordered.json", fixture(preview, choices))
+        response = {"simulation": False, "model": "gemini-decision-1", "execution_authorized": False,
+                    "answers": {k: {"choice": v, "confidence": .95} for k, v in choices.items()}}
+        for changed in (dict(reversed(list(questions.items()))),
+                        {**questions, "a": semantic.question("a", {"no": "No", "yes": "Yes"})}):
+            with self.assertRaisesRegex(ValueError, "request_sha256 mismatch"):
+                semantic.assess(self.config, {}, changed, binding={}, decision_file=saved)
+            cache = {}
+            with patch.object(semantic, "_invoke", return_value=response) as invoke:
+                for packet, reused in ((questions, False), (questions, True), (changed, False)):
+                    meta, _ = semantic.assess(self.config, {}, packet, binding={}, live=True, live_cache=cache)
+                    self.assertEqual(meta["reused"], reused)
+                    self.assertEqual(meta["status"], "evaluated")
+                self.assertEqual(invoke.call_count, 2)
+
     def test_cli_finds_undeclared_feature_in_a_structurally_valid_plan(self):
         args = ("acceptance-coverage", "--requirements", self.req, "--plan", self.plan)
         with patch.object(semantic, "_invoke", side_effect=AssertionError):

@@ -69,7 +69,9 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
         raise ValueError("live and simulated sources are mutually exclusive")
     request = {"input": json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False),
                "questions": questions}
-    digest = canonical_digest({"schema_version": 1, "binding": binding, "request": request})
+    # Canonicalize metadata only. Both question and choice order reach the provider.
+    wire_request = json.dumps(request, ensure_ascii=False, allow_nan=False)
+    digest = canonical_digest({"schema_version": 2, "binding": binding, "request": wire_request})
     source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
     meta = {
         "advisory_only": True, "execution_authorized": False, "product_verified": False,
@@ -78,7 +80,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     }
     if not questions:
         return {**meta, "status": "no_candidates"}, {}
-    if len(json.dumps(request, ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+    if len(wire_request.encode()) > MAX_REQUEST_BYTES:
         return {**meta, "status": "input_too_large"}, {}
     if source == "preview":
         return {**meta, "status": "preview", "options": {k: list(v["criteria"]) for k, v in questions.items()}}, {}
