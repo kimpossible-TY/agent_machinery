@@ -209,11 +209,21 @@ class GuiBackendsUnitTest(unittest.TestCase):
             env = {**os.environ, **dict(session.env_overrides)}
             shim = str(session.bin_dir / "agent-desktop")
 
+            for flag in ("--help", "--version"):
+                subprocess.run([shim, flag], env=env, capture_output=True, check=True)
+            cases = [{"mode": "native_interaction"}]
+            self.assertFalse(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "agent-desktop", cases))
+            subprocess.run([shim, "click", "@s1:e1"], env=env, capture_output=True, check=True)
             ok_proc = subprocess.run([shim, "snapshot", "--app", "Demo", "-i"], env=env, capture_output=True, text=True)
             self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
             payload = json.loads(ok_proc.stdout)
             self.assertIn("--session", payload["data"]["argv"])
             self.assertIn("--trace", payload["data"]["argv"])
+
+            events = backend.audit_trace(session).raw_events
+            self.assertTrue(gui_backends.trace_supports_receipt(events, "agent-desktop", cases))
+            legacy = [dict(ev, command=None) for ev in events[:2]] + list(events[2:])
+            self.assertTrue(gui_backends.trace_supports_receipt(legacy, "agent-desktop", cases))
 
             blocked_headed = subprocess.run([shim, "--headed", "click", "@s1:e1"], env=env, capture_output=True, text=True)
             self.assertEqual(blocked_headed.returncode, 2)
@@ -224,7 +234,7 @@ class GuiBackendsUnitTest(unittest.TestCase):
             self.assertIn("POLICY_DENIED", blocked_drag.stdout)
 
             audit = backend.audit_trace(session)
-            self.assertEqual(audit.total_calls, 3)
+            self.assertEqual(audit.total_calls, 6)
             self.assertEqual(audit.observation_calls, 1)
             self.assertIn("background_forbids_headed_flag", audit.policy_violations)
             self.assertIn("background_forbids_physical_command:drag", audit.policy_violations)

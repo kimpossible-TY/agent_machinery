@@ -15,6 +15,12 @@ VALID_GUI_BACKENDS = frozenset({"auto", "cua", "agent-desktop"})
 VALID_GUI_MODES = frozenset({"background", "live"})
 LIVE_GUI_FOCUS_RESOURCE = "os:foreground-focus"
 
+GUI_META_FLAGS = ("-h", "--help", "-V", "--version")
+GUI_META_COMMANDS = {
+    "agent-desktop": (*GUI_META_FLAGS, "help", "version", "skills", "permissions", "status"),
+    "cua": (*GUI_META_FLAGS, "status", "permissions", "help", "version"),
+}
+
 AGENT_DESKTOP_FORBIDDEN_BACKGROUND_COMMANDS = frozenset({
     "focus-window",
     "double-click",
@@ -170,8 +176,13 @@ def trace_supports_receipt(events, backend, cases):
             return False
         code = event.get("exit_code")
         command = event.get(key)
-        if (backend == "cua" and command is None
-                and event.get("subcommand") in ("status", "permissions", "help", "--help", "--version")
+        meta = event.get("subcommand") if backend == "cua" else command
+        if backend == "agent-desktop" and meta is None:
+            # Older shims logged flag-only invocations with a null command.
+            argv = event.get("argv")
+            if isinstance(argv, list) and len(argv) == 1 and argv[0] in GUI_META_FLAGS:
+                meta = argv[0]
+        if (meta in GUI_META_COMMANDS[backend] and (backend != "cua" or command is None)
                 and type(code) is int and code == 0):
             continue
         if type(code) is not int or not isinstance(command, str):
@@ -368,7 +379,7 @@ AUDIT_LOG_PATH = {audit_log_path!r}
 AGENT_DESKTOP_HOME = {agent_desktop_home!r}
 FORBIDDEN_BG_CMDS = set({forbidden!r})
 VALUE_GLOBAL_OPTS = {{"--screenshot", "--session", "--agent-id", "--trace", "--wait-for", "-w", "--wait-for-gone", "--wait-timeout"}}
-META_CMDS = {{"help", "version", "skills", "permissions", "status"}}
+META_CMDS = {GUI_META_COMMANDS["agent-desktop"]!r}
 
 
 def append_audit(entry):
@@ -381,8 +392,8 @@ def find_subcommand(argv):
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("-h", "--help", "-V", "--version"):
-            return None
+        if tok in {GUI_META_FLAGS!r}:
+            return tok
         if tok in VALUE_GLOBAL_OPTS:
             i += 2
             continue
