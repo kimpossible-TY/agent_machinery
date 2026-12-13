@@ -15,7 +15,7 @@ from omb_runner.config import RunnerConfig
 
 
 def _write_exec(path: Path, body: str) -> str:
-    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -B\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 

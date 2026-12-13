@@ -781,7 +781,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
 
         probes = [json.loads(line) for line in probe_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(probes), 3)
-        expected_elevated = min(20, parent_nice + 10)
+        expected_elevated = min(19 if sys.platform.startswith("linux") else 20, parent_nice + 10)
         self.assertEqual(probes[0]["nice"], expected_elevated)
         self.assertEqual(probes[1]["nice"], parent_nice)
         self.assertEqual(probes[2]["nice"], parent_nice)

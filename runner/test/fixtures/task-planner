@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""CI double for the separately installed Planner CLI. Only implements runner test contracts."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def contract(plan, task):
+    payload = dict(plan_id=plan["plan_id"], project_root=plan["project_root"],
+                   plan_goal=plan["goal"], task=task)
+    data = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(data.encode()).hexdigest()
+    return {"task_id": task["task_id"], "contract_sha256": digest,
+            "selector_task_id": f"{plan['plan_id']}:{task['task_id']}:{digest[:12]}"}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["validate", "pm-packet"])
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--handoff", type=Path)
+    parser.add_argument("--results", type=Path)
+    args = parser.parse_args()
+    plan = json.loads(args.plan.read_text())
+    rows = [contract(plan, task) for task in plan["tasks"]]
+    if args.command == "validate":
+        if args.catalog:
+            json.loads(args.catalog.read_text())
+        if not rows or len({row["task_id"] for row in rows}) != len(rows):
+            parser.error("expected distinct tasks")
+        print(json.dumps({"status": "valid", "selector_contract": {"tasks": rows}}))
+        return 0
+
+    handoff = json.loads(args.handoff.read_text())
+    results = json.loads(args.results.read_text())
+    valid = (
+        handoff["plan_id"] == plan["plan_id"]
+        and handoff["execution_authorized"] is False
+        and [t["selector_input"]["task_id"] for t in handoff["tasks"]]
+        == [row["selector_task_id"] for row in rows] == [r["task_id"] for r in results]
+        and all(r["execution_authorized"] is False and r["status"] == "assigned" for r in results)
+    )
+    print(json.dumps({"status": "valid" if valid else "invalid"}))
+    return 0 if valid else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
