@@ -183,13 +183,16 @@ def trace_supports_receipt(events, backend, cases):
         code = event.get("exit_code")
         command = event.get(key)
         meta = event.get("subcommand") if backend == "cua" else command
-        if backend == "agent-desktop" and meta is None:
-            # Older shims logged flag-only invocations with a null command.
-            argv = event.get("argv")
-            if isinstance(argv, list) and len(argv) == 1 and argv[0] in GUI_META_FLAGS:
-                meta = argv[0]
-        if (meta in GUI_META_COMMANDS[backend] and (backend != "cua" or command is None)
-                and type(code) is int and code == 0):
+        argv = event.get("argv", [])
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            return False
+        # Both CLIs accept metadata flags after positional arguments. Legacy
+        # desktop traces also have command=null for a leading metadata flag.
+        is_meta = (any(arg in GUI_META_FLAGS for arg in argv)
+                   or (meta in GUI_META_COMMANDS[backend] and (backend != "cua" or command is None)))
+        if is_meta:
+            if type(code) is not int or code != 0:
+                return False
             continue
         if type(code) is not int or not isinstance(command, str):
             return False

@@ -167,6 +167,13 @@ class GuiBackendsUnitTest(unittest.TestCase):
                 for command in opaque:
                     batch = dict(event(command, 0), argv=[command, json.dumps({"steps": [{"tool": observe}]})])
                     self.assertFalse(valid(batch, event(observe, 0)), command)
+                for flag in gui_backends.GUI_META_FLAGS:
+                    def help_event(cmd):
+                        args = ["call", cmd, "{}", flag] if backend == "cua" else [cmd, flag]
+                        return dict(event(cmd, 0), argv=args)
+                    self.assertFalse(valid(help_event("click"), help_event(observe)))
+                    self.assertFalse(valid(help_event("click"), event(observe, 0)))
+                    self.assertFalse(valid(event("click", 0), help_event(observe)))
                 action = event("click", 0)
                 seen = event(observe, 0)
                 self.assertFalse(valid(event("click", 1), event(observe, 1)))
