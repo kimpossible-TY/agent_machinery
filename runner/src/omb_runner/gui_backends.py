@@ -170,6 +170,10 @@ def trace_supports_receipt(events, backend, cases):
             return False
         code = event.get("exit_code")
         command = event.get(key)
+        if (backend == "cua" and command is None
+                and event.get("subcommand") in ("status", "permissions", "help", "--help", "--version")
+                and type(code) is int and code == 0):
+            continue
         if type(code) is not int or not isinstance(command, str):
             return False
         if code != 0:

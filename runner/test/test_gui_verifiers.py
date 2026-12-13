@@ -251,11 +251,18 @@ class GuiBackendsUnitTest(unittest.TestCase):
             env = {**os.environ, **dict(session.env_overrides)}
             shim = str(session.bin_dir / "cua-driver")
 
+            subprocess.run([shim, "status"], env=env, capture_output=True, check=True)
+            cases = [{"mode": "native_interaction"}]
+            self.assertFalse(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "cua", cases))
+
             ok1 = subprocess.run([shim, "call", "get_window_state", '{"pid": 123}'], env=env, capture_output=True, text=True)
             self.assertEqual(ok1.returncode, 0, msg=ok1.stdout + ok1.stderr)
 
             ok2 = subprocess.run([shim, "call", "click", '{"pid": 123, "delivery_mode": "background"}'], env=env, capture_output=True, text=True)
             self.assertEqual(ok2.returncode, 0, msg=ok2.stdout + ok2.stderr)
+
+            subprocess.run([shim, "call", "get_window_state", '{"pid": 123}'], env=env, capture_output=True, check=True)
+            self.assertTrue(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "cua", cases))
 
             bad_front = subprocess.run([shim, "call", "bring_to_front", '{"pid": 123}'], env=env, capture_output=True, text=True)
             self.assertEqual(bad_front.returncode, 2)
@@ -275,8 +282,8 @@ class GuiBackendsUnitTest(unittest.TestCase):
             self.assertIn("POLICY_DENIED", bad_steps.stdout)
 
             audit = backend.audit_trace(session)
-            self.assertEqual(audit.total_calls, 5)
-            self.assertEqual(audit.observation_calls, 1)
+            self.assertEqual(audit.total_calls, 7)
+            self.assertEqual(audit.observation_calls, 2)
             self.assertEqual(audit.action_calls, 3)
             self.assertIn("background_forbids_cua_tool:bring_to_front", audit.policy_violations)
             self.assertIn("background_forbids_foreground_delivery_mode", audit.policy_violations)
