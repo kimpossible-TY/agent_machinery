@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -17,10 +18,21 @@ from . import __version__
 from .config import MathRunnerConfig
 from .gate import GateInputError, GateQuotaError, format_gate_human, run_gate
 from . import state_machine as sm
-from . import store
+from . import store, wiki
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
+    review_prefix: tuple[str, ...] | None = None
+
+    def parse_known_args(self, args=None, namespace=None):
+        # Only the selected leaf delegates its remaining argv, including --help.
+        if self.review_prefix is not None:
+            tail = sys.argv[1:] if args is None else args
+            parsed = namespace if namespace is not None else argparse.Namespace()
+            parsed.review_args = [*self.review_prefix, *tail]
+            return parsed, []
+        return super().parse_known_args(args, namespace)
+
     def error(self, message: str):
         raise ValueError(message)
 
@@ -67,6 +79,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    review = sub.add_parser("review", help="Preview math advice or evaluate explicitly. See review --help.")
+    review.review_prefix = ()
+    p_wiki = sub.add_parser("wiki", help="Inspect, propose, or apply theorem card updates.")
+    _add_shared_state_flags(p_wiki)
+    wiki_commands = p_wiki.add_subparsers(dest="wiki_command", required=True)
+    impact = wiki_commands.add_parser("impact", help="Trace changed theorem applications. Alias of review impact.")
+    impact.review_prefix = ("impact",)
+    for name, help_text in (
+        ("status", "Inspect changed source statements without running an agent."),
+        ("propose", "Generate and review updates while leaving the book untouched."),
+        ("apply", "Apply a previously reviewed proposal."),
+    ):
+        command = wiki_commands.add_parser(name, help=help_text)
+        _add_shared_state_flags(command)
+        command.add_argument("--repo-root", required=True, type=Path, help="Typst project root.")
+        command.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON.")
+        if name == "propose":
+            command.add_argument("--model", help="Codex model override.")
+            command.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "default"))
+        if name == "apply":
+            command.add_argument("proposal_id", help="ID returned by wiki propose.")
+
     # 1. gate
     p_gate = sub.add_parser(
         "gate",
@@ -86,6 +120,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also run Stage 4 document-check --theme both after --subsection or --lines.",
     )
+    p_gate.add_argument("--check-compile", action="store_true", help="Compile the candidate before semantic checks.")
     p_gate.add_argument("--repo-root", default=None, help="Typst project root (auto-inferred if omitted).")
     p_gate.add_argument(
         "--replace-in-repo",
@@ -162,6 +197,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--decision-file", default=None, help="Offline model-selector decision JSON file.")
     p_run.add_argument("--live-selector", action="store_true", help="Invoke live model-selector recommendation.")
     p_run.add_argument("--run-id", default=None, help="Custom run ID.")
+    p_run.add_argument("--check-compile", action="store_true", help="Also compile existing scoped drafts before semantic checks (automatic when authoring).")
     p_run.add_argument("--max-retries", type=int, default=2, help="Max SCOPED_FIX_LOOP retries per scope (default: 2).")
     p_run.add_argument("--output-pdf", default=None, help="Output path for light-theme preview PDF.")
     p_run.add_argument("--output-dark-pdf", default=None, help="Output path for dark-theme preview PDF.")
@@ -234,21 +270,37 @@ def _emit(payload: dict, *, as_json: bool, human_text: str | None = None) -> Non
         print(human_text)
 
 
+def _review(args):
+    try:
+        config = MathRunnerConfig.from_env()
+        proc = subprocess.run(
+            [config.math_agent_linter_bin, "review", *args],
+            capture_output=True, text=True, check=False, timeout=config.default_cli_timeout_sec,
+        )
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        error = f"Could not run math-agent-linter review ({type(exc).__name__})"
+        if "--json" in args:
+            print(json.dumps({"schema_version": 1, "status": "error", "error": error, "advisory_only": True}))
+        else:
+            print(error, file=sys.stderr)
+        return 2
+    if proc.returncode and "--json" in args and not proc.stdout.strip():
+        print(json.dumps({"schema_version": 1, "status": "error", "advisory_only": True,
+                          "error": "Review failed. Check the subcommand and arguments with --help."}))
+    else:
+        sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
 def main(argv=None, *, now_fn=time.time) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     json_requested = "--json" in raw_argv
-
-    # Let `-h` / `--help` / `--version` use standard argparse printing and exit 0
-    if any(a in ("-h", "--help", "--version") for a in raw_argv):
-        std_parser = build_arg_parser()
-        try:
-            std_parser.parse_args(raw_argv)
-        except SystemExit as exc:
-            return int(exc.code or 0)
-
     parser = build_arg_parser()
     try:
         args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
     except ValueError as exc:
         err_payload = {
             "schema_version": 1,
@@ -262,12 +314,28 @@ def main(argv=None, *, now_fn=time.time) -> int:
             print(f"math-runner error: {exc}", file=sys.stderr)
         return 2
 
+    if hasattr(args, "review_args"):
+        return _review(args.review_args)
+
     config = MathRunnerConfig.from_env(
         state_dir=Path(args.state_dir) if getattr(args, "state_dir", None) else None,
         db_path=Path(args.db) if getattr(args, "db", None) else None,
     )
 
     try:
+        if args.command == "wiki":
+            root = args.repo_root.resolve()
+            if args.wiki_command == "propose":
+                result = wiki.propose(config, root, model=args.model, effort=args.effort)
+            elif args.wiki_command == "apply":
+                result = wiki.apply(config, root, args.proposal_id)
+            else:
+                result = wiki.status(config, root)
+            _emit(result, as_json=args.as_json, human_text=result.get("diff"))
+            if not args.as_json and args.wiki_command == "propose" and result["status"] == "proposed":
+                print(f"Proposal {result['proposal_id']}\n{result['review']}")
+            return 0
+
         if args.command == "gate":
             report = run_gate(
                 config,
@@ -284,6 +352,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 lexicon=args.lexicon,
                 all_proof_paragraphs=args.all_proof_paragraphs,
                 compile_mode=args.compile_mode,
+                check_compile=args.check_compile,
                 dry_run=args.dry_run,
             )
             _emit(report, as_json=args.as_json, human_text=format_gate_human(report))
@@ -394,6 +463,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     lexicon=args.lexicon,
                     all_proof_paragraphs=args.all_proof_paragraphs,
                     compile_mode=args.compile_mode,
+                    check_compile=args.check_compile,
                     dry_run=args.dry_run,
                     authorized=args.authorize,
                     now_fn=now_fn,

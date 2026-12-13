@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "review": "read",
+  "legacy_request_sha256": "98e069eaa70a8b6e754dff2602c777c2d39c2f2688bad023e11dbf3cdbc9d50a",
+  "request_sha256": "aa2e1560986a7a53e228ac28d53ce54b079fce09cf67da6be4fe46c27ec5908e",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 2,
+  "max_calls": 2,
+  "request_count": 2,
+  "question_count": 3,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 803,
+    "total_output_tokens": 0,
+    "total_tokens": 803
+  },
+  "scope": {
+    "sha256": "001e39453ef1c23378c8bbf7386175bdd71fd37f082dd064e2b8baee1c62f552",
+    "prior_sha256": [],
+    "subsection": null,
+    "range": "5:5",
+    "total": 1,
+    "offset": 0,
+    "selected": 1,
+    "next_offset": null
+  },
+  "passages": [
+    {
+      "block": null,
+      "lines": [
+        5,
+        5
+      ],
+      "lead_in_truncated": false,
+      "forward_references": [
+        {
+          "label": "cesaro",
+          "use_line": 5,
+          "definition_line": 7
+        }
+      ],
+      "questions": {
+        "before": "Q0000__M_need",
+        "bridge": "Q0001__M_bridge",
+        "prerequisites": "Q0002__M_prerequisites"
+      },
+      "before": {
+        "choice": "uncertain",
+        "confidence": 0.5268492441817197
+      },
+      "bridge": {
+        "choice": "uncertain",
+        "confidence": 0.626899851734186
+      },
+      "prerequisites": {
+        "choice": "unstated",
+        "confidence": 0.943062074243139
+      },
+      "anticipation": "uncertain"
+    }
+  ]
+}

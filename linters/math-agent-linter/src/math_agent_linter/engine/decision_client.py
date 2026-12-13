@@ -18,6 +18,7 @@ from math_agent_linter.catalog import (
 from math_agent_linter.engine.cache import (
     DecisionCache,
     compute_document_cache_keys,
+    review_packet_keys,
     resolve_decision_cache,
 )
 from math_agent_linter.models import DecisionAnswer, ParsedDocument, QuestionSpec
@@ -274,6 +275,7 @@ class DecisionClient:
         self._cache = cache
         self._rendered = rendered
         self._no_cache = no_cache
+        self.last_request_attempted = False
         self.last_cache_stats: dict[str, int] = {
             "hits": 0,
             "misses": 0,
@@ -359,6 +361,7 @@ class DecisionClient:
         no_cache: bool | None = None,
     ) -> dict[str, DecisionAnswer]:
         """Evaluate all QuestionSpecs with content-addressed incremental caching and batching."""
+        self.last_request_attempted = False
         question_list = list(questions)
         if not question_list:
             self.last_cache_stats = {"hits": 0, "misses": 0, "total": 0}
@@ -370,15 +373,26 @@ class DecisionClient:
         cache_keys: dict[str, str] = {}
         cached_answers: dict[str, DecisionAnswer] = {}
         if active_cache is not None:
-            cache_keys = compute_document_cache_keys(
-                doc,
-                question_list,
-                model=self.model,
-                glossary_text=glossary_text,
-                rendered=effective_rendered,
-                media_blocks=media_blocks,
-            )
+            if doc.mode == "math-review":
+                packets = self.build_request_payloads(
+                    doc, question_list, media_blocks=media_blocks, glossary_text=glossary_text,
+                    page_index_text=page_index_text,
+                )
+                for packet in packets:
+                    cache_keys.update(review_packet_keys(packet))
+            else:
+                cache_keys = compute_document_cache_keys(
+                    doc,
+                    question_list,
+                    model=self.model,
+                    glossary_text=glossary_text,
+                    rendered=effective_rendered,
+                    media_blocks=media_blocks,
+                )
             cached_answers = active_cache.get_many(cache_keys)
+            if doc.mode == "math-review" and len(cached_answers) != len(question_list):
+                # Re-batching only missing questions would change the reviewed context.
+                cached_answers = {}
 
         missing_questions = [
             spec for spec in question_list if spec.key not in cached_answers
@@ -405,6 +419,7 @@ class DecisionClient:
 
         def _eval_batch(batch: Sequence[QuestionSpec]) -> dict[str, DecisionAnswer]:
             api_questions = to_api_questions(batch)
+            self.last_request_attempted = True
             response = decisions_resource.create(
                 model=self.model,
                 input=shared_input,

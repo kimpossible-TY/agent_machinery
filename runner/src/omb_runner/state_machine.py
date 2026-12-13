@@ -21,6 +21,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
+from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -41,6 +42,7 @@ from .push_gate import (
 )
 from . import repo_profile
 from . import store
+from . import work_items
 from . import verification_policy
 from . import verifiers
 
@@ -211,6 +213,30 @@ def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
     return plan
 
 
+def _read_plan_task(plan_path: str, task_id: str) -> tuple[Path, dict, dict]:
+    plan_file = Path(plan_path).resolve()
+    if not plan_file.is_file():
+        raise RunnerError("plan_file_not_found")
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    matches = [t for t in plan.get("tasks", []) if isinstance(t, dict) and t.get("task_id") == task_id]
+    if not matches:
+        raise RunnerError(f"task_id_not_found:{task_id}")
+    if len(matches) > 1:
+        raise RunnerError(f"ambiguous_task_id:{task_id}")
+    work_items.planner_display(matches[0], required=plan.get("schema_version") == 2)
+    return plan_file, plan, matches[0]
+
+
+def _resolve_work_item(task: dict, requested: str | None) -> str | None:
+    planned = task.get("work_item_id")
+    if any(not isinstance(value, str) or not value.strip()
+           for value in (planned, requested) if value is not None):
+        raise RunnerError("invalid_work_item_id")
+    if planned is not None and requested is not None and planned != requested:
+        raise RunnerError("work_item_id_conflicts_with_plan_task")
+    return planned if planned is not None else requested
+
+
 def start_run(
     conn,
     config: RunnerConfig,
@@ -218,6 +244,7 @@ def start_run(
     run_id: str,
     plan_path: str,
     task_id: str,
+    work_item_id: str | None = None,
     repo_root: str | None = None,
     catalog_path: str | None = None,
     readiness_path: str | None = None,
@@ -247,6 +274,7 @@ def start_run(
     authorize_live_gui: bool = False,
     decision_file: str | None = None,
     live_selector: bool = False,
+    live_egm: bool = False,
     authorized: bool = False,
     dry_run: bool = False,
     max_retries: int = 2,
@@ -257,14 +285,8 @@ def start_run(
     preview_policy: bool = False,
     now_fn=time.time,
 ) -> dict:
-    plan_file = Path(plan_path).resolve()
-    if not plan_file.is_file():
-        raise RunnerError("plan_file_not_found")
-    plan = json.loads(plan_file.read_text(encoding="utf-8"))
-    tasks = {t["task_id"]: t for t in plan.get("tasks", []) if isinstance(t, dict) and "task_id" in t}
-    if task_id not in tasks:
-        raise RunnerError(f"task_id_not_found:{task_id}")
-    task = tasks[task_id]
+    plan_file, plan, task = _read_plan_task(plan_path, task_id)
+    work_item_id = _resolve_work_item(task, work_item_id)
 
     target_repo = str(Path(repo_root or plan["project_root"]).resolve())
     rc, status_out, _ = integrations.repo_status(config, target_repo)
@@ -363,6 +385,8 @@ def start_run(
         authorize_live_gui=authorize_live_gui,
     )
 
+    context.update(work_items.planner_display(task))
+    context["live_egm"] = live_egm
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -374,6 +398,7 @@ def start_run(
     store.create_run(
         conn,
         run_id=run_id,
+        work_item_id=work_item_id,
         plan_id=plan["plan_id"],
         task_id=task_id,
         repo_root=target_repo,
@@ -425,6 +450,9 @@ def start_review_run(
     *,
     run_id: str,
     repo_root: str,
+    work_item_id: str | None = None,
+    plan_path: str | None = None,
+    task_id: str | None = None,
     base_ref: str | None = None,
     candidate_sha: str | None = None,
     goal: str | None = None,
@@ -452,12 +480,17 @@ def start_review_run(
     authorize_live_gui: bool = False,
     decision_file: str | None = None,
     live_selector: bool = False,
+    live_egm: bool = False,
     strict_unittest_log: bool = False,
     stage: str | None = None,
     preview_policy: bool = False,
     now_fn=time.time,
 ) -> dict:
     """Start a read-only branch-wide verification run (no worker execution or repo mutations)."""
+    if (plan_path is None) != (task_id is None):
+        raise RunnerError("review_plan_and_task_id_required_together")
+    task = _read_plan_task(plan_path, task_id)[2] if plan_path is not None else {}
+    work_item_id = _resolve_work_item(task, work_item_id)
     target_repo = str(Path(repo_root).resolve())
     if not Path(target_repo).is_dir():
         raise RunnerError(f"invalid_repo_root:{repo_root}")
@@ -473,7 +506,7 @@ def start_review_run(
             raise RunnerError("candidate_sha_requires_merge_stage")
         if any((verify_roles, verify_spec_path, verify_deep_code, verify_code_test, test_commands,
                 verify_egm_docs, verify_gui_background, verify_gui_live, verify_gui_design,
-                requested_profile, decision_file, authorize_live_gui)):
+                requested_profile, decision_file, authorize_live_gui, live_egm)):
             raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
         profile, merge_candidate = _merge_review_identity(target_repo, base_ref, candidate_sha)
         if head_sha != candidate_sha:
@@ -628,6 +661,8 @@ def start_review_run(
         authorize_live_gui=authorize_live_gui,
     )
 
+    context.update(work_items.planner_display(task))
+    context["live_egm"] = live_egm
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -644,6 +679,7 @@ def start_review_run(
         store.create_run(
             conn,
             run_id=run_id,
+            work_item_id=work_item_id,
             plan_id=synthetic_plan["plan_id"],
             task_id=synthetic_task["task_id"],
             repo_root=target_repo,
@@ -653,12 +689,19 @@ def start_review_run(
             max_retries=0,
             now=int(now_fn()),
         )
-    except sqlite3.IntegrityError:
-        if not merge_candidate:
+    except sqlite3.IntegrityError as exc:
+        if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
             raise
         existing = store.load_run(conn, run_id)
         if existing["context"].get("merge_candidate") != merge_candidate:
             raise
+        if work_item_id is not None:
+            with store.transaction(conn):
+                work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
+                store.link_work_item(conn, work_item_id, run_id)
+                goal = work_items.status(conn, work_item_id, int(now_fn()))
+                if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
+                    work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
         return build_summary(conn, run_id)
     return drive(conn, config, run_id, now_fn=now_fn)
 
@@ -884,6 +927,8 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    if ctx.pop("selector_diagnostic", None) is not None:
+        ctx.pop("question", None)
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "model_select")
 
@@ -1031,6 +1076,11 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
 
     if sel_status in ("needs_review", "needs_clarification", "needs_decision"):
         ctx["pending_approval_step"] = "PLAN_VALIDATED"
+        ctx["question"] = sel_out.get("clarification_question")
+        ctx["selector_diagnostic"] = {
+            key: sel_out[key] for key in ("policy_version", "reason_codes", "diagnostic",
+                                         "spec_gap", "decision_source", "simulation") if key in sel_out
+        }
         return store.commit_step(
             conn,
             run_id,
@@ -1817,6 +1867,17 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     return cand
 
 
+def _policy_base_sha(run, ctx):
+    if ctx.get("verification_plan", {}).get("stage") != "slice" and ctx.get("review_base_sha"):
+        return ctx["review_base_sha"]
+    return run["base_sha"]
+
+
+def _is_standard_pr_review(ctx, spec):
+    return (ctx.get("verification_plan", {}).get("stage") == "pr"
+            and spec["role"] == "code-reviewer" and spec.get("strategy", "standard") == "standard")
+
+
 def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, cand: dict, attempt_num: int, now_fn) -> tuple[dict, dict, int, int, int, object]:
     role = spec["role"]
     started_at = int(now_fn())
@@ -1826,6 +1887,14 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
         worker_result=ctx.get("last_worker_result"),
         current_sha=run["current_sha"],
     )
+    if role == "code-reviewer" and ctx.get("verification_preflight"):
+        base_sha = _policy_base_sha(run, ctx)
+        evidence = review_evidence_lines(ctx.get("verification_preflight"), base_sha, run["current_sha"])
+        if evidence:
+            prompt = "\n".join([prompt, *evidence])
+    timeout_sec = config.default_cli_timeout_sec
+    if _is_standard_pr_review(ctx, spec) and config.pr_review_budget_sec:
+        timeout_sec = min(timeout_sec, config.pr_review_budget_sec - ctx.get("pr_review_elapsed_sec", 0))
     rdir = _run_dir(config, run["run_id"])
     res = run_cli(
         CliRequest(
@@ -1838,7 +1907,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
             prompt=prompt,
             resume_session_id=None,
             output_schema_path=str(config.verifier_schema_path),
-            timeout_sec=config.default_cli_timeout_sec,
+            timeout_sec=timeout_sec,
             read_only=bool(spec["read_only"]),
             log_dir=str(rdir / "logs"),
             attempt=attempt_num,
@@ -1862,6 +1931,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
 
     for spec, cand, attempt_num, started_at, finished_at, res in outcomes:
         role = spec["role"]
+        if _is_standard_pr_review(ctx, spec):
+            ctx["pr_review_elapsed_sec"] = ctx.get("pr_review_elapsed_sec", 0) + max(0, finished_at - started_at)
         attempt_records.append(
             store.AttemptRecord(
                 step_name=f"verify:{role}",
@@ -2070,8 +2141,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
                                  context=ctx, now=now)
     if policy is None and not commands and not (profile or {}).get("invariant_rules"):
         return None
-    stage = ctx.get("verification_plan", {}).get("stage")
-    base_sha = (ctx.get("review_base_sha") if stage != "slice" else None) or run["base_sha"]
+    base_sha = _policy_base_sha(run, ctx)
     rc, status, _ = integrations.repo_status(config, run["repo_root"])
     if rc or not status or status.get("status") != "ok":
         return store.commit_step(
@@ -2191,6 +2261,28 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
+    linked = conn.execute("SELECT 1 FROM work_item_epochs WHERE run_id=?", (run_id,)).fetchone()
+
+    def clean_candidate():
+        rc, snapshot, _ = integrations.repo_status(config, run["repo_root"])
+        result = (snapshot or {}).get("result", {})
+        return (rc == 0 and result.get("dirty") is False
+                and result.get("head") == run["current_sha"])
+
+    # A preflight-backed run may be attached after verification.
+    track_checkout = linked or (preflight and preflight.get("dirty") is False)
+    started_clean = track_checkout and clean_candidate()
+
+    def bind_work_item_evidence():
+        if track_checkout:
+            # A later clean batch must never certify a different role's dirty attempt.
+            sha = run["current_sha"] if started_clean and clean_candidate() else None
+            proofs = dict(ctx.get("work_item_role_checkouts", {}))
+            for role in ctx.get("verification_results", {}):
+                if role not in completed_roles:
+                    proofs[role] = sha
+            ctx["work_item_role_checkouts"] = proofs
+
     specs = list(ctx.get("verification_specs") or [])
     if not specs and ctx.get("verification_roles"):
         specs = [{"role": r, "read_only": True, "resources": [], "profile": None, "required": True} for r in ctx["verification_roles"]]
@@ -2206,6 +2298,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             reason="verifying_complete",
             context=ctx,
             now=now,
+        )
+
+    if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
+            and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
 
     for spec in pending:
@@ -2264,6 +2362,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             outcomes = [fut.result() for fut in futures]
 
         attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, outcomes)
+        bind_work_item_evidence()
         end_now = int(now_fn())
 
         if needs_retry:
@@ -2386,6 +2485,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     no_cand_specs.append(spec_item)
 
             ctx["verification_results"] = results_map
+            bind_work_item_evidence()
             ctx["verifier_substeps"] = substeps_map
             ctx["blocked_quota_groups"] = blocked_groups
             ctx["disabled_profiles"] = disabled_profiles
@@ -2494,6 +2594,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 store.release_resource_keys(conn, run_id, res_keys)
 
         _invalidate_preflight_after_writable_verifier(ctx, spec)
+        bind_work_item_evidence()
         end_now = int(now_fn())
         if outcome_kind == "paused_approval":
             ctx["pending_approval_step"] = "VERIFYING"
@@ -2614,6 +2715,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     _invalidate_preflight_after_writable_verifier(ctx, spec)
 
     attempt_records, needs_retry = _apply_verifier_outcomes(config, run, ctx, [outcome])
+    bind_work_item_evidence()
     end_now = int(now_fn())
     if needs_retry:
         if _pick_verifier_candidate(ctx, spec) is not None:
@@ -3019,6 +3121,8 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
+    ctx.pop("work_item_role_checkouts", None)
+    ctx.pop("work_item_verified_checkout", None)
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
     ctx["gui_background_completed"] = False
@@ -3353,6 +3457,7 @@ def build_summary(conn, run_id: str) -> dict:
         "run_id": run["run_id"],
         "plan_id": run["plan_id"],
         "task_id": run["task_id"],
+        **work_items.planner_display(ctx),
         "selector_task_id": run["selector_task_id"],
         "repo_root": run["repo_root"],
         "base_sha": run["base_sha"],
@@ -3363,6 +3468,7 @@ def build_summary(conn, run_id: str) -> dict:
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        **({"selector_diagnostic": ctx["selector_diagnostic"]} if ctx.get("selector_diagnostic") else {}),
         **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
         "last_attempt": {
             "step_name": last_attempt["step_name"],

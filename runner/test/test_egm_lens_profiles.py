@@ -2,6 +2,7 @@
 
 from collections import Counter
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from omb_runner import state_machine, verifiers
 from omb_runner.adapters.base import CliResult
 from omb_runner.cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED
-from omb_runner.config import RunnerConfig
+from omb_runner.config import RunnerConfig, _default_egm_plugin_root
 from omb_runner.verification_policy import build_plan
 from omb_runner.verifiers.egm_docs import EGM_LENS_MAP, _run_egm_docs
 from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification_specs
@@ -76,6 +77,22 @@ class EgmLensProfilesTest(unittest.TestCase):
                 "checked_sha": self.run_row["current_sha"], "unverified_items": [], "next_action": None,
             }
         return 100, 101, CliResult(status, 0, None, output, "", "", None, None)
+
+    def test_plugin_resolution_keeps_explicit_root_and_existing_version_first(self):
+        home = self.config.state_dir.parent / "home"
+        base = home / ".codex/plugins/cache/openai-curated-remote/egm"
+        with patch.object(Path, "home", return_value=home):
+            self.assertEqual(_default_egm_plugin_root(), base / "0.1.1")
+            for version in ("0.2.0", "0.1.1"):
+                root = base / version
+                (root / "agents").mkdir(parents=True)
+                (root / "agents/codebase_details.md").touch()
+                if version == "0.1.1":
+                    self.assertEqual(_default_egm_plugin_root(), base / "0.2.0")
+                (root / "resources/document_standards").mkdir(parents=True)
+                self.assertEqual(_default_egm_plugin_root(), root)
+            with patch.dict(os.environ, {"OMB_EGM_PLUGIN_ROOT": str(self.config.egm_plugin_root)}):
+                self.assertEqual(RunnerConfig.from_env().egm_plugin_root, self.config.egm_plugin_root)
 
     def test_normalizes_lens_profiles_from_stage_policy(self):
         spec_with_jobs = {**self.raw_spec, "codebase_required_jobs": [" Review code references "]}
@@ -165,6 +182,37 @@ class EgmLensProfilesTest(unittest.TestCase):
             self.assertEqual(self._run_egm()[1], "done")
         refs.assert_not_called()
         self.assertTrue(all("egm-search" not in call.args[4] for call in launch.call_args_list))
+
+    def test_semantic_order_is_opt_in_only_for_codebase_details_and_never_changes_verdict(self):
+        self.raw_spec.pop("codebase_search")
+        hits = [{"requirement": {"document": "guide.md", "line": line}, "terms": ["change_font"],
+                 "implementation": [{"path": "reader.py", "matches": [{"line": 10}]}], "tests": []}
+                for line in (1, 2)]
+        for options, enabled in (({"live_selector": True}, False), ({"live_egm": True}, True),
+                                 ({"live_egm": True, "dry_run": True}, False),
+                                 ({"live_egm": True, "merge_candidate": {"sha": "a"*40}}, False)):
+            with self.subTest(options=options):
+                self.ctx = {"task_snapshot": self.ctx["task_snapshot"], "candidates": self.ctx["candidates"],
+                            **options}
+                prefetch = {"candidates": hits}
+                if enabled:
+                    prefetch["semantic"] = {"status": "evaluated", "review_order": [
+                        {"candidate_index": 1, "alignment": "contradicted"},
+                        {"candidate_index": 0, "alignment": "supported"},
+                    ]}
+                with (patch("omb_runner.verifiers.egm_docs.write_reference_report",
+                            return_value=([], prefetch)) as refs,
+                      patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()) as launch):
+                    self.assertEqual(self._run_egm()[1], "done")
+                self.assertEqual(refs.call_args.kwargs,
+                                 {"live_config": self.config, "live_cache": {}} if enabled else {})
+                prompts = {call.args[2].split(":")[-1]: call.args[4] for call in launch.call_args_list}
+                details = prompts["codebase-details"]
+                self.assertEqual(details.index("guide.md:2") < details.index("guide.md:1"), enabled)
+                self.assertEqual("[contradicted]" in details, enabled)
+                for key in ("comprehension", "synth"):
+                    self.assertNotIn("[contradicted]", prompts[key])
+                self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "pass")
 
     def test_quota_pause_persists_completed_lenses_and_retries_the_pin(self):
         with patch.object(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import re
 import shutil
@@ -55,6 +56,14 @@ class RenderError(RuntimeError):
     """Raised when Typst compilation or PDF-to-PNG conversion fails."""
 
 
+class CandidateCompileError(RenderError):
+    """Compiler diagnostics accompanied by the candidate's path in the staged project."""
+
+    def __init__(self, message: str, candidate_path: Path):
+        super().__init__(message)
+        self.candidate_path = candidate_path
+
+
 def _natural_sort_key(path: Path) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", path.name)]
 
@@ -103,6 +112,7 @@ def compile_typst_to_pdf(
     font_paths: Sequence[str | Path] = (),
     sys_inputs: Mapping[str, str] | None = None,
     typst_bin: str = "typst",
+    required_input: Path | None = None,
 ) -> Path:
     """Compile a `.typ` file to a PDF using `typst compile`."""
     raw_target = Path(target_path)
@@ -135,6 +145,8 @@ def compile_typst_to_pdf(
         for key, value in sys_inputs.items():
             cmd.extend(["--input", f"{key}={value}"])
 
+    if required_input is not None:
+        cmd.extend(["--deps", "-", "--deps-format", "json"])
     cmd.extend([str(target), str(out_pdf)])
 
     try:
@@ -144,9 +156,18 @@ def compile_typst_to_pdf(
 
     if proc.returncode != 0 or not out_pdf.exists():
         stderr = (proc.stderr or proc.stdout or "").strip()
-        raise RenderError(
-            f"typst compile failed (exit {proc.returncode}) for {target}: {stderr}"
-        )
+        message = f"typst compile failed (exit {proc.returncode}) for {target}: {stderr}"
+        if required_input is not None:
+            raise CandidateCompileError(message, required_input)
+        raise RenderError(message)
+
+    if required_input is not None:
+        try:
+            dependencies = json.loads(proc.stdout)["inputs"]
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RenderError("Typst did not return its input dependency list.") from exc
+        if not any(Path(dep).resolve() == required_input.resolve() for dep in dependencies):
+            raise RenderError(f"Compiled entry did not include the target: {required_input}")
 
     return out_pdf
 
@@ -2214,6 +2235,7 @@ def render_section_excerpt(
     entry_file: str = "main.typ",
     font_paths: Sequence[str | Path] = (),
     dpi: int = 150,
+    verify_input: bool = False,
     include_page_images: bool = True,
     include_pdf_base64: bool = False,
     max_pages: int | None = None,
@@ -2353,6 +2375,7 @@ def render_section_excerpt(
                         font_paths=font_paths,
                         sys_inputs=sys_inputs,
                         typst_bin=typst_bin,
+                        **({"required_input": mounted_target} if verify_input else {}),
                     )
                     sp, ep, tp = find_section_page_range(
                         full_pdf,

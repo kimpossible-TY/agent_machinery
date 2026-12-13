@@ -137,7 +137,7 @@ class SpecPromptTests(unittest.TestCase):
         self.assertEqual(
             list(injected_body["questions"].keys()),
             ["spec_sufficient", "complexity", "impact", "needs_visual",
-             "missing_tie_rule", "missing_retention_rule", "missing_handoff_contents"],
+             "missing_tie_rule", "missing_retention_rule", "missing_handoff_contents", "spec_gap"],
         )
         self.assertEqual(
             injected_body["questions"]["spec_sufficient"],
@@ -159,7 +159,7 @@ class SpecPromptTests(unittest.TestCase):
         self.assertEqual(
             list(body["questions"].keys()),
             ["spec_sufficient", "complexity", "impact", "needs_visual",
-             "missing_tie_rule", "missing_retention_rule", "missing_handoff_contents"],
+             "missing_tie_rule", "missing_retention_rule", "missing_handoff_contents", "spec_gap"],
         )
         for name, expected in EXPECTED_OTHER_QUESTIONS.items():
             self.assertEqual(body["questions"][name], expected)

@@ -135,6 +135,8 @@ def normalize_worker_result(obj: dict) -> dict:
             normalized["patches"] = [_normalize_patch_item(p) for p in raw_patches]
         else:
             normalized["patches"] = raw_patches
+    if "wiki_updates" in obj:
+        normalized["wiki_updates"] = obj["wiki_updates"]
     return normalized
 
 

@@ -71,6 +71,7 @@ from math_agent_linter.engine.renderer import (
     render_typst_document,
     slice_pdf_pages,
 )
+from math_agent_linter.engine.reader_advisory import assess_tool_introductions
 from math_agent_linter.engine.scorer import (
     CORE_MAJOR_TEMPLATES,
     SEVERITY_RANK,
@@ -109,13 +110,19 @@ def evaluate_document(
         media_blocks=media_blocks,
         glossary_text=glossary_text,
     )
-    return score_document(
+    report = score_document(
         doc,
         q_list,
         answers,
         config=scoring_config,
         line_range=line_range,
     )
+    if doc.mode == "reader-check":
+        core_stats = dict(client.last_cache_stats)
+        report.reader_tool_advisory = assess_tool_introductions(doc, report, client, line_range)
+        # Existing cache statistics describe the scored questions; advisory statistics are separate.
+        client.last_cache_stats = core_stats
+    return report
 
 
 __all__ = [

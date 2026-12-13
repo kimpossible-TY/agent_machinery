@@ -275,6 +275,14 @@ def _score_single_answer(
         quality = _clamp01(raw_score / max_scale)
         return quality, 1.0 - quality, prescription
 
+    if spec.direction == "application":
+        quality = _clamp01(answer.probabilities.get("compatible", float(answer.choice == "compatible")))
+        reason = {
+            "converse": "Check the reversed implication or give an independent proof.",
+            "missing_premise": "Identify and establish each hypothesis used at this step.",
+        }.get(answer.choice, "Review the application against the cited statement.")
+        return quality, 1.0 - quality, f"{reason} {prescription}"
+
     if spec.direction == "balance":
         if "balanced" in answer.probabilities:
             quality = _clamp01(answer.probabilities["balanced"])
@@ -1088,7 +1096,7 @@ def score_document(
                             round(discourse_w, 4) if discourse_w is not None else None
                         ),
                         "skipped": True,
-                        "score": 1.0,
+                        "score": None,
                         "passed": True,
                         "defect_count": 0,
                         "checks": {
@@ -1153,6 +1161,8 @@ def score_document(
                     ),
                     "skipped": False,
                     "score": p_score,
+                    "pass_threshold": cfg.pass_threshold,
+                    "check_floor": cfg.reader_check_floor,
                     "passed": p_passed,
                     "defect_count": p_defects,
                     "checks": checks_dict,

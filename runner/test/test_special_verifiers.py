@@ -6,18 +6,20 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 
 from omb_runner import state_machine as sm
 from omb_runner import store
 from omb_runner.cli import main as runner_main
+from omb_runner.config import RunnerConfig
 
 MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or Path(__file__).resolve().parents[2]) / "model-selector"
-EGM_PLUGIN_ROOT = Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1"
+EGM_PLUGIN_ROOT = RunnerConfig.from_env().egm_plugin_root
 
 
 def _write_exec(path: Path, body: str) -> str:
-    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -B\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 
@@ -45,7 +47,7 @@ def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path
     for pid in profiles:
         subprocess.run(
             [
-                "/opt/homebrew/bin/python3", "-B", "-m", "model_selector.cli",
+                sys.executable, "-B", "-m", "model_selector.cli",
                 "update-readiness", "--readiness", str(rpath),
                 "--event", "set-availability", "--profile", pid,
                 "--availability", "available", "--verified-by", "operator",
@@ -365,7 +367,7 @@ print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
 
     def test_egm_docs_comprehension_isolation_and_retry_once_not_run(self):
         if not EGM_PLUGIN_ROOT.is_dir():
-            self.skipTest("EGM 0.1.1 plugin not present")
+            self.skipTest("EGM plugin not present")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"

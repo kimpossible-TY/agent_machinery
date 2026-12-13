@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "review": "read",
+  "legacy_request_sha256": "e0dc240fc20f4f3f553d553400057678b50c1fc65c7637c88dca14068b327bc0",
+  "request_sha256": "f1445483dcf6c9bf45ca537e39cdd22867daedcdace5b26be6de72b8db67bc49",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 1,
+  "max_calls": 1,
+  "request_count": 1,
+  "question_count": 1,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "answers": {
+    "Q0000__M_prerequisites": {
+      "choice": "grounded",
+      "confidence": 0.6428377354703135,
+      "probabilities": {
+        "unclear": 0.1268977300114177,
+        "grounded": 0.6428377354703135,
+        "introduced_here": 0.050692549517800264,
+        "unstated": 0.17957198500046853
+      }
+    }
+  },
+  "usage_reported": {
+    "total_input_tokens": 340,
+    "total_output_tokens": 0,
+    "total_tokens": 340
+  },
+  "scope": {
+    "sha256": "001e39453ef1c23378c8bbf7386175bdd71fd37f082dd064e2b8baee1c62f552",
+    "prior_sha256": [
+      "ec61256f6235bb99d6405ae916123b0c6bae34550c2c5ef8ca55440925a22e76"
+    ],
+    "subsection": null,
+    "range": "5:5",
+    "total": 1,
+    "offset": 0,
+    "selected": 1,
+    "next_offset": null
+  },
+  "passages": [
+    {
+      "block": null,
+      "lines": [
+        5,
+        5
+      ],
+      "lead_in_truncated": false,
+      "forward_references": [
+        {
+          "label": "cesaro",
+          "use_line": 5,
+          "definition_line": 7
+        }
+      ],
+      "questions": {
+        "prerequisites": "Q0000__M_prerequisites"
+      },
+      "prerequisites": {
+        "choice": "uncertain",
+        "confidence": 0.6428377354703135,
+        "raw_choice": "grounded"
+      }
+    }
+  ]
+}

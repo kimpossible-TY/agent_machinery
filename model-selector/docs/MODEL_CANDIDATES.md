@@ -64,7 +64,7 @@ The following profiles and model families are **not** current candidates in
 ## Intent-aware routing and generic ordering
 
 Standard Planner exports work directly with this selector. `task.routing_intent`
-is optional. These are the v3 preferences after hard eligibility and tier filtering.
+is optional. Policy v4 retains the v3 preferences after hard eligibility and tier filtering.
 
 | Intent | Priority order |
 | --- | --- |

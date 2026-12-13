@@ -1,5 +1,6 @@
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -42,6 +43,42 @@ class StoreTests(unittest.TestCase):
 
                 events = store.list_transition_events(conn, "run-1")
                 self.assertEqual([e["to_state"] for e in events], ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"])
+
+    def test_work_item_upgrade_and_optional_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "runner.sqlite3"
+            args = dict(plan_id="plan", task_id="task", repo_root=directory, base_sha="abc", context={})
+            with closing(store.connect(path)) as conn:
+                # Reproduce the previous schema and an existing run with history.
+                conn.execute("DROP TABLE work_item_runs")
+                conn.execute("DROP TABLE work_items")
+                store.create_run(conn, run_id="old", **args)
+                store.commit_step(conn, "old", next_state="PLAN_VALIDATED", reason="ok", context={})
+                old = store.load_run(conn, "old")
+                history = store.list_transition_events(conn, "old")
+
+            with closing(store.connect(path)) as conn:
+                self.assertEqual(store.load_run(conn, "old"), old)
+                self.assertEqual(store.list_transition_events(conn, "old"), history)
+                store.create_run(conn, run_id="unlinked", **args)
+                metadata = dict(project_id="reader", title="Studio", acceptance=["GUI passes"])
+                for item in ("W1", "W2", "W1"):
+                    store.register_work_item(conn, work_item_id=item, **metadata)
+                with self.assertRaises(store.StoreError):
+                    store.register_work_item(conn, work_item_id="W1", **{**metadata, "title": "Other"})
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.create_run(conn, run_id="invalid", work_item_id="unknown", **args)
+                with self.assertRaises(store.RunNotFoundError):
+                    store.load_run(conn, "invalid")
+                store.create_run(conn, run_id="shared", work_item_id="W1", **args)
+                store.link_work_item(conn, "W2", "shared")
+                store.link_work_item(conn, "W2", "shared")
+
+            with closing(store.connect(path)) as conn:
+                rows = conn.execute("SELECT work_item_id, run_id FROM work_item_runs ORDER BY work_item_id")
+                self.assertEqual([tuple(row) for row in rows], [("W1", "shared"), ("W2", "shared")])
+                self.assertEqual({r["run_id"] for r in store.list_runs(conn)}, {"old", "unlinked", "shared"})
+                self.assertEqual(store.load_run(conn, "old"), old)
 
     def test_writer_upgrade_tracks_deletion_of_an_existing_event(self):
         with tempfile.TemporaryDirectory() as directory:

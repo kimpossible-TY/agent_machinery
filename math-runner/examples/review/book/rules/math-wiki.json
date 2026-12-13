@@ -1,0 +1,10 @@
+[
+  {
+    "label": "neighbors",
+    "source": "results.typ",
+    "statement": "#theorem[For every integer $n$, the product $n(n+1)$ is even.]",
+    "assumptions": ["n is an integer"],
+    "conclusion": "n(n+1) is even",
+    "aliases": ["consecutive product lemma"]
+  }
+]

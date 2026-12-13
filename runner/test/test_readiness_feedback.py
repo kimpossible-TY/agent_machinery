@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 
 from omb_runner.cli import main as runner_main
@@ -14,7 +15,7 @@ MODEL_SELECTOR_ROOT = Path(os.environ.get("AGENT_MACHINERY_ROOT") or HUB_ROOT) /
 
 
 def _write_exec(path: Path, body: str) -> str:
-    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -B\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 
@@ -34,7 +35,7 @@ def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path
     for pid in profiles:
         subprocess.run(
             [
-                "/opt/homebrew/bin/python3", "-B", "-m", "model_selector.cli",
+                sys.executable, "-B", "-m", "model_selector.cli",
                 "update-readiness", "--readiness", str(rpath),
                 "--event", "set-availability", "--profile", pid,
                 "--availability", "available", "--verified-by", "operator",

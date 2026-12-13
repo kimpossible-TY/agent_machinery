@@ -1,0 +1,246 @@
+{
+  "policy_version": "4",
+  "execution_authorized": false,
+  "decision_source": "gemini_api",
+  "simulation": false,
+  "catalog_simulation": true,
+  "call_count": 12,
+  "case_count": 12,
+  "cases_sha256": "87f543cbdba4f201a762549512fd490a5dc4fa9d4fc28c08ea711441076a6d1d",
+  "rows": [
+    {
+      "id": "upload",
+      "group": "work_summary",
+      "expected_gap": "sufficient",
+      "predicted_gap": "repository_lookup",
+      "confidence": 0.5747396760289466,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "reload",
+      "group": "work_summary",
+      "expected_gap": "sufficient",
+      "predicted_gap": "sufficient",
+      "confidence": 0.5981248135207656,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "registration",
+      "group": "work_summary",
+      "expected_gap": "repository_lookup",
+      "predicted_gap": "repository_lookup",
+      "confidence": 0.7065973131750284,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "math_delimiters",
+      "group": "work_summary",
+      "expected_gap": "sufficient",
+      "predicted_gap": "sufficient",
+      "confidence": 0.7212670617989064,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "integration",
+      "group": "work_summary",
+      "expected_gap": "repository_lookup",
+      "predicted_gap": "repository_lookup",
+      "confidence": 0.5737538975889828,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "accessibility",
+      "group": "work_summary",
+      "expected_gap": "sufficient",
+      "predicted_gap": "sufficient",
+      "confidence": 0.7927238571599924,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "asset_checker",
+      "group": "work_summary",
+      "expected_gap": "sufficient",
+      "predicted_gap": "sufficient",
+      "confidence": 0.5258506936537508,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "documentation",
+      "group": "work_summary",
+      "expected_gap": "repository_lookup",
+      "predicted_gap": "repository_lookup",
+      "confidence": 0.7735562952945614,
+      "confident": false,
+      "status": "needs_review",
+      "reason": "low_confidence_binary",
+      "axes": [
+        "spec_sufficient"
+      ],
+      "action": "review_implementation_context",
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    },
+    {
+      "id": "unspecified_policy",
+      "group": "control",
+      "expected_gap": "missing_product_requirement",
+      "predicted_gap": "missing_product_requirement",
+      "confidence": 0.9588730723797348,
+      "confident": true,
+      "status": "needs_clarification",
+      "reason": "spec_not_sufficiently_clear",
+      "axes": [
+        "missing_handoff_contents"
+      ],
+      "action": "clarify_product_behavior",
+      "expected_review": "product",
+      "suggested_review": "product",
+      "has_question": true
+    },
+    {
+      "id": "incompatible_outcomes",
+      "group": "control",
+      "expected_gap": "conflicting_requirements",
+      "predicted_gap": "conflicting_requirements",
+      "confidence": 0.9834854948483757,
+      "confident": true,
+      "status": "needs_clarification",
+      "reason": "spec_not_sufficiently_clear",
+      "axes": [
+        "missing_handoff_contents"
+      ],
+      "action": "clarify_product_behavior",
+      "expected_review": "product",
+      "suggested_review": "product",
+      "has_question": true
+    },
+    {
+      "id": "unmeasured",
+      "group": "control",
+      "expected_gap": "unverifiable_acceptance",
+      "predicted_gap": "unverifiable_acceptance",
+      "confidence": 0.879942600265889,
+      "confident": true,
+      "status": "needs_clarification",
+      "reason": "spec_not_sufficiently_clear",
+      "axes": [
+        "missing_handoff_contents"
+      ],
+      "action": "clarify_product_behavior",
+      "expected_review": "product",
+      "suggested_review": "product",
+      "has_question": true
+    },
+    {
+      "id": "internal_choice",
+      "group": "control",
+      "expected_gap": "implementation_discretion",
+      "predicted_gap": "implementation_discretion",
+      "confidence": 0.6490203066403543,
+      "confident": false,
+      "status": "assigned",
+      "reason": "eligible_profile_meets_rubric",
+      "axes": [],
+      "action": null,
+      "expected_review": "context",
+      "suggested_review": "context",
+      "has_question": false
+    }
+  ],
+  "status": "evaluated",
+  "usage_reported": {
+    "total_input_tokens": 11120,
+    "total_output_tokens": 0,
+    "total_tokens": 11120
+  },
+  "metrics": {
+    "control": {
+      "count": 4,
+      "exact": 4,
+      "accuracy": 1.0,
+      "confident_count": 3,
+      "confident_accuracy": 1.0,
+      "holds": 0,
+      "suggested_review_count": 4,
+      "suggested_review_accuracy": 1.0,
+      "specific_suggestions": 3,
+      "assigned_despite_expected_gap": 0
+    },
+    "work_summary": {
+      "count": 8,
+      "exact": 7,
+      "accuracy": 0.875,
+      "confident_count": 0,
+      "confident_accuracy": null,
+      "holds": 8,
+      "suggested_review_count": 8,
+      "suggested_review_accuracy": 1.0,
+      "specific_suggestions": 0,
+      "assigned_despite_expected_gap": 0
+    }
+  }
+}

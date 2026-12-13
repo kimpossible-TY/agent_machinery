@@ -1,5 +1,5 @@
 """SQLite WAL state store, transition enforcement, and resource leases for omb-runner."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
+from . import work_items
 from .repo_profile import resolve_canonical_repo_root
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
@@ -58,6 +59,21 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS work_items (
+  work_item_id         TEXT NOT NULL PRIMARY KEY CHECK(length(trim(work_item_id)) > 0),
+  project_id           TEXT NOT NULL,
+  title                TEXT NOT NULL,
+  acceptance_json      TEXT NOT NULL,
+  created_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_item_runs (
+  work_item_id         TEXT NOT NULL REFERENCES work_items(work_item_id),
+  run_id               TEXT NOT NULL REFERENCES runs(run_id),
+  PRIMARY KEY (work_item_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_work_item_runs_run ON work_item_runs(run_id);
 
 CREATE TABLE IF NOT EXISTS step_attempts (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -222,7 +238,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
+    conn.executescript(SCHEMA_SQL + work_items.SCHEMA)
     _migrate_schema(conn)
     return conn
 
@@ -253,6 +269,48 @@ def _resolve_run_canonical_repo_root(repo_root: str, context: dict | None) -> st
     return str(resolve_canonical_repo_root(Path(repo_root)))
 
 
+def register_work_item(
+    conn: sqlite3.Connection, *, work_item_id: str, project_id: str,
+    title: str, acceptance: list[str], now: int | None = None,
+) -> None:
+    """Register a PM-supplied identity; retrying identical input is harmless."""
+    if not all(isinstance(value, str) and value.strip() for value in (work_item_id, project_id, title)):
+        raise StoreError("work_item_id, project_id and title must be non-empty")
+    if not isinstance(acceptance, list) or not acceptance or not all(
+        isinstance(item, str) and item.strip() for item in acceptance
+    ):
+        raise StoreError("work item requires non-empty acceptance criteria")
+    metadata = (project_id, title, json.dumps(acceptance, ensure_ascii=False))
+    with nullcontext() if conn.in_transaction else transaction(conn):
+        existing = conn.execute(
+            "SELECT project_id, title, acceptance_json FROM work_items WHERE work_item_id = ?",
+            (work_item_id,),
+        ).fetchone()
+        if existing is not None:
+            if tuple(existing) != metadata:
+                raise StoreError(f"conflicting registration for work_item_id: {work_item_id}")
+            return
+        conn.execute(
+            "INSERT INTO work_items (work_item_id, project_id, title, acceptance_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (work_item_id, *metadata, int(time.time()) if now is None else now),
+        )
+
+
+def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str) -> None:
+    """Attach an explicitly identified run, including shared verification runs."""
+    if not conn.in_transaction:
+        with transaction(conn):
+            link_work_item(conn, work_item_id, run_id)
+        return
+    conn.execute(
+        "INSERT INTO work_item_runs (work_item_id, run_id) VALUES (?, ?) "
+        "ON CONFLICT(work_item_id, run_id) DO NOTHING",
+        (work_item_id, run_id),
+    )
+    work_items.bind(conn, work_item_id, run_id)
+
+
 def create_run(
     conn: sqlite3.Connection,
     *,
@@ -262,14 +320,18 @@ def create_run(
     repo_root: str,
     base_sha: str,
     context: dict,
+    work_item_id: str | None = None,
     authorized: bool = False,
     max_retries: int = 2,
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded = json.dumps(context, ensure_ascii=False)
     canonical_repo_root = _resolve_run_canonical_repo_root(repo_root, context)
     with transaction(conn):
+        if work_item_id is not None:
+            display = work_items.bind_display(conn, work_item_id, work_items.planner_display(context))
+            context = {**context, **display}
+        encoded = json.dumps(context, ensure_ascii=False)
         conn.execute(
             """
             INSERT INTO runs (
@@ -294,6 +356,8 @@ def create_run(
                 ts,
             ),
         )
+        if work_item_id is not None:
+            link_work_item(conn, work_item_id, run_id)
     return load_run(conn, run_id)
 
 
@@ -552,6 +616,11 @@ def commit_step(
             ),
         )
 
+        if from_state == "VERIFYING" and context.get("verification_results"):
+            results = work_items.eligible_results(context, new_current_sha)
+            if results:
+                previous = json.loads(row["context_json"]).get("verification_results", {})
+                work_items.record_results(conn, run_id, new_current_sha, records, results, previous, ts)
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
 

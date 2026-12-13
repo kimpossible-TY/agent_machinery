@@ -10,6 +10,7 @@ import time
 from urllib.parse import unquote
 
 from .repo_profile import clean_git_env
+from .egm_semantic import prioritize
 
 LINK = re.compile(r'\[[^\]\n]*\]\(<?([^\s>)]+)>?(?:\s+[^)]+)?\)|#?link\("([^"\n]+)"\)')
 INLINE_CODE = re.compile(r'`([^`\n]+)`')
@@ -173,10 +174,12 @@ class RevisionSearch:
         }
 
 
-def _prefetch(search: RevisionSearch, documents: list[str]) -> dict:
+def _prefetch(search: RevisionSearch, documents: list[str], *, semantic_review=False) -> dict:
     """Find bounded candidates for identifiers explicitly quoted in the documents."""
     search.deadline = time.monotonic() + 8
     candidates = []
+    capped = len(documents) > 24
+    per_document = 24 if semantic_review else 4
     try:
         # Interleave documents so a long design document cannot take the entire budget.
         queries = []
@@ -187,15 +190,18 @@ def _prefetch(search: RevisionSearch, documents: list[str]) -> dict:
             for number, line in enumerate(lines, 1):
                 terms = [
                     term for term in dict.fromkeys(INLINE_CODE.findall(line))
-                    if 5 <= len(term) <= 100 and SEARCH_IDENTIFIER.fullmatch(term) and term.lower() not in unique
+                    if 5 <= len(term) <= 100 and SEARCH_IDENTIFIER.fullmatch(term)
+                    and (semantic_review or term.lower() not in unique)
                 ][:2]
                 if terms:
                     document_queries.append((document, number, terms))
                     unique.update(term.lower() for term in terms)
             # Favor distinct regions so the entire sample isn't drawn from the introduction.
-            count = min(4, len(document_queries))
+            count = min(per_document, len(document_queries))
+            if semantic_review and count < len(document_queries):
+                capped = True
             queries.append([document_queries[i * len(document_queries) // count] for i in range(count)])
-        for index in range(4):
+        for index in range(per_document):
             for rows in queries:
                 if index >= len(rows):
                     continue
@@ -203,24 +209,33 @@ def _prefetch(search: RevisionSearch, documents: list[str]) -> dict:
                     return {"status": "limit", "candidates": candidates}
                 document, number, terms = rows[index]
                 result = search.search(document, number, terms, [], limit=1)
-                if result["implementation"] or result["tests"]:
+                if semantic_review or result["implementation"] or result["tests"]:
                     candidates.append(result)
     except TimeoutError:
         return {"status": "time_limit", "candidates": candidates}
     finally:
         search.deadline = None
-    return {"status": "limit" if len(documents) > 24 else "ok", "candidates": candidates}
+    return {"status": "limit" if capped else "ok", "candidates": candidates}
+
+
+def prefetch_candidates(search, documents, *, config=None, live=False, decision_file=None, live_cache=None):
+    try:
+        prefetch = _prefetch(search, documents, semantic_review=config is not None)
+    except ValueError:
+        prefetch = {"status": "unavailable", "candidates": []}
+    if config is not None:
+        prefetch["semantic"] = prioritize(search, prefetch["candidates"], config,
+                                          live=live, decision_file=decision_file, live_cache=live_cache)
+    return prefetch
 
 
 def write_reference_report(
-    repo: Path, revision: str, documents: list[str], path: Path,
+    repo: Path, revision: str, documents: list[str], path: Path, *, live_config=None, live_cache=None,
 ) -> tuple[list[tuple[str, str]], dict]:
     search = RevisionSearch(repo, revision)
     references = search.references(documents)
-    try:
-        prefetch = _prefetch(search, documents)
-    except ValueError:
-        prefetch = {"status": "unavailable", "candidates": []}
+    prefetch = prefetch_candidates(search, documents, config=live_config,
+                                   live=live_config is not None, live_cache=live_cache)
     references["prefetched_search"] = prefetch
     with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as stream:
         temporary = Path(stream.name)

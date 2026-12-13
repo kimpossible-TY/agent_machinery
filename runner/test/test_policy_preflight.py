@@ -1,17 +1,20 @@
 from contextlib import closing, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import shlex
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
+from omb_runner.preflight import review_evidence_lines
 
 
 class PolicyPreflightTests(unittest.TestCase):
@@ -79,13 +82,13 @@ class PolicyPreflightTests(unittest.TestCase):
             },
         }), encoding="utf-8")
 
-    def review(self, *args):
+    def review(self, *args, now_fn=time.time):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             status = cli.main([
                 "--state-dir", str(self.state), "review",
                 "--repo", str(self.repo), "--stage", "pr", *args,
-            ])
+            ], now_fn=now_fn)
         return status, json.loads(stdout.getvalue())
 
     def test_review_without_policy_checks_matching_invariants_before_finders(self):
@@ -240,6 +243,78 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(evidence["command"], "echo matched-pr")
         self.assertEqual(evidence["exit_code"], 0)
         self.assertIn("matched-pr", Path(evidence["log_path"]).read_text(encoding="utf-8"))
+
+    def test_timeout_fallback_reuses_preflight_and_can_report_a_defect(self):
+        command = "echo matched-pr"
+        self.set_policy(pr_commands=[command])
+        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(catalog_path.read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        self.catalog.write_text(json.dumps(catalog))
+        spec = self.root / "review.json"
+        spec.write_text(json.dumps([{
+            "role": "code-reviewer", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
+        }]))
+        candidate = self.git("rev-parse", "HEAD")
+        prompts = []
+        models = []
+        timeouts = []
+        clock = 1700000000
+
+        def review_model(request, config):
+            nonlocal clock
+            clock += 7
+            timeouts.append(request.timeout_sec)
+            prompts.append(request.prompt)
+            models.append(request.model)
+            common = dict(session_id=None, stdout_log_path=None, stderr_log_path=None, retry_after_sec=None)
+            if len(prompts) == 1:
+                return CliResult(status="timed_out", exit_code=1, error_detail="timeout",
+                                 structured_output=None, **common)
+            return CliResult(status="ok", exit_code=0, error_detail=None, structured_output={
+                "role": "code-reviewer", "verdict": "fail", "findings": ["incorrect value"],
+                "checked_sha": candidate, "evidence": ["code.py:1"], "unverified_items": [],
+                "next_action": "fix value",
+            }, **common)
+
+        with patch.dict(os.environ, {"OMB_PR_REVIEW_BUDGET_SEC": "20"}), patch.object(
+            state_machine, "run_cli", side_effect=review_model,
+        ), patch.object(
+            state_machine.integrations, "run_verification_command",
+            wraps=state_machine.integrations.run_verification_command,
+        ) as run_command:
+            rc, result = self.review("--verify-spec", str(spec), now_fn=lambda: clock)
+        self.assertEqual(timeouts, [20, 13])
+        run_command.assert_called_once()
+        self.assertEqual(len(set(models)), 2)
+        self.assertEqual(prompts[0], prompts[1])
+        for expected in (self.git("rev-parse", "main"), candidate, command, '"exit_code": 0',
+                         "policy-preflight-1-0.log", "중복 실행하지"):
+            self.assertIn(expected, prompts[0])
+        self.assertNotEqual(rc, 0, result)
+        self.assertIn("incorrect value", json.dumps(result))
+
+        prompts.clear()
+        timeouts.clear()
+        with patch.dict(os.environ, {"OMB_PR_REVIEW_BUDGET_SEC": "7"}), patch.object(
+            state_machine, "run_cli", side_effect=review_model,
+        ):
+            rc, result = self.review("--verify-spec", str(spec), now_fn=lambda: clock)
+        self.assertEqual(timeouts, [7])
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+
+    def test_review_evidence_requires_matching_revisions_and_success(self):
+        check = {"command": "suite", "log_path": "suite.log", "exit_code": 0}
+        evidence = {"base_sha": "base", "candidate_sha": "head", "invariant_results": [check]}
+        self.assertTrue(review_evidence_lines(evidence, "base", "head"))
+        self.assertFalse(review_evidence_lines(evidence, "other", "head"))
+        self.assertFalse(review_evidence_lines(evidence, "base", "other"))
+        self.assertFalse(review_evidence_lines(dict(evidence, failures=["failed"]), "base", "head"))
+        self.assertFalse(review_evidence_lines(
+            dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
+        ))
 
     def test_selector_quota_exhaustion_never_launches_premium(self):
         self.set_policy(pr_commands=["true"])

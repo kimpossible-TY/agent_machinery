@@ -10,6 +10,9 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
   1. **Engine 1 — `typst-linter` (`typst-lint check-authoring`)**: deterministic Typst AST syntax/parse check and authoring-structure rules (`authoring.no-list-in-proof`, `authoring.no-scaffolding-label`, `authoring.clean-block-title`, `authoring.require-block-title`) — **fails fast with 0 Gemini API calls** on any syntax or authoring violation.
   2. **Engine 2 — `math-agent-linter` (`section-check` & `document-check --theme both`)**: Tier-1 mathematical reliability, exposition structure, reference grounding, and multimodal light/dark rendered PDF legibility.
   3. **Engine 3 — `math-agent-linter` (`reader-check`)**: Lightweight Sequential Reader Pass over `#paragraph_tab` sub-proof paragraphs inside `#proof[...]` blocks (opening state-gap + transfer roadmap, purpose-before-operation, and repeated-tool role contrast; cleanly records `skipped_no_proof_paragraphs` when a target scope has 0 proof paragraphs).
+     The reader also checks whether the text explains why a new mathematical tool is needed. It reads the target prose and up to 2,400 preceding characters from the local lead-in. A missing explanation appears as a non-blocking `P_tool_introduction` warning. Paragraph-level results in `reader_tool_advisory` include the advisory verdict and whether the ordinary checks scored, skipped, or did not select that paragraph. A skipped paragraph has a null score. Advisory failures are reported as unavailable and do not produce repair targets.
+- Runs with an authoring prompt compile the candidate after the syntax and lexicon checks, before the subsection semantic pass. Use `--check-compile` on `gate` or on a repair-only `run` for the same check. A book uses its project renderer and verifies the candidate appears in Typst's input dependencies. Standalone drafts compile directly. An in-scope compiler diagnostic supplies the file and line for a local repair. An external dependency or out-of-scope error stops the run with the compiler message. The read-only `gate --check-compile --dry-run` performs a real compile and uses offline semantic checks.
+- For repeated-tool contrast, the reader judges the paragraph where the second application occurs and reads the surrounding proof. A later explanation of the reverse direction can satisfy the check; the first use does not need to anticipate it.
 - **Architecture — Pure Reducer + Two-Tier Repair + In-Memory Span-Splicing ACI**:
   - **Pure State-Transition Reducer (`src/math_runner/reducer.py`)**: 100% pure, zero-I/O, deterministic functions and frozen `TransitionDecision` dataclasses (`classify_repair_tier`, `compute_allowed_aci_spans`, `reduce_gate_outcome`, `reduce_repair_outcome`) decouple control-flow and retry-budget logic from SQLite and subprocess activities.
   - **Two-Tier Repair Routing (`ARCHITECT_REWRITE` vs `SCOPED_FIX_LOOP`)**:
@@ -29,6 +32,17 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
 ---
 
 ## CLI Commands
+
+### Manuscript review
+
+Run `math-runner review --help` to preview advisory checks for proof strategy,
+editing regressions, personal style, prerequisites and motivation. Use
+`math-runner wiki impact --repo-root BOOK` before refreshing a changed theorem
+to trace direct applications and downstream references. All review commands
+default to an offline preview. Only `--live` can send passages to Gemini.
+Review never starts the runner, advances a gate, edits a manuscript or applies
+a theorem card. For examples and limits, see the [Korean guide](examples/review/README.md)
+and [evaluation results](validation/2026-12-13-math-review/README.md).
 
 ### 1. Read-Only 4-Stage Hard Gate (`gate`)
 
@@ -102,3 +116,30 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 cd "$AGENT_MACHINERY_ROOT/math-runner"
 PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
+
+## Refresh theorem cards from Typst
+
+Books with `rules/math-wiki.json` can refresh existing cards after editing a
+labeled theorem, lemma, or other supported statement. Run these as separate commands.
+
+```sh
+math-runner wiki status --repo-root /path/to/book
+math-runner wiki propose --repo-root /path/to/book
+math-runner wiki apply PROPOSAL_ID --repo-root /path/to/book
+```
+
+`status` reports changed statements and unresolved source anchors. `propose`
+extracts the new statement at each existing label, asks a read-only Codex agent
+to update its assumptions and conclusion, validates the candidate against Typst,
+and asks a fresh agent session to review its mathematical fidelity. It prints a
+diff and stores the reviewed proposal in the runner state directory. Add
+`--model` or `--effort` to override the existing Codex defaults. A current wiki
+returns `up_to_date` without an agent call.
+
+`apply` takes the reviewed proposal ID. It checks the proposal and verifies the
+current hashes of the wiki and its source files before atomically replacing the
+wiki. Use the same `--state-dir` for both commands if you override it. A stale
+proposal or failed review requires a fresh proposal. A removed or ambiguous
+source label requires a human decision about the affected card. Statement
+changes drive refreshes. Proof-only changes and new labels can be handled by
+editing the corresponding cards directly.

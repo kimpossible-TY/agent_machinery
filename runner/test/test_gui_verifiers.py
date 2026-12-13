@@ -17,7 +17,7 @@ from omb_runner import cli, config as cfg_mod, gui_backends, repo_profile, state
 
 def _write_exec(path: Path, body: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/opt/homebrew/bin/python3\n" + body.lstrip(), encoding="utf-8")
+    path.write_text(f"#!{sys.executable}\n" + body.lstrip(), encoding="utf-8")
     os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
     return str(path)
 
@@ -43,7 +43,7 @@ def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
     for pid in profiles:
         subprocess.run(
             [
-                "/opt/homebrew/bin/python3", "-B", "-m", "model_selector.cli",
+                sys.executable, "-B", "-m", "model_selector.cli",
                 "update-readiness", "--readiness", str(rpath),
                 "--event", "set-availability", "--profile", pid,
                 "--availability", "available", "--verified-by", "operator",

@@ -33,7 +33,13 @@ def _resolve_bin(name: str, fallback_paths: tuple[Path, ...] | None = None) -> s
 
 
 def _default_egm_plugin_root() -> Path:
-    return Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm" / "0.1.1"
+    base = Path.home() / ".codex" / "plugins" / "cache" / "openai-curated-remote" / "egm"
+    for version in ("0.1.1", "0.2.0"):
+        root = base / version
+        if ((root / "agents" / "codebase_details.md").is_file()
+                and (root / "resources" / "document_standards").is_dir()):
+            return root
+    return base / "0.1.1"
 
 
 def _resolve_omb_common(hub: Path) -> str:
@@ -132,6 +138,7 @@ class RunnerConfig:
     max_concurrent_runs: int = 1
     max_parallel_verifiers: int = 1
     max_timeout_fallbacks: int = 2
+    pr_review_budget_sec: int = 0
     subprocess_nice: int = 10
     max_subprocess_rss_mb: int = 2560
     block_on_critical_memory_pressure: bool = True
@@ -149,6 +156,8 @@ class RunnerConfig:
             raise ValueError(
                 f"max_timeout_fallbacks must be an integer >= 0, got {self.max_timeout_fallbacks!r}"
             )
+        if type(self.pr_review_budget_sec) is not int or self.pr_review_budget_sec < 0:
+            raise ValueError(f"pr_review_budget_sec must be an integer >= 0, got {self.pr_review_budget_sec!r}")
         if type(self.subprocess_nice) is not int or not (0 <= self.subprocess_nice <= 20):
             raise ValueError(
                 f"subprocess_nice must be an integer between 0 and 20, got {self.subprocess_nice!r}"
@@ -212,6 +221,9 @@ class RunnerConfig:
                 "OMB_MAX_TIMEOUT_FALLBACKS",
                 cls.max_timeout_fallbacks,
                 min_value=0,
+            ),
+            pr_review_budget_sec=_int_range_env(
+                "OMB_PR_REVIEW_BUDGET_SEC", cls.pr_review_budget_sec, min_value=0,
             ),
             subprocess_nice=_int_range_env(
                 "OMB_SUBPROCESS_NICE",

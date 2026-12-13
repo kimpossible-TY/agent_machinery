@@ -196,10 +196,13 @@ def _run_egm_docs(
                 job_instructions = []
                 if lens == "codebase-details" and spec.get("codebase_search", True):
                     references_path = egm_report_dir / "document_references.json"
+                    live_egm = ctx.get("live_egm") is True and not ctx.get("dry_run") and not ctx.get("merge_candidate")
                     try:
                         aliases, prefetch = write_reference_report(
                             repo, run["current_sha"],
                             [p.relative_to(repo.resolve()).as_posix() for p in target_paths], references_path,
+                            **({"live_config": config, "live_cache": sub.setdefault("egm_decision", {})}
+                               if live_egm else {}),
                         )
                     except (OSError, ValueError) as exc:
                         print(f"EGM document references unavailable: {exc}", file=sys.stderr)
@@ -211,15 +214,26 @@ def _run_egm_docs(
                             "egm-search", "--repo", str(repo), "--revision", run["current_sha"],
                         ])
                         candidate_rows = []
-                        for hit in prefetch["candidates"]:
+                        hits = prefetch["candidates"]
+                        review = prefetch.get("semantic", {})
+                        order = [(hit, "") for hit in hits]
+                        if review.get("status") == "evaluated":
+                            order = [(hits[item["candidate_index"]], f"[{item['alignment']}] ")
+                                     for item in review["review_order"]]
+                            job_instructions.append(
+                                "The order and labels below are advisory only. Check every claim independently "
+                                "against source and tests, including supported claims and unsampled requirements. "
+                                "Never cite a semantic label as evidence."
+                            )
+                        for hit, label in order:
                             req = hit["requirement"]
                             locations = [
                                 f"{kind}: {row['path']}:{row['matches'][0]['line']}"
                                 for kind in ("implementation", "tests") for row in hit[kind]
                             ]
                             candidate_rows.append(
-                                f"- {req['document']}:{req['line']} ({', '.join(hit['terms'])})"
-                                f" → {'; '.join(locations)}"
+                                f"- {label}{req['document']}:{req['line']} ({', '.join(hit['terms'])})"
+                                f" → {'; '.join(locations) or 'no literal match; inspect separately'}"
                             )
                         candidate_hint = (
                             "Automatically matched identifiers at the checked SHA:\n" + "\n".join(candidate_rows) + "\n"

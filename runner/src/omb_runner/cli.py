@@ -14,10 +14,12 @@ from . import __version__
 from . import bootstrap
 from .config import RunnerConfig
 from . import dashboard
-from .egm_search import RevisionSearch
+from .egm_search import RevisionSearch, prefetch_candidates
+from .egm_semantic import prioritize
+from . import acceptance_coverage, semantic
 from . import lifecycle
 from . import state_machine as sm
-from . import store
+from . import store, work_items
 
 
 def _exit_code_for_state(state: str) -> int:
@@ -49,11 +51,12 @@ def main(argv=None, *, now_fn=time.time) -> int:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start")
+    p_start = sub.add_parser("start", allow_abbrev=False)
     p_start.add_argument("--plan", required=True)
     p_start.add_argument("--task-id", required=True)
     p_start.add_argument("--repo")
     p_start.add_argument("--run-id")
+    p_start.add_argument("--work-item-id", help="Link this run to an existing PM work item")
     p_start.add_argument("--catalog")
     p_start.add_argument("--readiness")
     p_start.add_argument("--selector-state")
@@ -89,13 +92,16 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_start.add_argument("--require-clean-commit", action="store_true")
     p_start.add_argument("--review-base", help="Git ref/SHA for branch-wide code-review-deep / code-test-isolated diff base")
 
-    p_review = sub.add_parser("review")
+    p_review = sub.add_parser("review", allow_abbrev=False)
     p_review.add_argument("--repo", required=True)
     p_review.add_argument("--candidate-sha", help="Exact clean merge candidate SHA from trusted CI")
     p_review.add_argument("--base", help="Base ref/SHA for branch-wide diff (defaults to repo profile branch_base_ref)")
+    p_review.add_argument("--plan", help="Read the work item from a Planner task (with --task-id)")
+    p_review.add_argument("--task-id")
     p_review.add_argument("--goal", help="Optional review goal summary")
     p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
     p_review.add_argument("--run-id")
+    p_review.add_argument("--work-item-id", help="Link this run to an existing PM work item")
     p_review.add_argument("--catalog")
     p_review.add_argument("--readiness")
     p_review.add_argument("--selector-state")
@@ -122,6 +128,8 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--strict-unittest-log", action="store_true")
 
     for command in (p_start, p_review):
+        command.add_argument("--live-egm", action="store_true",
+                             help="Send pinned document, code and test snippets to Gemini for codebase-details ordering")
         command.add_argument("--stage", choices=sm.verification_policy.STAGES)
         command.add_argument("--preview-policy", action="store_true", help="Print the verification plan without starting a run")
 
@@ -198,7 +206,15 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_check.add_argument("name", help="Built-in check name")
     p_check.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments passed through to the check script")
 
-    p_search = sub.add_parser("egm-search", help="Find document references and code candidates at a Git commit")
+    p_coverage = sub.add_parser("acceptance-coverage", allow_abbrev=False,
+                                help="Compare independent requirements with planned or reported checks")
+    p_coverage.add_argument("--requirements", type=Path, required=True)
+    p_coverage.add_argument("--plan", type=Path, required=True)
+    p_coverage.add_argument("--results", type=Path)
+    semantic.add_options(p_coverage)
+
+    p_search = sub.add_parser("egm-search", allow_abbrev=False,
+                              help="Find document references and code candidates at a Git commit")
     p_search.add_argument("--repo", required=True, type=Path)
     p_search.add_argument("--revision", required=True)
     p_search.add_argument("--document", required=True, action="append")
@@ -206,30 +222,58 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_search.add_argument("--term", action="append", default=[])
     p_search.add_argument("--path-prefix", action="append", default=[])
     p_search.add_argument("--limit", type=int, default=5)
+    semantic.add_options(p_search)
 
+    work_items.add_commands(sub)
     args = parser.parse_args(argv)
+    if args.command == "acceptance-coverage":
+        try:
+            result = acceptance_coverage.assess_coverage(
+                RunnerConfig.from_env(), args.requirements, args.plan, args.results,
+                live=args.live, decision_file=args.decision_file,
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            _emit({"status": "error", "error": str(exc), "execution_authorized": False})
+            return 2
+        _emit(result)
+        return 0 if result["status"] in ("preview", "evaluated") else 2
     if args.command == "egm-search":
         try:
             search = RevisionSearch(args.repo, args.revision)
+            classify = args.preview or args.live or args.decision_file is not None
+            review = {}
             if args.line is None:
                 if args.term or args.path_prefix:
                     raise ValueError("--term and --path-prefix require --line")
                 result = search.references(args.document)
+                if classify:
+                    result["prefetched_search"] = prefetch_candidates(
+                        search, args.document, config=RunnerConfig.from_env(),
+                        live=args.live, decision_file=args.decision_file,
+                    )
+                    review = result["prefetched_search"]["semantic"]
             else:
                 if len(args.document) != 1:
                     raise ValueError("--line requires exactly one --document")
                 result = search.search(args.document[0], args.line, args.term, args.path_prefix, args.limit)
-        except (OSError, ValueError) as exc:
+                if classify:
+                    review = prioritize(search, [result], RunnerConfig.from_env(),
+                                        live=args.live, decision_file=args.decision_file)
+                    result["semantic"] = review
+        except (OSError, ValueError, RecursionError) as exc:
             print(f"egm-search: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(result, indent=2))
-        return 0
+        return 2 if review.get("status") in ("unavailable", "input_too_large") else 0
     config = RunnerConfig.from_env(
         state_dir=Path(args.state_dir) if args.state_dir else None,
         db_path=Path(args.db) if args.db else None,
     )
 
     try:
+        if args.command == "work-item":
+            _emit(work_items.command(args, config.db_path, int(now_fn())))
+            return 0
         if args.command == "watch":
             return dashboard.run_watch(
                 config,
@@ -311,6 +355,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     conn,
                     config,
                     run_id=run_id,
+                    work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
                     plan_path=args.plan,
@@ -344,6 +389,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     authorize_live_gui=args.authorize_live_gui,
                     decision_file=args.decision_file,
                     live_selector=args.live_selector,
+                    live_egm=args.live_egm,
                     authorized=args.authorize,
                     dry_run=args.dry_run,
                     max_retries=args.max_retries,
@@ -361,9 +407,12 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     conn,
                     config,
                     run_id=run_id,
+                    work_item_id=args.work_item_id,
                     stage=args.stage,
                     preview_policy=preview,
                     repo_root=args.repo,
+                    plan_path=args.plan,
+                    task_id=args.task_id,
                     base_ref=args.base,
                     candidate_sha=args.candidate_sha,
                     goal=args.goal,
@@ -391,6 +440,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     authorize_live_gui=args.authorize_live_gui,
                     decision_file=args.decision_file,
                     live_selector=args.live_selector,
+                    live_egm=args.live_egm,
                     strict_unittest_log=args.strict_unittest_log,
                     now_fn=now_fn,
                 )

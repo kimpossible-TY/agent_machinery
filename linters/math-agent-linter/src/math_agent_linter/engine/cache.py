@@ -11,6 +11,7 @@ import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -589,9 +590,20 @@ class DocumentDependencyIndex:
             return _normalize_text(peers[idx + 1].text)
         return ""
 
+    @cached_property
+    def section_digest(self) -> str:
+        return hashlib.sha256(self.doc.tagged_text.encode()).hexdigest()
+
     def compute_key(self, spec: QuestionSpec, *, model: str) -> str:
         """Compute the SHA-256 content-addressed cache key for one `QuestionSpec`."""
         ctx = dict(self.scoped_context_for_block(spec.block_id))
+        if spec.template_id.startswith("P_wiki_") or (
+            self.doc.mode == "reader-check" and spec.template_id == "P_repeated_tool_no_contrast"
+        ):
+            # These judgments depend on evidence beyond the selected paragraph.
+            ctx["section"] = self.section_digest
+        if self.doc.mode == "math-review" or spec.template_id == "P_tool_introduction":
+            ctx["advisory_input"] = self.section_digest
         if spec.template_id == "P_register_shorthand":
             ctx["lexicon"] = self.effective_lexicon
         elif spec.template_id == "B_definition_rationale":
@@ -636,6 +648,20 @@ def compute_question_cache_key(
         media_blocks=media_blocks,
     )
     return index.compute_key(spec, model=model)
+
+
+def review_packet_digest(payload: Mapping[str, Any]) -> str:
+    """Preserve API question and choice order in the identity of a review packet."""
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def review_packet_keys(payload: Mapping[str, Any]) -> dict[str, str]:
+    digest = review_packet_digest(payload)
+    return {
+        key: hashlib.sha256(f"{CACHE_SCHEMA_VERSION}:math-review:{digest}:{key}".encode()).hexdigest()
+        for key in payload["questions"]
+    }
 
 
 def compute_document_cache_keys(

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "review": "impact",
+  "legacy_request_sha256": "21c8fdf63933154e84e4570df6eeb1c36e5ac97c84899a0c8fa52a3c9486b069",
+  "request_sha256": "2d30eb9d13b20af9bb4ed3a64ecaca6bb148e8fcc2e2c68a7c12839bef3efcf5",
+  "model": "gemini-decision-1",
+  "advisory_only": true,
+  "execution_authorized": false,
+  "proof_verified": false,
+  "gate_changed": false,
+  "simulation": false,
+  "decision_source": "gemini_api",
+  "call_count": 1,
+  "max_calls": 1,
+  "request_count": 1,
+  "question_count": 2,
+  "cache_hits": 0,
+  "min_confidence": 0.8,
+  "status": "evaluated",
+  "answers": {
+    "Q0000__M_change": {
+      "choice": "weaker_premises",
+      "confidence": 0.48887133195907356,
+      "probabilities": {
+        "stronger_premises": 0.40702385314490236,
+        "conclusion_changed": 0.08101489704897853,
+        "weaker_premises": 0.48887133195907356,
+        "equivalent": 0.006185153950940366,
+        "unclear": 0.01690476389610519
+      }
+    },
+    "Q0001__M_application": {
+      "choice": "contradiction",
+      "confidence": 0.8475034756982402,
+      "probabilities": {
+        "mention_only": 0.0031132599162710193,
+        "unclear": 0.028383682630013573,
+        "contradiction": 0.8475034756982402,
+        "unsupported_conclusion": 0.0033046744595658507,
+        "missing_premise": 0.1107813403533644,
+        "supported": 0.0069135669425451265
+      }
+    }
+  },
+  "usage_reported": {
+    "total_input_tokens": 639,
+    "total_output_tokens": 0,
+    "total_tokens": 639
+  },
+  "scope": {
+    "baseline_sha256": "659ea40a448ed82fddd12b812c8a0dd9856208140c8fea6066085a3c139d5455",
+    "snapshot_sha256": "f35eb02c71eef37e2a503ef5b5850eae2df58f8da496f2e3bcfeea048770069e",
+    "file_count": 1,
+    "include_aliases": false,
+    "labels": [],
+    "offset": 0,
+    "total": 1,
+    "selected": 1,
+    "next_offset": null
+  },
+  "changes": [
+    {
+      "label": "neighbors",
+      "source": "results.typ",
+      "line": 3,
+      "problem": null,
+      "direct_count": 1,
+      "uses": [
+        {
+          "source": "results.typ",
+          "line": 7,
+          "column": 44,
+          "consumer": "negative",
+          "match": "reference",
+          "truncated": false,
+          "question": "Q0001__M_application",
+          "choice": "contradiction",
+          "confidence": 0.8475034756982402,
+          "raw_choice": "contradiction",
+          "priority": "first"
+        }
+      ],
+      "indirect": [],
+      "text_changes": {
+        "removed": {
+          "count": 0,
+          "locations": []
+        },
+        "added": {
+          "count": 0,
+          "locations": []
+        }
+      },
+      "change": {
+        "choice": "uncertain",
+        "confidence": 0.48887133195907356,
+        "raw_choice": "weaker_premises",
+        "question": "Q0000__M_change"
+      }
+    }
+  ]
+}

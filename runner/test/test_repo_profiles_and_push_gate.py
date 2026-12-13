@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -49,7 +50,7 @@ def _commit_file(repo: Path, rel: str, content: str, message: str = "update") ->
 
 
 def _write_exec(path: Path, body: str) -> str:
-    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -B\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 
@@ -139,7 +140,7 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
                          "def integrated_sources(root):\n    return {'files': {'registered': 'digest'}}\n")
             _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             _commit_file(repo, "registered", "good")
-            command = ["/opt/homebrew/bin/python3", "-B", RUNNER_ROOT / "scripts/check-delivery.py"]
+            command = [sys.executable, "-B", RUNNER_ROOT / "scripts/check-delivery.py"]
             subprocess.run(command, cwd=repo, check=True)
             _commit_file(repo, "unexpected", "missing from inventory")
             _commit_file(repo, "registered", "later")

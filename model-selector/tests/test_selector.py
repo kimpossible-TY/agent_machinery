@@ -12,7 +12,7 @@ class Tests(unittest.TestCase):
   self.t=json.loads((ROOT/'examples/task.json').read_text()); self.c=json.loads((ROOT/'examples/catalog.json').read_text()); self.d=json.loads((ROOT/'examples/decision.json').read_text())
  def run_route(self): return route(self.t,self.c,self.d)
  def test_balanced(self):
-  res=self.run_route(); self.assertEqual(res['selection']['id'],'standard'); self.assertEqual(res['policy_version'],'3')
+  res=self.run_route(); self.assertEqual(res['selection']['id'],'standard'); self.assertEqual(res['policy_version'],'4')
  def test_quality(self):
   self.t['preference']='quality'; self.assertEqual(self.run_route()['selection']['id'],'deep')
  def test_explicit(self):

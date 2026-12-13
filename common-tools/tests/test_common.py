@@ -42,7 +42,12 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         catalog = json.loads(p.stdout)
         self.assertEqual(catalog['tool_version'], m.VERSION)
+        self.assertEqual(catalog['result']['version'], (ROOT / 'VERSION').read_text().strip())
+        self.assertEqual(catalog['result']['version'], m.VERSION)
         tools = {tool['name']: tool for tool in catalog['result']['existing_tools']}
+        self.assertEqual(tools['Semantic Acceptance Coverage']['entrypoint'],
+                         '$AGENT_MACHINERY_ROOT/runner/bin/omb-runner acceptance-coverage')
+        self.assertNotIn('acceptance-coverage', catalog['result']['commands'])
         self.assertEqual(
             tools['EGM Search']['entrypoint'],
             '$AGENT_MACHINERY_ROOT/runner/bin/omb-runner egm-search',

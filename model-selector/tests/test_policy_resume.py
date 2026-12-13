@@ -127,8 +127,8 @@ class PolicyResumeTests(unittest.TestCase):
                 self.assertEqual(resumed["decision_usage"], v1_result["decision_usage"])
                 self.assertNotIn("simulation", resumed)
 
-    def test_new_v3_assignment_stored_with_policy_version_3_alongside_v1_row(self):
-        self.assertEqual(POLICY_VERSION, "3")
+    def test_new_v4_assignment_stored_with_policy_version_4_alongside_v1_row(self):
+        self.assertEqual(POLICY_VERSION, "4")
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "assignments.sqlite3"
             v1_task = dict(self.task, task_id="legacy-v1-task")
@@ -139,7 +139,7 @@ class PolicyResumeTests(unittest.TestCase):
             v2_task = dict(self.task, task_id="new-v2-task")
             created = cli.recommend(v2_task, self.catalog, self.decision, state, live=False)
             self.assertEqual(created["status"], "assigned")
-            self.assertEqual(created["policy_version"], "3")
+            self.assertEqual(created["policy_version"], "4")
             self.assertNotIn("reused", created)
             self.assertIs(created["execution_authorized"], False)
 
@@ -147,14 +147,14 @@ class PolicyResumeTests(unittest.TestCase):
             self.assertEqual(set(rows), {"legacy-v1-task", "new-v2-task"})
             self.assertEqual(rows["legacy-v1-task"], (task_digest(v1_task), raw_v1))
             stored_v2 = json.loads(rows["new-v2-task"][1])
-            self.assertEqual(stored_v2["policy_version"], "3")
+            self.assertEqual(stored_v2["policy_version"], "4")
             self.assertEqual(stored_v2["selection"]["id"], "standard")
 
             with patch("model_selector.cli.route", side_effect=AssertionError("route must not be called")), \
                  patch("model_selector.cli.evaluate", side_effect=AssertionError("evaluate must not be called")), \
                  patch("model_selector.cli.read_api_key", side_effect=AssertionError("read_api_key must not be called")):
                 resumed_v2 = cli.recommend(v2_task, self.catalog, None, state, live=True)
-            self.assertEqual(resumed_v2["policy_version"], "3")
+            self.assertEqual(resumed_v2["policy_version"], "4")
             self.assertTrue(resumed_v2["reused"])
 
     def test_non_assigned_v2_results_do_not_mutate_db(self):
@@ -178,7 +178,7 @@ class PolicyResumeTests(unittest.TestCase):
             for task_case, resp, expected_status in cases:
                 res = cli.recommend(task_case, self.catalog, resp, state, live=False)
                 self.assertEqual(res["status"], expected_status)
-                self.assertEqual(res["policy_version"], "3")
+                self.assertEqual(res["policy_version"], "4")
                 self.assertEqual(read_db_rows(state), rows_before)
 
     def test_same_task_id_different_input_rejected_without_overwriting_v1_row(self):
@@ -254,7 +254,7 @@ class PolicyResumeTests(unittest.TestCase):
             cat_path.write_text(json.dumps(self.catalog))
             dec_path.write_text(json.dumps(self.decision))
 
-            # 1. Exit 0: new v2 assignment via CLI creates private 0600 DB with policy_version "2".
+            # 1. Exit 0: new v4 assignment via CLI creates private 0600 DB with policy_version "4".
             v2_task = dict(self.task, task_id="cli-v2-task")
             task_path.write_text(json.dumps(v2_task))
             code, out = self._run_cli([
@@ -264,7 +264,7 @@ class PolicyResumeTests(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             self.assertEqual(payload["status"], "assigned")
-            self.assertEqual(payload["policy_version"], "3")
+            self.assertEqual(payload["policy_version"], "4")
             self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
 
             # 2. Exit 0: legacy v1 row resumed via CLI --live without calling evaluate/read_api_key.

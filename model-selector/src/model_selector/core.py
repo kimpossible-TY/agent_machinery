@@ -2,8 +2,9 @@
 import math
 import re
 
+from .diagnostics import diagnostic, spec_signal
 
-POLICY_VERSION = "3"
+POLICY_VERSION = "4"
 SPEC_SUFFICIENT_MIN_NOUL = 0.80
 SPEC_INSUFFICIENT_MAX_NOUL = 0.20
 BINARY_MIN_CONFIDENCE = 0.70
@@ -247,6 +248,12 @@ def route(task, catalog, response=None):
     result = {"task_id": task["task_id"], "policy_version": POLICY_VERSION, "catalog_version": catalog.get("version", "unspecified")}
     def stop(status, reason):
         return {**result, "status": status, "reason_codes": [reason]}
+
+    def review(reason, *axes, action=None):
+        return {**stop("needs_review", reason),
+                "diagnostic": diagnostic(axes, action=action, signal=result.get("spec_gap"),
+                                         threshold=SPEC_SUFFICIENT_MIN_NOUL)}
+
     candidates = eligible(task, catalog)
     explicit = task.get("requested_profile")
     if explicit:
@@ -267,6 +274,7 @@ def route(task, catalog, response=None):
     else:
         if not task.get("acceptance"):
             return {**stop("needs_clarification", "missing_acceptance_criteria"),
+                    "diagnostic": diagnostic(["acceptance"], action="define_observable_result"),
                     "clarification_question": "What observable result should satisfy this task?"}
         if not candidates:
             return stop("unavailable", "no_available_eligible_profile")
@@ -275,26 +283,42 @@ def route(task, catalog, response=None):
         try:
             clear, complexity, impact, visual = classify(response)
         except MissingScoreDistribution:
-            return stop("needs_review", "score_distribution_missing")
+            missing = [key for key in ("complexity", "impact") if "probabilities" not in response["answers"][key]]
+            return review("score_distribution_missing", *missing, action="inspect_score_distribution")
+        signal = spec_signal(response["answers"])
+        if signal:
+            result["spec_gap"] = signal
         if clear["confidence"] < BINARY_MIN_CONFIDENCE:
-            return stop("needs_review", "low_confidence_binary")
+            return review("low_confidence_binary", "spec_sufficient")
         for key, question in CLARIFICATION_QUESTIONS.items():
             answer = response["answers"].get(key)
             if (answer and answer["noul"] >= SPEC_SUFFICIENT_MIN_NOUL
                     and answer["confidence"] >= BINARY_MIN_CONFIDENCE):
                 if clear["noul"] <= SPEC_INSUFFICIENT_MAX_NOUL:
+                    detail = diagnostic([key], action="clarify_product_behavior")
+                    # The broad handoff probe also fires on unrelated product
+                    # gaps. Prefer a confident, specific question on this hold.
+                    if key == "missing_handoff_contents":
+                        gap = diagnostic([key, "spec_gap"], signal=signal, threshold=SPEC_SUFFICIENT_MIN_NOUL)
+                        if "suggested_question" in gap:
+                            detail = gap
+                            question = gap["suggested_question"]
                     return {**stop("needs_clarification", "spec_not_sufficiently_clear"),
+                            "diagnostic": detail,
                             "clarification_question": question}
-                return stop("needs_review", "spec_sufficiency_uncertain")
+                return review("spec_sufficiency_uncertain", "spec_sufficient", key,
+                              action="reconcile_conflicting_answers")
         if clear["noul"] < SPEC_SUFFICIENT_MIN_NOUL:
-            return stop("needs_review", "spec_sufficiency_uncertain")
+            return review("spec_sufficiency_uncertain", "spec_sufficient")
         complexity_metrics = score_metrics(complexity)
         impact_metrics = score_metrics(impact)
-        if not complexity_metrics["concentrated"] or not impact_metrics["concentrated"]:
-            return stop("needs_review", "score_distribution_uncertain")
-        if (complexity["confidence"] < score_min_confidence(complexity_metrics)
-                or impact["confidence"] < score_min_confidence(impact_metrics)):
-            return stop("needs_review", "uncertain_decision")
+        scores = (("complexity", complexity, complexity_metrics), ("impact", impact, impact_metrics))
+        diffuse = [name for name, _, metrics in scores if not metrics["concentrated"]]
+        if diffuse:
+            return review("score_distribution_uncertain", *diffuse, action="review_tier")
+        weak = [name for name, answer, metrics in scores if answer["confidence"] < score_min_confidence(metrics)]
+        if weak:
+            return review("uncertain_decision", *weak, action="review_tier")
         complexity_tier = axis_tier(complexity, complexity_metrics)
         impact_tier = axis_tier(impact, impact_metrics)
         tier = max(complexity_tier, impact_tier)
@@ -304,9 +328,9 @@ def route(task, catalog, response=None):
         visual_matters = any("gui" not in p["tools"] for p in candidates)
         if visual_matters:
             if visual["confidence"] < BINARY_MIN_CONFIDENCE:
-                return stop("needs_review", "low_confidence_binary")
+                return review("low_confidence_binary", "needs_visual", action="confirm_gui_requirement")
             if VISUAL_OFF_MAX < visual["noul"] < VISUAL_ON_MIN:
-                return stop("needs_review", "visual_uncertain")
+                return review("visual_uncertain", "needs_visual", action="confirm_gui_requirement")
             if visual["noul"] >= VISUAL_ON_MIN:
                 candidates = [p for p in candidates if "gui" in p["tools"]]
         if not candidates:

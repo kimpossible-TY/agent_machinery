@@ -20,7 +20,7 @@ from omb_runner.verifiers import (
 
 
 def _write_exec(path: Path, body: str) -> str:
-    path.write_text("#!/opt/homebrew/bin/python3 -B\n" + body, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -B\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 
@@ -135,7 +135,7 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 subprocess.run(["git", "commit", "-q", "-m", "add package"], cwd=repo, check=True)
                 rpath = _seed_readiness(root, ["agy-neon-high"])
                 plan_path = root / "plan.json"
-                command = "/opt/homebrew/bin/python3 -B -m unittest discover -s tools/pkg/tests -v"
+                command = "python3 -B -m unittest discover -s tools/pkg/tests -v"
                 plan_path.write_text(json.dumps({
                     "schema_version": 1, "plan_id": "nested", "project_root": str(repo),
                     "goal": "Expose the answer", "tasks": [{
@@ -226,7 +226,7 @@ print(json.dumps({{"conversation_id": "nested", "structured_output": out}}))
                     "goal": "Fix add(a, b) to return a + b for positive, negative, and zero inputs",
                     "depends_on": [],
                     "acceptance": ["add(2, 3) == 5", "add(-4, 1) == -3"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": ["test/test_basic.py"],
                     "resources": [],
@@ -327,7 +327,7 @@ print(json.dumps({{"conversation_id": "conv-ct", "structured_output": out}}))
                     "goal": "Fix add",
                     "depends_on": [],
                     "acceptance": ["ok"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": [],
                     "resources": [],
@@ -400,7 +400,7 @@ print(json.dumps({"conversation_id": "conv-imm", "structured_output": out}))
                     "goal": "Fix add(a, b) for positive and negative numbers",
                     "depends_on": [],
                     "acceptance": ["add(-4, 1) == -3"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": [],
                     "resources": [],
@@ -525,9 +525,9 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
                 sdir = root / "rstate"
                 # Exercise a zero-exit, zero-test log even on Python versions where discovery exits 5.
                 test_command = (
-                    "/opt/homebrew/bin/python3 -B -c 'import unittest; unittest.TextTestRunner().run(unittest.TestSuite())'"
+                    "python3 -B -c 'import unittest; unittest.TextTestRunner().run(unittest.TestSuite())'"
                     if zero_tests else
-                    "PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -p test_lazy.py -v"
+                    "PYTHONPATH=src python3 -B -m unittest discover -s test -p test_lazy.py -v"
                 )
                 code, res = self._run_cli([
                     "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
@@ -577,7 +577,7 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
                     "goal": "Fix add",
                     "depends_on": [],
                     "acceptance": ["ok"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": [],
                     "resources": [],
@@ -681,7 +681,7 @@ print(json.dumps({
                     "goal": "Fix add",
                     "depends_on": [],
                     "acceptance": ["ok"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": [],
                     "resources": [],
@@ -777,7 +777,7 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                     "goal": "Fix add",
                     "depends_on": [],
                     "acceptance": ["add(2, 3) == 5"],
-                    "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                    "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                     "write_paths": ["src/app.py"],
                     "read_paths": ["test/test_basic.py"],
                     "resources": [],
@@ -984,7 +984,7 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                         "goal": "Fix add",
                         "depends_on": [],
                         "acceptance": ["add(2, 3) == 5"],
-                        "verification": ["PYTHONPATH=src /opt/homebrew/bin/python3 -B -m unittest discover -s test -v"],
+                        "verification": ["PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
                         "write_paths": ["src/app.py"],
                         "read_paths": ["test/test_basic.py"],
                         "resources": [],

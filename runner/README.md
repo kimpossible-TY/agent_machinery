@@ -1,5 +1,9 @@
 # omb-runner 0.6.0
 
+### 작업 목록에 표시할 한글 문구
+
+Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)과 `display_summary`(한글 포함 200자 이내 한 줄)를 작성합니다. v1은 두 필드를 함께 생략할 수 있습니다. 실행 전 작업 등록 시 `work-item register`에도 `--plan PLAN --task-id TASK`를 추가할 수 있습니다. 기존 등록 인수는 유지합니다. `start`와 독립 `review`에 `--plan PLAN --task-id TASK`를 전달합니다. 등록된 `work_item_id`를 함께 사용하면 최초 문구를 저장하며 이후 ID만 넘기는 검토도 이를 상속합니다. 같은 작업에 서로 다른 문구를 주면 실행을 만들지 않습니다. `status --run-id`, `work-item status --id`, `work-item list`로 문구를 조회합니다. 표시 문구에 프롬프트, 경로, 인증 정보는 적지 않습니다.
+
 로컬 코딩 CLI(`codex`, `agy`, `opencode`, `cursor`)와 검수 파이프라인을 연결하는 **순수 Python 표준 라이브러리 + SQLite WAL 결정론적 실행 상태 머신**입니다.
 
 - **외부 의존성 0개 / 상주 서버 없음**: Python 3.11+ 표준 라이브러리만으로 동작하며, 1회성 실행 후 SQLite WAL에 체크포인트를 커밋하고 종료합니다.
@@ -8,9 +12,18 @@
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
 - **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
   - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
+  - 등록된 PM 작업의 `work_item_id`를 Planner task에 넣으면 `start`가 해당 실행을 작업에 연결합니다. 독립 리뷰에는 `review --repo <PATH> --plan <PLAN> --task-id <TASK>`로 같은 task를 지정하거나 `--work-item-id <ID>`를 전달합니다. 리뷰의 기준 브랜치와 검증 옵션은 기존 방식으로 지정합니다. 두 출처의 ID가 다르면 실행 전에 오류를 반환합니다. ID를 생략하면 실행은 작업 연결 없이 기록됩니다.
   - `logs/code-review-diff.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
+
+PR 단계의 일반 코드 리뷰는 선행 테스트가 통과한 기준·후보 SHA, 명령, 종료 코드와 로그 경로를 대체 모델에도 전달합니다. `OMB_PR_REVIEW_BUDGET_SEC`에 초를 지정하면 일반 코드 리뷰의 CLI 실행 시간을 재시도까지 합산해 제한합니다. 기본값 0은 합산 제한을 끕니다. 개별 시도의 기존 제한은 계속 적용됩니다.
+
+## Decision 모델을 쓰는 검수 도구
+
+Selector v4에서 보류한 작업은 `omb-runner status --run-id ID`의 `selector_diagnostic`에서 원인과 다음 확인 사항을 볼 수 있습니다. [보류 사유와 정확도 측정](../model-selector/docs/POLICY_V4.md)을 참고하세요.
+
+`acceptance-coverage`는 요청 원문과 필수 검수 항목 및 관찰 결과를 비교합니다. `egm-search`는 문서와 구현이 충돌할 가능성이 큰 항목을 먼저 보여줍니다. [실행 예제와 전송 범위](SEMANTIC_REVIEWS.md)에 두 명령의 오프라인 미리보기와 실제 호출 방법을 정리했습니다. `--live-selector`만으로 두 검수 도구의 외부 호출이 켜지지 않습니다.
 
 ## 실행 상태 머신
 
@@ -89,10 +102,10 @@ omb-runner start --plan /path/to/plan.json --task-id TASK-001 --repo /path/to/re
 | `python3` (>= 3.11), `git` | **필수** | 상태 머신 실행, SQLite WAL, `git worktree` 격리 | `PATH` / `OMB_PYTHON_BIN` |
 | 로컬 코딩 CLI (`codex`, `agy`, `opencode`, `cursor`) | **최소 1개 필수** | 구현(`EXECUTING`) 및 독립 검수(`VERIFYING`) 실행 | `PATH` · `~/.local/bin` · `OMB_*_BIN` |
 | `omb-common` | **권장** (`GATING` 필수) | `repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet` | `$AGENT_MACHINERY_ROOT/common` / `OMB_COMMON_BIN` |
-| `model-selector` | 선택 (`--live-selector` 시 필수) | 카탈로그·readiness 기반 모델 선택 및 쿼터 폴백 | `$AGENT_MACHINERY_ROOT/model-selector` |
+| `model-selector` | 선택 (Selector 및 의미 검수 호출에는 필수) | 카탈로그·readiness 기반 모델 선택 및 쿼터 폴백 | `$AGENT_MACHINERY_ROOT/model-selector` |
 | `task-planner` | 선택 (`start` 계획 검증 시 사용) | `plan.json` 스키마 검증 (`PLAN_VALIDATED`) | `$AGENT_MACHINERY_ROOT/task-planner` / `OMB_TASK_PLANNER_BIN` |
 | `agent-desktop` / `cua-driver` | 선택 | `gui-background` · `gui-live` 데스크톱 GUI 자동 검수 | `PATH` / `OMB_AGENT_DESKTOP_BIN`, `OMB_CUA_DRIVER_BIN` |
-| `egm` 플러그인 | 선택 | `egm-docs` Goldfish 문서 감사 | `~/.codex/plugins/cache/openai-curated-remote/egm/0.1.1` / `OMB_EGM_PLUGIN_ROOT` |
+| `egm` 플러그인 | 선택 | `egm-docs` Goldfish 문서 감사 | `OMB_EGM_PLUGIN_ROOT` 또는 설치된 0.1.1, 0.2.0 순 |
 | `jscpd` | 선택 | `code-review-deep` Finder 2 중복 코드 참고 분석 | `PATH` / `OMB_JSCPD_BIN` |
 
 ## 기본 사용법
@@ -311,7 +324,7 @@ OpenCode의 `codebase-details` 렌즈는 기본 CLI 마감에 도달하면 부�
 
 `codebase-details`는 검수 SHA에서 문서가 인용한 경로를 찾아 `reports/egm/document_references.json`에 저장합니다.
 모델을 호출하기 전에 문서에 인용된 식별자를 검색하고, 구현·테스트 후보의 위치와 발췌를 같은 파일에 저장합니다.
-후보 위치는 검수 프롬프트에도 포함됩니다.
+후보 위치는 검수 프롬프트에도 포함됩니다. `start`나 `review`에 `--live-egm`을 명시하면 이 렌즈만 Gemini Decisions로 문서·코드·테스트 발췌를 보내 검수 순서를 추천받습니다.
 저장소 프로필의 `egm_30min_review_paths`에 일치하는 대상 문서가 있으면
 `codebase-details`에 30분 상한을 적용합니다. 진행 중인 검수는 15분에 stderr 로그로
 `egm_midpoint`를 남기고 선택 하위 검수도 상한까지 기다립니다. Lagrangian 프로필에는
@@ -394,7 +407,7 @@ GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니
 
 - **`code-review-deep` (`--verify-deep-code`)**: fresh-context 병렬 Finder 2개(`finder1` 정확성·회귀, `finder2` 재사용·설계 + 선택적 참고용 `jscpd`)를 독립 실행한 뒤 부모 `synthesizer`가 중복 제거·최종 판정합니다. 결과를 `reports/code-review-deep.md`(`review_status=complete|incomplete`)에 기록하며, Finder/Synthesizer 누락 시 `pass` 처리하지 않습니다(`unverified` → 실패/차단).
 - **`code-test-isolated` (`--verify-code-test`, 선택적 `--test-cmd`, `--copy-ignored-path`)**: 임시 `git worktree`에 현재 작업 상태(미커밋 변경 및 `--copy-ignored-path`/`copy_ignored_paths`로 지정한 사전 빌드 바이너리 포함)를 복제한 뒤 fresh-context 테스터 CLI로 사용자 기대 결과·경계·회귀 테스트를 `test/**`/`tests/**` 아래에 작성·실행합니다. 실행 전후 SHA-256 스냅샷으로 **제품 소스 및 복사된 바이너리 무변경을 물리적으로 강제**하고(`tester_modified_product_source` 시 즉시 `unverified` 실격), `omb-runner`가 테스트 명령을 독립 재실행(`unittest`/`vitest`/`node --test`는 `omb-common test-log`로 0건·전부 skip·잘림 차단)합니다. 결과는 `reports/code-test-report.md`와 `git apply` 가능한 `reports/code-tester-tests.patch`(새 패치가 없는 재시도 시 이전 패치 제거)로 보존하고 worktree는 항상 정리해 본 저장소를 오염시키지 않습니다.
-- **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `~/.codex/plugins/cache/openai-curated-remote/egm/0.1.1`(`OMB_EGM_PLUGIN_ROOT`로 재정의 가능)의 공식 페르소나/표준을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
+- **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `OMB_EGM_PLUGIN_ROOT` 지정 경로에서 공식 페르소나와 표준을 읽습니다. 미지정 시 `~/.codex/plugins/cache/openai-curated-remote/egm/` 아래 0.1.1, 0.2.0 순으로 탐색합니다. 해당 파일을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
 - **`gui-background` (`--verify-gui-background`, `--gui-backend auto|cua|agent-desktop`, `--gui-artifact-path`, `--gui-build-cmd`, `--gui-launch-cmd`)**: 사용자 화면·포커스·커서를 방해하지 않는 1차 백그라운드 자동 GUI 검수입니다. `auto` 백엔드는 독립 `CuaDriver.app`(`cua-driver`, `agent_display` 가상 디스플레이·비활성 `launch_app`·`delivery_mode="background"`)을 우선 사용하고, 미설치/권한 미충족 시 `agent-desktop` 기본 headless(semantic AX) 모드로 자동 폴백합니다. 런별 `PATH` 정책+감사 shim이 `--headed`/`focus-window`/`bring_to_front`/`delivery_mode="foreground"` 호출을 물리 차단하고 모든 호출을 `logs/gui-*-attempt-*.audit.jsonl`에 기록합니다. 사후에 저장소 SHA-256 무변경, 실제 GUI 호출 1건 이상(코드만 읽고 허위 통과 차단), 스크린샷 증거 존재/비어있지 않음, `omb-common acceptance-check`를 결정론적으로 검증합니다.
 - **`gui-live` (`--verify-gui-live`, `--authorize-live-gui`)**: `agent-desktop --headed` 기반 2차 실화면 GUI 검수입니다. `res:os:foreground-focus` SQLite 리스를 자동 강제해 동시 화면 충돌을 방지하고, `--authorize-live-gui` 미지정 시 `reports/gui-live-handoff.json`을 작성한 뒤 `PAUSED_APPROVAL`(`pause_reason="awaiting_live_gui_authorization"`)로 정지합니다. `gui-background`와 함께 구성하면 (1) 백그라운드에서 모든 필수 case가 통과하면 실화면 점유 없이 자동 스킵(`skipped_all_passed_in_background`), (2) 백그라운드에서 제품 결함(`failed`)이 발견되면 즉시 `FIX_LOOP`/차단으로 전환(`skipped_background_failed`), (3) 백그라운드에서 `blocked`/`unverified`(예: `requires_headed_live_screen`)로 보류된 case만 이어서 실행해 `reports/acceptance-results.json`으로 병합 검증합니다.
 - **`gui-design` (`--verify-gui-design`, `--gui-design-skill <NAME_OR_PATH>`)**: UI/UX·시각·모션 변경 시 선택적으로 여는 디자인 감리 게이트입니다. 프로젝트 `.agents/skills/` 또는 `agent_skills/`에서 요청된 디자인 스킬(`apple-design`, `web-design-guidelines`, `transitions-dev` 등)의 `SKILL.md` 원문과 SHA-256을 읽어 프롬프트에 직접 주입하고, 앞선 `gui-background`/`gui-live`가 `reports/gui-artifacts/`에 캡처한 스크린샷을 재사용(필요 시 백그라운드 추가 캡처)해 `BLOCKER`/`SHOULD_FIX`/`NIT`를 분리 판정합니다. 결과를 `reports/gui-design-review.md`에 기록하며, 스킬 누락·저장소 변조·시각 증거 없음(코드만 읽고 통과 주장)은 fail-closed 차단합니다.
@@ -424,7 +437,7 @@ PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
   --availability available --verified-by operator
 ```
 
-작업자 실행 직전마다 Selector의 `check-candidates`로 현재 카탈로그와 설정된 readiness를 다시 읽고, 원래 추천 순서에서 여전히 적격인 후보만 사용합니다. 로컬 작업자 어댑터는 `environment: local` 프로필만 실행합니다. Selector v3의 `assessment`는 실행 기록에 보존되어 PM이 명세 평가 여부와 독립 검수 권고를 확인할 수 있습니다.
+작업자 실행 직전마다 Selector의 `check-candidates`로 현재 카탈로그와 설정된 readiness를 다시 읽고, 원래 추천 순서에서 여전히 적격인 후보만 사용합니다. 로컬 작업자 어댑터는 `environment: local` 프로필만 실행합니다. Selector v4의 `assessment`는 실행 기록에 보존되어 PM이 명세 평가 여부와 독립 검수 권고를 확인할 수 있습니다.
 
 ## LaunchAgent (`resume --due` 자동 복구, macOS)
 
@@ -449,3 +462,40 @@ PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
 cd "$AGENT_MACHINERY_ROOT/runner"
 PYTHONPATH=src python3 -B -m unittest discover -s test -v
 ```
+
+### PM 작업 상태와 목표 이벤트
+
+PM이 정한 ID를 등록할 때 현재 후보의 전체 Git SHA와 필수 검증 역할을 함께 지정합니다.
+각 역할은 목표에 필요한 검증 하나입니다. 재호출에는 처음 발급한 같은 ID를 사용합니다.
+
+```sh
+omb-runner work-item register --id "$item" --project "$project" --title "Reader Studio" \
+  --acceptance "현재 후보의 코드 및 GUI 검증 통과" --candidate-sha "$sha" \
+  --require-role code-reviewer --require-role gui-verifier
+omb-runner work-item status --id "$item" --json
+omb-runner work-item events --after 0 --json
+omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
+  --expected-seq "$as_of_seq" --requested-by "$pm" --reason "새 후보로 재검증"
+```
+
+역할 이름은 실행의 verifier spec과 일치해야 합니다. 후보 지정 또는 재개 후 새로 연결된 실행의
+검증 결과가 해당 후보를 확인해야 집계됩니다. 작업 조회는 부분 결과, 시각, 실행과 시도 또는
+전이 순번을 반환합니다. 모든 필수 역할이 통과하면 같은 트랜잭션에서
+`work_item.goal_reached`가 한 번 기록됩니다. 실제 PR 병합은 이 이벤트로 확정되지 않습니다.
+재개는 마지막 조회의 작업별 `as_of_seq`를 사용합니다. 값이 바뀌면 다시 조회합니다.
+
+`work-item list`는 일관된 작업 스냅샷과 전체 스트림 커서를 반환합니다.
+`events --after CURSOR`는 최대 200건과 `next_cursor`를 반환합니다.
+소비자는 처리한 이벤트의 커서를 저장하고 재시작 시 이어 읽습니다. 상태만 필요하면
+`status`를 직접 조회합니다. 세 조회 명령 모두 DB를 읽기 전용으로 엽니다.
+
+같은 작업의 과거 실행을 명시적으로 연결하려면
+`work-item relate --id ID --run-id NEW --kind parent|supersedes --related-run-id OLD`를 사용합니다.
+대체된 실행의 미완료 후보 근거는 현재 판정에서 제외하고 이력을 보존합니다.
+
+이미 실행 중이던 run을 시범 적용할 때는
+`work-item attach --id ID --run-id RUN_ID`로 하나를 명시합니다. 현재 후보 SHA가 일치해야 하며,
+구버전 프로세스가 기록한 결과는 같은 명령을 다시 호출해 반영할 수 있습니다.
+소급 반영에는 깨끗한 후보의 preflight, 실제 시도와 해당 SHA의 검증 결과가 필요합니다.
+각 역할의 검수 전후에 같은 커밋과 깨끗한 작업 트리를 확인합니다. 구버전 실행에
+저장소 확인 기록이 없으면 기존 preflight를 사용하며, 명시적인 확인 실패는 재연결해도 반영하지 않습니다.

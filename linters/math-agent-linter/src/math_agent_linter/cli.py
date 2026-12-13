@@ -29,13 +29,17 @@ from math_agent_linter.engine import (
     render_typst_document,
 )
 from math_agent_linter.engine.cache import resolve_decision_cache
+from math_agent_linter.engine.renderer import CandidateCompileError
 from math_agent_linter.lexicon import (
     check_lexicon_deterministically,
     discover_lexicon_path,
     load_project_lexicon,
 )
+from math_agent_linter.math_wiki import MAX_WIKI_BYTES, application_questions, inspect_cards, load_cards
+from math_agent_linter.parser.references import infer_repo_root
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
+from math_agent_linter.review.cli import add_review_parser, run_review
 
 
 def _is_within_dir(path: Path, directory: Path) -> bool:
@@ -178,16 +182,19 @@ def _format_human_report(
 ) -> str:
     status = "PASS" if report.passed else "FAIL"
     tier1 = "PASS" if report.tier1_math_gate_passed else "VETOED (<= 0.50 cap)"
+    has_scores = report.mode != "reader-check" or any(not rp.get("skipped") for rp in report.reader_paragraphs)
+    overall = f"{report.overall_score:.3f}" if has_scores else "n/a (no scored paragraphs)"
     lines = [
         f"math-agent-linter [{report.mode}] — {report.target_path}",
-        f"  Status: {status} | Overall Score: {report.overall_score:.3f} | Tier-1 Math Gate: {tier1}",
+        f"  Status: {status} | Overall Score: {overall} | Tier-1 Math Gate: {tier1}",
     ]
     if report.scoped_line_range is not None and report.scoped_score is not None:
         s_start, s_end = report.scoped_line_range
         s_status = "PASS" if report.scoped_passed else "FAIL"
+        scope_score = f"{report.scoped_score:.3f}" if has_scores else "n/a"
         lines.append(
             f"  Scoped Range L{s_start}-L{s_end}: {s_status} | "
-            f"Scoped Score: {report.scoped_score:.3f} | "
+            f"Scoped Score: {scope_score} | "
             f"Scoped Defects: {len(report.scoped_defects)}"
         )
     effective_stats = cache_stats or getattr(report, "cache_stats", None)
@@ -206,21 +213,26 @@ def _format_human_report(
             f"  Quantitative Signals: tail/head density ratio={qs.subsection_density_ratio_tail_vs_head} "
             f"| tail_collapse_warning={qs.tail_collapse_warning}"
         )
-    if report.subsection_scores:
+    if report.subsection_scores and has_scores:
         sub_str = ", ".join(
             f"{sid}={score:.3f}" for sid, score in sorted(report.subsection_scores.items())
         )
         lines.append(f"  Subsections: {sub_str}")
     if report.mode == "reader-check":
         if report.reader_paragraphs:
-            lines.append(f"  Proof Paragraphs ({len(report.reader_paragraphs)}):")
+            scored = sum(not rp.get("skipped") for rp in report.reader_paragraphs)
+            lines.append(f"  Reader paragraphs: {scored} scored, {len(report.reader_paragraphs) - scored} skipped")
             for rp in report.reader_paragraphs:
+                if rp.get("skipped"):
+                    lines.append(f"    - {rp['block_id']} L{rp['line_start']}-L{rp['line_end']}: SKIPPED")
+                    continue
                 p_status = "PASS" if rp.get("passed") else "FAIL"
                 parent = rp.get("parent_block_id") or "-"
                 checks = rp.get("checks") or {}
                 rm = checks.get("opening_roadmap")
                 pu = checks.get("purpose_before_operation")
                 ct = checks.get("repeated_tool_contrast")
+                transition = checks.get("transition_motivation")
                 rm_s = f"{rm:.2f}" if rm is not None else "n/a"
                 pu_s = f"{pu:.2f}" if pu is not None else "n/a"
                 ct_s = f"{ct:.2f}" if ct is not None else "n/a"
@@ -229,9 +241,18 @@ def _format_human_report(
                     f"L{rp.get('line_start')}-L{rp.get('line_end')}): {p_status} | "
                     f"score={float(rp.get('score', 1.0)):.3f} | "
                     f"roadmap={rm_s}, purpose={pu_s}, contrast={ct_s}"
+                    + (f", transition={transition:.2f}" if transition is not None else "")
                 )
         else:
-            lines.append("  Proof Paragraphs: none found in scope")
+            lines.append("  Reader paragraphs: none selected by the hard checks")
+        advisory = report.reader_tool_advisory
+        for row in advisory.get("paragraphs", []):
+            lines.append(f"    - {row['block_id']} L{row['line_start']}-L{row['line_end']}: "
+                         f"tool introduction (advisory)={row['verdict']}, hard checks={row['hard_check_status']}")
+            if row.get("suggestion"):
+                lines.append(f"      {row['suggestion']}")
+        if advisory.get("error"):
+            lines.append(f"  Tool introduction advisory unavailable ({advisory['error']})")
     if report.defects:
         lines.append(f"  Defects ({len(report.defects)}):")
         for d in report.defects:
@@ -287,6 +308,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+    add_review_parser(subparsers)
+
+    wiki = subparsers.add_parser("wiki-context", help="Read source-checked theorem cards before drafting.")
+    wiki.add_argument("--repo-root", type=Path, required=True)
+    wiki.add_argument("--query", help="Filter by theorem label or topic alias.")
+
+    wiki_inspect = subparsers.add_parser("wiki-inspect", help="Report changes to theorem card sources as JSON.")
+    wiki_inspect.add_argument("--repo-root", type=Path, required=True)
+    wiki_inspect.add_argument("--candidate", action="store_true", help="Validate candidate card JSON from stdin.")
 
     # Stage 1: section-check
     sec = subparsers.add_parser(
@@ -545,6 +575,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "only the target section's pages into a clean PDF excerpt."
         ),
     )
+    exc.add_argument("--verify-input", action="store_true", help="Require the compiled entry to include the target file.")
     exc.add_argument("file", help="Path to target .typ file.")
     exc.add_argument(
         "--repo-root",
@@ -780,6 +811,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    if args.command == "review":
+        return run_review(args)
+
+    if args.command == "wiki-inspect":
+        try:
+            if args.candidate:
+                cards = load_cards(args.repo_root, candidate=sys.stdin.buffer.read(MAX_WIKI_BYTES + 1))
+                report = {"card_count": len(cards)}
+            else:
+                report = inspect_cards(args.repo_root)
+            print(json.dumps(report, ensure_ascii=False))
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.command == "wiki-context":
+        try:
+            cards = load_cards(args.repo_root)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps([card.model_dump() for card in cards
+                          if not args.query or card.matches(args.query)], ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "extract-flow":
         return _run_extract_flow(args)
 
@@ -803,6 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 theme=args.theme,
                 compile_mode=args.compile_mode,
                 font_paths=args.font_path,
+                verify_input=args.verify_input,
                 include_page_images=False,
                 include_pdf_base64=False,
             ) as artifact:
@@ -829,6 +887,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                 }
         except RenderError as exc:
+            if args.as_json and isinstance(exc, CandidateCompileError):
+                print(json.dumps({"compiler_target": str(exc.candidate_path)}))
             print(f"Error rendering section excerpt: {exc}", file=sys.stderr)
             return 2
 
@@ -1094,6 +1154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     cache = None
     try:
         questions = build_questions(parsed_doc, include_multimodal=include_multimodal)
+        if mode == "section-check":
+            try:
+                cards = load_cards(repo_root or infer_repo_root(target_path))
+            except (ValueError, OSError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            questions.extend(application_questions(parsed_doc, cards, line_range))
         if args.dry_run:
             mock_client = MockGenAIClient()
             client = DecisionClient(client=mock_client, no_cache=True)
@@ -1112,6 +1179,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 questions=questions,
                 line_range=line_range,
             )
+            if mode == "reader-check":
+                report.reader_tool_advisory["simulated"] = True
             dry_stats = {
                 "hits": 0,
                 "misses": len(questions),

@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "runner/**"
+      - "common-tools/**"
       - ".github/workflows/runner-test.yml"
   pull_request:
     paths:
       - "runner/**"
+      - "common-tools/**"
       - ".github/workflows/runner-test.yml"
 
 jobs:
@@ -26,4 +28,5 @@ jobs:
         working-directory: runner
         env:
           PYTHONPATH: src
+          OMB_TASK_PLANNER_BIN: ${{ github.workspace }}/runner/test/fixtures/task-planner
         run: python3 -B -m unittest discover -s test
