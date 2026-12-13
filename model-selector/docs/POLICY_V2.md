@@ -1,6 +1,6 @@
 # Model Selector policy v2 — MS-01 normative contract
 
-Historical v2 contract. Current assignments follow [Policy v3](../README.md#policy-v3).
+Historical v2 contract. Current assignments follow [Policy v4](POLICY_V4.md).
 
 작성일: 2026-11-19 KST. Task: `openmausbot-model-selector-improvement-20261119-v1:MS-01:b0fe8c0bf918`.
 이 문서의 MUST/금지와 코드 블록은 MS-02/03/04/05/07/08/09/10의 구현·검증 계약이다.

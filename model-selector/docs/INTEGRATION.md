@@ -1,4 +1,4 @@
-# Task Planner → Model Selector → PM, policy v3
+# Task Planner → Model Selector → PM, policy v4
 
 Planner handoff: `~/Developer/task-planner/docs/CONTRACT.md`.
 For each `handoff.tasks[]`, pass its `selector_input` unchanged to this CLI. Keep
@@ -41,16 +41,24 @@ Selector `status` values remain strictly `{"assigned", "needs_review",
 
 | Exit | Status | `reason_codes` | PM action |
 | --- | --- | --- | --- |
-| 0 | `assigned` | `user_selected_profile`, `eligible_profile_meets_rubric` | Read `selection`/`fallbacks` (`policy_version: "3"` on new assignments, original version on cache hits). Verify DAG readiness and dispatch eligibility separately. |
+| 0 | `assigned` | `user_selected_profile`, `eligible_profile_meets_rubric` | Read `selection`/`fallbacks` (`policy_version: "4"` on new assignments, original version on cache hits). Verify DAG readiness and dispatch eligibility separately. |
 | 2 | `needs_clarification` | `missing_acceptance_criteria`, `spec_not_sufficiently_clear` | Forward the returned `clarification_question` to the requirement owner. A changed task needs a new `task_id`. |
 | 2 | `needs_review` | `spec_sufficiency_uncertain`, `low_confidence_binary`, `visual_uncertain`, `score_distribution_missing`, `score_distribution_uncertain`, `uncertain_decision`, `stored_assignment_no_longer_available` | Inspect uncertain binary/score classification, missing distribution, or unavailable cached assignment. Do not silently pick a model. |
 | 2 | `unavailable` | `requested_profile_not_eligible`, `no_available_eligible_profile`, `no_profile_meets_decision_requirements` | Resolve capability tier, `gui`/tool, environment, or quota constraints. |
 | 2 | `needs_decision` | `decision_required` | Run an authorized `--live` evaluation or explicitly select an eligible `requested_profile`. |
 | 1 | `error` | `invalid_input_state_or_provider_failure` | Inspect input/configuration/state/provider connectivity. Do not dispatch. |
 
+### Interpreting a hold
+
+For a new evaluation, inspect `diagnostic.axes` and `diagnostic.action` before escalating.
+`omb-runner status --run-id ID` exposes the paused selector output under `selector_diagnostic`.
+`diagnostic.suggested_question` is optional guidance. Only `needs_clarification` carries a
+formal `clarification_question`. Follow the existing status and eligibility rules even when a
+second opinion is confident. See [Policy v4](POLICY_V4.md) for category meanings and calibration.
+
 ### Interpreting an assignment
 
-Read `assessment.spec_status` alongside `status`. Explicit selections have `not_evaluated`; rubric assignments have `sufficient`. High-impact rubric assignments include an independent-verification recommendation. PM retains the decision on verification and authorization. Review the [v3 evaluation order and resume rules](../README.md#policy-v3).
+Read `assessment.spec_status` alongside `status`. Explicit selections have `not_evaluated`; rubric assignments have `sufficient`. High-impact rubric assignments include an independent-verification recommendation. PM retains the decision on verification and authorization. Review the [v4 evaluation order and resume rules](../README.md#policy-v4).
 
 `check-candidates --packet FILE --catalog FILE [--readiness FILE] [--now EPOCH]` rechecks the saved public profile identities, task constraints and recorded tier/GUI requirements against current availability. The packet contains `task` (Selector input), `assessment` (saved assignment assessment, or an empty object for legacy rows), and `candidates` (the selected profile followed by its fallbacks). Successful output contains `candidates` in original order, possibly empty. Use the execution-time result before launching a worker. After a quota error exclude the affected quota group across executors.
 

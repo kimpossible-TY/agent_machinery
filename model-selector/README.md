@@ -1,7 +1,7 @@
 # Model Selector
 
 Small Python CLI for the Task Planner → Model Selector → PM workflow. Version 0.1
-recommends profiles under `POLICY_VERSION = "3"` and persists successful assignments;
+recommends profiles under `POLICY_VERSION = "4"` and persists successful assignments;
 it never starts a coding tool, changes an OpenMausBot model, or executes a DAG.
 
 ## Run without installing dependencies
@@ -52,13 +52,18 @@ catalog remains an example; no coding model is executed. Outputs include numeric
 `total_output_tokens`, `total_tokens`). Reused assignments retain the
 original call's counters, not new usage.
 
-## Policy v3
+## Policy v4
+
+[Hold diagnostics and calibration](docs/POLICY_V4.md) explain the new `diagnostic` and
+`spec_gap` fields. The supplemental choice shares the existing recommendation request.
+The runner exposes these fields on selector pauses. The separate
+[acceptance and EGM commands](../runner/SEMANTIC_REVIEWS.md) have their own opt-in and input scopes.
 
 Only available profiles with the required environment, tools and quota group qualify. Planned Rust builds, CI execution and remote-repository jobs require cloud placement. The local catalog contains no cloud executor. For an explicit eligible profile, the output records `assessment.spec_status = "not_evaluated"`.
 
 Automatic routing validates the provider response before applying these rules.
 
-1. Missing acceptance criteria produce a concrete clarification question. With acceptance criteria present, the sufficiency answer needs confidence of at least 0.70. A positive score of at least 0.80 can proceed. A negative score of at most 0.20 can produce a question when a specific missing decision is identified by a separate question in the same response (positive score at least 0.80 and confidence at least 0.70). Ambiguous, conflicting or unexplained judgments return `needs_review`. The supported questions cover conflicting records, retention periods and prerequisite handoff contents.
+1. Missing acceptance criteria produce a concrete clarification question. With acceptance criteria present, the sufficiency answer needs confidence of at least 0.70. A positive score of at least 0.80 can proceed. A negative score of at most 0.20 can produce a question when a specific missing decision is identified by a separate question in the same response (positive score at least 0.80 and confidence at least 0.70). Ambiguous, conflicting or unexplained judgments return `needs_review`. The original probes cover conflicting records, retention periods and prerequisite handoff contents. A high-confidence product issue can refine the generic handoff question.
 2. Each complexity and impact distribution must concentrate on a single grade (0.70), an adjacent pair (0.80), or a well-supported interior peak, using the existing v2 concentration rules. An adjacent pair qualifies at confidence 0.40 even when it also satisfies another concentration rule. Other qualifying distributions require 0.50.
 3. Compute a conservative tier for each axis using the higher of the declared score and its distribution expectation, rounded up with minimum 1. Grade-3 mass of at least 0.20 raises that axis to at least tier 3. The greater axis tier determines profile eligibility. A high impact tier (3 or higher) also recommends independent verification to the PM. The output exposes both axes so the PM can distinguish difficult work from costly failures.
 4. After tier filtering, evaluate visual uncertainty only if a non-GUI candidate remains. When the answer affects eligibility, confidence below 0.70 or a visual score strictly between 0.30 and 0.80 requires review. A score of at least 0.80 requires GUI. Explicit tool requirements always apply.
@@ -68,7 +73,7 @@ Fresh rubric assignments report `assessment.spec_status = "sufficient"`, `minimu
 
 ### Resume
 
-The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. Losing eligibility produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks retain their original order and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
+The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. Losing eligibility produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks retain their original order and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
 
 Immediately before each worker attempt the runner calls `check-candidates` with the current catalog, configured readiness and saved requirements. It also applies its run-local quota blocks and disabled profiles. Its local worker adapters accept local profiles. Cloud work needs a cloud executor.
 

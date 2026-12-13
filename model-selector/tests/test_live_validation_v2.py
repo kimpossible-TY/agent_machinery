@@ -127,7 +127,7 @@ class LiveValidationV2Tests(unittest.TestCase):
         data = json.loads(cases_path.read_text(encoding="utf-8"))
 
         self.assertEqual(data["schema_version"], 1)
-        self.assertEqual(data["policy_version"], "3")
+        self.assertEqual(data["policy_version"], "4")
         self.assertEqual(data["call_cap"], 7)
         self.assertEqual(set(data["sources"].keys()), {"MA15-CTX1", "synthetic", "NA24-R01-C1"})
         for spec in data["sources"].values():
@@ -308,7 +308,7 @@ class LiveValidationV2Tests(unittest.TestCase):
 
             cases_doc = {
                 "schema_version": 1,
-                "policy_version": "3",
+                "policy_version": "4",
                 "call_cap": 7,
                 "sources": {
                     "PTR1": {

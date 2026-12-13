@@ -43,8 +43,8 @@ class GeminiPolicyTests(unittest.TestCase):
 
     def test_local_catalog_structure_inactivity_and_removed_models(self):
         profiles = self.local_catalog["profiles"]
-        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-09-v6")
-        self.assertEqual(len(profiles), 18)
+        self.assertEqual(self.local_catalog["version"], "local-candidates-2026-12-12-v7")
+        self.assertEqual(len(profiles), 19)
         self.assertTrue(all(p["availability"] == "unknown" for p in profiles))
         self.assertEqual([p["id"] for p in profiles if p.get("fallback_only", False)], ["opencode-ergo"])
 
@@ -65,6 +65,7 @@ class GeminiPolicyTests(unittest.TestCase):
             "codex-terra",
             "codex-sol",
             "codex-sol-deep",
+            "opencode-ember",
             "opencode-deepseek-ultrafast",
             "opencode-ergo-ultrafast",
             "opencode-ergo",
@@ -116,7 +117,7 @@ class GeminiPolicyTests(unittest.TestCase):
         catalog = self.activated_catalog()
         cases = [
             ("routine", 1, ["codex-luna", "agy-hydrogen-low", "opencode-deepseek"]),
-            ("implementation", 2, ["opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
+            ("implementation", 2, ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra", "agy-hydrogen-high", "opencode-hydrogen-high"]),
             ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
             ("math", 2, ["codex-sol", "agy-neon-high"]),
@@ -277,7 +278,7 @@ class GeminiPolicyTests(unittest.TestCase):
         # Partial / Revmux-filtered catalog keeps routing_preferences while only retaining a subset of profiles
         revmux_partial = {**catalog, "profiles": [p for p in catalog["profiles"] if p["executor"] == "opencode"]}
         partial_res = route({**self.base_task, "routing_intent": "implementation"}, revmux_partial, decision_for_tier(2))
-        self.assertEqual(partial_res["selection"]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual(partial_res["selection"]["id"], "opencode-ember")
 
         partial_deep = route({**self.base_task, "routing_intent": "deep_reasoning"}, revmux_partial, decision_for_tier(3))
         self.assertEqual(partial_deep["selection"]["id"], "opencode-neon-xhigh")
@@ -298,7 +299,7 @@ class GeminiPolicyTests(unittest.TestCase):
             first = recommend(task, catalog, fixture, state)
             self.assertEqual(first["status"], "assigned")
             self.assertEqual(first["task_id"], task["task_id"])
-            self.assertEqual(first["selection"]["id"], "opencode-deepseek-ultrafast")
+            self.assertEqual(first["selection"]["id"], "opencode-ember")
             self.assertTrue(first["simulation"])
             self.assertFalse(first["execution_authorized"])
 
@@ -315,7 +316,7 @@ class GeminiPolicyTests(unittest.TestCase):
 
             # Previously selected profile becomes unavailable -> needs_review
             for p in catalog["profiles"]:
-                if p["id"] == "opencode-deepseek-ultrafast":
+                if p["id"] == "opencode-ember":
                     p["availability"] = "unavailable"
             with patch("model_selector.cli.read_api_key") as read_key, \
                  patch("model_selector.cli.evaluate") as api:

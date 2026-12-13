@@ -697,7 +697,7 @@ def load_and_verify_cases(
             cases_sha256=cases_sha256,
             cases_manifest_verified=cases_manifest_verified,
         )
-    if cases_doc.get("schema_version") != 1 or cases_doc.get("policy_version") not in ("2", "3"):
+    if cases_doc.get("schema_version") != 1 or cases_doc.get("policy_version") not in ("2", "3", "4"):
         raise CasesValidationError(
             "cases_unsupported_version",
             cases_sha256=cases_sha256,

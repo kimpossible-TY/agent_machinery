@@ -251,7 +251,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
         self.tier_by_id = {p["id"]: p["capability_tier"] for p in self.catalog["profiles"]}
 
     def assert_unassigned(self, result, expected_status, expected_reason):
-        self.assertEqual(result["policy_version"], "3")
+        self.assertEqual(result["policy_version"], "4")
         self.assertEqual(result["status"], expected_status)
         self.assertEqual(result["reason_codes"], [expected_reason])
         self.assertNotIn("selection", result)
@@ -267,7 +267,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
         expected_reason="eligible_profile_meets_rubric",
         response=None,
     ):
-        self.assertEqual(result["policy_version"], "3")
+        self.assertEqual(result["policy_version"], "4")
         self.assertEqual(result["status"], "assigned")
         self.assertEqual(result["reason_codes"], [expected_reason])
         self.assertIs(result["execution_authorized"], False)
@@ -289,7 +289,7 @@ class UncertaintyPolicyV2Tests(unittest.TestCase):
                 self.assertGreaterEqual(selected_tier, 3)
 
     def test_named_constants_match_policy_v2(self):
-        self.assertEqual(POLICY_VERSION, "3")
+        self.assertEqual(POLICY_VERSION, "4")
         self.assertEqual(SPEC_SUFFICIENT_MIN_NOUL, 0.80)
         self.assertEqual(BINARY_MIN_CONFIDENCE, 0.70)
         self.assertEqual(SCORE_MIN_CONFIDENCE, 0.50)

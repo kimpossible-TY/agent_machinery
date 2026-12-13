@@ -86,26 +86,26 @@ class OpenGatewayPricingTests(unittest.TestCase):
         cat = self._activated()
         reordered = resolve_catalog(cat, None, pricing=promo_snap)
         impl = reordered["routing_preferences"]["implementation"]
-        self.assertEqual(impl[:3], ["opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-terra"])
+        self.assertEqual(impl[:4], ["opencode-ember", "opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-terra"])
         self.assertIn("+ogprice:", reordered["version"])
 
         task = {**self.base_task, "routing_intent": "implementation"}
         res_promo = route(task, reordered, _decision_tier2())
-        self.assertEqual(res_promo["selection"]["id"], "opencode-ergo-ultrafast")
-        self.assertEqual(res_promo["fallbacks"][0]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual(res_promo["selection"]["id"], "opencode-ember")
+        self.assertEqual(res_promo["fallbacks"][0]["id"], "opencode-ergo-ultrafast")
 
-        # 2. If Ergo drops to 50% off ($0.50 / $1.50 / $0.015), DeepSeek automatically reclaims #1.
+        # 2. If Ergo drops to 50% off ($0.50 / $1.50 / $0.015), DeepSeek leads the OpenGateway candidates.
         post_promo_snap = parse_models_api_payload(
             _api_payload("0.0000005", "0.0000015", "0.000000015", "2026-12-15T00:00:00Z"),
             fetched_at=2000,
         )
         reverted = resolve_catalog(cat, None, pricing=post_promo_snap)
         self.assertEqual(
-            reverted["routing_preferences"]["implementation"][:3],
-            ["opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra"],
+            reverted["routing_preferences"]["implementation"][:4],
+            ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra"],
         )
         res_post = route(task, reverted, _decision_tier2())
-        self.assertEqual(res_post["selection"]["id"], "opencode-deepseek-ultrafast")
+        self.assertEqual(res_post["selection"]["id"], "opencode-ember")
 
     def test_unavailable_ergo_falls_back_to_deepseek_even_when_cheaper(self):
         promo_snap = parse_models_api_payload(
@@ -147,9 +147,9 @@ class OpenGatewayPricingTests(unittest.TestCase):
         }
         reordered = apply_opengateway_pricing(cat, snap)
         impl = reordered["routing_preferences"]["implementation"]
-        # Tier 1 eco stays at the end; only Tier 2 OpenGateway models swap in slots 0..1.
-        self.assertEqual(impl[0], "opencode-ergo-ultrafast")
-        self.assertEqual(impl[1], "opencode-deepseek-ultrafast")
+        # Tier 1 eco stays at the end; only Tier 2 OpenGateway models swap in slots 1..2.
+        self.assertEqual(impl[1], "opencode-ergo-ultrafast")
+        self.assertEqual(impl[2], "opencode-deepseek-ultrafast")
         self.assertEqual(impl[-1], "opencode-deepseek-eco")
 
     def test_cache_invalidates_on_until_expiry_and_fails_safe_offline(self):

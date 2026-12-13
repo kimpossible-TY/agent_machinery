@@ -106,7 +106,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Recommend an execution profile; never execute tasks")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    rec = sub.add_parser("recommend")
+    rec = sub.add_parser("recommend", allow_abbrev=False)
     rec.add_argument("--task", required=True)
     rec.add_argument("--catalog", required=True)
     group = rec.add_mutually_exclusive_group()

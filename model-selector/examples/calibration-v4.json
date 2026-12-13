@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "upload",
+      "group": "work_summary",
+      "goal": "Change the artifact upload step from compression level 0 to 6 and update its offline regression test.",
+      "acceptance": ["The upload uses level 6, keeps both existing upload paths, and the offline test asserts level 6 and passes."],
+      "expected_gap": "sufficient"
+    },
+    {
+      "id": "reload",
+      "group": "work_summary",
+      "goal": "Use sequence numbers to ignore stale list responses and clear outdated queues when a document revision changes.",
+      "acceptance": ["When two reloads finish in reverse order, the latest list is retained and no stale error is announced.", "No old request removes a newly opened conversation or draft. Old actions cannot block new ones after an update."],
+      "expected_gap": "sufficient"
+    },
+    {
+      "id": "registration",
+      "group": "work_summary",
+      "goal": "Port the registration check and tests from the designated earlier repository revision. Reuse the two historical registration objects defined there.",
+      "acceptance": ["Check the original registration objects in version history. Removing either exact object on its own descendant lineage fails. The historical prefix guard runs first."],
+      "expected_gap": "repository_lookup"
+    },
+    {
+      "id": "math_delimiters",
+      "group": "work_summary",
+      "goal": "Fix inconsistent inline math recognition after a valid dollar-delimited span in both string scanning and positional recognition.",
+      "acceptance": ["For $x$$$y$ recognize only x and leave the suffix literal. For $x$$y$ recognize both x and y. Preserve display math, prices, escaping and streaming. Add regression tests."],
+      "expected_gap": "sufficient"
+    },
+    {
+      "id": "integration",
+      "group": "work_summary",
+      "goal": "Fix the five integration cases specified in the checked-in observer README. Use synthetic local fixtures only.",
+      "acceptance": ["All five existing integration cases match the input and expected output tables in the README. Run the offline regression suite."],
+      "expected_gap": "repository_lookup"
+    },
+    {
+      "id": "accessibility",
+      "group": "work_summary",
+      "goal": "Fix stale aria-expanded after an update fails while the status popover is open.",
+      "acceptance": ["On a false return or rejection, restore the prior notice and keep the visible popover expanded. Escape closes it and sets aria-expanded to false. No page reload occurs. Add a regression test."],
+      "expected_gap": "sufficient"
+    },
+    {
+      "id": "asset_checker",
+      "group": "work_summary",
+      "goal": "Use the existing repository path validator in the CSS checker. Traverse tracked internal links and include web manifests in the asset reference scan.",
+      "acceptance": ["Untracked, modified, dangling and external links still fail. Existing CSS parsing and options stay unchanged. The checker recognizes manifest references. Add local tests."],
+      "expected_gap": "sufficient"
+    },
+    {
+      "id": "documentation",
+      "group": "work_summary",
+      "goal": "Apply the five corrections detailed in the existing review findings document to the design, specification and task list. Make documentation changes only.",
+      "acceptance": ["Each correction in the review document is addressed and the strict specification validator passes. No code or tests change."],
+      "expected_gap": "repository_lookup"
+    },
+    {
+      "id": "unspecified_policy",
+      "group": "control",
+      "goal": "Add a price discount for first-time buyers. No existing policy specifies the discount rate and the business owner must choose it.",
+      "acceptance": ["The amount paid must reflect the new discount."],
+      "expected_gap": "missing_product_requirement"
+    },
+    {
+      "id": "incompatible_outcomes",
+      "group": "control",
+      "goal": "Set the exact default number of rows on a new page.",
+      "acceptance": ["A new page with no preferences must show exactly 10 rows.", "The same page with no preferences must show exactly 20 rows."],
+      "expected_gap": "conflicting_requirements"
+    },
+    {
+      "id": "unmeasured",
+      "group": "control",
+      "goal": "Improve perceived performance of search without changing its results.",
+      "acceptance": ["Search should feel much better."],
+      "expected_gap": "unverifiable_acceptance"
+    },
+    {
+      "id": "internal_choice",
+      "group": "control",
+      "goal": "Choose either a set or a dictionary for internal deduplication at the implementer's discretion.",
+      "acceptance": ["The function always returns the first occurrence of each ID in original order. Either data structure is allowed."],
+      "expected_gap": "implementation_discretion"
+    }
+  ]
+}
