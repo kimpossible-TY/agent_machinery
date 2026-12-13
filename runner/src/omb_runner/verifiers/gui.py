@@ -104,6 +104,10 @@ def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: di
         return None
     return (repo_root / rp).resolve()
 
+
+DEFAULT_GUI_OWNER = "omb-runner-gui"
+
+
 def _prepare_bound_acceptance_plan(
     config: RunnerConfig,
     *,
@@ -575,7 +579,7 @@ def _run_gui_verify(
             config,
             plan_src=plan_src,
             run=run,
-            default_owner="omb-runner-gui",
+            default_owner=DEFAULT_GUI_OWNER,
             artifact_id=artifact_id,
             reports_dir=reports_dir,
         )

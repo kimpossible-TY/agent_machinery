@@ -188,10 +188,16 @@ class MergeGuiTest(unittest.TestCase):
     def test_registered_visual_only_review_needs_no_click(self):
         self._check_registered_gui("web_visual")
 
-    def _check_registered_gui(self, mode):
+    def test_registered_gui_binds_missing_owner_like_runner(self):
+        self._check_registered_gui("browser_interaction", omit_owner=True)
+
+    def _check_registered_gui(self, mode, omit_owner=False):
         import hashlib
         import test_gui_verifiers as gui
         self.git("switch", "-q", "-c", "local-base", self.base_sha)
+        if omit_owner:
+            self.plan["cases"][0].pop("owner")
+            self.commit("plan.json", json.dumps(self.plan))
         if mode == "web_visual":
             self.plan["features"][0]["required_modes"] = [mode]
             self.plan["cases"][0]["mode"] = mode
@@ -222,7 +228,7 @@ subprocess.run(["agent-desktop","snapshot","--app","Demo","-i"],check=True)
 if bound_plan["cases"][0]["mode"] == "browser_interaction":
     subprocess.run(["agent-desktop","click","--app","Demo","@1"],check=True)
 subprocess.run(["agent-desktop","screenshot","--app","Demo","-o",str(shot)],check=True)
-row = dict(id="open", status="passed", owner="dogfood-eater", mode=bound_plan["cases"][0]["mode"],
+row = dict(id="open", status="passed", owner=bound_plan["cases"][0]["owner"], mode=bound_plan["cases"][0]["mode"],
            revision=cur_sha, artifact_id=artifact_id, contract_sha256=contracts["open"],
            assignment_ref="fixture", result_ref="fixture", observed="Page displayed",
            observed_at="2026-12-13T00:00:00Z", evidence=[str(shot)])

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from . import integrations, repo_profile, store, verifiers
-from .verifiers.gui import capture_digest
+from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
 
 
 def policy_commit(config, repo, base):
@@ -121,7 +121,8 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact):
         return {"reason": "invalid_gui_build"}
     plan_file, plan, contracts, error = verifiers._prepare_bound_acceptance_plan(
-        config, plan_src=source, run={"current_sha": sha}, default_owner=role,
+        config, plan_src=source, run={"current_sha": sha},
+        default_owner=DEFAULT_GUI_OWNER if spec.get("runner_gui_profile") else role,
         artifact_id=artifact, reports_dir=tmp,
     )
     if (error or not contracts or plan.get("target_surface") not in ("browser", "native", "mixed")
