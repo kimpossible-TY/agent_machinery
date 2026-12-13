@@ -15,7 +15,7 @@ from dispatch import current_hint, dispatch
 from dots_webhook import post, signed_request, signing_key, target
 from mcp_stdio import decode_json
 from reader import ObserverError
-from server import RpcServer, MAX_REQUEST_BYTES, _error
+from server import RpcServer, MAX_REQUEST_BYTES, _error, rpc_envelope
 
 NAME = "runner.approval_recheck"
 FILTER = {"project": "lagrangian"}
@@ -242,14 +242,11 @@ class Dots:
                 db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?)", (sid, eid, count, due, status))
 
     def handle(self, message):
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            return _error(None, -32600, "invalid_request")
-        method = message.get("method")
-        ident = message.get("id")
-        if "id" not in message:
-            return None
-        if type(ident) not in (str, int) or not isinstance(method, str):
-            return _error(None, -32600, "invalid_request")
+        dispatch_request, reply = rpc_envelope(message)
+        if not dispatch_request:
+            return reply
+        method = message["method"]
+        ident = message["id"]
         try:
             if method == "events/list":
                 result = {"events": [EVENT]}

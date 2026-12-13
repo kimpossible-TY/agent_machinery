@@ -12,7 +12,7 @@ from dots_gateway import NAME, FILTER, iso, validate_subscription, read_body
 from dots_webhook import signed_request, target
 from mcp_stdio import decode_json
 from reader import _safe_run_id
-from server import _error
+from server import _error, rpc_envelope
 
 TTL = 120
 MAX_BODY = 16384
@@ -136,14 +136,13 @@ class Relay:
         return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
 
     def rpc(self, request):
-        ident = request.get("id")
-        method = request.get("method")
+        dispatch_request, reply = rpc_envelope(request)
+        if not dispatch_request:
+            return reply
+        method = request["method"]
+        ident = request["id"]
         params = request.get("params", {})
-        if request.get("jsonrpc") != "2.0" or not isinstance(method, str):
-            return _error(None, -32600, "invalid_request")
-        if "id" not in request and method == "notifications/initialized":
-            return None
-        if type(ident) not in (str, int) or not isinstance(params, dict):
+        if not isinstance(params, dict):
             return _error(None, -32600, "invalid_request")
         if method == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {"events": {}, "tools": {}},

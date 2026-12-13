@@ -16,7 +16,6 @@ from dots_webhook import signed_request, target
 from dots_gateway import iso, validate_subscription
 from mcp_stdio import decode_json
 from relay_client import MacPublisher
-from server import _error
 
 
 class PairedEvents(Relay):
@@ -58,12 +57,6 @@ class PairedEvents(Relay):
                 and self.reader._source_key() == json.loads(self.binding)[2])
 
     def rpc(self, request):
-        if not isinstance(request,dict) or not isinstance(request.get('params',{}),dict):
-            return _error(None,-32600,'invalid_request')
-        method = request.get('method')
-        if method not in ('initialize','ping','notifications/initialized','tools/list',
-                          'events/list','events/subscribe','events/unsubscribe'):
-            return _error(request.get('id'), -32601, 'method_not_found')
         with self.guard:
             return super().rpc(request)
 

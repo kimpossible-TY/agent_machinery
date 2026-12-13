@@ -26,6 +26,11 @@ class MemoryVault:
 
 
 class RelayTests(ObserverTestBase):
+    def test_notifications_do_not_dispatch_or_reply(self):
+        for method in ("notifications/cancelled", "unknown", "events/subscribe"):
+            message = dict(jsonrpc="2.0", method=method, params={})
+            self.assertEqual(self.call("/mcp", encode(message), "supervisor"), (202, None))
+
     def setUp(self):
         super().setUp()
         sockets = patch("socket.socket", side_effect=AssertionError("network forbidden"))

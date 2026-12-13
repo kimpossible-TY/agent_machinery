@@ -36,6 +36,11 @@ class PairTests(ObserverTestBase):
                 handler.send_error.assert_called_once_with(400)
                 handler.server.agent.rpc.assert_not_called()
 
+    def test_notifications_do_not_dispatch_or_reply(self):
+        for method in ("notifications/cancelled", "unknown", "events/subscribe"):
+            message = dict(jsonrpc="2.0", method=method, params={})
+            self.assertIsNone(self.app.rpc(message))
+
     def setUp(self):
         super().setUp()
         self.sent=[]
