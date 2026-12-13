@@ -1,0 +1,112 @@
+import base64
+import json
+import os
+import secrets
+from test_observer import ObserverTestBase, NOW
+from test_relay import MemoryVault
+from paired_events import PairedEvents, NAME, FILTER, encode
+
+
+class PairTests(ObserverTestBase):
+    def setUp(self):
+        super().setUp()
+        self.sent=[]
+        self.vault=MemoryVault()
+        self.rootdir=self.tmpdir/'supervisor'
+        self.rootdir.mkdir(mode=0o700)
+        self.app=self.make()
+        self.params=dict(name=NAME,arguments=FILTER,delivery={'mode':'webhook',
+            'url':'https://chatgpt.com/mock','secret':self.new()})
+        (self.rootdir/'enabled').touch()
+
+    def make(self,agent='supervisor',tunnel='first'):
+        return PairedEvents(self.rootdir,agent,tunnel,self.reader(),self.vault,self.callback,self.clock.time)
+
+    def new(self):
+        return 'whsec_'+base64.b64encode(secrets.token_bytes(32)).decode()
+
+    def callback(self,host,url,raw,headers):
+        obj=json.loads(raw)
+        if 'challenge' in obj:
+            return 200,encode({'challenge':obj['challenge']})
+        self.sent.append(obj['data'])
+        return 200,b''
+
+    def call(self,method,params=None):
+        return self.app.rpc(dict(jsonrpc='2.0',method=method,id=1,params=params or self.params))
+
+    def enroll(self):
+        arm=self.rootdir/'enroll'
+        arm.touch()
+        os.utime(arm,(NOW,NOW))
+        self.assertIn('result',self.call('events/subscribe'))
+        self.app.probe()
+        return self.sent.pop()['run_id']
+
+    def test_binding(self):
+        self.assertIn('error',self.call('events/subscribe'))
+        marker=self.enroll()
+        self.paused_run('before',updated_at=NOW-1)
+        self.app.tick()
+        self.assertFalse(self.sent)
+        with self.assertRaises(ValueError):self.app.confirm('other')
+        self.app.confirm(marker)
+        self.clock.now+=2
+        self.paused_run('new',updated_at=NOW+2)
+        self.app.tick()
+        self.app=self.make()
+        self.app.tick()
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(set(self.sent[0]),{'run_id','occurrence'})
+        self.assertEqual(self.sent[0]['run_id'],'new')
+        for args in [('muse','first'),('supervisor','other')]:
+            with self.assertRaises(ValueError):self.make(*args)
+        self.assertEqual(self.call('tools/list')['result']['tools'],[])
+        self.assertIn('error',self.call('tools/call',{'name':'get_run'}))
+
+    def test_revoke(self):
+        self.app.confirm(self.enroll())
+        bad=self.params|{'delivery':self.params['delivery']|{'url':'https://chatgpt.com/other'}}
+        self.assertIn('error',self.call('events/subscribe',bad))
+        self.assertIn('error',self.call('events/unsubscribe',bad))
+        self.assertIsNotNone(self.app.bound())
+        (self.rootdir/'enabled').unlink()
+        self.assertFalse(self.app.live())
+        self.call('events/unsubscribe')
+        self.assertIsNone(self.app.bound())
+        self.assertIn('error',self.call('events/subscribe'))
+
+    def test_rotation_and_timeout(self):
+        marker=self.enroll()
+        self.clock.now+=301
+        with self.assertRaises(ValueError):self.app.confirm(marker)
+        self.app.probe()
+        self.app.confirm(self.sent.pop()['run_id'])
+        self.params['delivery']['secret']=self.new()
+        self.assertIn('error',self.call('events/subscribe'))
+        self.assertIsNone(self.app.bound())
+
+    def test_separate_recipient_and_renewal(self):
+        supervisor = self.app
+        self.app.confirm(self.enroll())
+        before = self.app.bound()
+        self.assertIn('result', self.call('events/subscribe'))
+        self.assertEqual(before, self.app.bound())
+        self.rootdir = self.tmpdir/'muse'
+        self.rootdir.mkdir(mode=0o700)
+        self.app = self.make('muse','second')
+        self.assertIsNone(self.app.bound())
+        self.app.confirm(self.enroll())
+        self.assertFalse(self.app.live())
+        self.assertNotEqual(self.app.principal, supervisor.principal)
+        self.assertIn('result', self.call('events/unsubscribe'))
+        self.assertIsNone(self.app.bound())
+        self.assertEqual(before, supervisor.bound())
+        self.assertTrue(supervisor.live())
+
+    def test_subscription_expiration(self):
+        self.params['ttlMs']=1000
+        self.app.confirm(self.enroll())
+        self.clock.now+=1
+        self.assertIsNone(self.app.bound())
+        self.assertIn('error',self.call('events/subscribe'))

@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Publish the GUI-only GitHub status without checking out or executing PR contents."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from omb_runner import merge_gui, repo_profile, verification_policy
+from omb_runner.config import RunnerConfig
+
+REPO = "kimpossible-TY/Lagrangian"
+LOCAL = (Path.home() / "Developer/lagrangian").resolve()
+CONTEXT = "omb-runner/gui-acceptance"
+
+
+def command(*args):
+    return subprocess.check_output(args, timeout=90, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def api(path, *args):
+    return json.loads(command("gh", "api", "--hostname", "github.com", "repos/" + REPO + "/" + path, *args))
+
+
+def git(*args):
+    return command("git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(LOCAL), *args)
+
+
+def current(number):
+    pr = api(f"pulls/{number}")
+    if (pr["state"] != "open" or pr["base"]["ref"] != "main"
+            or pr["base"]["repo"]["full_name"] != REPO):
+        raise ValueError("not an open main PR")
+    values = (pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
+    if any(not isinstance(s, str) or not re.fullmatch("[a-f0-9]{40}", s) for s in values):
+        raise ValueError("waiting for the merge candidate")
+    return values
+
+
+def evaluate(config, base, head, candidate):
+    if git("rev-list", "--parents", "-1", candidate).decode().split() != [candidate, base, head]:
+        raise ValueError("unexpected merge parents")
+    if git("merge-base", base, head).strip().decode() != base:
+        return "pending", "Update the branch to the latest main"
+    if git("rev-parse", candidate + "^{tree}") != git("rev-parse", head + "^{tree}"):
+        raise ValueError("merge tree differs from PR head")
+    policy_ref = merge_gui.policy_commit(config, LOCAL, base)
+    profile = repo_profile.load_merge_policy_profile(LOCAL, policy_ref)
+    paths = [os.fsdecode(p) for p in git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+                                      "--name-only", "-z", base, candidate, "--").split(b"\0") if p]
+    plan = verification_policy.build_plan(profile["verification_policy"], stage="merge",
+                                           changed_paths=paths, review_base=base)
+    specs = [v for v in plan["verification_specs"] if v.get("required", True)
+             and v["strategy"] in ("gui-external", "gui-background", "gui-live")]
+    if not specs:
+        return "success", "No mandatory GUI cases in the trusted merge policy for this diff"
+    identity = dict(base_sha=base, candidate_sha=candidate, policy_commit=policy_ref)
+    with closing(sqlite3.connect(config.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs)
+    for spec in specs:
+        proof = checks.get(spec["role"]) or {}
+        if (proof.get("verdict") != "pass" or proof.get("checked_sha") != candidate
+                or not proof.get("evidence") or not proof.get("sha256") or proof.get("unverified_items")):
+            return "pending", "Independent GUI evidence required for merge candidate " + candidate
+    return "success", "Independent GUI acceptance verified for merge candidate " + candidate
+
+
+def publish(number, sha, state, description):
+    rows = api(f"commits/{sha}/statuses?per_page=100")
+    previous = next((s for s in rows if s["context"] == CONTEXT), {})
+    if (previous.get("state") == state and previous.get("description") == description
+            and (previous.get("creator") or {}).get("login") == "kimpossible-TY"):
+        return
+    print(f"Publishing PR {number} {sha}: {state} ({description})")
+    response = api(f"statuses/{sha}", "--method", "POST", "-f", "context=" + CONTEXT,
+                   "-f", "state=" + state, "-f", "description=" + description,
+                   "-f", f"target_url=https://github.com/{REPO}/pull/{number}/checks")
+    if response["state"] != state or response["context"] != CONTEXT:
+        raise ValueError("status not confirmed")
+
+
+def process(config, number, write):
+    base, head, candidate = current(number)
+    try:
+        if not git("rev-parse", "--verify", "--quiet", candidate + "^{commit}").strip():
+            raise ValueError("missing object")
+    except subprocess.CalledProcessError:
+        git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            "--no-auto-maintenance", "https://github.com/" + REPO + ".git", f"refs/pull/{number}/merge")
+    try:
+        state, description = evaluate(config, base, head, candidate)
+    except (ValueError, OSError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        print(f"PR {number}: {exc}", file=sys.stderr)
+        state, description = "error", "GUI policy or evidence could not be verified"
+    if not write:
+        print(json.dumps(dict(pr=number, base=base, head=head, candidate=candidate, state=state, reason=description)))
+    if write:
+        if current(number) != (base, head, candidate) or api("git/ref/heads/main")["object"]["sha"] != base:
+            raise ValueError("candidate moved")
+        # GitHub rulesets may enforce the PR head even when the UI displays the
+        # test merge status. Success requires both exact parents and identical trees.
+        for sha in (candidate, head):
+            publish(number, sha, state, description)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pr", type=int)
+    parser.add_argument("--publish", action="store_true")
+    args = parser.parse_args()
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    config = RunnerConfig.from_env()
+    if args.pr:
+        numbers = [args.pr]
+    else:
+        pages = json.loads(command("gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+                                   f"repos/{REPO}/pulls?base=main&state=open&per_page=100"))
+        numbers = [pr["number"] for page in pages for pr in page if not pr["draft"]]
+    failed = False
+    for n in numbers:
+        try:
+            process(config, n, args.publish)
+        except (ValueError, OSError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            failed = True
+            print(f"PR {n}: {exc}", file=sys.stderr)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,6 +2,8 @@
 from contextlib import closing
 from datetime import datetime
 import json
+import os
+import stat
 from pathlib import Path
 import sqlite3
 import sys
@@ -316,6 +318,39 @@ def _pipeline_strip(item: dict) -> str:
     return " → ".join(parts)
 
 
+def _quality_line():
+    """Optional, read-only trend. Only render bounded numbers and constant labels."""
+    path = os.getenv("OMB_DECISION_REPORT")
+    if not path:
+        return None
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
+                return None
+            data = json.loads(f.read(2_000_000))
+        if data.get("schema_version") != 1:
+            return None
+        for mode in ("live", "shadow", "fixture"):
+            key = "selector/"+mode
+            rows = data["fixed_trends"].get(key, [])[-3:]
+            if not rows:
+                continue
+            if any(type(row["n"]) is not int or not 0 < row["n"] <= 5000 or
+                   any(type(row[k]) not in (int,float) or not 0 <= row[k] <= 1
+                       for k in ("baseline", "candidate")) for row in rows):
+                return None
+            label = mode.upper()
+            if mode != "fixture" and data["latest"][key]["independent"] is not True:
+                label += "/SYNTHETIC"
+            def series(k):
+                return " → ".join(f"{r[k]:.0%}" for r in rows)
+            return (f" Decision [{label}] fixed n={rows[-1]['n']}  "
+                    f"Gemini {series('baseline')}  candidate {series('candidate')}")
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError):
+        return None
+
+
 def render_list_lines(snapshot: dict, *, active_only: bool = False) -> list[str]:
     now = snapshot["observed_at"]
     c = snapshot["counts"]
@@ -324,6 +359,9 @@ def render_list_lines(snapshot: dict, *, active_only: bool = False) -> list[str]
         f"omb-runner dashboard  |  {mode}  |  active={c['active']} paused={c['paused']} done={c['done']} blocked={c['blocked']}  |  {format_timestamp(now, now=now)}",
         "-" * 104,
     ]
+    trend = _quality_line()
+    if trend:
+        lines.append(trend)
     if not snapshot["db_exists"]:
         lines.append("  (runner DB not initialized yet — start a run with `omb-runner start ...`)")
         return lines
@@ -477,7 +515,7 @@ def _run_curses(config: RunnerConfig, *, initial_run_id: str | None, active_only
                     f"{format_timestamp(snapshot['observed_at'], now=snapshot['observed_at'])}"
                 )
                 _safe_addnstr(stdscr, 0, 0, header, max_x - 1, curses.A_BOLD)
-                _safe_addnstr(stdscr, 1, 0, "─" * max(1, max_x - 1), max_x - 1)
+                _safe_addnstr(stdscr, 1, 0, _quality_line() or "─" * max(1, max_x - 1), max_x - 1)
 
                 col_hdr = f"  {'ST':2}  {'RUN_ID':28}  {'STATE':15}  {'STEP':26}  {'STARTED':11}  {'ELAPSED':8}  {'R':3}"
                 _safe_addnstr(stdscr, 2, 0, col_hdr, max_x - 1, curses.A_DIM)

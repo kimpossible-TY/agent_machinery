@@ -19,6 +19,13 @@ def _run_gui_external(
     spec: dict,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     role = spec["role"]
+    if ctx.get("merge_candidate") and spec.get("required", True):
+        # Only the independent, base-scoped check can satisfy an external merge role.
+        check = ctx.get("merge_gui", {}).get(role)
+        if check and check.get("verdict") == "pass":
+            ctx["verification_results"][role] = check
+            return [], "done", None
+        return [], "paused_approval", "awaiting_external_gui_verification"
     ap = ctx.get("acceptance_plan_path")
     ar = ctx.get("acceptance_results_path")
 
@@ -155,6 +162,25 @@ def _prepare_bound_acceptance_plan(
     if not isinstance(contracts, dict):
         contracts = {}
     return effective_path, bound_plan, {str(k): str(v) for k, v in contracts.items()}, None
+
+def capture_digest(rows, artifacts_dir):
+    """Bind successful cases to their local screenshots without following external paths."""
+    digest = hashlib.sha256()
+    for row in rows:
+        if row.get("status") != "passed":
+            continue
+        found = False
+        for ref in row.get("evidence", []):
+            path = (artifacts_dir / ref).resolve()
+            if path.is_relative_to(artifacts_dir.resolve()) and path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                if not path.is_file() or not path.stat().st_size:
+                    return None
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                found = True
+        if not found:
+            return None
+    return digest.hexdigest()
+
 
 def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[str]:
     """Ensure local screenshot/artifact references cited by passed cases actually exist and are non-empty."""
@@ -404,7 +430,7 @@ def _run_gui_verify(
                 "findings": [],
                 "checked_sha": run["current_sha"],
                 "evidence": ev,
-                "unverified_items": [],
+                "unverified_items": [f"{role}:skipped"] if ctx.get("merge_candidate") and spec.get("required", True) else [],
                 "next_action": None,
             }
             ctx["verification_results"] = results
@@ -887,5 +913,16 @@ def _run_gui_verify(
         "gui_backend": backend.name,
         "gui_mode": mode,
     }
+    if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
+            and artifact_rel and trace_audit.observation_calls and trace_audit.action_calls
+            and out.get("checked_sha") == run["current_sha"] and not unverified_items):
+        # Stored by the verifier, never taken from model-supplied proof fields.
+        results[role]["gui_receipt"] = {
+            "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
+            "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
+            "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
+            "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
+            "attempt": attempt,
+        }
     ctx["verification_results"] = results
     return attempt_records, "done", None

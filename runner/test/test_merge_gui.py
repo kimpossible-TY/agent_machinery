@@ -1,0 +1,200 @@
+"""Exercise the installed-style entry point with isolated repositories and test keys."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from test_github_merge_gate import GATE
+
+import test_merge_policy_gate as fixtures
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class MergeGuiTest(unittest.TestCase):
+    git = fixtures.MergePolicyGateTest.git
+    commit = fixtures.MergePolicyGateTest.commit
+    profile = fixtures.MergePolicyGateTest.profile
+    merge_review = fixtures.MergePolicyGateTest.merge_review
+
+    def runner(self, *args):
+        proc = subprocess.run(
+            [ROOT / "runner/bin/omb-runner", "--state-dir", self.state, "--db", self.state / "db", *args],
+            env={**os.environ, "AGENT_MACHINERY_ROOT": str(ROOT),
+                 "OMB_DEFAULT_READINESS": str(self.state / "no-readiness")}, capture_output=True, text=True,
+        )
+        self.assertTrue(proc.stdout, proc.stderr)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def setUp(self):
+        fixtures.MergePolicyGateTest.setUp(self)
+        self.git("switch", "-q", "main")
+        self.plan = dict(schema_version=1, stage="design", project_id="fixture", plan_id="reader",
+                         task_id="pgr", target_surface="browser",
+                         features=[dict(id="reader", required_modes=["browser_interaction"])],
+                         cases=[dict(id="open", task_ref="tasks.md#1", feature_id="reader",
+                                     owner="dogfood-eater", role="gui-background", mode="browser_interaction", steps=["Open page"],
+                                     expected=["Page displayed"], preconditions=["Ready"])])
+        self.commit("plan.json", json.dumps(self.plan))
+        profile = self.profile()
+        profile["invariant_rules"] = [dict(name="openspec_task_evidence", scope="push",
+                                           when_paths=["openspec/**"], commands=["exit 1"], enforcement="warn")]
+        policy = profile["verification_policy"]
+        policy["documentation_paths"].append("openspec/**")
+        policy["stages"]["merge"]["rules"] = [
+            dict(name="reader", when_paths=["openspec/changes/pgr/**"],
+                 verifiers=[dict(role="dogfood-eater", strategy="gui-external", acceptance_plan_path="plan.json")])]
+        self.base_sha = self.commit(".omb-runner.json", json.dumps(profile))
+        self.git("switch", "-q", "-C", "candidate")
+        self.sha = self.commit("openspec/changes/pgr/tasks.md", "- [ ] External GUI acceptance")
+        root = self.state / "merge-gui"
+        self.folder = root / self.sha / "dogfood-eater"
+        self.folder.mkdir(parents=True)
+        self.key = self.state / "test-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key], check=True)
+        (root / "allowed_signers").write_text("dogfood-eater " + self.key.with_suffix(".pub").read_text())
+        artifact = "sha256:" + "b" * 64
+        (self.folder / "artifact-id").write_text(artifact)
+        bound = dict(self.plan, stage="bound", revision=self.sha, artifact_id=artifact)
+        plan_path = self.state / "bound.json"
+        plan_path.write_text(json.dumps(bound))
+        check = subprocess.check_output([ROOT / "common-tools/bin/omb-common", "acceptance-check",
+                                         "--plan", plan_path])
+        contract = json.loads(check)["result"]["case_contract_sha256"]["open"]
+        self.report = {k: bound[k] for k in ("schema_version", "project_id", "plan_id", "task_id",
+                                             "revision", "target_surface", "artifact_id")}
+        self.report.update(base_sha=self.base_sha, evidence_verified=True, verdict="pass", cases=[
+            dict(id="open", status="passed", owner="dogfood-eater", mode="browser_interaction",
+                 revision=self.sha, artifact_id=artifact, contract_sha256=contract,
+                 assignment_ref="fixture", result_ref="fixture", observed="Page displayed",
+                 observed_at="2026-12-13T00:00:00Z", evidence=["fixture://screenshot"])])
+
+    def sign(self, report):
+        path = self.folder / "results.json"
+        path.write_text(json.dumps(report))
+        path.with_suffix(".json.sig").unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "omb-merge-gui", "-f", self.key, path],
+                       check=True)
+
+    def blocked(self, sha):
+        code, out = self.merge_review(sha)
+        self.assertEqual((code, out.get("state")), (1, "BLOCKED"), out)
+        self.assertFalse(out["gate_summary"]["passed"])
+        self.assertEqual(out["gate_summary"]["failures"][0]["gate"], "merge_gui")
+        return out["gate_summary"]["failures"][0]["reason"]
+
+    def test_pr67_warn_push_and_done_pr_do_not_grant_merge(self):
+        code, pr = self.runner("review", "--repo", str(self.repo), "--stage", "pr", "--base", self.base_sha)
+        self.assertEqual((code, pr.get("state")), (0, "DONE"), pr)
+        code, push = self.runner("verify-push", "--repo", str(self.repo), "--sha", self.sha)
+        self.assertEqual((code, push.get("passed")), (0, True), push)
+        self.assertEqual(push["warnings"][0]["rule"], "openspec_task_evidence")
+        self.assertEqual(push["invariant_results"][0]["exit_code"], 1)
+        self.blocked(self.sha)
+        self.assertFalse(self.test_marker.exists())
+        self.sign(self.report)
+        code, out = self.merge_review(self.sha)
+        self.assertEqual((code, out.get("state")), (0, "DONE"), out)
+        self.assertTrue(out["gate_summary"]["passed"])
+        self.assertEqual(out["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]["checked_sha"], self.sha)
+        candidate = GATE.Candidate(self.base_sha, self.sha, self.sha)
+        with patch.object(GATE, "command", return_value=subprocess.CompletedProcess([], 0, json.dumps(out))):
+            status, _ = GATE.verify(ROOT, self.state, self.repo, candidate, out["merge_candidate"]["policy_sha256"])
+            self.assertEqual(status, "success")
+        (self.folder / "results.json").write_text(json.dumps(self.report, indent=2))
+        self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
+        self.blocked(self.commit("docs/next.md", "new SHA"))
+
+    def test_untrusted_signer_and_withdrawn_build(self):
+        self.sign(self.report)
+        signers = self.state / "merge-gui/allowed_signers"
+        original = signers.read_text()
+        signers.write_text(original.replace("dogfood-eater", "code-reviewer"))
+        self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
+        signers.write_text(original)
+        (self.folder / "artifact-id").write_text("sha256:" + "c" * 64)
+        self.assertEqual(self.blocked(self.sha), "gui_artifact_id_mismatch")
+
+    def test_signed_but_incomplete_or_wrong(self):
+        row = self.report["cases"][0]
+        for change in [dict(unverified_items=["open"]), dict(verdict="fail"), dict(evidence_verified=False), dict(revision="a"*40),
+                       dict(target_surface="native"), dict(artifact_id="sha256:"+"c"*64), dict(cases=[]),
+                       dict(cases=[dict(row, contract_sha256="0"*64)]), dict(cases=[dict(row, evidence=[])]),
+                       *[dict(cases=[dict(row, status=s)]) for s in ("failed", "skipped", "unverified")]]:
+            with self.subTest(change=change):
+                self.sign(dict(self.report, **change))
+                self.blocked(self.sha)
+
+    def test_candidate_cannot_remove_requirement_or_supply_plan(self):
+        self.commit(".omb-runner.json", json.dumps(self.profile()))
+        self.commit("plan.json", "{}")
+        self.blocked(self.commit("results.json", json.dumps(self.report)))
+
+    def test_unmatched_rule(self):
+        self.git("switch", "-q", "-c", "other", self.base_sha)
+        code, out = self.merge_review(self.commit("docs/notes.md", "unrelated"))
+        self.assertEqual((code, out.get("state")), (0, "DONE"), out)
+        self.assertNotIn("merge_gui", out["gate_summary"]["checks"])
+
+    def test_registered_runner_check_requires_audited_gui_run(self):
+        import hashlib
+        import test_gui_verifiers as gui
+        self.git("switch", "-q", "-c", "local-base", self.base_sha)
+        self.git("rm", "-q", ".omb-runner.json")
+        self.git("commit", "-qm", "Remove general profile")
+        self.base_sha = self.git("rev-parse", "HEAD")
+        profile = self.profile()
+        profile["verification_policy"]["stages"]["merge"]["verifiers"] = [
+            dict(role="dogfood-eater", strategy="gui-external", acceptance_plan_path="plan.json",
+                 runner_gui_profile="agy-neon-high")]
+        policy_commit = self.commit(".omb-runner-merge.json", json.dumps(profile))
+        self.git("switch", "-q", "-c", "local-candidate", self.base_sha)
+        sha = self.commit("docs/target.md", "target")
+        pin = self.state / "merge-policies" / (self.base_sha + ".json")
+        pin.parent.mkdir()
+        pin.write_text(json.dumps(dict(repository=str(self.repo.resolve()), policy_commit=policy_commit)))
+        folder = self.folder.parents[1] / sha / "dogfood-eater"
+        folder.mkdir(parents=True)
+        binary = self.state / "app.bin"
+        binary.write_bytes(b"synthetic GUI build")
+        (folder / "artifact-id").write_text("sha256:" + hashlib.sha256(binary.read_bytes()).hexdigest())
+        (folder / "source-run-id").write_text("separate-review")
+        self.blocked(sha)
+        agy = gui.GuiVerifiersE2ETest()._build_mock_agy(self.state / "mock", mode_script="""
+shot = artifacts_dir / "open.png"
+subprocess.run(["agent-desktop","snapshot","--app","Demo","-i"],check=True)
+subprocess.run(["agent-desktop","click","--app","Demo","@1"],check=True)
+subprocess.run(["agent-desktop","screenshot","--app","Demo","-o",str(shot)],check=True)
+row = dict(id="open", status="passed", owner="dogfood-eater", mode="browser_interaction",
+           revision=cur_sha, artifact_id=artifact_id, contract_sha256=contracts["open"],
+           assignment_ref="fixture", result_ref="fixture", observed="Page displayed",
+           observed_at="2026-12-13T00:00:00Z", evidence=[str(shot)])
+report = {k:bound_plan[k] for k in ("schema_version","plan_id","project_id","task_id","revision","artifact_id")}
+results_out_path.write_text(json.dumps(dict(report,cases=[row])))
+print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui-background",verdict="pass",
+    checked_sha=cur_sha,findings=[],evidence=[str(shot)],unverified_items=[],next_action=None))))
+""")
+        catalog = self.state / "catalog.json"
+        catalog.write_text(json.dumps({"profiles": [dict(id="agy-neon-high", executor="agy", model="mock",
+            effort="high", environment="local", quota_group="mock", tools=["repository","shell"], availability="available")]}))
+        with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state)}):
+            code, review = self.runner("review", "--repo", str(self.repo), "--base", self.base_sha,
+                "--catalog", str(catalog), "--run-id", "separate-review", "--verify-gui-background",
+                "--gui-backend", "agent-desktop", "--gui-artifact-path", str(binary),
+                "--acceptance-plan", str(self.repo / "plan.json"))
+        self.assertEqual((code, review.get("state")), (0, "DONE"), review)
+        self.assertIn("gui_receipt", review["verification_results"]["gui-background"])
+        code, result = self.merge_review(sha)
+        self.assertEqual((code, result.get("state")), (0, "DONE"), result)
+        self.assertEqual(result["merge_candidate"]["policy_commit"], policy_commit)
+        proof = result["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]
+        report = Path(proof["evidence"][0])
+        shot = report.parent / "gui-artifacts/gui-background/open.png"
+        before = shot.read_bytes()
+        shot.write_bytes(b"changed")
+        self.blocked(sha)
+        shot.write_bytes(before)
+        report.write_text("{}")
+        self.blocked(sha)

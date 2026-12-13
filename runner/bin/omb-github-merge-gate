@@ -154,6 +154,16 @@ def verify(runtime, state_dir, checkout, candidate, policy_digest):
     state = result.get("state")
     gate = result.get("gate_summary") or {}
     if state == "DONE" and proc.returncode == 0 and gate.get("passed") is True:
+        checks = (gate.get("checks") or {}).get("merge_gui") or {}
+        for spec in result["verification_plan"].get("verification_specs", []):
+            if spec.get("required", True) and spec.get("strategy") in ("gui-external", "gui-background", "gui-live"):
+                proof = checks.get(spec["role"]) or {}
+                if (proof.get("verdict") != "pass" or proof.get("checked_sha") != candidate.merge
+                        or not proof.get("evidence") or proof.get("unverified_items")
+                        or identity.get("gui_sha256") != hashlib.sha256(json.dumps(
+                            checks, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                        ).encode()).hexdigest()):
+                    raise GateError("missing or inconsistent merge GUI evidence")
         return "success", result
     if state in {"BLOCKED", "FAILED"} and proc.returncode == 1:
         return "failure", result

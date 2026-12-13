@@ -1,0 +1,288 @@
+"""Opt-in Dots MCP endpoint. Mount behind authenticated WSGI middleware."""
+from contextlib import contextmanager, closing
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+import secrets
+import sqlite3
+import time
+
+from dispatch import current_hint, dispatch
+from dots_webhook import post, signed_request, signing_key, target
+from mcp_stdio import decode_json
+from reader import ObserverError
+from server import RpcServer, MAX_REQUEST_BYTES, _error
+
+NAME = "runner.approval_recheck"
+FILTER = {"project": "lagrangian"}
+EVENT = {
+    "name": NAME, "delivery": ["webhook"],
+    "description": "Recheck a Lagrangian approval wait with get_run. Never authorizes action.",
+    "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "enum": ["lagrangian"]}},
+                    "required": ["project"], "additionalProperties": False},
+    "payloadSchema": {"type": "object", "properties": {
+        name: {"type": "string"} for name in ("project", "run_id", "occurrence")},
+        "required": ["project", "run_id", "occurrence"], "additionalProperties": False},
+}
+
+
+def iso(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Dots:
+    """One trusted Supervisor binding. The host supplies a revocable access check."""
+
+    def __init__(self, reader, directory, owner, callback_host, allowed, *, send=post, clock=time.time):
+        if not owner or reader.config.project != FILTER["project"]:
+            raise ValueError("invalid binding")
+        target(f"https://{callback_host}/", callback_host)
+        self.owner = owner
+        self.allowed = allowed
+        self.host = callback_host
+        self.reader = reader
+        self.rpc = RpcServer(reader.config, reader=reader)
+        self.send = send
+        self.clock = clock
+        root = Path(directory)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+            raise ValueError("private state directory required")
+        self.path = root / "dots.sqlite3"
+        if self.path.is_symlink() or self.path.resolve() == reader.config.db_path.resolve():
+            raise ValueError("invalid state path")
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        if self.path.stat().st_mode & 0o077 or self.path.stat().st_nlink != 1:
+            raise ValueError("private state file required")
+        self.source = reader._source_key()
+        binding = self.digest([owner, callback_host, self.source, NAME, FILTER])
+        with self.transaction(initialize=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS binding (id INTEGER PRIMARY KEY, value TEXT)")
+            db.execute("INSERT OR IGNORE INTO binding VALUES (1,?)", (binding,))
+            if db.execute("SELECT value FROM binding WHERE id=1").fetchone()[0] != binding:
+                raise ValueError("different source or recipient requires separate state")
+            db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+                id TEXT PRIMARY KEY, url TEXT, secret TEXT, previous TEXT,
+                rotate_until REAL, verified REAL, expires REAL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                subscription TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,
+                event TEXT, count INTEGER, due REAL, status INTEGER,
+                PRIMARY KEY(subscription,event))""")
+
+    def digest(self, value):
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return hmac.digest(self.reader.config.cursor_secret, raw, hashlib.sha256).hex()
+
+    @contextmanager
+    def transaction(self, *, initialize=False):
+        with closing(sqlite3.connect(self.path, timeout=6)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA secure_delete=ON")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if initialize:
+                    yield db
+                    return
+                db.execute("DELETE FROM subscriptions WHERE expires<=?", (self.clock(),))
+                db.execute("UPDATE subscriptions SET previous=NULL WHERE rotate_until<=? AND previous IS NOT NULL",
+                           (self.clock(),))
+                yield db
+
+    def active(self):
+        return self.allowed(self.owner) and self.reader._source_key() == self.source
+
+    def destination(self, url):
+        host = self.host
+        if host == "openai-callbacks":
+            if not isinstance(url, str):
+                raise ValueError
+            host = urlsplit(url).hostname
+            if not host or not any(host == root or host.endswith("." + root)
+                                   for root in ("chatgpt.com", "openai.com")):
+                raise ValueError
+        target(url, host)
+        return host
+
+    def subscribe(self, params, remove):
+        if not isinstance(params, dict) or params.get("name") != NAME or params.get("arguments") != FILTER:
+            raise ValueError
+        delivery = params.get("delivery")
+        if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
+            raise ValueError
+        url = delivery.get("url")
+        host = self.destination(url)
+        sid = "sub_" + self.digest([self.owner, NAME, FILTER, url])
+        with self.transaction() as db:
+            if remove:
+                db.execute("DELETE FROM subscriptions WHERE id=?", (sid,))
+                return {}
+            secret = delivery.get("secret")
+            signing_key(secret)
+            ttl = params.get("ttlMs")
+            if ttl is None:
+                ttl = 86400000
+            if type(ttl) is not int or ttl < 1 or params.get("cursor") is not None:
+                raise ValueError
+            row = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+            now = self.clock()
+            verified = row["verified"] if row else None
+            changed = row is not None and secret != row["secret"]
+            if verified is None or changed or not 0 <= now - verified < 300:
+                challenge = secrets.token_urlsafe(32)
+                body = {"type": "verification", "challenge": challenge}
+                raw, headers = signed_request({"id": sid, "secret": secret}, body,
+                                              "verify_" + secrets.token_hex(16), now)
+                status, data = self.send(host, url, raw, headers)
+                try:
+                    echo = decode_json(data) if len(data) <= 4096 else None
+                except (ValueError, RecursionError):
+                    echo = None
+                if (not 200 <= status < 300 or not 0 <= self.clock() - now < 30
+                        or not isinstance(echo, dict) or not isinstance(echo.get("challenge"), str)
+                        or not hmac.compare_digest(echo["challenge"].encode(), challenge.encode())):
+                    raise OSError("challenge_failed")
+                verified = self.clock()
+            previous = row["previous"] if row else None
+            rotate = row["rotate_until"] if row else 0
+            if changed:
+                previous = row["secret"]
+                rotate = self.clock() + 300
+            expires = self.clock() + min(ttl, 86400000) / 1000
+            db.execute("""INSERT INTO subscriptions VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, previous=excluded.previous,
+                rotate_until=excluded.rotate_until, verified=excluded.verified, expires=excluded.expires""",
+                       (sid, url, secret, previous, rotate, verified, expires))
+            return {"id": sid, "refreshBefore": iso(expires), "cursor": None, "truncated": False}
+
+    def tick(self):
+        if not self.active():
+            return
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM subscriptions LIMIT 1").fetchone():
+                return
+        dispatch(self.reader, (self,))
+
+    def deliver(self, hint):
+        with self.transaction() as db:
+            ids = [row[0] for row in db.execute("SELECT id FROM subscriptions")]
+        for sid in ids:
+            with self.transaction() as db:
+                sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+                if not sub:
+                    continue
+                eid = "evt_" + self.digest([sid, hint.occurrence])
+                prior = db.execute("SELECT * FROM attempts WHERE subscription=? AND event=?", (sid, eid)).fetchone()
+                if prior and (prior["due"] is None or prior["due"] > self.clock()):
+                    continue
+                try:
+                    item = self.reader.get_run(hint.project, hint.run_id)["item"]
+                except ObserverError as exc:
+                    if exc.code == "not_found":
+                        continue
+                    raise
+                if current_hint(self.reader, item) != hint or not self.active():
+                    continue
+                body = {"eventId": eid, "timestamp": iso(hint.timestamp), "cursor": None, "name": NAME,
+                        "data": {"project": hint.project, "run_id": hint.run_id, "occurrence": hint.occurrence}}
+                now = self.clock()
+                if sub["expires"] <= now:
+                    continue
+                raw, headers = signed_request(dict(sub), body, eid, now)
+                try:
+                    status, _ = self.send(self.destination(sub["url"]), sub["url"], raw, headers)
+                except OSError:
+                    status = 0
+                if status == 410:
+                    db.execute("DELETE FROM subscriptions WHERE id=?", (sid,))
+                    continue
+                count = prior["count"] + 1 if prior else 1
+                transient = status in (0, 408, 429) or 500 <= status < 600
+                due = self.clock() + 5 * 2 ** (count - 1) if transient and count < 6 else None
+                db.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?,?,?)", (sid, eid, count, due, status))
+
+    def handle(self, message):
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return _error(None, -32600, "invalid_request")
+        method = message.get("method")
+        ident = message.get("id")
+        if "id" not in message:
+            return None
+        if type(ident) not in (str, int) or not isinstance(method, str):
+            return _error(None, -32600, "invalid_request")
+        try:
+            if method == "events/list":
+                result = {"events": [EVENT]}
+            elif method in ("events/subscribe", "events/unsubscribe"):
+                result = self.subscribe(message.get("params"), method == "events/unsubscribe")
+            else:
+                reply = self.rpc.handle(message)
+                if method == "initialize" and "result" in reply:
+                    reply["result"]["capabilities"]["events"] = {}
+                return reply
+            return self.rpc._result(ident, result)
+        except ValueError:
+            return _error(ident, -32602, "invalid_params")
+        except OSError as exc:
+            error = _error(ident, -32015, "CallbackEndpointError")
+            error["error"]["data"] = {"reason": "timeout" if isinstance(exc, TimeoutError) else "challenge_failed"}
+            return error
+
+    def __call__(self, env, start):
+        # REMOTE_USER is set only by trusted authentication middleware.
+        try:
+            if (env.get("wsgi.url_scheme") != "https" or env.get("REMOTE_USER") != self.owner
+                    or not self.active()):
+                start("403 Forbidden", [])
+                return []
+            if env.get("REQUEST_METHOD") != "POST":
+                start("405 Method Not Allowed", [("Allow", "POST")])
+                return []
+            length = int(env.get("CONTENT_LENGTH") or 0)
+            if not 0 < length <= MAX_REQUEST_BYTES or env.get("CONTENT_TYPE", "").split(";")[0] != "application/json":
+                start("400 Bad Request", [])
+                return []
+            raw = env["wsgi.input"].read(length)
+            if len(raw) != length:
+                raise ValueError
+            message = decode_json(raw)
+            reply = self.handle(message)
+        except (ValueError, RecursionError):
+            reply = _error(None, -32700, "parse_error")
+        except (sqlite3.Error, ObserverError, OSError):
+            start("503 Service Unavailable", [])
+            return []
+        if reply is None:
+            start("202 Accepted", [])
+            return []
+        start("200 OK", [("Content-Type", "application/json"), ("Cache-Control", "no-store")])
+        return [json.dumps(reply).encode()]
+
+
+def create_app():
+    """WSGI factory and one-shot worker share the same private state."""
+    from reader import Reader
+    from server import load_config
+
+    owner = os.environ["OMB_DOTS_SUBJECT"]
+    access = Path(os.environ["OMB_DOTS_ACCESS_FILE"])
+
+    def allowed(subject):
+        try:
+            return (not access.is_symlink() and access.stat().st_uid == os.getuid()
+                    and not access.stat().st_mode & 0o077
+                    and access.read_text(encoding="utf-8").strip() == subject)
+        except (OSError, UnicodeError):
+            return False
+
+    return Dots(Reader(load_config([])), os.environ["OMB_DOTS_STATE"], owner,
+                os.environ["OMB_DOTS_CALLBACK_HOST"], allowed)
+
+
+if __name__ == "__main__":
+    create_app().tick()
