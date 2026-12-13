@@ -153,6 +153,51 @@ def _make_design_acceptance_plan(root: Path, cases: list[dict], features: list[d
 
 
 class GuiBackendsUnitTest(unittest.TestCase):
+    def test_receipt_requires_successful_action_and_post_action_observation(self):
+        for backend, key, observe in (("cua", "tool", "get_window_state"),
+                                      ("agent-desktop", "command", "snapshot")):
+            with self.subTest(backend=backend):
+                def event(command, code):
+                    return {"backend": backend, "mode": "background", key: command, "exit_code": code}
+
+                def valid(*events):
+                    return gui_backends.trace_supports_receipt(events, backend, [{"mode": "native_interaction"}])
+
+                opaque = ("run_steps", "run_script", "agent_display", "launch_app") if backend == "cua" else ("batch", "launch")
+                for command in opaque:
+                    batch = dict(event(command, 0), argv=[command, json.dumps({"steps": [{"tool": observe}]})])
+                    self.assertFalse(valid(batch, event(observe, 0)), command)
+                for flag in gui_backends.GUI_META_FLAGS:
+                    def help_event(cmd):
+                        args = ["call", cmd, "{}", flag] if backend == "cua" else [cmd, flag]
+                        return dict(event(cmd, 0), argv=args)
+                    self.assertFalse(valid(help_event("click"), help_event(observe)))
+                    self.assertFalse(valid(help_event("click"), event(observe, 0)))
+                    self.assertFalse(valid(event("click", 0), help_event(observe)))
+                action = event("click", 0)
+                seen = event(observe, 0)
+                self.assertFalse(valid(event("click", 1), event(observe, 1)))
+                self.assertFalse(valid(event("click", 1), seen))
+                self.assertFalse(valid(seen, action))
+                self.assertFalse(valid(action, seen, event(observe, 1)))
+                self.assertTrue(valid(action, event(observe, 1), seen))
+
+
+    def test_required_merge_live_still_requests_authorization_after_background_pass(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repo_profile, "load_run_profile", return_value={}):
+            run = dict(run_id="review", task_id="t", current_sha="a"*40, repo_root=tmp)
+            ctx = dict(task_snapshot={}, merge_candidate={"candidate_sha": run["current_sha"]},
+                       gui_background_completed=True, gui_deferred_cases=[], gui_passed_cases={"open": {}})
+            result = _run_gui_verify(None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                                     dict(role="gui-live", strategy="gui-live"),
+                                     pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
+            self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+
+
     def test_agent_desktop_background_shim_blocks_headed_and_physical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -175,11 +220,21 @@ class GuiBackendsUnitTest(unittest.TestCase):
             env = {**os.environ, **dict(session.env_overrides)}
             shim = str(session.bin_dir / "agent-desktop")
 
+            for flag in ("--help", "--version"):
+                subprocess.run([shim, flag], env=env, capture_output=True, check=True)
+            cases = [{"mode": "native_interaction"}]
+            self.assertFalse(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "agent-desktop", cases))
+            subprocess.run([shim, "click", "@s1:e1"], env=env, capture_output=True, check=True)
             ok_proc = subprocess.run([shim, "snapshot", "--app", "Demo", "-i"], env=env, capture_output=True, text=True)
             self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
             payload = json.loads(ok_proc.stdout)
             self.assertIn("--session", payload["data"]["argv"])
             self.assertIn("--trace", payload["data"]["argv"])
+
+            events = backend.audit_trace(session).raw_events
+            self.assertTrue(gui_backends.trace_supports_receipt(events, "agent-desktop", cases))
+            legacy = [dict(ev, command=None) for ev in events[:2]] + list(events[2:])
+            self.assertTrue(gui_backends.trace_supports_receipt(legacy, "agent-desktop", cases))
 
             blocked_headed = subprocess.run([shim, "--headed", "click", "@s1:e1"], env=env, capture_output=True, text=True)
             self.assertEqual(blocked_headed.returncode, 2)
@@ -190,7 +245,7 @@ class GuiBackendsUnitTest(unittest.TestCase):
             self.assertIn("POLICY_DENIED", blocked_drag.stdout)
 
             audit = backend.audit_trace(session)
-            self.assertEqual(audit.total_calls, 3)
+            self.assertEqual(audit.total_calls, 6)
             self.assertEqual(audit.observation_calls, 1)
             self.assertIn("background_forbids_headed_flag", audit.policy_violations)
             self.assertIn("background_forbids_physical_command:drag", audit.policy_violations)
@@ -217,11 +272,18 @@ class GuiBackendsUnitTest(unittest.TestCase):
             env = {**os.environ, **dict(session.env_overrides)}
             shim = str(session.bin_dir / "cua-driver")
 
+            subprocess.run([shim, "status"], env=env, capture_output=True, check=True)
+            cases = [{"mode": "native_interaction"}]
+            self.assertFalse(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "cua", cases))
+
             ok1 = subprocess.run([shim, "call", "get_window_state", '{"pid": 123}'], env=env, capture_output=True, text=True)
             self.assertEqual(ok1.returncode, 0, msg=ok1.stdout + ok1.stderr)
 
             ok2 = subprocess.run([shim, "call", "click", '{"pid": 123, "delivery_mode": "background"}'], env=env, capture_output=True, text=True)
             self.assertEqual(ok2.returncode, 0, msg=ok2.stdout + ok2.stderr)
+
+            subprocess.run([shim, "call", "get_window_state", '{"pid": 123}'], env=env, capture_output=True, check=True)
+            self.assertTrue(gui_backends.trace_supports_receipt(backend.audit_trace(session).raw_events, "cua", cases))
 
             bad_front = subprocess.run([shim, "call", "bring_to_front", '{"pid": 123}'], env=env, capture_output=True, text=True)
             self.assertEqual(bad_front.returncode, 2)
@@ -241,9 +303,9 @@ class GuiBackendsUnitTest(unittest.TestCase):
             self.assertIn("POLICY_DENIED", bad_steps.stdout)
 
             audit = backend.audit_trace(session)
-            self.assertEqual(audit.total_calls, 5)
-            self.assertEqual(audit.observation_calls, 1)
-            self.assertEqual(audit.action_calls, 3)
+            self.assertEqual(audit.total_calls, 7)
+            self.assertEqual(audit.observation_calls, 2)
+            self.assertEqual(audit.action_calls, 2)
             self.assertIn("background_forbids_cua_tool:bring_to_front", audit.policy_violations)
             self.assertIn("background_forbids_foreground_delivery_mode", audit.policy_violations)
 
@@ -896,6 +958,21 @@ print(json.dumps({
             self.assertIn("gui_status=skipped_all_passed_in_background", live_rep)
 
     def test_gui_live_enforces_foreground_focus_lease_conflict(self):
+        self._check_foreground_conflict()
+
+    def test_required_live_merge_after_background_respects_foreground_lock(self):
+        from unittest.mock import patch
+        verify = sm._handle_verifying
+
+        def with_background_pass(conn, config, run, now_fn):
+            ctx = dict(run["context"], merge_candidate={"candidate_sha": run["current_sha"]},
+                       gui_background_completed=True, gui_deferred_cases=[])
+            return verify(conn, config, dict(run, context=ctx), now_fn)
+
+        with patch.object(sm, "_handle_verifying", with_background_pass):
+            self._check_foreground_conflict()
+
+    def _check_foreground_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"

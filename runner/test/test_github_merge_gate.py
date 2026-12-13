@@ -59,6 +59,10 @@ class GitHubMergeGateTests(unittest.TestCase):
                                    self.candidate, self.digest)[0]
 
         self.assertEqual(verify(summary, 0), "success")
+        required = {"stage": "merge", "verification_specs": [
+            {"role": "dogfood-eater", "strategy": "gui-external"}]}
+        with self.assertRaisesRegex(GATE.GateError, "GUI evidence"):
+            verify({**summary, "verification_plan": required}, 0)
         self.assertEqual(verify({**summary, "state": "BLOCKED"}, 1), "failure")
         for altered, code in (
             ({**summary, "verification_plan": {"stage": "slice"}}, 0),

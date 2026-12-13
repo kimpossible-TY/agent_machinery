@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__
+from . import __version__, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
@@ -419,7 +419,7 @@ def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
     return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) is not None
 
 
-def _merge_review_identity(repo: str, base_sha: str, candidate_sha: str) -> tuple[dict, dict]:
+def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str) -> tuple[dict, dict]:
     for name, sha in (("base", base_sha), ("candidate", candidate_sha)):
         if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
             raise RunnerError(f"merge_{name}_must_be_full_sha")
@@ -431,7 +431,8 @@ def _merge_review_identity(repo: str, base_sha: str, candidate_sha: str) -> tupl
     )
     if proc.returncode != 0:
         raise RunnerError("merge_base_must_be_ancestor_of_candidate")
-    profile = repo_profile.load_merge_policy_profile(Path(repo), base_sha)
+    policy_commit = merge_gui.policy_commit(config, Path(repo), base_sha)
+    profile = repo_profile.load_merge_policy_profile(Path(repo), policy_commit)
     if "verification_policy" not in profile:
         raise RunnerError("merge_policy_required_at_base")
     profile_bytes = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
@@ -441,6 +442,8 @@ def _merge_review_identity(repo: str, base_sha: str, candidate_sha: str) -> tupl
         "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
         "policy_version": profile["verification_policy"]["version"],
     }
+    if policy_commit != base_sha:
+        identity["policy_commit"] = policy_commit
     return profile, identity
 
 
@@ -506,9 +509,9 @@ def start_review_run(
             raise RunnerError("candidate_sha_requires_merge_stage")
         if any((verify_roles, verify_spec_path, verify_deep_code, verify_code_test, test_commands,
                 verify_egm_docs, verify_gui_background, verify_gui_live, verify_gui_design,
-                requested_profile, decision_file, authorize_live_gui, live_egm)):
+                requested_profile, decision_file, authorize_live_gui, live_egm, acceptance_plan_path)):
             raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
-        profile, merge_candidate = _merge_review_identity(target_repo, base_ref, candidate_sha)
+        profile, merge_candidate = _merge_review_identity(config, target_repo, base_ref, candidate_sha)
         if head_sha != candidate_sha:
             raise RunnerError("merge_requires_exact_clean_candidate")
     else:
@@ -672,9 +675,28 @@ def start_review_run(
         context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
     if merge_candidate:
+        checks = merge_gui.check(conn, config, target_repo, merge_candidate, profile, context["verification_specs"])
+        if checks:
+            # Re-evaluate before the cache lookup, including after a failed or withdrawn report.
+            context["merge_gui"] = checks
+            merge_candidate["gui_sha256"] = integrations.canonical_digest(checks)
         context["merge_candidate"] = merge_candidate
         key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
+        # Preserve each failed audit. Concurrent retries converge on the same
+        # next run ID, and unrelated gate failures remain cached.
+        while checks and all(check.get("verdict") == "pass" for check in checks.values()):
+            try:
+                previous = store.load_run(conn, run_id)
+            except store.RunNotFoundError:
+                break
+            prior_ctx = previous["context"]
+            if (previous["state"] != "BLOCKED" or prior_ctx.get("merge_candidate") != merge_candidate
+                    or (prior_ctx.get("gate_summary") or {}).get("failures") != [
+                        {"gate": "merge_gui", "reason": "merge_gui_evidence_changed"}]):
+                break
+            context["retry_of_gui_run"] = run_id
+            run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
     try:
         store.create_run(
             conn,
@@ -712,6 +734,13 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx = dict(run["context"])
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "init")
+    checks = ctx.get("merge_gui", {})
+    failures = [{"gate": "merge_gui", "role": role, **check} for role, check in checks.items()
+                if check.get("verdict") != "pass"]
+    if failures:
+        ctx["gate_summary"] = {"passed": False, "checks": {"merge_gui": checks}, "failures": failures}
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="merge_gui_required",
+                                 context=ctx, now=now)
 
     rc, status_out, err = integrations.repo_status(config, run["repo_root"])
     if rc != 0 or not status_out or status_out.get("status") != "ok":
@@ -2548,11 +2577,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             and (
                 not ctx.get("live_gui_authorized")
                 or bool(ctx.get("gui_background_failed"))
-                or (
-                    spec.get("only_unresolved", True)
-                    and ctx.get("gui_background_completed")
-                    and not (ctx.get("gui_deferred_cases") or [])
-                )
+                or verifiers.skip_live_after_background(ctx, spec)
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
@@ -2805,6 +2830,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     "unverified_items": vr.get("unverified_items", []) if vr else [role],
                 })
         gate_checks["verifying"] = v_summary
+    if ctx.get("merge_candidate"):
+        checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
+                                 ctx["verification_repo_profile"], specs)
+        if checks or ctx.get("merge_gui"):
+            gate_checks["merge_gui"] = checks
+            if checks != ctx.get("merge_gui") or any(c.get("verdict") != "pass" for c in checks.values()):
+                failures.append({"gate": "merge_gui", "reason": "merge_gui_evidence_changed"})
     gate_checks["advisory_unverified"] = advisory_unverified
 
     review_only = bool(ctx.get("review_only"))

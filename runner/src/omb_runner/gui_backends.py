@@ -15,6 +15,12 @@ VALID_GUI_BACKENDS = frozenset({"auto", "cua", "agent-desktop"})
 VALID_GUI_MODES = frozenset({"background", "live"})
 LIVE_GUI_FOCUS_RESOURCE = "os:foreground-focus"
 
+GUI_META_FLAGS = ("-h", "--help", "-V", "--version")
+GUI_META_COMMANDS = {
+    "agent-desktop": (*GUI_META_FLAGS, "help", "version", "skills", "permissions", "status"),
+    "cua": (*GUI_META_FLAGS, "status", "permissions", "help", "version"),
+}
+
 AGENT_DESKTOP_FORBIDDEN_BACKGROUND_COMMANDS = frozenset({
     "focus-window",
     "double-click",
@@ -71,7 +77,6 @@ AGENT_DESKTOP_ACTION_COMMANDS = frozenset({
     "minimize",
     "maximize",
     "restore",
-    "batch",
 })
 
 CUA_FORBIDDEN_BACKGROUND_TOOLS = frozenset({
@@ -105,7 +110,6 @@ CUA_ACTION_TOOLS = frozenset({
     "launch_app",
     "kill_app",
     "set_window_frame",
-    "run_steps",
     "run_script",
     "browser_click",
     "browser_type",
@@ -149,6 +153,65 @@ class GuiTraceAudit:
     action_calls: int
     policy_violations: tuple[str, ...]
     raw_events: tuple[dict, ...]
+
+
+_OPAQUE_GUI_CALLS = {"agent-desktop": {"batch"}, "cua": {"run_steps", "run_script"}}
+_GUI_SETUP_CALLS = {
+    "agent-desktop": {"launch", "close-app", "focus-window", "resize-window", "move-window",
+                      "minimize", "maximize", "restore"},
+    "cua": {"launch_app", "kill_app", "set_window_frame", "agent_display", "browser_prepare"},
+}
+
+
+def trace_supports_receipt(events, backend, cases):
+    """Require successful GUI evidence after the last failure or interaction."""
+    if backend == "agent-desktop":
+        key, actions = "command", AGENT_DESKTOP_ACTION_COMMANDS
+        observations = {"snapshot", "screenshot", "get", "is", "find"}
+    elif backend == "cua":
+        key, actions = "tool", CUA_ACTION_TOOLS
+        observations = {"get_window_state", "get_browser_state", "parse_visual_regions", "page"}
+    else:
+        return False
+    needs_action = any(case.get("mode") in ("native_interaction", "browser_interaction", "headless_interaction")
+                       for case in cases if case.get("required", True))
+    observed = acted = False
+    for event in events:
+        if (not isinstance(event, dict) or event.get("backend") != backend
+                or event.get("mode") != "background" or event.get("headed") or event.get("policy_violation")):
+            return False
+        code = event.get("exit_code")
+        command = event.get(key)
+        meta = event.get("subcommand") if backend == "cua" else command
+        argv = event.get("argv", [])
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            return False
+        # Both CLIs accept metadata flags after positional arguments. Legacy
+        # desktop traces also have command=null for a leading metadata flag.
+        is_meta = (any(arg in GUI_META_FLAGS for arg in argv)
+                   or (meta in GUI_META_COMMANDS[backend] and (backend != "cua" or command is None)))
+        if is_meta:
+            if type(code) is not int or code != 0:
+                return False
+            continue
+        if type(code) is not int or not isinstance(command, str):
+            return False
+        if command in _OPAQUE_GUI_CALLS[backend] or command in _GUI_SETUP_CALLS[backend]:
+            # Neither environment setup nor opaque batches prove user interaction.
+            observed = False
+            if code != 0:
+                acted = False
+            continue
+        if code != 0:
+            observed = False
+            if command in actions:
+                acted = False
+        elif command in actions:
+            acted = True
+            observed = False
+        elif command in observations:
+            observed = True
+    return observed and (acted or not needs_action)
 
 
 class GuiBackend(Protocol):
@@ -331,7 +394,7 @@ AUDIT_LOG_PATH = {audit_log_path!r}
 AGENT_DESKTOP_HOME = {agent_desktop_home!r}
 FORBIDDEN_BG_CMDS = set({forbidden!r})
 VALUE_GLOBAL_OPTS = {{"--screenshot", "--session", "--agent-id", "--trace", "--wait-for", "-w", "--wait-for-gone", "--wait-timeout"}}
-META_CMDS = {{"help", "version", "skills", "permissions", "status"}}
+META_CMDS = {GUI_META_COMMANDS["agent-desktop"]!r}
 
 
 def append_audit(entry):
@@ -344,8 +407,8 @@ def find_subcommand(argv):
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("-h", "--help", "-V", "--version"):
-            return None
+        if tok in {GUI_META_FLAGS!r}:
+            return tok
         if tok in VALUE_GLOBAL_OPTS:
             i += 2
             continue
@@ -887,7 +950,7 @@ class CuaDriverBackend:
             return (
                 "GUI Backend: `cua-driver` (STRICT BACKGROUND NON-INTRUSIVE MODE)\n"
                 f"- Use `cua-driver call <tool> '<json>'` from PATH (policy+audit shim pre-configured for session `{handle.session_id}`).\n"
-                "- Prefer `launch_app` (background), `agent_display` (virtual off-screen display + `set_window_frame`), `get_window_state --screenshot-out-file <path>`, AX `element_token` clicks, and `delivery_mode: \"background\"` with `run_steps`.\n"
+                "- Prefer `launch_app` (background), `agent_display` (virtual off-screen display + `set_window_frame`), `get_window_state --screenshot-out-file <path>`, AX `element_token` clicks, and `delivery_mode: \"background\"` with standalone action calls. A `run_steps` batch cannot prove individual step success for merge evidence.\n"
                 "- FORBIDDEN in background mode: `bring_to_front`, `get_desktop_state`, `move_cursor`, and `delivery_mode: \"foreground\"`. The shim will refuse them.\n"
                 "- If a case genuinely requires physical foreground focus/interaction, do NOT escalate; mark that case `status: \"blocked\"` with `blocker.reason` mentioning `requires_headed_live_screen`.\n"
                 f"- Save all window screenshots into `{artifacts_dir}` and inspect them visually before marking any visual/UI case `passed`."

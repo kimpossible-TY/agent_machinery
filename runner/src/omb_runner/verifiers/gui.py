@@ -7,7 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .. import store
+from .. import gui_backends, store
 
 def _pkg():
     return sys.modules[__package__]
@@ -19,6 +19,13 @@ def _run_gui_external(
     spec: dict,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     role = spec["role"]
+    if ctx.get("merge_candidate") and spec.get("required", True):
+        # Only the independent, base-scoped check can satisfy an external merge role.
+        check = ctx.get("merge_gui", {}).get(role)
+        if check and check.get("verdict") == "pass":
+            ctx["verification_results"][role] = check
+            return [], "done", None
+        return [], "paused_approval", "awaiting_external_gui_verification"
     ap = ctx.get("acceptance_plan_path")
     ar = ctx.get("acceptance_results_path")
 
@@ -97,6 +104,10 @@ def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: di
         return None
     return (repo_root / rp).resolve()
 
+
+DEFAULT_GUI_OWNER = "omb-runner-gui"
+
+
 def _prepare_bound_acceptance_plan(
     config: RunnerConfig,
     *,
@@ -156,10 +167,37 @@ def _prepare_bound_acceptance_plan(
         contracts = {}
     return effective_path, bound_plan, {str(k): str(v) for k, v in contracts.items()}, None
 
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def capture_digest(rows, artifacts_dir):
+    """Bind GUI screenshots and non-GUI evidence files to the verified results."""
+    digest = hashlib.sha256()
+    for row in rows:
+        if row.get("status") != "passed":
+            continue
+        needs_image = row.get("mode") not in ("automated_test", "code_review", "document_review")
+        found = False
+        for ref in row.get("evidence", []):
+            if not isinstance(ref, str) or "://" in ref:
+                continue
+            ref = ref.strip()
+            path = (artifacts_dir / ref).resolve()
+            if needs_image and path.suffix.lower() not in _IMAGE_EXTS:
+                continue
+            if path.is_relative_to(artifacts_dir.resolve()) and (path.exists() or path.suffix.lower() in _IMAGE_EXTS):
+                if not path.is_file() or not path.stat().st_size:
+                    return None
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+                found = True
+        if not found:
+            return None
+    return digest.hexdigest()
+
+
 def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[str]:
     """Ensure local screenshot/artifact references cited by passed cases actually exist and are non-empty."""
     errors: list[str] = []
-    image_exts = (".png", ".jpg", ".jpeg", ".webp")
     for row in cases:
         if not isinstance(row, dict) or row.get("status") != "passed":
             continue
@@ -173,7 +211,7 @@ def _verify_gui_evidence_files(cases: list[dict], artifacts_dir: Path) -> list[s
             ref_s = ref.strip()
             low = ref_s.lower()
             is_abs = ref_s.startswith("/")
-            is_img = low.endswith(image_exts)
+            is_img = low.endswith(_IMAGE_EXTS)
             if not (is_abs or is_img):
                 continue
             candidate = Path(ref_s) if is_abs else (artifacts_dir / ref_s)
@@ -314,6 +352,16 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
+def reuse_background_cases(ctx, spec):
+    return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
+            and not (ctx.get("merge_candidate") and spec.get("required", True)))
+
+
+def skip_live_after_background(ctx, spec):
+    return (reuse_background_cases(ctx, spec) and ctx.get("gui_background_completed")
+            and not ctx.get("gui_deferred_cases"))
+
+
 def _run_gui_verify(
     conn,
     config: RunnerConfig,
@@ -377,38 +425,36 @@ def _run_gui_verify(
         return [], "done", None
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
-    if mode == "live" and spec.get("only_unresolved", True) and ctx.get("gui_background_completed"):
-        deferred = list(ctx.get("gui_deferred_cases") or [])
-        if not deferred:
-            bg_res = ctx.get("gui_background_results_path")
-            report_path.write_text(
-                "\n".join([
-                    "# GUI Live Verification Report",
-                    "",
-                    "gui_status=skipped_all_passed_in_background",
-                    f"task_id={run['task_id']}",
-                    f"revision={run['current_sha']}",
-                    "verdict=pass",
-                    f"background_results={bg_res or 'none'}",
-                ])
-                + "\n",
-                encoding="utf-8",
-            )
-            results = dict(ctx.get("verification_results") or {})
-            ev = [str(report_path)]
-            if bg_res:
-                ev.append(str(bg_res))
-            results[role] = {
-                "role": role,
-                "verdict": "pass",
-                "findings": [],
-                "checked_sha": run["current_sha"],
-                "evidence": ev,
-                "unverified_items": [],
-                "next_action": None,
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
+    if skip_live_after_background(ctx, spec):
+        bg_res = ctx.get("gui_background_results_path")
+        report_path.write_text(
+            "\n".join([
+                "# GUI Live Verification Report",
+                "",
+                "gui_status=skipped_all_passed_in_background",
+                f"task_id={run['task_id']}",
+                f"revision={run['current_sha']}",
+                "verdict=pass",
+                f"background_results={bg_res or 'none'}",
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        results = dict(ctx.get("verification_results") or {})
+        ev = [str(report_path)]
+        if bg_res:
+            ev.append(str(bg_res))
+        results[role] = {
+            "role": role,
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": run["current_sha"],
+            "evidence": ev,
+            "unverified_items": [],
+            "next_action": None,
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
@@ -533,7 +579,7 @@ def _run_gui_verify(
             config,
             plan_src=plan_src,
             run=run,
-            default_owner="omb-runner-gui",
+            default_owner=DEFAULT_GUI_OWNER,
             artifact_id=artifact_id,
             reports_dir=reports_dir,
         )
@@ -577,11 +623,11 @@ def _run_gui_verify(
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
 
-    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if mode == "live" else {}
+    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(ctx, spec) else {}
     target_case_ids: list[str] | None = None
     if bound_plan:
         all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]
-        if mode == "live" and spec.get("only_unresolved", True) and already_passed_map:
+        if already_passed_map:
             deferred = [cid for cid in (ctx.get("gui_deferred_cases") or []) if cid in all_case_ids]
             remaining = [cid for cid in all_case_ids if cid not in already_passed_map]
             target_case_ids = list(dict.fromkeys([*deferred, *remaining]))
@@ -887,5 +933,17 @@ def _run_gui_verify(
         "gui_backend": backend.name,
         "gui_mode": mode,
     }
+    if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
+            and artifact_rel and gui_backends.trace_supports_receipt(
+                trace_audit.raw_events, backend.name, bound_plan["cases"])
+            and out.get("checked_sha") == run["current_sha"] and not unverified_items):
+        # Stored by the verifier, never taken from model-supplied proof fields.
+        results[role]["gui_receipt"] = {
+            "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
+            "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
+            "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
+            "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
+            "attempt": attempt,
+        }
     ctx["verification_results"] = results
     return attempt_records, "done", None

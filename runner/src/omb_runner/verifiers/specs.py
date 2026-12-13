@@ -186,6 +186,11 @@ def normalize_verification_specs(
             "required": required,
         }
 
+        if strategy == "gui-external" and "runner_gui_profile" in item:
+            gui_profile = item["runner_gui_profile"]
+            if not isinstance(gui_profile, str) or not gui_profile.strip():
+                raise VerifierSpecError("invalid_runner_gui_profile")
+            normalized["runner_gui_profile"] = gui_profile.strip()
         if "selection" in item:
             selection = item["selection"]
             if not isinstance(selection, dict) or set(selection) != {"required_tools", "allowed_tiers"}:
@@ -282,6 +287,11 @@ def normalize_verification_specs(
                 normalized["lens_profiles"] = {
                     lens: profile.strip() for lens, profile in lens_profiles.items()
                 }
+        elif strategy == "gui-external" and "acceptance_plan_path" in item:
+            path = item["acceptance_plan_path"]
+            if not isinstance(path, str) or not path.strip():
+                raise VerifierSpecError("gui_invalid_acceptance_plan_path")
+            normalized["acceptance_plan_path"] = path.strip()
         elif strategy in ("gui-background", "gui-live"):
             backend_name = item.get("backend")
             if backend_name is None:

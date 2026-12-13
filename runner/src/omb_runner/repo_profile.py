@@ -341,6 +341,9 @@ def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
     source = Path(f"{base_sha}:.omb-runner.json")
     try:
         tree_entry = git("ls-tree", base_sha, "--", ".omb-runner.json")
+        if not tree_entry:
+            source = Path(f"{base_sha}:.omb-runner-merge.json")
+            tree_entry = git("ls-tree", base_sha, "--", ".omb-runner-merge.json")
         if not tree_entry.startswith((b"100644 blob ", b"100755 blob ")):
             raise ValueError(f"merge_base_profile_missing_or_not_regular:{source}")
         profile = json.loads(git("show", str(source)))

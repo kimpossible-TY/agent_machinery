@@ -1,14 +1,81 @@
 # Runner observer MCP
 
-## Status: shadow-only
+## Default stdio mode and shadow evaluator
 
-This implementation is **shadow-only**. It reads a runner database opened with
+The default stdio implementation is **shadow-only**. It reads a runner database opened with
 SQLite `mode=ro` and `PRAGMA query_only=ON`; it never creates, migrates, locks
 for write, or changes the runner schema. It performs no deployment, launches no
 server or subprocess at runtime, opens no network socket, sends no email/chat,
 and does not push or merge. The shadow evaluator does **no real wake**; every
 decision says `real_wake_claimed` is false. Receiver receipt and supervisor
 refetch are local milestones only.
+
+## Opt-in Codex Dots bridge
+
+The separate `dots_gateway.py` adapter implements Streamable HTTP POST and
+[OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events).
+Only this adapter sends signed HTTPS callbacks. Importing it starts no listener.
+The deployment host owns TLS, OAuth, origin checks, access revocation and scheduling.
+
+1. Provision the observer variables below with the canonical Lagrangian root and
+   a dedicated persistent cursor key. Use the upgraded runner writer for event history.
+   Keep the existing 15-minute fallback during validation.
+2. Set `OMB_DOTS_SUBJECT` to the unique authenticated Supervisor Dot identity.
+   Mount `dots_gateway:create_app()` at the gateway's MCP route. Require HTTPS
+   and validated OAuth with a dedicated client or grant restricted to this Dot.
+   Set WSGI `REMOTE_USER` from that grant and `wsgi.url_scheme` from verified TLS.
+   Strip client-supplied identity headers. A shared user account alone cannot
+   distinguish Dots. Use one serial WSGI worker for in-memory run-page cursors.
+3. Set `OMB_DOTS_ACCESS_FILE` to a private mode-0600 file holding the allowed
+   subject. The host must remove access on revocation or supply a live
+   `allowed(subject)` check to `Dots`. Set `OMB_DOTS_CALLBACK_HOST` to the exact
+   trusted callback hostname supplied by the integration. Set `OMB_DOTS_STATE`
+   to a dedicated mode-0700 directory on encrypted storage outside the checkout.
+   Its private SQLite file holds sensitive callback URLs and signing secrets.
+   Exclude bodies, keys and URLs from logs. Use a fresh directory on source or
+   owner change and retire the previous worker.
+4. Rescan the authenticated plugin in Dots and subscribe to
+   `runner.approval_recheck` with `{"project":"lagrangian"}`. The subscription
+   supplies the destination and signing key. Invoke `python3 -B dots_gateway.py`
+   periodically with the same private environment or call `app.tick()` from
+   the host scheduler. Each invocation scans current pauses once. It sends
+   existing pending waits on first subscription and catches still-pending
+   waits after downtime. Resolved pauses are excluded. No protocol replay cursor
+   is advertised. Transient failures retry on subsequent ticks, up to six attempts.
+   A 2xx confirms receipt only. End-to-end wake requires observation in the Dot.
+5. Configure the Dot to fetch `get_run` for each hint, match the occurrence,
+   and discard withdrawn or replaced requests. Require fresh independent candidate
+   and spec evidence before notifying a user, including live GUI focus impact.
+   A hint carries only the project, run ID and opaque occurrence. It cannot
+   authorize, resume, or merge. Maintain the fallback until receipt, refetch,
+   deduplication and recovery are validated against the actual Dot.
+
+`dispatch.Receiver` is the extension point. A future Muse adapter should use
+its own authorized principal, state and delivery ledger. Only Dots is wired
+into the current worker. The local shadow store remains independent.
+
+### Mac with Tailscale Serve
+
+The optional `dots_local.py` entry point uses Uvicorn on loopback port 18791.
+Mount only `/runner-mcp` through private Tailscale Serve. Set `OMB_DOTS_HOST`
+to the Serve hostname, `OMB_DOTS_SOURCES` to the space-separated Tailscale
+addresses of this Mac and `OMB_DOTS_KEY` to a private file containing a
+dedicated random bearer credential (at least 32 random bytes encoded as
+base64url). This service checks the forwarded HTTPS source, host, origin
+and bearer before assigning the configured subject. Any process with access
+to that credential on the Mac can act as the subject. Keep the key out of
+global MCP settings, chat, shell arguments and shared agent environments.
+Remove the access file to suspend requests and deliveries.
+
+This local entry point runs the same one-shot scan every 15 seconds while
+subscribed. `OMB_DOTS_CALLBACK_HOST=openai-callbacks` restricts callback
+hosts to chatgpt.com, openai.com and their subdomains. Prefer an exact
+hostname once known. A local client can verify the endpoint without the
+cloud subscription service. Use
+`python3 -B "$HOME/Library/Application Support/Runner Dots/app/supervisor_client.py" events/list`
+with the per-user com.taeyoung.runner-dots LaunchAgent. The client also accepts
+`list_runs`, `get_run --run-id ID` and `list_events`. It never requests a
+subscription. Confirm a subscription independently before claiming a wake.
 
 ## Operator startup
 

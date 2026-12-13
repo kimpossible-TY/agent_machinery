@@ -19,6 +19,7 @@ _STRATEGY_KEYS = {
     "gui-background": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-live": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-design": _GUI_KEYS | {"design_skills"},
+    "gui-external": {"acceptance_plan_path", "runner_gui_profile"},
 }
 
 

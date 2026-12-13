@@ -356,7 +356,7 @@ omb-runner --state-dir "$trusted_state_dir" review --repo "$candidate_checkout" 
 ```
 
 runner는 기준 커밋의 `.omb-runner.json`을 읽고 그 프로필을 실행에 고정합니다.
-JSON 결과의 `state`가 `DONE`이고 `merge_candidate`의 두 SHA가 현재 이벤트와
+JSON 결과의 `state`가 `DONE`이고 `gate_summary.passed`가 true이며 `merge_candidate`의 두 SHA가 현재 이벤트와
 일치할 때 CI가 해당 후보의 필수 검사를 성공으로 게시합니다. GitHub에서는 보호된
 워크플로 또는 지정된 GitHub App이 검사 결과를 게시하도록 설정합니다. 같은 저장소와
 상태 DB에서 동일 기준·후보·정책 조합은 하나의 실행을 공유합니다. 진행 중인 중복
@@ -372,6 +372,105 @@ runner 프로세스와 후보 테스트가 호스트의 자격 증명을 공유�
 성공·실패를 올바르게 게시하는 것을 확인합니다. 이후 일반 브랜치 push의 누적
 deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`를 끕니다.
 일반 push의 `verify-push`와 GitHub의 병합 정책은 각각 실행됩니다.
+
+#### GUI 인수가 필요한 병합 후보
+
+기준 커밋의 `verification_policy.stages.merge.rules`에 해당 작업의 경로와 필수 역할을
+등록합니다. 아래는 한 작업에만 적용하는 예입니다. 실제 UI 소스 경로도 포함해야
+작업 문서가 없는 변경을 검사할 수 있습니다.
+
+```json
+{
+  "name": "reader-acceptance",
+  "when_paths": ["ui/reader/**", "openspec/changes/reader/**"],
+  "verifiers": [{
+    "role": "dogfood-eater", "strategy": "gui-external", "required": true,
+    "acceptance_plan_path": "acceptance/reader.json"
+  }]
+}
+```
+
+`gui-external`, `gui-background`, `gui-live` 필수 역할마다 기준 커밋의 검수 계획을
+읽습니다. 역할에 경로가 없으면 기준 프로필의 `gui_test.acceptance_plan_path`를 씁니다.
+계획은 `omb-common acceptance-check` 형식이며 필수 화면 조작 또는 시각 검수 사례가
+있어야 합니다. 내장 GUI 역할은 기존 실행 검사도 거칩니다. 디자인 의견이나 코드·문서
+리뷰, 작업 카드의 상태, 후보가 제출한 계획, push 경고는 인수 증빙을 대신할 수 없습니다.
+
+일반 프로필이 없는 저장소는 기준 커밋에 `.omb-runner-merge.json`을 두면 됩니다.
+이 파일은 병합에만 적용됩니다. 정책 도입 전에는 신뢰된 운영자가
+`$trusted_state_dir/merge-policies/<base_sha>.json`에 `repository`(공유 Git 루트의
+절대 경로)와 `policy_commit`(검토한 정책 커밋 전체 SHA)을 등록할 수 있습니다.
+이미 기준 커밋에 정책이 있으면 등록으로 덮어쓸 수 없습니다. 기준이 바뀌면 등록은 만료됩니다.
+
+**별도 Runner 검수**를 사용하는 Lagrangian은 위 `gui-external` 역할에
+`"runner_gui_profile": "agy-hydrogen-high"`를 지정합니다. 이 경우 서명 키를 사용하지 않습니다.
+신뢰된 운영 환경에서 기준 정책의 계획을 추출하고 후보 빌드의 실제 엔진 파일을 지정합니다.
+후보 코드와 테스트에서 운영 DB, 검수 기록, 등록 디렉터리를 수정할 수 없도록 격리합니다.
+검수 프로필과 카탈로그, GUI 도구는 검수 담당자가 관리합니다.
+
+```sh
+git -C "$checkout" show "$policy_commit:.github/acceptance/paged-reader.json" > "$plan"
+omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$base_sha" \
+  --run-id "$review_id" --verify-gui-background --gui-backend cua \
+  --profile agy-hydrogen-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
+```
+
+실제 제공 중인 엔진과 빌드 해시가 일치하는지 확인한 뒤 검수 담당자가
+`$trusted_state_dir/merge-gui/<candidate_sha>/dogfood-eater/`에 `artifact-id`(신뢰된
+빌드의 `sha256:<digest>`)와 `source-run-id`(독립 검수 실행 ID)를 등록합니다.
+동일 DB로 병합 검사를 실행합니다. SHA와 저장소, 프로필, 실행 결과, 조작·관찰 기록,
+캡처와 결과 파일의 해시, 필수 사례 계약을 확인합니다. 과거 실행에 해당 기록이 없으면
+새 검수가 필요합니다. 운영 디렉터리 쓰기 권한은 신뢰 경계이므로 임의의 후보가
+제출한 실행 ID를 자동 등록하지 않습니다.
+
+**외부 서명 검수**는 `runner_gui_profile`이 없는 경우에 사용합니다.
+신뢰된 CI는 후보가 읽고 쓸 수 없는 별도 `$trusted_state_dir/merge-gui`에 다음을 준비합니다.
+
+- `allowed_signers`에는 독립 검수자의 OpenSSH 공개 키를 등록합니다. principal은 역할명입니다.
+- `<candidate_sha>/<role>/artifact-id`에는 CI가 해당 후보로 만든 실제 대상 빌드의
+  `sha256:<64자리 소문자 hex>`를 기록합니다.
+- 같은 디렉터리의 `results.json`은 해당 SHA와 빌드로 바인딩한 계획에 대한
+  acceptance 결과입니다. 각 필수 사례에 계약 해시, 관찰 결과와 증빙 참조가 필요합니다.
+  최상위에 `base_sha`, `revision`(병합 후보 SHA), `target_surface`, `artifact_id`,
+  `verdict: "pass"`, `evidence_verified: true`를 넣습니다. 미검증 항목이 없어야 합니다.
+- 독립 검수자가 실제 증빙을 확인한 뒤 격리된 서명 환경에서
+  `ssh-keygen -Y sign -f "$reviewer_key" -n omb-merge-gui results.json`으로 만든
+  `results.json.sig`를 함께 전달합니다. Runner는 서명과 계약 일치를 검사합니다.
+  증빙 원본의 진위 확인은 서명자가 담당합니다. 개인 키는 Runner에 두지 않습니다.
+
+누락·실패·불일치 시 `BLOCKED`와 `gate_summary.failures`의 `merge_gui` 사유를 확인하고
+증빙을 보완한 뒤 같은 병합 명령을 다시 실행합니다. 결과 재사용 전에도 증빙을 확인합니다.
+후보 SHA가 바뀌면 새 검수가 필요합니다. `gate_summary.checks.merge_gui`의 역할별
+통과는 해당 후보의 필수 검사 하나를 충족하며 최종 병합 승인은 별도로 진행합니다.
+일반 push와 PR 단계는 이 증빙을 요구하지 않습니다.
+
+#### Lagrangian GitHub GUI 필수 검사
+
+`runner/bin/omb-lagrangian-gui-gate`는 GitHub의 `main` 대상 PR에 대해 GUI 인수만
+판정합니다. [보호 규칙](https://github.com/kimpossible-TY/Lagrangian/rules/29406721)은
+최신 기준 브랜치, PR 및 `omb-runner/gui-acceptance` 성공을 요구합니다. 배포 소스
+목록에서 참조하는 커밋을 보존하도록 merge commit만 허용합니다. 예외 사용자는 없습니다.
+이 검사는 코드 리뷰나 최종 병합 승인을 부여하지 않습니다.
+
+`com.omb.lagrangian-gui` LaunchAgent가 로그인 중 120초마다 초안이 아닌
+열린 PR을 확인합니다. 검사 결과가 없으면 GitHub에서 병합을 기다립니다. Mac이 잠들거나
+`gh` 인증, 인터넷, 개발 디스크를 사용할 수 없을 때 새 결과가 지연될 수 있습니다.
+인증된 운영자만 GitHub 상태 쓰기 권한과 로컬 운영 상태의 쓰기 권한을 갖도록 관리합니다.
+GitHub의 필수 검사 출처는 특정 GitHub App에 고정되어 있지 않습니다.
+
+```sh
+launchctl print "gui/$(id -u)/com.omb.lagrangian-gui"
+python3 -IB runner/bin/omb-lagrangian-gui-gate --pr "$number"
+```
+
+위 조회는 Git 객체를 가져오고 결과를 출력합니다. PR의 코드를 체크아웃하거나 실행하지
+않습니다. 출력의 `candidate`는 GitHub 테스트 병합 SHA입니다. GUI가 필요한 경우 해당
+SHA에 독립 검수와 빌드 등록을 완료합니다. GUI 실행은 이 게시기가 시작하지 않습니다.
+`--publish`를 붙이면 현재 기준과 양쪽 부모 및 동일 트리를 확인하고 GitHub 테스트 병합
+커밋과 PR head 양쪽에 결과를 게시합니다. 변경된 SHA에 이전 증빙을 복사하지 않습니다.
+로그는 `~/Library/Logs/omb-lagrangian-gui{,.err}.log`에 기록됩니다.
+LaunchAgent를 다시 설치할 때는 `runner/launchd/com.omb.lagrangian-gui.plist.template`
+의 `__HOME__`을 실제 홈 경로로 치환해 사용합니다.
 
 #### `agent_machinery` 파일럿
 
