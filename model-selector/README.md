@@ -54,6 +54,10 @@ original call's counters, not new usage.
 
 ## Policy v4
 
+The [local decision engine](docs/DECISION_ENGINE.md) computes automatic tiers,
+review priority and sensitivity after Gemini supplies semantic evidence.
+Use `review-queue` to inspect stored recommendations without dispatching any work.
+
 [Hold diagnostics and calibration](docs/POLICY_V4.md) explain the new `diagnostic` and
 `spec_gap` fields. The supplemental choice shares the existing recommendation request.
 The runner exposes these fields on selector pauses. The separate
@@ -67,7 +71,8 @@ Automatic routing validates the provider response before applying these rules.
 2. Each complexity and impact distribution must concentrate on a single grade (0.70), an adjacent pair (0.80), or a well-supported interior peak, using the existing v2 concentration rules. An adjacent pair qualifies at confidence 0.40 even when it also satisfies another concentration rule. Other qualifying distributions require 0.50.
 3. Compute a conservative tier for each axis using the higher of the declared score and its distribution expectation, rounded up with minimum 1. Grade-3 mass of at least 0.20 raises that axis to at least tier 3. The greater axis tier determines profile eligibility. A high impact tier (3 or higher) also recommends independent verification to the PM. The output exposes both axes so the PM can distinguish difficult work from costly failures.
 4. After tier filtering, evaluate visual uncertainty only if a non-GUI candidate remains. When the answer affects eligibility, confidence below 0.70 or a visual score strictly between 0.30 and 0.80 requires review. A score of at least 0.80 requires GUI. Explicit tool requirements always apply.
-5. Order eligible candidates by fallback-only flag, intent list, then the task's generic preference. The local catalog lists coding, research, review, math and documentation preferences. See [the intent table](docs/MODEL_CANDIDATES.md#intent-aware-routing-and-generic-ordering).
+5. Keep the visual decision and apply the deterministic [context floors](docs/DECISION_ENGINE.md#context-floors). These can raise either tier, recommend independent verification or leave no eligible candidate.
+6. Order eligible candidates by fallback-only flag, intent list, then the task's generic preference. The local catalog lists coding, research, review, math and documentation preferences. See [the intent table](docs/MODEL_CANDIDATES.md#intent-aware-routing-and-generic-ordering).
 
 Fresh rubric assignments report `assessment.spec_status = "sufficient"`, `minimum_tier`, `requires_gui`, `complexity_tier`, `impact_tier` and `independent_verification_recommended`. All assignments carry `execution_authorized: false`. A fixture decision carries `simulation: true`.
 

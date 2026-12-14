@@ -1,0 +1,180 @@
+from contextlib import closing, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from model_selector import cli, core, routing
+from model_selector.review_queue import review_queue
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+class MathRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="1"))
+        self.task, self.catalog, self.response = [
+            json.loads((EXAMPLES / f"{name}.json").read_text()) for name in ("task", "catalog", "decision")]
+        self.answers = self.response["answers"]
+        self.state = Path(self.enterContext(TemporaryDirectory())) / "private ? #.sqlite3"
+
+    def route(self):
+        return core.route(self.task, self.catalog, self.response)
+
+    def test_default_decision_is_in_the_automatic_route(self):
+        with patch.object(routing, "_decide", wraps=routing._decide) as decide:
+            result = self.route()
+            decide.assert_called_once()
+        engine = result["decision_engine"]
+        self.assertEqual(engine["status"], "computed")
+        self.assertTrue(engine["tier_loss"]["hypothetical"])
+        self.assertAlmostEqual(engine["review"]["lower_mass"], .1)
+        self.assertEqual(result["assessment"]["minimum_tier"], 2)
+        self.assertFalse(result["execution_authorized"])
+        self.assertNotIn("probabilities", json.dumps(engine))
+        self.assertNotIn(self.task["goal"], json.dumps(result))
+        with patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="off"):
+            result.pop("decision_engine")
+            self.assertEqual(result, self.route())
+
+    def test_ceil_is_preserved_on_both_sides_of_a_review_boundary(self):
+        for extra in (0., .0004, .0444):
+            with self.subTest(extra=extra):
+                self.answers["complexity"].update(
+                    score=2., probabilities={"0": 0., "1": .05, "2": .9 - extra, "3": .05 + extra})
+                result = self.route()
+                self.assertEqual(result["assessment"]["complexity_tier"], 3 if extra else 2)
+                self.assertFalse(result["execution_authorized"])
+
+    def test_floor_never_relaxes_gui_hold_or_tool_filter(self):
+        self.task["goal"] = "Recover saved data after a database rollback"
+        self.catalog["profiles"][-1]["tools"].append("gui")
+        self.answers["needs_visual"]["noul"] = .55
+        self.assertEqual(self.route()["reason_codes"], ["visual_uncertain"])
+        self.answers["needs_visual"]["noul"] = .9
+        result = self.route()
+        self.assertTrue(result["assessment"]["requires_gui"])
+        self.assertTrue(result["assessment"]["independent_verification_recommended"])
+        self.assertEqual(result["selection"]["id"], "deep")
+        self.assertEqual(result["fallbacks"], [])
+        self.assertIsNone(result["decision_engine"]["review"]["down_kl"])
+        self.answers["needs_visual"]["noul"] = .1
+        self.catalog["profiles"][-1]["availability"] = "unavailable"
+        self.assertEqual(self.route()["reason_codes"], ["no_profile_meets_risk_floor"])
+        self.task["required_tools"].append("gui")
+        self.assertEqual(self.route()["status"], "unavailable")
+
+    def test_fallback_handles_disagreement_timeout_error_without_losing_floors(self):
+        self.task["goal"] = "Restore the saved files after recovery"
+        with patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="0"):
+            original = self.route()
+        self.assertEqual(original["assessment"]["minimum_tier"], 3)
+        broken = dict(tier=2, axes=[dict(tier=2), dict(tier=1)])
+        for behavior, reason in ((dict(side_effect=TimeoutError), "timeout"),
+                                 (dict(side_effect=RuntimeError("private")), "engine_error"),
+                                 (dict(return_value=broken), "tier_disagreement")):
+            with self.subTest(reason=reason), patch.object(routing, "_decide", **behavior):
+                result = self.route()
+                self.assertEqual(result.pop("decision_engine")["reason"], reason)
+                self.assertEqual(result, original)
+        with patch.object(routing.time, "monotonic", side_effect=[0., .101]):
+            self.assertEqual(self.route()["decision_engine"]["reason"], "timeout")
+
+    def test_manual_pin_missing_distribution_and_spec_hold_do_not_invoke_engine(self):
+        with patch.object(routing, "_run", side_effect=AssertionError):
+            with patch.dict(self.task, requested_profile="fast", goal="Recovery"):
+                self.assertEqual(self.route()["selection"]["id"], "fast")
+            with patch.dict(self.answers["spec_sufficient"], noul=.6):
+                self.assertEqual(self.route()["status"], "needs_review")
+            del self.answers["impact"]["probabilities"]
+            self.assertEqual(self.route()["reason_codes"], ["score_distribution_missing"])
+
+    def test_information_remains_a_hold_without_calls_or_saved_assignments(self):
+        self.answers["complexity"]["confidence"] = .1
+        with patch.object(cli, "evaluate", side_effect=AssertionError):
+            result = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertTrue(result["simulation"])
+        self.assertNotIn("selection", result)
+        info = result["decision_engine"]["information"]
+        self.assertTrue(info["advisory_only"])
+        self.assertEqual(set(info["net_value"]), {"rejudge", "evidence", "clarify"})
+        self.assertEqual(review_queue(self.state, limit=1, fixtures=True)["counts"]["eligible"], 0)
+        with patch("model_selector.advice.information", side_effect=TimeoutError):
+            self.assertEqual(self.route()["status"], "needs_review")
+        self.answers["needs_visual"]["noul"] = .4
+        self.assertNotIn("decision_engine", self.route())
+
+    def test_recheck_pre_floor_rows_cannot_bypass_verification_or_silently_reassign(self):
+        self.task["goal"] = "Implement access control"
+        # A legacy assignment can have a suitable profile but no review recommendation.
+        old = cli.recommend(self.task, self.catalog, self.response, self.state)
+        for key in ("decision_engine", "review_checksum", "floor_policy"):
+            del old[key]
+        old["assessment"].update(impact_tier=1, independent_verification_recommended=False)
+        self.assertEqual(cli.current_candidates(self.task, self.catalog, [old["selection"]], old["assessment"]), [])
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE assignments SET result=?", (json.dumps(old),))
+        before = self.state.read_bytes()
+        with patch.object(cli, "evaluate", side_effect=AssertionError):
+            held = cli.recommend(self.task, self.catalog, None, self.state, live=True)
+        self.assertEqual(held["status"], "needs_review")
+        self.assertEqual(before, self.state.read_bytes())
+
+    def test_queue_is_read_only_source_separated_and_deterministic(self):
+        with patch.object(cli, "read_api_key", return_value=""), patch.object(
+                cli, "evaluate", return_value=self.response) as mock:
+            for name in ("z", "a", "fixture"):
+                task = dict(self.task, task_id=name)
+                cli.recommend(task, self.catalog, self.response, self.state, live=name != "fixture")
+                self.assertTrue(cli.recommend(task, self.catalog, None, self.state, live=True)["reused"])
+            self.assertEqual(mock.call_count, 2)
+        snapshot = self.state.read_bytes()
+        queue = review_queue(self.state, limit=1)
+        self.assertEqual(queue["counts"]["eligible"], 2)
+        self.assertEqual(queue["items"][0]["task_id"], "a")
+        self.assertFalse(queue["execution_authorized"])
+        self.assertNotIn("goal", json.dumps(queue))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["review-queue", "--state", str(self.state), "--order", "down_kl", "--fixtures"])
+        self.assertEqual(code, 0)
+        preview = json.loads(out.getvalue())
+        self.assertTrue(preview["simulation"])
+        self.assertEqual([r["task_id"] for r in preview["items"]], ["fixture"])
+        self.assertEqual(self.state.read_bytes(), snapshot)
+
+    def test_rank_signal_precedes_task_id_and_unsupported_kl_is_excluded(self):
+        for name, mass in (("second", .1), ("top", .3), ("fixed", 0.)):
+            self.answers["complexity"].update(
+                score=2., probabilities={"0": 0., "1": mass, "2": 1 - mass, "3": 0.})
+            cli.recommend(dict(self.task, task_id=name), self.catalog, self.response, self.state)
+        for order, expected in (("lower_mass", ["top", "second", "fixed"]), ("down_kl", ["top", "second"])):
+            items = review_queue(self.state, limit=10, fixtures=True, order=order)["items"]
+            self.assertEqual([i["task_id"] for i in items], expected)
+
+    def test_read_only_queue_rejects_swaps_and_skips_old_unscored_rows(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            review_queue(self.state, limit=2)
+        self.assertFalse(self.state.exists())
+        with self.assertRaises(ValueError):
+            review_queue(self.state, limit=0)
+        created = cli.recommend(self.task, self.catalog, self.response, self.state)
+        created["decision_source"] = "gemini_api"
+        del created["simulation"]
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE assignments SET result=?", (json.dumps(created),))
+            db.execute("INSERT INTO assignments VALUES ('old','d','{}')")
+            db.execute("INSERT INTO assignments VALUES ('broken','d','{')")
+        report = review_queue(self.state, limit=15)
+        self.assertEqual(report["items"], [])
+        self.assertEqual(report["counts"], dict(eligible=0, invalid=2, unscored=1, other_source=0))
+        with patch.object(cli, "evaluate", side_effect=AssertionError):
+            held = cli.recommend(self.task, self.catalog, None, self.state, live=True)
+        self.assertEqual(held["status"], "needs_review")
+        self.assertEqual(held["reason_codes"], ["stored_assignment_metadata_mismatch"])
+        self.assertFalse(held["execution_authorized"])
