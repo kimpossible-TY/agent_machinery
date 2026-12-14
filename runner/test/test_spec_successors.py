@@ -188,3 +188,15 @@ class SpecSuccessorTests(unittest.TestCase):
         profile.write_text(json.dumps(dict(self.profile, protected_spec_paths=["spec/**", "extra/**"])))
         self.assertEqual(self.push(1)["decision"], "requires_approval")
         self.review()
+
+    def test_final_source_checkout_must_be_proven_clean(self):
+        self.approve()
+        _commit_file(self.repo, "code", "new")
+        self.review(0)
+        # Simulate legacy DONE records without a clean policy preflight.
+        for status in (dict(head=self.first, dirty=True), dict(head=self.base, dirty=False), {}):
+            self.conn.execute("""UPDATE runs SET context_json=json_set(context_json,
+                '$.gate_summary.checks.repo_status',json(?)) WHERE run_id=?""",
+                              (json.dumps(status), self.source))
+            self.assertEqual(self.push(1)["decision"], "requires_approval")
+            self.review()

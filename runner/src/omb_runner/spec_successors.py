@@ -99,6 +99,12 @@ def _checks(run):
     return (run["context"].get("gate_summary") or {}).get("checks", {})
 
 
+def _clean_checkout(run):
+    status = _checks(run).get("repo_status") or {}
+    return (status.get("dirty") is False and bool(run.get("current_sha"))
+            and status.get("head") == run["current_sha"])
+
+
 def grant(conn, config, run, receipt):
     item = _item(conn, run)
     repo = Path(run["repo_root"])
@@ -108,8 +114,7 @@ def grant(conn, config, run, receipt):
             or _git(repo, "status", "--porcelain", "--untracked-files=no")):
         raise ValueError("spec_successors_require_clean_registered_spec_pause")
     checks = _checks(run)
-    if (checks.get("repo_status", {}).get("dirty") is not False
-            or checks.get("repo_status", {}).get("head") != sha
+    if (not _clean_checkout(run)
             or checks.get("protected_spec_paths", {}).get("fingerprint") != receipt.get("fingerprint")
             or not receipt.get("fingerprint")):
         raise ValueError("missing_spec_fingerprint")
@@ -149,7 +154,7 @@ def inherited(conn, config, repo, run, sha, paths, *, push=False, push_base=None
         original = source["context"].get("spec_change_approval")
         direct = _checks(source).get("protected_spec_paths", {})
         parent = source["context"].get("review_base_sha") or source["base_sha"]
-        if (not isinstance(original, dict) or original.get("approved") is not True
+        if (not _clean_checkout(source) or not isinstance(original, dict) or original.get("approved") is not True
                 or original.get("sha") != source["current_sha"] or original.get("paths") != paths
                 or original.get("approved_at") != row["at"] or not original.get("fingerprint")
                 or direct.get("decision") != "direct" or direct.get("approved") is not True
