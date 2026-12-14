@@ -393,34 +393,18 @@ def verify_push(
                 raise _err_cls(f"verify_push_worktree_add_failed:{(add_proc.stderr or add_proc.stdout).strip()[:300]}")
 
             try:
-                inv_idx = 0
-                for rule in matched_rules:
-                    for cmd in rule.get("commands", []):
-                        log_path = logs_dir / f"push-invariant-{inv_idx}.log"
-                        code, timed_out = _integrations.run_verification_command(
-                            unset_prefix + cmd,
-                            repo_root=str(wt_dir),
-                            log_path=log_path,
-                            timeout_sec=config.default_gate_timeout_sec,
-                        )
-                        output_tail = ""
-                        if log_path.is_file():
-                            output_tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-500:]
-                        invariant_results.append({
-                            "rule": rule["name"],
-                            "command": cmd,
-                            "exit_code": code,
-                            "timed_out": timed_out,
-                            "output_tail": output_tail,
-                        })
-                        inv_idx += 1
-                        if timed_out or code != 0:
-                            if rule.get("enforcement") == "warn":
-                                warnings.append(invariant_results[-1])
-                            elif failed_rule_name is None:
-                                failed_rule_name = rule["name"]
-                        elif "OMB_WARNING: missing findings ledger:" in output_tail:
-                            warnings.append({"reason": "missing_findings_ledger", **invariant_results[-1]})
+                invariant_results, rule_warnings, failures = _repo_profile.run_invariant_rules(
+                    rules=matched_rules,
+                    config=config,
+                    repo_root=str(wt_dir),
+                    command_prefix=unset_prefix,
+                    log_path_fn=lambda inv_idx: logs_dir / f"push-invariant-{inv_idx}.log",
+                    run_command_fn=_integrations.run_verification_command,
+                    include_output_tail=True,
+                )
+                warnings.extend(rule_warnings)
+                if failures:
+                    failed_rule_name = failures[0]["rule"]
             finally:
                 _verifiers._cleanup_isolated_worktree(repo_path, wt_dir)
 
