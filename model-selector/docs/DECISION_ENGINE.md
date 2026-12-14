@@ -31,11 +31,13 @@ review as complete or grants execution. There is no schema migration or backgrou
 ## Context floors
 
 After the original specification, concentration, confidence, eligibility and GUI gates,
-`floors.assess` scans the goal and acceptance criteria for bilingual risk signals.
+`floors.assess` applies `selector-context-3` to the goal and acceptance criteria.
 Authentication, access control, recovery and data loss can require impact tier 3.
-Durable state can require impact tier 2. Related constraints on protocol effects,
+Durable state, including `UserDefaults`, can require impact tier 2. Related constraints on protocol effects,
 version compatibility or concurrent commits can require complexity tier 3.
-Presentation and documentation exclusions are narrow heuristics. Check `floor_policy.reasons`
+Documentation-only declarations at the start can exclude descriptive clauses.
+Active requirements still apply. Presentation and documentation exclusions are
+narrow heuristics. Check `floor_policy.reasons`
 on an unexpected escalation. Wording can cause both missed and spurious matches.
 
 These rules can only narrow the original automatic candidate list. Impact tier 3
@@ -77,8 +79,9 @@ and excludes null distances. Ties use task ID. `--limit` accepts 1 through 1000.
 A checksum binds the task digest, identity, source, versions, selection, fallbacks, assessment,
 floor and diagnostics to detect accidental mix-ups. It provides no authentication.
 Legacy, mismatched, unscored and malformed rows do not participate. Their counts
-remain visible. Resume returns `needs_review` for a current-policy row with inconsistent
-engine metadata. Normal assignment reuse never recomputes scores or consumes a model call.
+remain visible. A checksum or engine marker requires both markers and matching
+versions. Relabeling an engine result as a legacy row returns `needs_review`.
+Normal assignment reuse never recomputes scores or consumes a model call.
 
 ## Advisory calculations and fallback
 

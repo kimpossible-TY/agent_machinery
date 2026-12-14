@@ -4,6 +4,27 @@ from model_selector import floors as policy
 
 
 class ContextPolicy(TestCase):
+    def test_documentation_scope_cannot_erase_an_active_requirement(self):
+        for text in ("Prevent database data loss. Update documentation only after tests pass.",
+                     "Prevent database data loss and update docs only after the tests pass.",
+                     "Docs only. Prevent database data loss.",
+                     "Documentation only. Describe recovery, but implement access control.",
+                     "문서만 수정. 기존 데이터를 삭제한다."):
+            with self.subTest(text=text):
+                self.assertEqual(policy.assess({"goal": text})["impact"], 3)
+        mixed = {"goal": "Docs only. Explain recovery.",
+                 "acceptance": ["Reject concurrent writes on transaction conflict."]}
+        self.assertEqual(policy.assess(mixed)["complexity"], 3)
+        self.assertEqual(policy.assess(mixed)["impact"], 0)
+        mixed["acceptance"] = ["Prevent data loss on rollback."]
+        self.assertEqual(policy.assess(mixed)["impact"], 3)
+
+    def test_credential_acronyms_are_not_split_like_ordinary_camel_case(self):
+        for name in ("APIKey", "apiKey", "api_key", "API key", "IDToken", "idToken", "id token"):
+            with self.subTest(name=name):
+                self.assertEqual(policy.assess({"goal": f"Rotate the {name}"})["impact"], 3)
+        self.assertEqual(policy.assess({"goal": "Rename the tokenizer"})["impact"], 0)
+
     def test_mention_or_action(self):
         for text in ("Change login button color", "Fix the password label", "권한 메뉴 문구를 바꾼다",
                      "Do not change permissions", "문서만 수정. 복구 과정 설명",

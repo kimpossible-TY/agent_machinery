@@ -68,6 +68,29 @@ class MathRoutingTests(unittest.TestCase):
         self.task["required_tools"].append("gui")
         self.assertEqual(self.route()["status"], "unavailable")
 
+    def test_persistence_floor_survives_camel_case_normalization(self):
+        self.answers["complexity"] = self.answers["impact"].copy()
+        self.task["acceptance"] = ["Preferences survive app restart"]
+        for name in ("UserDefaults", "userDefaults", "userdefaults", "User_Defaults",
+                     "localStorage", "IndexedDB", "SQLite"):
+            with self.subTest(name=name):
+                self.task["goal"] = "Save preferences in " + name
+                result = self.route()
+                self.assertEqual(result["assessment"]["impact_tier"], 2)
+                self.assertEqual(result["selection"]["id"], "standard")
+                self.assertEqual(result["floor_policy"]["reasons"], ["durable_state"])
+
+    def test_documentation_suffix_cannot_remove_an_independent_review(self):
+        self.task["goal"] = "Prevent database data loss."
+        original = self.route()
+        self.task["goal"] += " Update documentation only after tests pass."
+        mixed = self.route()
+        self.assertEqual(mixed["assessment"], original["assessment"])
+        self.assertEqual(mixed["selection"]["id"], "deep")
+        self.assertTrue(mixed["assessment"]["independent_verification_recommended"])
+        self.assertEqual(mixed["fallbacks"], [])
+        self.assertFalse(mixed["execution_authorized"])
+
     def test_fallback_handles_disagreement_timeout_error_without_losing_floors(self):
         self.task["goal"] = "Restore the saved files after recovery"
         with patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="0"):
@@ -108,6 +131,23 @@ class MathRoutingTests(unittest.TestCase):
             self.assertEqual(self.route()["status"], "needs_review")
         self.answers["needs_visual"]["noul"] = .4
         self.assertNotIn("decision_engine", self.route())
+
+    def test_positive_rejudgment_value_never_dispatches_a_second_request(self):
+        self.catalog["profiles"] = self.catalog["profiles"][:2]
+        self.answers["spec_sufficient"]["noul"] = .85
+        self.answers["complexity"].update(
+            score=1.2, confidence=.2, probabilities={"0": 0., "1": .9, "2": 0., "3": .1})
+        with patch.object(cli, "read_api_key", return_value=""), patch.object(
+                cli, "evaluate", return_value=self.response) as provider:
+            result = cli.recommend(self.task, self.catalog, None, self.state, live=True)
+        provider.assert_called_once()
+        info = result["decision_engine"]["information"]
+        self.assertTrue(info["unanimous"])
+        self.assertEqual(info["suggestion"], "rejudge")
+        self.assertGreater(info["net_value"]["rejudge"], 0.)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertNotIn("selection", result)
+        self.assertEqual(review_queue(self.state, limit=1)["items"], [])
 
     def test_recheck_pre_floor_rows_cannot_bypass_verification_or_silently_reassign(self):
         self.task["goal"] = "Implement access control"
@@ -178,3 +218,20 @@ class MathRoutingTests(unittest.TestCase):
         self.assertEqual(held["status"], "needs_review")
         self.assertEqual(held["reason_codes"], ["stored_assignment_metadata_mismatch"])
         self.assertFalse(held["execution_authorized"])
+
+    def test_engine_row_cannot_be_relabelled_as_legacy_or_partly_stripped(self):
+        created = cli.recommend(self.task, self.catalog, self.response, self.state)
+        for key in ("policy_version", "review_checksum", "decision_engine"):
+            with self.subTest(key=key):
+                changed = dict(created)
+                if key == "policy_version":
+                    changed[key] = "3"
+                else:
+                    del changed[key]
+                with closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute("UPDATE assignments SET result=?", (json.dumps(changed),))
+                with patch.object(cli, "evaluate", side_effect=AssertionError):
+                    result = cli.recommend(self.task, self.catalog, None, self.state, live=True)
+                self.assertEqual(result["status"], "needs_review")
+                self.assertNotIn("selection", result)
+                self.assertEqual(review_queue(self.state, limit=1, fixtures=True)["counts"]["invalid"], 1)

@@ -2,13 +2,13 @@
 import re
 import unicodedata
 
-VERSION = "selector-context-2"
+VERSION = "selector-context-3"
 # Use word boundaries for English. Korean nouns take particles without spaces.
 RULES = (
     ("authentication", 3,
      r"\b(?:auth|reauth|(?:re)?authenticat(?:e[ds]?|ing|ion)|oauth2?|oidc|sso|mfa|"
      r"sign (?:in|out)|signed (?:in|out)|log ?(?:in|out)|credentials?|passwords?|"
-     r"(?:access|auth|session|bearer|refresh|id) tokens?|api keys?)\b|"
+     r"(?:access|auth|session|bearer|refresh|id) ?tokens?|api ?keys?)\b|"
      r"인증|로그인|로그아웃|비밀번호|암호 재설정|자격 증명|세션 (?:키|토큰)|토큰 (?:갱신|발급|폐기)"),
     ("authorization", 3,
      r"\b(?:authori[sz]ation|authz|permissions?|privileges?|access (?:control|rights?|policy)|"
@@ -17,7 +17,7 @@ RULES = (
     ("durable_state", 2,
      r"\b(?:persist(?:s|ed|ing|ence)?|persistent (?:state|storage|data|record|cache|draft|settings)|"
      r"durable (?:state|storage|writes?|records?)|databases?|db|sqlite3?|indexeddb|local ?storage|"
-     r"userdefaults|on disk|auto ?save[ds]?|saved (?:settings|preferences|drafts?)|"
+     r"user ?defaults|on disk|auto ?save[ds]?|saved (?:settings|preferences|drafts?)|"
      r"(?:schema|data|file) migration|migrat(?:e[ds]?|ing|ion))\b|"
      r"영속|영구 ?저장|영구 ?상태|상태 ?유지|디스크에 저장|데이터베이스|자동 ?저장|(?:설정|상태|초안|파일|데이터|세션)(?:을|를|의)? 저장|"
      r"저장(?:한|된|하는) (?:설정|상태|초안|파일|데이터|세션)|마이그레이션|재시작 (?:시|뒤|후)"),
@@ -63,10 +63,14 @@ MENTIONS = (
      r"(?:일시적|일시적인) (?:렌더링|표시) 오류 복구"),
 )
 
-DOC_SCOPE = (r"\b(?:docs only|documentation only|documentation editing and [^.;\n]{0,60}validation only|"
-             r"pure (?:\w+ )?documentation edit|documentation edit \(no code changes)\b|"
-             r"문서만 (?:수정|편집)|문서 전용")
+DOC_SCOPE = (r"^(?:(?:docs|documentation) only\b|pure (?:\w+ )?documentation edit\b|"
+             r"documentation edit \(no code changes\)|문서만 (?:수정|편집)|문서 전용|"
+             r"(?:on [^.;()\n]{0,80}\()?(?:strictly )?(?:headless )?(?:markdown )?"
+             r"documentation editing and [^.;\n]{0,60}validation only\b\)?)")
+DESCRIPTION = (r"^(?:describe|explain|document|summarize|outline)\b|"
+               r"(?:설명|문서화|서술)(?:한다|해|하라|하세요|합니다)?[.!]?$")
 CHANGE = (r"\b(?:implement|deploy|rewrite|revoke|enforce|rotate|invalidate|migrate|grant|"
+          r"prevent|delete|persist|recover|restore|deny|reject|block|save|purge|overwrite|"
           r"modify (?:the )?(?:implementation|source|code)|(?:fix|change|modify|update) (?:the )?(?:login|recovery|auth|permissions?|access control) (?:flow|logic|code|policy|handler)|fix (?:the )?(?:login|recovery|auth))\b|"
           r"(?:구현|권한 철회|권한 부여|토큰 갱신|코드 수정|로직 변경)(?:한다|해|하라|하세요|합니다|$)")
 PRIVATE_ACCESS = (r"\b(?:403|forbidden|deny|reject|eligib(?:le|ility))\b.{0,80}\bprivate (?:\w+ )?"
@@ -100,6 +104,7 @@ def normalize(text):
 def assess(task):
     """Return reproducible reason codes only. No model, labels or runner metadata."""
     active, omitted = [], set()
+    docs = re.match(DOC_SCOPE, normalize(task["goal"]))
     for value in [task["goal"], *task.get("acceptance", [])]:
         for line in value.splitlines():
             text = normalize(line)
@@ -107,6 +112,13 @@ def assess(task):
                 omitted.add("background")
                 continue
             for clause in re.split(r"(?<=[.!?;])\s+|\s+(?:but|however|하지만)\s+", text):
+                # A documentation declaration can excuse descriptive text
+                # only in its own scope. Never suppress another requirement.
+                if docs:
+                    subject = re.sub(DOC_SCOPE, "", clause).lstrip(" :.,")
+                    if re.search(DESCRIPTION, subject) and not re.search(CHANGE, subject):
+                        omitted.add("documentation")
+                        continue
                 for code, expression in MENTIONS:
                     if code == "display_state" and (
                             not re.search(r"\b(?:menu|menubar|overflow|unchanged)\b", clause)
@@ -121,9 +133,6 @@ def assess(task):
                         omitted.add("unchanged")
                 active.append(clause)
     text = "\n".join(active)
-    if re.search(DOC_SCOPE, normalize(task["goal"])) and not re.search(CHANGE, text):
-        return dict(impact=0, complexity=0, rules=(), compound=(), omitted=("documentation",))
-    # Do not let a leading docs-only hint mask a second, active implementation request.
     filtered = "\n".join(re.sub(EXCLUDED, "", clause) for clause in active)
     hits = {code: level for code, level, pattern in RULES if re.search(pattern, filtered)}
     impact, reasons = max(hits.values(), default=0), tuple(hits)

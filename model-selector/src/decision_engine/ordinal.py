@@ -63,6 +63,11 @@ def _up(p, tier, tail):
         return None, None
     costs, fields = [], []
     if any(p[tier + 1:]):
+        # A positive upper mass smaller than one ulp can leave the rounded
+        # mean at its supported minimum. The open mean boundary then has
+        # zero infimum, even though projecting onto the endpoint needs -∞.
+        if _mean(p) == tier or not any(p[:tier]):
+            return 0., 0.
         q, h = _project(p, tier)
         costs.append(relative_entropy(q, p))
         fields.append(h)

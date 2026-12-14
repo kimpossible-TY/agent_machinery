@@ -21,12 +21,13 @@ def valid_assignment(task_id, digest, result):
     """Original pre-engine rows retain the existing resume contract."""
     if not isinstance(result, dict) or result.get("task_id") != task_id:
         return False
-    if (result.get("policy_version") != core.POLICY_VERSION or
-            ("decision_engine" not in result and "review_checksum" not in result)):
+    if "decision_engine" not in result and "review_checksum" not in result:
         return True
     try:
         source = result["decision_source"]
-        return (source in ("gemini_api", "fixture")
+        return (result["policy_version"] == core.POLICY_VERSION
+                and result["decision_engine"]["version"] == routing.VERSION
+                and source in ("gemini_api", "fixture")
                 and result.get("simulation", False) is (source == "fixture")
                 and result["status"] == "assigned" and result["execution_authorized"] is False
                 and result["review_checksum"] == checksum(digest, result))
@@ -37,12 +38,13 @@ def valid_assignment(task_id, digest, result):
 def _row(task_id, digest, result, fixtures):
     if not isinstance(task_id, str) or not isinstance(result, dict):
         raise ValueError
-    engine = result.get("decision_engine")
-    if (result.get("policy_version") != core.POLICY_VERSION or not engine
-            or engine.get("version") != routing.VERSION or engine.get("status") != "computed"):
+    if "decision_engine" not in result and "review_checksum" not in result:
         return "unscored"
     if not valid_assignment(task_id, digest, result):
         raise ValueError
+    engine = result["decision_engine"]
+    if engine["status"] != "computed":
+        return "unscored"
     if (result["decision_source"] == "fixture") != fixtures:
         return "other_source"
     assessment = result["assessment"]

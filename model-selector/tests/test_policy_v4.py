@@ -159,6 +159,9 @@ class PolicyV4Tests(unittest.TestCase):
             self.assertEqual(created["spec_gap"]["choice"], "repository_lookup")
             legacy = {**created, "policy_version": "3"}
             del legacy["spec_gap"]
+            # A real v3 row predates both the adapter and its bound checksum.
+            legacy.pop("decision_engine", None)
+            legacy.pop("review_checksum", None)
             con = sqlite3.connect(db)
             try:
                 con.execute("UPDATE assignments SET result=?", (json.dumps(legacy),))

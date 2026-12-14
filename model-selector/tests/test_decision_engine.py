@@ -66,6 +66,18 @@ class OrdinalTests(unittest.TestCase):
         self.assertAlmostEqual(tilt(p, h)[3], .2)
         self.assertAlmostEqual(result["review"]["up_kl"], relative_entropy((.8, .2), (.9, .1)))
 
+    def test_positive_sub_ulp_mass_on_an_integer_boundary(self):
+        for tier in (1, 2):
+            for tiny in (5e-324, 1e-24):
+                p = [0., 0., 0., tiny]
+                p[tier] = 1.
+                with self.subTest(tier=tier, tiny=tiny):
+                    result = decision(tuple(p))
+                    self.assertEqual(result["tier"], tier)
+                    self.assertEqual(result["review"]["up_kl"], 0.)
+                    self.assertEqual(result["review"]["up_field"], 0.)
+                    json.dumps(result, allow_nan=False)
+
     def test_reported_score_raw_mass_and_ill_conditioned_inputs(self):
         for p, reported in [((0, 0, 1, 0), 2.001), ((0, .01, 1, 0), 0.)]:
             result = decision(p, score=reported)
