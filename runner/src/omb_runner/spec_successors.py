@@ -81,7 +81,7 @@ def _entries(repo, base, sha, patterns):
 def _scope(config, repo, run, sha, paths):
     base = run["context"].get("review_base_sha") or run["base_sha"]
     policy = _policy(config, repo, base)
-    ref = policy.get("branch_base_ref")
+    ref = (policy.get("branch_base_ref") or "").strip()
     patterns = sorted(policy.get("protected_spec_paths") or [])
     if not ref or not patterns or ref.startswith("-") or ref == "HEAD":
         raise ValueError("missing_spec_scope")

@@ -24,7 +24,7 @@ class SpecSuccessorTests(unittest.TestCase):
         for item in ("drawer", "other"):
             store.register_work_item(self.conn, work_item_id=item, project_id="reader",
                                      title=item, acceptance=["Open drawer"])
-        self.profile = dict(branch_base_ref="origin/main", protected_spec_paths=["spec/**"],
+        self.profile = dict(branch_base_ref=" origin/main ", protected_spec_paths=["spec/**"],
                             verification_policy=dict(version=1, documentation_paths=["spec/**", "docs/**"], merge_review_profile="codex-sol",
                                                      stages=dict(slice={}, pr={}, merge={"test_commands": ["true"]})))
         self.base = _init_repo(self.repo, {".omb-runner.json": json.dumps(self.profile),
