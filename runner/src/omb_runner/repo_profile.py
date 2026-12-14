@@ -13,6 +13,9 @@ from .config import RunnerConfig
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
 SLOW_INVARIANT_WARN_RATIO = 0.65
+_LOG_TAIL_READ_BYTES = 16384
+_LOG_SCAN_CHUNK_BYTES = 65536
+_MISSING_LEDGER_MARKER = "OMB_WARNING: missing findings ledger:"
 
 GIT_REPO_ENV_VARS = (
     "GIT_DIR",
@@ -727,6 +730,48 @@ def evaluate_slow_invariant_warning(
     }
 
 
+def _read_log_tail(
+    log_path: Path,
+    *,
+    max_chars: int = 500,
+    max_bytes: int = _LOG_TAIL_READ_BYTES,
+) -> str:
+    """Read at most `max_bytes` from the end of `log_path` and return the last `max_chars` stripped chars."""
+    if not log_path.is_file():
+        return ""
+    size = log_path.stat().st_size
+    with log_path.open("rb") as stream:
+        if size > max_bytes:
+            stream.seek(size - max_bytes)
+        raw = stream.read(max_bytes)
+    return raw.decode("utf-8", errors="replace").strip()[-max_chars:]
+
+
+def _log_contains_marker(
+    log_path: Path,
+    marker: str,
+    *,
+    chunk_bytes: int = _LOG_SCAN_CHUNK_BYTES,
+) -> bool:
+    """Scan `log_path` in fixed-size chunks for UTF-8 `marker` without loading the full file."""
+    if not log_path.is_file():
+        return False
+    needle = marker.encode("utf-8")
+    if not needle:
+        return True
+    overlap = len(needle) - 1
+    prev = b""
+    with log_path.open("rb") as stream:
+        while True:
+            chunk = stream.read(chunk_bytes)
+            if not chunk:
+                return False
+            buf = prev + chunk
+            if needle in buf:
+                return True
+            prev = buf[-overlap:] if overlap else b""
+
+
 def run_invariant_rules(
     *,
     rules: list[dict],
@@ -764,10 +809,6 @@ def run_invariant_rules(
             code, timed_out = run_command_fn(command_prefix + cmd, **cmd_kwargs)
             duration_sec = round(max(0.0, time.monotonic() - started), 3)
 
-            log_text = ""
-            if log_path.is_file():
-                log_text = log_path.read_text(encoding="utf-8", errors="replace")
-
             inv_rec: dict = {
                 "rule": rule["name"],
                 "command": cmd,
@@ -778,8 +819,10 @@ def run_invariant_rules(
             }
             if include_log_path:
                 inv_rec["log_path"] = str(log_path)
+            output_tail = ""
             if include_output_tail:
-                inv_rec["output_tail"] = log_text.strip()[-500:]
+                output_tail = _read_log_tail(log_path)
+                inv_rec["output_tail"] = output_tail
 
             invariant_results.append(inv_rec)
 
@@ -787,7 +830,12 @@ def run_invariant_rules(
                 issues = warnings if rule.get("enforcement") == "warn" else failures
                 issues.append({**gate_prefix, **inv_rec})
             else:
-                if "OMB_WARNING: missing findings ledger:" in log_text:
+                has_missing_ledger = (
+                    (_MISSING_LEDGER_MARKER in output_tail)
+                    if include_output_tail
+                    else False
+                ) or _log_contains_marker(log_path, _MISSING_LEDGER_MARKER)
+                if has_missing_ledger:
                     warnings.append({**gate_prefix, "reason": "missing_findings_ledger", **inv_rec})
                 slow_warn = evaluate_slow_invariant_warning(
                     rule_name=rule["name"],

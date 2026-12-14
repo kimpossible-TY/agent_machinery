@@ -1532,6 +1532,66 @@ print(json.dumps({
                 self.assertEqual(vp_fail["warnings"], [])
                 self.assertNotIn("OMB_WARNING:", fail_err.getvalue())
 
+    def test_invariant_log_reading_skips_gating_failures_and_bounds_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            rule = {"name": "noisy-rule", "when_paths": ["src/**"], "commands": ["noisy"]}
+
+            # 1. Gating failure / timeout (include_output_tail=False) must never read the log file
+            for outcome in ((1, False), (-1, True)):
+                with self.subTest(outcome=outcome):
+                    log_file = root / f"fail-{outcome[0]}.log"
+                    log_file.write_text("huge failure output\n", encoding="utf-8")
+                    with patch.object(Path, "read_text", side_effect=MemoryError("unbounded read")), patch.object(
+                        Path, "open", side_effect=MemoryError("should not open log on gating failure"),
+                    ):
+                        results, warnings, failures = repo_profile.run_invariant_rules(
+                            rules=[rule],
+                            config=config,
+                            repo_root=str(root),
+                            command_prefix="",
+                            log_path_fn=lambda _: log_file,
+                            run_command_fn=lambda cmd, **kw: outcome,
+                            include_log_path=True,
+                            include_output_tail=False,
+                            gate_name="repo_invariants",
+                        )
+                    self.assertEqual(len(results), 1)
+                    self.assertEqual(warnings, [])
+                    self.assertEqual(len(failures), 1)
+                    self.assertEqual(failures[0]["exit_code"], outcome[0])
+                    self.assertEqual(failures[0]["timed_out"], outcome[1])
+
+            # 2. Bounded tail & streaming marker scan work across chunk boundaries without read_text()
+            big_log = root / "big.log"
+            marker = "OMB_WARNING: missing findings ledger: .omb/open-findings.json"
+            chunk = 128
+            # Place marker across a chunk boundary and append > _LOG_TAIL_READ_BYTES trailing bytes
+            prefix = "A" * (chunk - 10)
+            suffix = "\n" + ("B" * (repo_profile._LOG_TAIL_READ_BYTES + 2048)) + "TAIL_END_MARKER"
+            big_log.write_text(prefix + marker + suffix, encoding="utf-8")
+
+            with patch.object(Path, "read_text", side_effect=MemoryError("unbounded read")):
+                self.assertTrue(repo_profile._log_contains_marker(big_log, marker, chunk_bytes=chunk))
+                tail = repo_profile._read_log_tail(big_log, max_chars=500)
+                self.assertEqual(len(tail), 500)
+                self.assertTrue(tail.endswith("TAIL_END_MARKER"))
+
+                results, warnings, failures = repo_profile.run_invariant_rules(
+                    rules=[rule],
+                    config=config,
+                    repo_root=str(root),
+                    command_prefix="",
+                    log_path_fn=lambda _: big_log,
+                    run_command_fn=lambda cmd, **kw: (0, False),
+                    include_output_tail=True,
+                )
+            self.assertEqual(failures, [])
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0]["output_tail"].endswith("TAIL_END_MARKER"))
+            self.assertEqual([w["reason"] for w in warnings], ["missing_findings_ledger"])
+
 
 if __name__ == "__main__":
     unittest.main()
