@@ -260,3 +260,10 @@ class SpecSuccessorTests(unittest.TestCase):
         config = RunnerConfig.from_env(state_dir=self.state, db_path=self.db)
         (self.repo / "spec/a").write_text("change during verification")
         self.assertIsNone(spec_successors.inherited(self.conn, config, self.repo, run, sha, ["spec/a"]))
+
+    def test_unprotected_whitespace_does_not_change_scope(self):
+        _commit_file(self.repo, "code/original ", "one")
+        self.approve()
+        _commit_file(self.repo, "code/next ", "two")
+        self.assertEqual(self.check(self.review(0))["decision"], "inherited")
+        self.assertEqual(self.push()["protected_spec_approval"]["decision"], "inherited")

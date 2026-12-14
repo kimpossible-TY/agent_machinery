@@ -70,10 +70,11 @@ def _entries(repo, base, sha, patterns):
     entries = []
     for header, path in zip(parts[::2], parts[1::2]):
         before, after, old, new, status = header.removeprefix(":").split()
+        if not repo_profile.match_posix_glob(path, patterns):
+            continue
         if status not in ("A", "D", "M", "T") or path != path.strip():
             raise ValueError("ambiguous_spec_diff")
-        if repo_profile.match_posix_glob(path, patterns):
-            entries.append([path, before, old, after, new])
+        entries.append([path, before, old, after, new])
     return sorted(entries)
 
 
