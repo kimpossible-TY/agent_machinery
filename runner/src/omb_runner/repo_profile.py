@@ -5,11 +5,14 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 import subprocess
+import sys
+import time
 
 from .config import RunnerConfig
 
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
+SLOW_INVARIANT_WARN_RATIO = 0.65
 
 GIT_REPO_ENV_VARS = (
     "GIT_DIR",
@@ -214,6 +217,10 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
                 not isinstance(c, str) or not c.strip() for c in commands
             ):
                 raise ValueError(f"invariant_rules[{idx}].commands must be a list of non-empty strings: {source}")
+            if "timeout_sec" in rule and rule["timeout_sec"] is not None:
+                timeout_sec = rule["timeout_sec"]
+                if type(timeout_sec) is not int or timeout_sec < 1:
+                    raise ValueError(f"invariant_rules[{idx}].timeout_sec must be a positive integer: {source}")
 
     companion_rules = data.get("companion_path_rules")
     if companion_rules is not None:
@@ -683,6 +690,118 @@ def match_invariant_rules(
             normalized["scope"] = rule_scope
             matched.append(normalized)
     return matched
+
+
+def resolve_invariant_timeout_sec(rule: dict, config: RunnerConfig) -> int:
+    """Return per-rule `timeout_sec` when set, otherwise `config.default_gate_timeout_sec`."""
+    raw = rule.get("timeout_sec")
+    if raw is None:
+        return config.default_gate_timeout_sec
+    if type(raw) is not int or raw < 1:
+        raise ValueError(f"invariant rule {rule.get('name')!r} timeout_sec must be a positive integer, got {raw!r}")
+    return raw
+
+
+def evaluate_slow_invariant_warning(
+    *,
+    rule_name: str,
+    duration_sec: float,
+    timeout_sec: int,
+    warn_ratio: float = SLOW_INVARIANT_WARN_RATIO,
+) -> dict | None:
+    """Return slow-invariant warning metadata when a passing invariant exceeds `warn_ratio` of its timeout."""
+    threshold_sec = round(timeout_sec * warn_ratio, 3)
+    if duration_sec <= threshold_sec:
+        return None
+    pct = (duration_sec / timeout_sec) * 100.0
+    pct_threshold = int(round(warn_ratio * 100))
+    message = (
+        f"OMB_WARNING: slow invariant rule '{rule_name}' passed in "
+        f"{duration_sec:.2f}s / {timeout_sec}s ({pct:.1f}% > {pct_threshold}% threshold)"
+    )
+    return {
+        "reason": "slow_invariant",
+        "message": message,
+        "warn_ratio": warn_ratio,
+        "warn_threshold_sec": threshold_sec,
+    }
+
+
+def run_invariant_rules(
+    *,
+    rules: list[dict],
+    config: RunnerConfig,
+    repo_root: str,
+    command_prefix: str,
+    log_path_fn,
+    run_command_fn,
+    env_overrides: dict[str, str] | None = None,
+    include_log_path: bool = False,
+    include_output_tail: bool = False,
+    gate_name: str | None = None,
+    warn_stream=None,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Execute matched invariant rule commands with per-rule timeouts and slow-pass warnings."""
+    invariant_results: list[dict] = []
+    warnings: list[dict] = []
+    failures: list[dict] = []
+    inv_idx = 0
+    gate_prefix = {"gate": gate_name} if gate_name else {}
+
+    for rule in rules:
+        rule_timeout_sec = resolve_invariant_timeout_sec(rule, config)
+        for cmd in rule.get("commands", []):
+            log_path = log_path_fn(inv_idx)
+            cmd_kwargs: dict = {
+                "repo_root": repo_root,
+                "log_path": log_path,
+                "timeout_sec": rule_timeout_sec,
+            }
+            if env_overrides is not None:
+                cmd_kwargs["env_overrides"] = env_overrides
+
+            started = time.monotonic()
+            code, timed_out = run_command_fn(command_prefix + cmd, **cmd_kwargs)
+            duration_sec = round(max(0.0, time.monotonic() - started), 3)
+
+            log_text = ""
+            if log_path.is_file():
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+
+            inv_rec: dict = {
+                "rule": rule["name"],
+                "command": cmd,
+                "exit_code": code,
+                "timed_out": timed_out,
+                "timeout_sec": rule_timeout_sec,
+                "duration_sec": duration_sec,
+            }
+            if include_log_path:
+                inv_rec["log_path"] = str(log_path)
+            if include_output_tail:
+                inv_rec["output_tail"] = log_text.strip()[-500:]
+
+            invariant_results.append(inv_rec)
+
+            if timed_out or code != 0:
+                issues = warnings if rule.get("enforcement") == "warn" else failures
+                issues.append({**gate_prefix, **inv_rec})
+            else:
+                if "OMB_WARNING: missing findings ledger:" in log_text:
+                    warnings.append({**gate_prefix, "reason": "missing_findings_ledger", **inv_rec})
+                slow_warn = evaluate_slow_invariant_warning(
+                    rule_name=rule["name"],
+                    duration_sec=duration_sec,
+                    timeout_sec=rule_timeout_sec,
+                )
+                if slow_warn is not None:
+                    warnings.append({**gate_prefix, **slow_warn, **inv_rec})
+                    stream = sys.stderr if warn_stream is None else warn_stream
+                    if stream is not None:
+                        print(slow_warn["message"], file=stream, flush=True)
+            inv_idx += 1
+
+    return invariant_results, warnings, failures
 
 
 def evaluate_companion_path_rules(

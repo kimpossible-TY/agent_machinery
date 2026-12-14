@@ -2123,37 +2123,19 @@ def _policy_snapshot(repo: str, head: str) -> str | None:
 
 
 def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
-    invariant_results = []
-    warnings = []
-    failures = []
     rdir = _run_dir(config, run["run_id"])
-    inv_idx = 0
     ledger_policy = (profile or {}).get("missing_ledger", "warn")
-    for rule in matched_invariants:
-        for cmd in rule.get("commands", []):
-            log_path = rdir / "logs" / f"{log_prefix}-{inv_idx}.log"
-            code, timed_out = integrations.run_verification_command(
-                f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(base_sha)}; " + cmd,
-                repo_root=run["repo_root"],
-                log_path=log_path,
-                timeout_sec=config.default_gate_timeout_sec,
-                env_overrides=env_overrides,
-            )
-            inv_rec = {
-                "rule": rule["name"],
-                "command": cmd,
-                "exit_code": code,
-                "timed_out": timed_out,
-                "log_path": str(log_path),
-            }
-            invariant_results.append(inv_rec)
-            if timed_out or code != 0:
-                issues = warnings if rule.get("enforcement") == "warn" else failures
-                issues.append({"gate": "repo_invariants", **inv_rec})
-            elif log_path.is_file() and "OMB_WARNING: missing findings ledger:" in log_path.read_text(errors="replace"):
-                warnings.append({"gate": "repo_invariants", "reason": "missing_findings_ledger", **inv_rec})
-            inv_idx += 1
-    return invariant_results, warnings, failures
+    return repo_profile.run_invariant_rules(
+        rules=matched_invariants,
+        config=config,
+        repo_root=run["repo_root"],
+        command_prefix=f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(base_sha)}; ",
+        log_path_fn=lambda inv_idx: rdir / "logs" / f"{log_prefix}-{inv_idx}.log",
+        run_command_fn=integrations.run_verification_command,
+        env_overrides=env_overrides,
+        include_log_path=True,
+        gate_name="repo_invariants",
+    )
 
 
 def _verification_preflight(conn, config, run, ctx, now_fn):

@@ -248,7 +248,8 @@ omb-runner check <name> [extra args...]
       "name": "push-only-release-check",
       "scope": "push",
       "when_paths": ["VERSION", "src/**"],
-      "commands": ["./scripts/verify-release.sh"]
+      "commands": ["./scripts/verify-release.sh"],
+      "timeout_sec": 300
     }
   ]
 }
@@ -259,7 +260,8 @@ omb-runner check <name> [extra args...]
   - `require_branch_review_on_push: true`를 켜면, `merge-base != HEAD`인 브랜치를 푸시할 때 `HEAD` 기준 clean 워킹트리에서 `merge-base..HEAD` 전체를 대상으로 `code-review-deep`가 통과한 `DONE` 실행이 있어야 `verify-push`를 통과합니다(단일 슬라이스 커밋 리뷰만으로는 차단되며 `omb-runner review` 안내를 반환).
 - **`companion_path_rules` (0.6.0)**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나입니다. `when_paths`에 일치하는 변경 파일이 `min_changed_files`(기본 1)개 이상일 때 `require_any_paths` 또는 `require_all_paths`에 일치하는 동반 파일(예: OpenSpec 변경 문서, 마이그레이션 스키마 등)이 없으면 `GATING` 또는 `verify-push`에서 기계적으로 차단합니다.
 - **`review_context_files`**: `repo_root` 내부의 일반 파일(심볼릭 링크·`..` 탈출 차단)을 발췌해 `code-review-deep`의 Finder 1, Finder 2, Synthesizer 프롬프트에 권위 있는 `저장소 설계·운영 불변식(review_context)` 블록으로 주입합니다.
-- **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나이며, `"enforcement": "warn" | "block"`(기본 `"block"`)으로 단계적 도입이 가능합니다.
+- **`invariant_rules`**: `scope`는 `"both"`(기본값), `"gating"`, `"push"` 중 하나이며, `"enforcement": "warn" | "block"`(기본 `"block"`)으로 단계적 도입이 가능합니다. 선택적 `"timeout_sec"`(양의 정수, 미지정 시 `OMB_RUNNER_GATE_TIMEOUT_SEC`/기본 600초 유지)로 규칙별 타임아웃을 재정의할 수 있습니다.
+  - 각 실행 결과(`invariant_results` / `gate_summary.checks.repo_invariants`)에는 `duration_sec`과 `timeout_sec`가 기록되며, 명령이 `timeout_sec`의 65%를 초과해 통과한 경우 비차단 `OMB_WARNING`을 `stderr`와 `warnings`(`reason: "slow_invariant"`)에 기록해 병목을 조기 노출합니다.
   - `GATING` 단계에서는 `scope`가 `"gating"` 또는 `"both"`이고 변경 경로(`git diff --name-only <review_base_sha|base_sha>` + `repo_status` 변경 + `task.write_paths`)가 `when_paths` POSIX glob과 일치하는 규칙을 실행하며, 실패 시 `repo_invariants` 게이트 실패로 차단합니다.
   - `verify-push` 단계에서는 `scope`가 `"push"` 또는 `"both"`인 일치 규칙을 대상 커밋의 임시 detached `git worktree`에서 실행하고 종료 시 worktree를 항상 정리합니다.
 - **`gui_test`** (선택): 프로젝트별 통합 GUI 검수 기본값(`backend`: `"auto"|"cua"|"agent-desktop"`, `artifact_path`, `build_cmd`, `launch_cmd`, `acceptance_plan_path`, `isolated_env`, `resources`)을 선언합니다. `artifact_path`/`acceptance_plan_path`는 저장소 상대 경로(`..` 금지)로 검증됩니다.

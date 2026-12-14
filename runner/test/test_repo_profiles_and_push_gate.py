@@ -1,12 +1,14 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import tempfile
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1220,6 +1222,315 @@ print(json.dumps({
             with patch.dict(os.environ, {"OMB_RUNNER_GATE_TIMEOUT_SEC": bad}):
                 with self.assertRaises(ValueError):
                     RunnerConfig.from_env()
+
+    def test_invariant_rule_timeout_sec_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.sqlite3")
+            repo = root / "timeout-val-repo"
+            sha = _init_git_repo(repo)
+            profiles_dir = state_dir / "repo-profiles"
+            profiles_dir.mkdir(parents=True)
+            ext_profile = profiles_dir / "timeout-val-repo.json"
+            repo_profile_path = repo / ".omb-runner.json"
+
+            # Valid positive int and null (unset) accepted in both repo-profiles/*.json and .omb-runner.json
+            ext_profile.write_text(json.dumps({
+                "invariant_rules": [
+                    {"name": "r1", "when_paths": ["src/**"], "commands": ["true"], "timeout_sec": 1200},
+                    {"name": "r2", "when_paths": ["src/**"], "commands": ["true"], "timeout_sec": None},
+                ]
+            }), encoding="utf-8")
+            loaded = repo_profile.load_repo_profile(config, repo)
+            self.assertEqual(repo_profile.resolve_invariant_timeout_sec(loaded["invariant_rules"][0], config), 1200)
+            self.assertEqual(repo_profile.resolve_invariant_timeout_sec(loaded["invariant_rules"][1], config), 600)
+
+            for bad in (0, -1, True, False, 1.5, "600", {}):
+                with self.subTest(bad=bad):
+                    repo_profile_path.write_text(json.dumps({
+                        "invariant_rules": [
+                            {"name": "bad-rule", "when_paths": ["src/**"], "commands": ["true"], "timeout_sec": bad},
+                        ]
+                    }), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "timeout_sec must be a positive integer"):
+                        repo_profile.load_repo_profile(config, repo)
+
+            # verify-push rejects invalid timeout_sec cleanly with exit code 2 once DONE run exists
+            with closing(store.connect(config.db_path)) as conn:
+                _record_run(
+                    conn,
+                    run_id="val-done",
+                    repo_root=repo,
+                    base_sha=sha,
+                    current_sha=sha,
+                    final_state="DONE",
+                    canonical_repo_root=repo.resolve(),
+                )
+            code, err = self._run_cli([
+                "--state-dir", str(state_dir), "--db", str(config.db_path),
+                "verify-push", "--repo", str(repo),
+            ])
+            self.assertEqual(code, 2, err)
+            self.assertEqual(err["status"], "error")
+            self.assertIn("timeout_sec", err["error"])
+
+    def test_invariant_rule_per_rule_timeout_in_gating_and_verify_push(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "per-rule-timeout-repo"
+            base_sha = _init_git_repo(repo)
+            cur_sha = _commit_file(repo, "src/app.py", "def value():\n    return 5\n", "update")
+
+            profiles_dir = state_dir / "repo-profiles"
+            profiles_dir.mkdir(parents=True)
+            profile_path = profiles_dir / "per-rule-timeout-repo.json"
+            sleep_cmd = f"{shlex.quote(sys.executable)} -c \"import time; time.sleep(2.5)\""
+            profile_path.write_text(json.dumps({
+                "invariant_rules": [
+                    {"name": "fast-default", "scope": "both", "when_paths": ["src/**"], "commands": ["true"]},
+                    {"name": "short-timeout", "scope": "both", "when_paths": ["src/**"], "commands": [sleep_cmd], "timeout_sec": 1},
+                ]
+            }), encoding="utf-8")
+
+            with closing(store.connect(db_path)) as conn:
+                _record_run(
+                    conn,
+                    run_id="done-timeout",
+                    repo_root=repo,
+                    base_sha=base_sha,
+                    current_sha=cur_sha,
+                    final_state="DONE",
+                    canonical_repo_root=repo.resolve(),
+                )
+                # 1. verify-push applies 1s timeout to short-timeout rule (600s default to fast-default) and blocks
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    vp_code, vp_out = self._run_cli([
+                        "--state-dir", str(state_dir), "--db", str(db_path),
+                        "verify-push", "--repo", str(repo), "--sha", cur_sha,
+                    ])
+                self.assertEqual(vp_code, 1, vp_out)
+                self.assertFalse(vp_out["passed"])
+                self.assertEqual(vp_out["reason"], "repo_invariant_failed:short-timeout")
+                by_rule = {r["rule"]: r for r in vp_out["invariant_results"]}
+                self.assertEqual(by_rule["fast-default"]["timeout_sec"], 600)
+                self.assertFalse(by_rule["fast-default"]["timed_out"])
+                self.assertEqual(by_rule["short-timeout"]["timeout_sec"], 1)
+                self.assertTrue(by_rule["short-timeout"]["timed_out"])
+                self.assertEqual(by_rule["short-timeout"]["exit_code"], -1)
+                self.assertGreaterEqual(by_rule["short-timeout"]["duration_sec"], 0.9)
+                # Timed-out failure does not emit a slow_invariant warning
+                self.assertFalse(any(w.get("reason") == "slow_invariant" for w in vp_out["warnings"]))
+                self.assertNotIn("OMB_WARNING:", err_buf.getvalue())
+
+                # 2. Gating enforces per-rule timeout_sec and keeps default 600s when omitted
+                run = store.create_run(
+                    conn,
+                    run_id="gate-timeout",
+                    plan_id="p1",
+                    task_id="t1",
+                    repo_root=str(repo),
+                    base_sha=base_sha,
+                    context={
+                        "task_snapshot": {"write_paths": ["src/app.py"], "verification": []},
+                        "verification_specs": [],
+                        "verification_results": {},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+                    run = store.commit_step(
+                        conn, run["run_id"], next_state=st, reason="fixture",
+                        context=run["context"], current_sha=cur_sha, now=1000,
+                    )
+
+                observed_timeouts = []
+                orig_run = state_machine.integrations.run_verification_command
+
+                def capture_timeout(command, *, repo_root, log_path, timeout_sec=300, env_overrides=None):
+                    observed_timeouts.append(timeout_sec)
+                    return orig_run(
+                        command, repo_root=repo_root, log_path=log_path,
+                        timeout_sec=timeout_sec, env_overrides=env_overrides,
+                    )
+
+                with patch.object(
+                    state_machine.integrations,
+                    "repo_status",
+                    return_value=(0, {"status": "ok", "result": {"head": cur_sha, "dirty": False, "changes": []}}, ""),
+                ), patch.object(
+                    state_machine.integrations,
+                    "run_verification_command",
+                    side_effect=capture_timeout,
+                ):
+                    gated = state_machine._handle_gating(conn, config, run, lambda: 1001)
+
+                self.assertEqual(observed_timeouts, [600, 1])
+                self.assertEqual(gated["state"], "BLOCKED")
+                gate_invs = {r["rule"]: r for r in gated["context"]["gate_summary"]["checks"]["repo_invariants"]}
+                self.assertEqual(gate_invs["fast-default"]["timeout_sec"], 600)
+                self.assertEqual(gate_invs["short-timeout"]["timeout_sec"], 1)
+                self.assertTrue(gate_invs["short-timeout"]["timed_out"])
+
+    def test_slow_invariant_warning_and_omb_warning_in_gating_and_verify_push(self):
+        # 1. Exact threshold behavior at SLOW_INVARIANT_WARN_RATIO (65%)
+        threshold = round(600 * repo_profile.SLOW_INVARIANT_WARN_RATIO, 3)
+        self.assertIsNone(repo_profile.evaluate_slow_invariant_warning(
+            rule_name="r", duration_sec=threshold, timeout_sec=600,
+        ))
+        slow = repo_profile.evaluate_slow_invariant_warning(
+            rule_name="r", duration_sec=threshold + 0.1, timeout_sec=600,
+        )
+        self.assertIsNotNone(slow)
+        self.assertEqual(slow["reason"], "slow_invariant")
+        self.assertTrue(slow["message"].startswith("OMB_WARNING:"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            db_path = state_dir / "runner.sqlite3"
+            config = RunnerConfig(state_dir=state_dir, db_path=db_path)
+            repo = root / "slow-inv-repo"
+            base_sha = _init_git_repo(repo)
+            cur_sha = _commit_file(repo, "src/app.py", "def value():\n    return 9\n", "slow check")
+
+            # Real wall-clock slow pass with timeout_sec=1 and 0.75s sleep -> non-blocking OMB_WARNING
+            slow_pass_cmd = f"{shlex.quote(sys.executable)} -c \"import time; time.sleep(0.75)\""
+            (repo / ".omb-runner.json").write_text(json.dumps({
+                "invariant_rules": [
+                    {"name": "slow-real", "scope": "both", "when_paths": ["src/**"], "commands": [slow_pass_cmd], "timeout_sec": 1},
+                ]
+            }), encoding="utf-8")
+
+            with closing(store.connect(db_path)) as conn:
+                _record_run(
+                    conn,
+                    run_id="done-slow",
+                    repo_root=repo,
+                    base_sha=base_sha,
+                    current_sha=cur_sha,
+                    final_state="DONE",
+                    canonical_repo_root=repo.resolve(),
+                )
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                vp_code, vp_out = self._run_cli([
+                    "--state-dir", str(state_dir), "--db", str(db_path),
+                    "verify-push", "--repo", str(repo), "--sha", cur_sha,
+                ])
+            self.assertEqual(vp_code, 0, vp_out)
+            self.assertTrue(vp_out["passed"])
+            self.assertEqual(vp_out["invariant_results"][0]["timeout_sec"], 1)
+            self.assertGreater(vp_out["invariant_results"][0]["duration_sec"], 0.65)
+            self.assertEqual(len(vp_out["warnings"]), 1)
+            self.assertEqual(vp_out["warnings"][0]["reason"], "slow_invariant")
+            self.assertIn("OMB_WARNING:", vp_out["warnings"][0]["message"])
+            self.assertIn("slow-real", vp_out["warnings"][0]["message"])
+            self.assertIn("OMB_WARNING:", err_buf.getvalue())
+            self.assertIn("slow-real", err_buf.getvalue())
+
+            # 2. Deterministic timing test with default 600s timeout across preflight -> gating reuse & verify-push
+            (repo / ".omb-runner.json").write_text(json.dumps({
+                "invariant_rules": [
+                    {"name": "slow-default-600", "scope": "both", "when_paths": ["src/**"], "commands": ["true"]},
+                    {"name": "fast-default-600", "scope": "both", "when_paths": ["src/**"], "commands": ["true"]},
+                ]
+            }), encoding="utf-8")
+            cur_sha2 = _commit_file(repo, "src/app.py", "def value():\n    return 10\n", "second commit")
+            with closing(store.connect(db_path)) as conn:
+                _record_run(
+                    conn,
+                    run_id="done-slow-600",
+                    repo_root=repo,
+                    base_sha=base_sha,
+                    current_sha=cur_sha2,
+                    final_state="DONE",
+                    canonical_repo_root=repo.resolve(),
+                )
+
+                clock = [1000.0]
+
+                def fake_run_cmd(command, *, repo_root, log_path, timeout_sec=300, env_overrides=None):
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text("ok\n", encoding="utf-8")
+                    # First command takes 410s (> 65% of 600s); second takes 390s (== 65%, not >)
+                    delta = 410.0 if len(calls) % 2 == 0 else 390.0
+                    calls.append(timeout_sec)
+                    clock[0] += delta
+                    return 0, False
+
+                calls: list[int] = []
+                vp_err = io.StringIO()
+                with patch.object(repo_profile.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                    state_machine.integrations, "run_verification_command", side_effect=fake_run_cmd,
+                ), redirect_stderr(vp_err):
+                    vp_out2 = state_machine.verify_push(conn, config, repo_root=str(repo), sha=cur_sha2)
+                self.assertTrue(vp_out2["passed"])
+                self.assertEqual(calls, [600, 600])
+                self.assertEqual([r["duration_sec"] for r in vp_out2["invariant_results"]], [410.0, 390.0])
+                self.assertEqual([w["rule"] for w in vp_out2["warnings"]], ["slow-default-600"])
+                self.assertIn("OMB_WARNING:", vp_err.getvalue())
+
+                # Preflight -> Gating reuse path preserves slow_invariant warning and passes non-blockingly
+                run_pre = store.create_run(
+                    conn,
+                    run_id="preflight-slow",
+                    plan_id="p1",
+                    task_id="t1",
+                    repo_root=str(repo),
+                    base_sha=base_sha,
+                    context={
+                        "task_snapshot": {"write_paths": ["src/app.py"], "verification": []},
+                        "verification_specs": [],
+                        "verification_results": {},
+                    },
+                    max_retries=0,
+                    now=1000,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                    run_pre = store.commit_step(
+                        conn, run_pre["run_id"], next_state=st, reason="fixture",
+                        context=run_pre["context"], current_sha=cur_sha2, now=1000,
+                    )
+
+                calls.clear()
+                pre_err = io.StringIO()
+                with patch.object(repo_profile.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                    state_machine.integrations,
+                    "repo_status",
+                    return_value=(0, {"status": "ok", "result": {"head": cur_sha2, "dirty": False, "changes": []}}, ""),
+                ), patch.object(
+                    state_machine.integrations, "run_verification_command", side_effect=fake_run_cmd,
+                ), redirect_stderr(pre_err):
+                    after_gate = state_machine.drive(conn, config, run_pre["run_id"], now_fn=lambda: 1001)
+
+                self.assertEqual(calls, [600, 600])
+                self.assertEqual(after_gate["state"], "DONE")
+                gate_sum = after_gate["gate_summary"]
+                self.assertTrue(gate_sum["passed"])
+                self.assertEqual([r["duration_sec"] for r in gate_sum["checks"]["repo_invariants"]], [410.0, 390.0])
+                self.assertEqual([w["rule"] for w in gate_sum["warnings"]], ["slow-default-600"])
+                self.assertEqual(gate_sum["warnings"][0]["reason"], "slow_invariant")
+                self.assertIn("OMB_WARNING:", pre_err.getvalue())
+
+                # Failing command over threshold MUST NOT produce a slow_invariant warning
+                def fake_fail_slow(command, *, repo_root, log_path, timeout_sec=300, env_overrides=None):
+                    clock[0] += 450.0
+                    return 1, False
+
+                fail_err = io.StringIO()
+                with patch.object(repo_profile.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                    state_machine.integrations, "run_verification_command", side_effect=fake_fail_slow,
+                ), redirect_stderr(fail_err):
+                    vp_fail = state_machine.verify_push(conn, config, repo_root=str(repo), sha=cur_sha2)
+                self.assertFalse(vp_fail["passed"])
+                self.assertEqual(vp_fail["warnings"], [])
+                self.assertNotIn("OMB_WARNING:", fail_err.getvalue())
 
 
 if __name__ == "__main__":
