@@ -28,6 +28,7 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
+from . import spec_successors
 from .push_gate import (
     RunnerError,
     _compute_spec_change_fingerprint,
@@ -2869,6 +2870,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     profile_error: Exception | None = None
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
+        spec_profile = spec_successors.guard_profile(conn, config, Path(run["repo_root"]), run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
     require_clean_commit = (
@@ -3030,12 +3032,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if companion_results:
             gate_checks["companion_paths"] = companion_results
 
-        if (profile or {}).get("protected_spec_paths"):
+        if (spec_profile or {}).get("protected_spec_paths"):
             spec_diff_bases: list[str] = []
             for candidate_base in (touched_base_sha, run["base_sha"]):
                 if isinstance(candidate_base, str) and candidate_base.strip() and candidate_base not in spec_diff_bases:
                     spec_diff_bases.append(candidate_base)
-            branch_base_ref = (profile or {}).get("branch_base_ref")
+            branch_base_ref = spec_profile.get("branch_base_ref")
             if isinstance(branch_base_ref, str) and branch_base_ref.strip():
                 mb = repo_profile.resolve_merge_base(Path(run["repo_root"]), branch_base_ref, cur_sha or "HEAD")
                 if mb and mb not in spec_diff_bases:
@@ -3044,7 +3046,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for base_rev in spec_diff_bases:
                 modified_existing_set.update(_git_modified_or_deleted_paths(run["repo_root"], base_rev))
             modified_protected_specs = repo_profile.match_protected_spec_paths(
-                profile, sorted(modified_existing_set)
+                spec_profile, sorted(modified_existing_set)
             )
             if modified_protected_specs:
                 spec_fingerprint = _compute_spec_change_fingerprint(run["repo_root"], modified_protected_specs)
@@ -3054,7 +3056,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     fingerprint=spec_fingerprint,
                     sha=cur_sha,
                 )
+                source = None
+                if not spec_approved and not failures and gate_checks["repo_status"]["dirty"] is False:
+                    source = spec_successors.inherited(
+                        conn, config, Path(run["repo_root"]), run, cur_sha, modified_protected_specs,
+                    )
+                    spec_approved = source is not None
                 gate_checks["protected_spec_paths"] = {
+                    "decision": "inherited" if source else ("direct" if spec_approved else "requires_approval"),
+                    **({"source": source} if source else {}),
                     "paths": modified_protected_specs,
                     "fingerprint": spec_fingerprint,
                     "approved": spec_approved,
@@ -3383,6 +3393,7 @@ def approve_run(
     run_id: str,
     *,
     note: str | None = None,
+    allow_spec_successors: bool = False,
     acceptance_plan_path: str | None = None,
     acceptance_results_path: str | None = None,
     authorize_live_gui: bool = False,
@@ -3406,6 +3417,9 @@ def approve_run(
     ctx["dry_run"] = False
     pending = ctx.get("pending_approval_step") or "MODEL_SELECTED"
 
+    spec_grant = None
+    if allow_spec_successors and (pending != "GATING" or not ctx.get("pending_spec_approval")):
+        raise RunnerError("not_a_pending_spec_approval")
     if pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
     elif pending == "GATING":
@@ -3419,6 +3433,8 @@ def approve_run(
                 "sha": pending_spec.get("sha"),
                 "note": note,
             }
+            if allow_spec_successors:
+                spec_grant = spec_successors.grant(conn, config, run, ctx["spec_change_approval"])
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
     else:
@@ -3445,6 +3461,7 @@ def approve_run(
         run_id,
         next_state=next_state,
         reason="operator_approved",
+        spec_grant=spec_grant,
         context=ctx,
         authorized=True,
         pause_reason=None,
