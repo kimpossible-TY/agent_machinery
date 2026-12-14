@@ -718,6 +718,7 @@ def start_review_run(
         existing = store.load_run(conn, run_id)
         if existing["context"].get("merge_candidate") != merge_candidate:
             raise
+        spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
         if work_item_id is not None:
             with store.transaction(conn):
                 work_items.bind_display(conn, work_item_id, work_items.planner_display(task))

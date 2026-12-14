@@ -200,3 +200,30 @@ class SpecSuccessorTests(unittest.TestCase):
                               (json.dumps(status), self.source))
             self.assertEqual(self.push(1)["decision"], "requires_approval")
             self.review()
+
+    def test_worker_started_on_approved_spec_and_cached_recheck(self):
+        from omb_runner import spec_successors
+        from omb_runner.config import RunnerConfig
+        from test_protected_spec_guard import _create_run_at_gating
+        from omb_runner import state_machine
+
+        self.approve()
+        sha = _commit_file(self.repo, "code", "new")
+        config = RunnerConfig.from_env(state_dir=self.state, db_path=self.db)
+        _create_run_at_gating(self.conn, run_id="worker", repo=self.repo, base_sha=self.first,
+                              current_sha=sha, write_paths=["code"], extra_ctx={"review_base_sha": self.base})
+        store.link_work_item(self.conn, "drawer", "worker")
+        out = state_machine.drive(self.conn, config, "worker")
+        self.assertEqual(self.check(out)["decision"], "inherited")
+        self.assertTrue(self.push()["passed"])
+        cached = store.load_run(self.conn, "worker")
+
+        def check(item):
+            spec_successors.validate_cached_merge(self.conn, config, self.repo, cached, item)
+
+        check("drawer")
+        with self.assertRaises(ValueError):
+            check("other")
+        self.cli("revoke-spec-successors", "--run-id", self.source, "--reason", "withdraw")
+        with self.assertRaisesRegex(ValueError, "cached_spec_approval_invalid"):
+            check("drawer")

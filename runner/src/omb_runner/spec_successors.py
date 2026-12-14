@@ -89,8 +89,11 @@ def _scope(config, repo, run, sha, paths):
     entries = _entries(repo, base, sha, patterns)
     if not entries or [e[0] for e in entries if e[1] != "000000"] != paths:
         raise ValueError("spec_path_scope_mismatch")
-    if run["base_sha"] not in (base, sha) and _entries(repo, run["base_sha"], sha, patterns) != entries:
-        raise ValueError("ambiguous_spec_base")
+    if run["base_sha"] not in (base, sha):
+        # A worker may start on the already approved spec and only edit code.
+        local = _entries(repo, run["base_sha"], sha, patterns)
+        if local and local != entries:
+            raise ValueError("ambiguous_spec_base")
     return dict(kind=KIND, repo=str(repo_profile.resolve_canonical_repo_root(repo)),
                 branch=ref, patterns=patterns, entries=entries)
 
@@ -174,3 +177,14 @@ def inherited(conn, config, repo, run, sha, paths, *, push=False, push_base=None
         if not push or recorded.get("source") == audit:
             return audit
     return None
+
+
+def validate_cached_merge(conn, config, repo, run, item):
+    if run["state"] != "DONE":
+        return
+    check = _checks(run).get("protected_spec_paths") or {}
+    if check.get("decision") != "inherited":
+        return
+    if (not item or item != _item(conn, run)
+            or not inherited(conn, config, repo, run, run["current_sha"], check.get("paths"), push=True)):
+        raise ValueError("cached_spec_approval_invalid")
