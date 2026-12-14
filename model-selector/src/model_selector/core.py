@@ -2,6 +2,7 @@
 import math
 import re
 
+from . import floors, routing
 from .diagnostics import diagnostic, spec_signal
 
 POLICY_VERSION = "4"
@@ -313,16 +314,34 @@ def route(task, catalog, response=None):
         complexity_metrics = score_metrics(complexity)
         impact_metrics = score_metrics(impact)
         scores = (("complexity", complexity, complexity_metrics), ("impact", impact, impact_metrics))
+        def score_review(reason, axes):
+            held = review(reason, *axes, action="review_tier")
+            # An information experiment must never resolve a GUI ambiguity,
+            # add a candidate or replace the original review instruction.
+            if (visual["confidence"] < BINARY_MIN_CONFIDENCE
+                    or VISUAL_OFF_MAX < visual["noul"] < VISUAL_ON_MIN):
+                return held
+            context = floors.assess(task)
+            minimum = max(1, context["complexity"], context["impact"])
+            tiers = sorted({p["capability_tier"] for p in candidates
+                            if minimum <= p["capability_tier"] <= 3
+                            and (visual["noul"] < VISUAL_ON_MIN or "gui" in p["tools"])})
+            if tiers:
+                info = routing.soft_hold(scores, context, clear["noul"], tiers)
+                if info is not None:
+                    held["decision_engine"] = info
+            return held
+
         diffuse = [name for name, _, metrics in scores if not metrics["concentrated"]]
         if diffuse:
-            return review("score_distribution_uncertain", *diffuse, action="review_tier")
+            return score_review("score_distribution_uncertain", diffuse)
         weak = [name for name, answer, metrics in scores if answer["confidence"] < score_min_confidence(metrics)]
         if weak:
-            return review("uncertain_decision", *weak, action="review_tier")
-        complexity_tier = axis_tier(complexity, complexity_metrics)
-        impact_tier = axis_tier(impact, impact_metrics)
-        tier = max(complexity_tier, impact_tier)
-        candidates = [p for p in candidates if p["capability_tier"] >= tier]
+            return score_review("uncertain_decision", weak)
+        # Apply the original visual gate before stricter floors can remove
+        # the last non-GUI candidate. A hold must never become an assignment.
+        rubric = tuple(axis_tier(answer, metrics) for _, answer, metrics in scores)
+        candidates = [p for p in candidates if p["capability_tier"] >= max(rubric)]
         visual_uncertain = (visual["confidence"] < BINARY_MIN_CONFIDENCE
                             or VISUAL_OFF_MAX < visual["noul"] < VISUAL_ON_MIN)
         visual_matters = any("gui" not in p["tools"] for p in candidates)
@@ -335,6 +354,20 @@ def route(task, catalog, response=None):
                 candidates = [p for p in candidates if "gui" in p["tools"]]
         if not candidates:
             return stop("unavailable", "no_profile_meets_decision_requirements")
+        context = floors.assess(task)
+        (complexity_tier, impact_tier), engine = routing.tiers(
+            scores, rubric=rubric, context=context, sufficient=clear["noul"], tail=HIGH_TAIL_THRESHOLD,
+            tolerance=SCORE_SUM_TOLERANCE)
+        tier = max(complexity_tier, impact_tier)
+        if context["rules"] or context["compound"]:
+            result["floor_policy"] = dict(version=floors.VERSION, impact=context["impact"],
+                                          complexity=context["complexity"],
+                                          reasons=list(context["rules"] + context["compound"]))
+        candidates = [p for p in candidates if p["capability_tier"] >= tier]
+        if not candidates:
+            return stop("unavailable", "no_profile_meets_risk_floor")
+        if engine is not None:
+            result["decision_engine"] = engine
         assessment = {
             "spec_status": "sufficient", "minimum_tier": tier,
             "requires_gui": ("gui" in task.get("required_tools", []) or visual["noul"] >= VISUAL_ON_MIN

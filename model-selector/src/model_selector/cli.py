@@ -7,11 +7,13 @@ from pathlib import Path
 import sqlite3
 import sys
 
+from . import floors
 from .core import InvalidInput, eligible, route, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import load_or_refresh_pricing, ranking_summary
 from .readiness import load_readiness, resolve_catalog, update_readiness, write_json_atomic
+from .review_queue import checksum, review_queue, valid_assignment
 
 _FALSY = frozenset({"0", "false", "no", "off"})
 
@@ -37,12 +39,19 @@ def load(path):
 
 def current_candidates(task, catalog, candidates, assessment):
     validate(task, catalog)
+    minimum = assessment.get("minimum_tier", 0)
+    if not task.get("requested_profile"):
+        context = floors.assess(task)
+        minimum = max(minimum, context["impact"], context["complexity"])
+        if context["impact"] >= 3 and assessment.get("independent_verification_recommended") is not True:
+            # An older recommendation cannot silently skip the new review.
+            return []
     profiles = {p["id"]: p for p in eligible(task, catalog)
                 if not task.get("requested_profile") or p["id"] == task["requested_profile"]}
     current = []
     for candidate in candidates:
         profile = profiles.get(candidate["id"])
-        if profile is None or profile["capability_tier"] < assessment.get("minimum_tier", 0):
+        if profile is None or profile["capability_tier"] < minimum:
             continue
         if assessment.get("requires_gui") and "gui" not in profile["tools"]:
             continue
@@ -70,6 +79,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             if old[0] != digest:
                 raise InvalidInput("task_id already assigned with different input; use a revised task_id")
             result = json.loads(old[1])
+            if not valid_assignment(task["task_id"], digest, result):
+                return {"task_id": task["task_id"], "status": "needs_review",
+                        "reason_codes": ["stored_assignment_metadata_mismatch"], "execution_authorized": False}
             # Preserve assignment identity, but never silently run a now unavailable profile.
             selected = result["selection"]
             assessment = result.get("assessment", {
@@ -98,6 +110,8 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 if not live:
                     result["simulation"] = True
         if result["status"] == "assigned":
+            if "decision_engine" in result:
+                result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
         return result
 
@@ -118,6 +132,12 @@ def main(argv=None):
     rec.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
     rec.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     rec.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
+
+    queue = sub.add_parser("review-queue", allow_abbrev=False, help="Rank stored assignments for human review")
+    queue.add_argument("--state", type=Path, default=Path(".state/assignments.sqlite3"))
+    queue.add_argument("--limit", type=int, default=15)
+    queue.add_argument("--order", choices=("lower_mass", "down_kl"), default="lower_mass")
+    queue.add_argument("--fixtures", action="store_true", help="Show only simulated assignments")
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
@@ -166,6 +186,10 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "review-queue":
+            result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
+            print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+            return 0
         if args.command == "verifier-candidates":
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
