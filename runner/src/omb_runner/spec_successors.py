@@ -47,9 +47,9 @@ def _policy(config, repo, base):
     return repo_profile._validate_profile_dict(json.loads(raw), source)
 
 
-def guard_profile(conn, config, repo, run, profile):
+def guard_profile(config, repo, run, profile):
     """Keep base protections even if a candidate shadows or edits its profile."""
-    if not conn.execute("SELECT 1 FROM work_item_runs WHERE run_id=?", (run["run_id"],)).fetchone():
+    if not (repo / ".git").exists() and not profile:
         return profile
     base = run["context"].get("review_base_sha") or run["base_sha"]
     trusted = _policy(config, repo, base)
@@ -174,7 +174,16 @@ def inherited(conn, config, repo, run, sha, paths, *, push=False, push_base=None
         audit = dict(source_run_id=row["run_id"], approval_event=row["event_seq"],
                      source_sha=original["sha"], source_base=parent, candidate_base=base,
                      candidate_sha=sha, work_item_id=item, kind=KIND)
-        if not push or recorded.get("source") == audit:
+        if not push:
+            # Verification commands may have changed the checkout since repo-status.
+            try:
+                if (_git(repo, "rev-parse", "HEAD").strip() != sha
+                        or _git(repo, "status", "--porcelain", "--untracked-files=all")):
+                    return None
+            except ValueError:
+                return None
+            return audit
+        if recorded.get("source") == audit:
             return audit
     return None
 

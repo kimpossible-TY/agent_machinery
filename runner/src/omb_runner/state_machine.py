@@ -686,13 +686,22 @@ def start_review_run(
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
         # Preserve each failed audit. Concurrent retries converge on the same
         # next run ID, and unrelated gate failures remain cached.
-        while checks and all(check.get("verdict") == "pass" for check in checks.values()):
+        while True:
             try:
                 previous = store.load_run(conn, run_id)
             except store.RunNotFoundError:
                 break
             prior_ctx = previous["context"]
-            if (previous["state"] != "BLOCKED" or prior_ctx.get("merge_candidate") != merge_candidate
+            if prior_ctx.get("merge_candidate") != merge_candidate:
+                break
+            try:
+                spec_successors.validate_cached_merge(conn, config, Path(target_repo), previous, work_item_id)
+            except ValueError:
+                context["retry_of_spec_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
+            if (previous["state"] != "BLOCKED" or not checks
+                    or not all(check.get("verdict") == "pass" for check in checks.values())
                     or (prior_ctx.get("gate_summary") or {}).get("failures") != [
                         {"gate": "merge_gui", "reason": "merge_gui_evidence_changed"}]):
                 break
@@ -2871,7 +2880,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     profile_error: Exception | None = None
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
-        spec_profile = spec_successors.guard_profile(conn, config, Path(run["repo_root"]), run, profile)
+        spec_profile = spec_successors.guard_profile(config, Path(run["repo_root"]), run, profile)
     except (ValueError, OSError) as exc:
         profile_error = exc
     require_clean_commit = (

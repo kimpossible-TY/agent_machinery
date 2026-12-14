@@ -297,7 +297,7 @@ def verify_push(
 
     sorted_touched = sorted(touched_paths_set)
     protected_spec_approval_info: dict | None = None
-    spec_profile = spec_successors.guard_profile(conn, config, repo_path, done_run, profile)
+    spec_profile = spec_successors.guard_profile(config, repo_path, done_run, profile)
     if (spec_profile or {}).get("protected_spec_paths"):
         spec_diff_bases: list[str] = []
         done_review_base = (done_run.get("context") or {}).get("review_base_sha")

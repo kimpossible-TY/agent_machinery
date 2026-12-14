@@ -25,7 +25,7 @@ class SpecSuccessorTests(unittest.TestCase):
             store.register_work_item(self.conn, work_item_id=item, project_id="reader",
                                      title=item, acceptance=["Open drawer"])
         self.profile = dict(branch_base_ref="origin/main", protected_spec_paths=["spec/**"],
-                            verification_policy=dict(version=1, merge_review_profile="codex-sol",
+                            verification_policy=dict(version=1, documentation_paths=["spec/**", "docs/**"], merge_review_profile="codex-sol",
                                                      stages=dict(slice={}, pr={}, merge={"test_commands": ["true"]})))
         self.base = _init_repo(self.repo, {".omb-runner.json": json.dumps(self.profile),
                                           "spec/a": "before", "spec/b": "before"})
@@ -227,3 +227,36 @@ class SpecSuccessorTests(unittest.TestCase):
         self.cli("revoke-spec-successors", "--run-id", self.source, "--reason", "withdraw")
         with self.assertRaisesRegex(ValueError, "cached_spec_approval_invalid"):
             check("drawer")
+
+    def test_unregistered_review_cannot_remove_base_protections(self):
+        _commit_file(self.repo, ".omb-runner.json", json.dumps(dict(self.profile, protected_spec_paths=[])))
+        self.review(item=None)
+
+    def test_revoked_merge_cache_gets_fresh_approval_pause(self):
+        self.approve()
+        sha = _commit_file(self.repo, "docs/note", "new")
+
+        def merge(code):
+            return self.cli("review", "--repo", self.repo, "--stage", "merge", "--base", self.base,
+                            "--candidate-sha", sha, "--work-item-id", "drawer", code=code)
+
+        done = merge(0)
+        self.assertEqual(self.check(done)["decision"], "inherited")
+        self.cli("revoke-spec-successors", "--run-id", self.source, "--reason", "withdraw")
+        paused = merge(11)
+        self.assertNotEqual(paused["run_id"], done["run_id"])
+        self.assertEqual(paused["pause_reason"], "spec_change_requires_approval")
+        self.cli("approve", "--run-id", paused["run_id"], "--run-now")
+        self.assertEqual(self.check(merge(0))["decision"], "direct")
+
+    def test_checkout_changed_after_status_cannot_inherit(self):
+        from omb_runner import spec_successors
+        from omb_runner.config import RunnerConfig
+
+        self.approve()
+        sha = _commit_file(self.repo, "code", "new")
+        done = self.review(0)
+        run = store.load_run(self.conn, done["run_id"])
+        config = RunnerConfig.from_env(state_dir=self.state, db_path=self.db)
+        (self.repo / "spec/a").write_text("change during verification")
+        self.assertIsNone(spec_successors.inherited(self.conn, config, self.repo, run, sha, ["spec/a"]))
