@@ -105,6 +105,13 @@ CREATE TABLE IF NOT EXISTS transition_events (
   attempt_id       INTEGER REFERENCES step_attempts(id)
 );
 
+CREATE TABLE IF NOT EXISTS spec_successor_grants (
+  event_seq INTEGER PRIMARY KEY REFERENCES transition_events(seq) ON DELETE CASCADE,
+  payload TEXT NOT NULL,
+  revoked_at INTEGER,
+  revocation_reason TEXT
+);
+
 -- A deletion rotates only the owning project's retention marker. Legacy
 -- repo_root keys stay distinct from canonical paths, matching reader scope.
 CREATE TABLE IF NOT EXISTS transition_retention (
@@ -496,6 +503,7 @@ def commit_step(
     next_state: str,
     reason: str,
     context: dict,
+    spec_grant: dict | None = None,
     attempt_record: AttemptRecord | None = None,
     attempt_records: list[AttemptRecord] | None = None,
     selector_task_id=_UNSET,
@@ -557,7 +565,7 @@ def commit_step(
             )
             attempt_id = cur.lastrowid
 
-        conn.execute(
+        event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -565,6 +573,9 @@ def commit_step(
             (run_id, ts, from_state, next_state, reason, attempt_id),
         )
 
+        if spec_grant is not None:
+            conn.execute("INSERT INTO spec_successor_grants(event_seq,payload) VALUES (?,?)",
+                         (event.lastrowid, json.dumps(spec_grant)))
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
         new_bead_id = row["bead_id"] if bead_id is _UNSET else bead_id
         new_base_sha = row["base_sha"] if base_sha is _UNSET else base_sha

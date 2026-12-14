@@ -497,6 +497,22 @@ GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니
 전체 개발 테스트는 별도 환경에서 실행할 수 있습니다. Docker 데몬, 고정 Python
 이미지, 저장소 소유자의 `gh` 인증과 사용 가능한 모델 프로필이 실행에 필요합니다.
 
+### 보호 명세 변경 승인 승계
+
+기본 `approve`는 해당 SHA에만 유효합니다. 이미 발급된 영수증, 승인 메모, 후보 저장소의 파일로는 승계할 수 없습니다. 후속 후보에도 허용할 명세 변경이라면 최초 `spec_change_requires_approval` 대기 중에 운영자가 다음과 같이 범위를 지정합니다.
+
+```sh
+omb-runner approve --run-id ORIGINAL --allow-spec-successors --run-now
+omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철회"
+```
+
+두 번째 명령은 승계만 철회할 때 별도로 실행합니다. 원본 승인과 SHA는 유지됩니다. 승인 이벤트와 함께 저장한 범위는 같은 canonical 저장소와 하나의 동일한 등록 작업 항목에만 적용됩니다. 원본과 후속 실행 모두 `--work-item-id` 또는 Planner 연결을 사용합니다. Runner DB와 외부 프로필, 기준 ref는 운영자가 관리하고 후보의 쓰기 권한 밖에 둡니다.
+
+- 원본은 clean 상태에서 직접 승인 후 `DONE`이어야 합니다. 각 실행의 기록된 검토 기준(없으면 실행 기준)이 기준 트리의 `.omb-runner.json` 또는 외부 프로필에 지정된 `branch_base_ref`와 후보의 유일한 merge-base여야 합니다.
+- 보호 패턴과 기준 ref가 같아야 합니다. 보호 경로의 변경 전후 경로, mode, 전체 Git 객체 ID와 부재 여부를 비교합니다. 신규 파일만으로 승인을 요구하지는 않지만 승계 비교에는 추가와 삭제도 포함합니다.
+- `status`의 `gate_summary.checks.protected_spec_paths.decision`은 당시 판정을 `direct`, `inherited`, `requires_approval`로 표시합니다. 승계 시 `source`에 원본 run, 승인 이벤트 번호, 양쪽 기준과 후보 SHA가 남습니다. `verify-push`는 이 출처를 다시 검증합니다. 철회 또는 원본 증거 정리 이후에는 새 승인이 필요합니다.
+- GUI 증빙, 코드 검수, 병합 승인은 승계 대상에서 제외됩니다. 각 후보는 별도 검증을 거칩니다.
+
 ### `verify-push` 및 `install-hook`
 
 - **`omb-runner verify-push --repo <PATH> [--sha <SHA>] [--target-ref <REF>] [--base-ref <REF>]`**: 대상 커밋이 동일 `canonical_repo_root`(연결된 worktree 포함)의 clean `DONE` 실행(`current_sha == resolved_sha`)으로 검증되었는지 확인하고, `branch_base_ref`/`--base-ref` 기반 전체 브랜치 변경 경로 합집합에 대해 `require_branch_review_on_push`, `companion_path_rules`(`push`/`both`), `invariant_rules`(`push`/`both`)를 검증합니다. `BLOCKED`/미완료 SHA, dirty 상태에서 수행된 `review` 실행, `DONE` 이후 rebase된 미검증 SHA, 또는 불변식/동반 경로/브랜치 리뷰 누락 시 `status="blocked"`로 종료 코드 `1`을 반환합니다.

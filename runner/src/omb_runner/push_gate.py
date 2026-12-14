@@ -14,7 +14,7 @@ from . import __version__
 from .config import RunnerConfig
 from . import integrations
 from . import repo_profile
-from . import store
+from . import store, spec_successors
 from . import verifiers
 
 
@@ -297,10 +297,14 @@ def verify_push(
 
     sorted_touched = sorted(touched_paths_set)
     protected_spec_approval_info: dict | None = None
-    if (profile or {}).get("protected_spec_paths"):
+    spec_profile = spec_successors.guard_profile(config, repo_path, done_run, profile)
+    if (spec_profile or {}).get("protected_spec_paths"):
         spec_diff_bases: list[str] = []
         done_review_base = (done_run.get("context") or {}).get("review_base_sha")
-        for candidate_base in (done_base_sha, done_review_base, branch_merge_base):
+        spec_ref = spec_profile.get("branch_base_ref")
+        spec_base = (_repo_profile.resolve_merge_base(repo_path, spec_ref, resolved_sha)
+                     if spec_ref and spec_ref != effective_branch_base_ref else branch_merge_base)
+        for candidate_base in (done_base_sha, done_review_base, branch_merge_base, spec_base):
             if (
                 isinstance(candidate_base, str)
                 and candidate_base.strip()
@@ -312,7 +316,7 @@ def verify_push(
         for base_rev in spec_diff_bases:
             modified_existing_set.update(_git_mod_del(repo_path, base_rev, resolved_sha))
         modified_protected_specs = _repo_profile.match_protected_spec_paths(
-            profile, sorted(modified_existing_set)
+            spec_profile, sorted(modified_existing_set)
         )
         if modified_protected_specs:
             spec_fingerprint = _spec_fp(
@@ -331,6 +335,14 @@ def verify_push(
                 ),
                 None,
             )
+            source = None
+            if approved_run is None:
+                source = spec_successors.inherited(
+                    conn, config, repo_path, done_run, resolved_sha, modified_protected_specs,
+                    push=True, push_base=branch_merge_base,
+                )
+                if source:
+                    approved_run = done_run
             if approved_run is None:
                 return {
                     **base_payload,
@@ -338,6 +350,7 @@ def verify_push(
                     "passed": False,
                     "matched_done_run_id": matched_done_run_id,
                     "reason": "protected_spec_change_unapproved",
+                    "decision": "requires_approval",
                     "protected_spec_paths": modified_protected_specs,
                     "next_action": (
                         f"Re-run omb-runner gating/review on {resolved_sha} and approve the protected spec "
@@ -350,7 +363,15 @@ def verify_push(
                 "paths": modified_protected_specs,
                 "fingerprint": spec_fingerprint,
                 "run_id": approved_run["run_id"],
+                "decision": "inherited" if source else "direct",
+                **({"source": source} if source else {}),
             }
+
+    prior = (done_run["context"].get("gate_summary") or {}).get("checks", {}).get("protected_spec_paths", {})
+    if prior.get("decision") == "inherited" and not protected_spec_approval_info:
+        return {**base_payload, "status": "blocked", "passed": False,
+                "matched_done_run_id": matched_done_run_id, "decision": "requires_approval",
+                "reason": "protected_spec_change_unapproved", "invariant_results": []}
 
     companion_results = _repo_profile.evaluate_companion_path_rules(profile, sorted_touched, scope="push")
     warnings.extend(c for c in companion_results if not c["passed"] and c["enforcement"] == "warn")

@@ -141,6 +141,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_approve = sub.add_parser("approve")
     p_approve.add_argument("--run-id", required=True)
     p_approve.add_argument("--note")
+    p_approve.add_argument("--allow-spec-successors", action="store_true",
+                           help="Allow identical protected-spec transitions for this registered work item")
+    revoke = sub.add_parser("revoke-spec-successors")
+    revoke.add_argument("--run-id", required=True, help="Original approving run")
+    revoke.add_argument("--reason", required=True)
     p_approve.add_argument("--acceptance-plan")
     p_approve.add_argument("--acceptance-results")
     p_approve.add_argument("--authorize-live-gui", action="store_true")
@@ -457,12 +462,26 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 _emit(summary)
                 return _exit_code_for_state(summary["state"])
 
+            if args.command == "revoke-spec-successors":
+                if not args.reason.strip():
+                    raise ValueError("revocation_reason_required")
+                changed = conn.execute("""
+                    UPDATE spec_successor_grants SET revoked_at=?,revocation_reason=?
+                    WHERE revoked_at IS NULL AND event_seq IN
+                      (SELECT seq FROM transition_events WHERE run_id=?)
+                """, (int(now_fn()), args.reason, args.run_id)).rowcount
+                if not changed:
+                    raise ValueError("no_active_spec_successor_grant")
+                _emit({"run_id": args.run_id, "revoked": changed})
+                return 0
+
             if args.command == "approve":
                 summary = sm.approve_run(
                     conn,
                     config,
                     args.run_id,
                     note=args.note,
+                    allow_spec_successors=args.allow_spec_successors,
                     acceptance_plan_path=args.acceptance_plan,
                     acceptance_results_path=args.acceptance_results,
                     authorize_live_gui=args.authorize_live_gui,
