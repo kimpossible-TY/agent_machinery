@@ -201,7 +201,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError("invalid_verifier_allowed_tiers")
             if not isinstance(tools, list) or any(not isinstance(t, str) or not t.strip() for t in tools):
                 raise VerifierSpecError("invalid_verifier_required_tools")
-            if profile or item.get("lens_profiles"):
+            if profile or (strategy != "egm-docs" and item.get("lens_profiles")):
                 raise VerifierSpecError("cannot_mix_verifier_selection_and_pins")
             normalized["selection"] = {"required_tools": list(tools), "allowed_tiers": list(tiers)}
 

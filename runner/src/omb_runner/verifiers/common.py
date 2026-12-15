@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import tempfile
 import sys
 
 from ..adapters import CliRequest
@@ -243,8 +244,7 @@ def _capture_diff_bundle(
 
     jscpd_summary = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
-        jscpd_out = log_dir / "jscpd"
-        jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        jscpd_out = Path(tempfile.mkdtemp(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir))
         candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
         targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
         if not targets:

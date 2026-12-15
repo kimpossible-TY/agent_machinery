@@ -160,11 +160,25 @@ def _run_egm_docs(
         ctx["task_snapshot"].get("read_paths", []),
     )
 
+    def input_digest():
+        files = [(str(path), _pkg().integrations.sha256_file(path))
+                 for path in [*target_paths, *goldfish_ctx_paths]]
+        tree = (_pkg().integrations.policy_snapshot(str(repo), run["current_sha"])
+                if (repo / ".git").exists() else None)
+        return _pkg().integrations.canonical_digest([run["current_sha"], spec, files, tree])
+
+    digest = input_digest()
     substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {"lenses": {}, "lens_retries": {}, "not_run": []})
+    sub = dict(substeps.get(role) or {})
+    if sub.get("input_digest") != digest:
+        sub = {"input_digest": digest}
+        comp_report_path.unlink(missing_ok=True)
+        (egm_report_dir / "document_references.json").unlink(missing_ok=True)
     lenses_done = {name: report for name, report in (sub.get("lenses") or {}).items()
                    if _matches_revision(report, run, ctx)}
     sub["lenses"] = lenses_done
+    substeps[role] = sub
+    ctx["verifier_substeps"] = substeps
     lens_retries = dict(sub.get("lens_retries") or {})
     not_run = list(sub.get("not_run") or [])
     partial_lenses = {name: report for name, report in (sub.get("partial_lenses") or {}).items()
@@ -410,6 +424,9 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    if input_digest() != digest:
+        return attempt_records, "retry", None
+
     # Persist completed work and refresh live routes before synthesis.
     if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
         return attempt_records, "retry", None
@@ -456,6 +473,8 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    if input_digest() != digest:
+        return attempt_records, "retry", None
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     final_report_path.write_text(

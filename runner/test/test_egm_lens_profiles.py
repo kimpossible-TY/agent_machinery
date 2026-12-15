@@ -250,6 +250,22 @@ class EgmLensProfilesTest(unittest.TestCase):
         report = Path(result["evidence"][0]).read_text(encoding="utf-8")
         self.assertIn("| `comprehension` | not run |", report)
 
+    def test_selector_may_fill_unpinned_lenses(self):
+        self.raw_spec.pop("profile")
+        self.raw_spec["selection"] = {"required_tools": ["shell"], "allowed_tiers": [2, 3]}
+        spec, = normalize_verification_specs(raw_specs=[self.raw_spec])
+        self.assertEqual(spec["lens_profiles"]["synth"], "synthesis")
+        self.assertEqual(spec["selection"], self.raw_spec["selection"])
+
+    def test_recheck_lenses_after_uncommitted_document_change(self):
+        self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(self._run_egm()[1], "retry")
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("Revised")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:comprehension"], 2)
+            self.assertEqual(self._run_egm()[1], "done")
+
     def test_required_jobs_only_run_on_eligible_opencode_profiles(self):
         self.raw_spec.update(lenses=["codebase-details"], lens_profiles={}, codebase_required_jobs=["Check references"])
         with patch.object(verifiers, "_run_fresh_verifier_cli") as launch:
