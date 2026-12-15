@@ -443,7 +443,7 @@ def main(argv=None):
                 "status": "ok" if snapshot is not None else "unavailable",
                 "cache_path": str(cache_path),
                 "fetched_at": snapshot.get("fetched_at") if snapshot else None,
-                "implementation_order": resolved.get("routing_preferences", {}).get("implementation", []),
+                "implementation_order": (resolved.get("routing_preferences") or {}).get("implementation", []),
                 "ranking": ranking_summary(resolved, snapshot),
             }, ensure_ascii=False, indent=2))
             return 0 if snapshot is not None else 2

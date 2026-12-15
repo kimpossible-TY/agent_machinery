@@ -398,40 +398,32 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             return ([] if deadlines else candidates), deadlines
         if not Path(path).is_file():
             return [], []
-        catalog = json.loads(Path(path).read_text(encoding="utf-8"))
-        # Standalone catalogs may have only some Selector fields. Apply the same
-        # normalization and eligibility checks used at assignment to the current file.
-        if request.get("profile_id") and "standalone_minimum_tier" in (assignment or {}):
-            resets, _, by_profile, effective = _math_snapshot(
+        if assignment is None or "standalone_minimum_tier" in assignment:
+            resets, disabled, by_profile, effective = _math_snapshot(
                 config, readiness, path, run_dir / "dispatch-catalog.json", now)
-            pin = request["profile_id"]
-            pool = _local_pin_pool(json.loads(Path(effective).read_text()), pin,
-                                   assignment["standalone_minimum_tier"], set())
-            authorized = {pin, *assignment["assigned_fallback_ids"]}
-            recovered = [c for c in candidates if c in pool and c["id"] in authorized]
+            catalog = json.loads(Path(effective).read_text(encoding="utf-8"))
+            pin = request.get("profile_id")
+            if pin:
+                pool = _local_pin_pool(catalog, pin, assignment["standalone_minimum_tier"], set())
+                authorized = {pin, *assignment["assigned_fallback_ids"]}
+                recovered = [c for c in candidates if c in pool and c["id"] in authorized]
+            else:
+                fresh = _resolve_deterministic_catalog_candidates(
+                    effective_catalog_path=effective, catalog_path=path,
+                    readiness_disabled=disabled, blocked_groups=set(), group_resets={}, profile_resets={},
+                    resolved_catalog_sha=None,
+                )
+                recovered = [c for c in candidates if c in fresh.get("candidates", [])]
+                paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
+                recovered.sort(key=lambda c: c["id"] in paid)
             for group, until in runtime.items():
                 resets[group] = max(until, resets.get(group, 0))
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
                     _reset_times(recovered, resets, by_profile))
         if request.get("profile_id"):
             path = _selector_catalog(path, run_dir)
-            if not (assignment or {}).get("task", {}).get("requested_profile"):
+            if not assignment.get("task", {}).get("requested_profile"):
                 return [], []
-        elif (assignment is None or "standalone_minimum_tier" in assignment) and not catalog.get("require_verified_math_profiles"):
-            resets, disabled, by_profile, effective = _math_snapshot(
-                config, readiness, path, run_dir / "dispatch-catalog.json", now)
-            fresh = _resolve_deterministic_catalog_candidates(
-                effective_catalog_path=effective, catalog_path=path,
-                readiness_disabled=disabled, blocked_groups=set(), group_resets={}, profile_resets={},
-                resolved_catalog_sha=None,
-            )
-            recovered = [c for c in candidates if c in fresh.get("candidates", [])]
-            paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
-            recovered.sort(key=lambda c: c["id"] in paid)
-            for group, until in runtime.items():
-                resets[group] = max(until, resets.get(group, 0))
-            return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
-                    _reset_times(recovered, resets, by_profile))
         packet = run_dir / "math-check-candidates.json"
         packet.write_text(json.dumps({
             "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
@@ -649,7 +641,7 @@ def resolve_routing_candidates(
         catalog = json.loads(Path(effective_catalog_path).read_text())
         floor = next((p["capability_tier"] for p in catalog["profiles"] if p["id"] == profile_id), 0)
         pool = _local_pin_pool(catalog, profile_id, floor, blocked_groups)
-        order = catalog.get("routing_preferences", {}).get("math", DEFAULT_MATH_PROFILE_ORDER)
+        order = (catalog.get("routing_preferences") or {}).get("math", DEFAULT_MATH_PROFILE_ORDER)
         ranks = {pid: i for i, pid in enumerate(order)}
         pool.sort(key=lambda c: (c["id"] != profile_id, ranks.get(c["id"], len(order))))
         if not pool or pool[0]["id"] != profile_id:

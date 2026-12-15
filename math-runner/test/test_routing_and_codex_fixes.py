@@ -201,6 +201,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         def assign(source):
             return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                               scope={}, has_authoring_prompt=False, catalog_path=source, now=1000)
+        path.write_text(json.dumps(dict(_sample_catalog(), require_verified_math_profiles=True,
+                                        routing_preferences=None)))
         candidates = assign(str(path))["candidates"]
         request = {"catalog_path": str(path), "profile_id": "codex-sol"}
         pinned = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},

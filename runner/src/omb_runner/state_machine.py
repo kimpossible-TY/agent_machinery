@@ -610,7 +610,7 @@ def start_review_run(
         verification_specs = _with_verifier_defaults(verification_specs, resolved_cat)
     if requested_profile and any(spec.get("selection") for spec in verification_specs):
         raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
-    if policy is not None and requested_profile:
+    if requested_profile:
         verification_specs = [
             {**spec, "profile": spec.get("profile") or requested_profile}
             for spec in verification_specs
@@ -822,7 +822,9 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     resolved_sha = None
     if ctx.get("readiness_path"):
         resolved_out_path = rdir / "resolved-catalog.json"
-        if not ctx.get("review_only") and ctx["selector_input"].get("routing_intent") == "math":
+        if not ctx.get("review_only") and (
+            ctx["selector_input"].get("routing_intent") == "math" or ctx["selector_input"].get("requested_profile")
+        ):
             # Planner feasibility must not consume a transient quota denial.
             # Selection and dispatch still use current readiness.
             planning_path = str(rdir / "planning-catalog.json")
@@ -2121,11 +2123,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             prev_fallbacks = int(verifier_timeout_fallbacks.get(role, 0))
             disabled_profiles = ctx.get("disabled_profiles", [])
             probe_disabled = disabled_profiles + ([cand["id"]] if cand["id"] not in disabled_profiles else [])
-            probe_ctx = {
-                **ctx,
-                "disabled_profiles": probe_disabled,
-            }
-            if prev_fallbacks < config.max_timeout_fallbacks and _pick_verifier_candidate(probe_ctx, spec) is not None:
+            if prev_fallbacks < config.max_timeout_fallbacks:
                 verifier_timeout_fallbacks[role] = prev_fallbacks + 1
                 ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
                 ctx["disabled_profiles"] = probe_disabled
@@ -2571,40 +2569,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         end_now = int(now_fn())
 
         if needs_retry:
-            still_pending = [s for s in parallel_specs if s["role"] not in ctx["verification_results"]]
-            if all(_pick_verifier_candidate(ctx, s) is not None for s in still_pending):
-                return store.commit_step(
-                    conn,
-                    run_id,
-                    next_state="VERIFYING",
-                    reason="verifying_fallback_retry",
-                    context=ctx,
-                    attempt_records=attempt_records,
-                    now=end_now,
-                )
-            resets = _verifier_resets(ctx, still_pending, end_now)
-            if resets:
-                ctx["paused_from_state"] = "VERIFYING"
-                return store.commit_step(
-                    conn,
-                    run_id,
-                    next_state="PAUSED_QUOTA",
-                    reason="verifying_quota_exhausted",
-                    context=ctx,
-                    pause_reason="quota_exhausted",
-                    resume_after=min(resets),
-                    attempt_records=attempt_records,
-                    now=end_now,
-                )
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="BLOCKED",
-                reason="verifying_no_unblocked_candidates",
-                context=ctx,
-                attempt_records=attempt_records,
-                now=end_now,
-            )
+            # Re-enter verification to refresh pending routes after this attempt.
+            return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifying_fallback_retry",
+                                     context=ctx, attempt_records=attempt_records, now=end_now)
 
         next_state = "GATING" if not (serial_specs or specialized_specs) else "VERIFYING"
         return store.commit_step(
@@ -2922,39 +2889,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     bind_work_item_evidence()
     end_now = int(now_fn())
     if needs_retry:
-        if _pick_verifier_candidate(ctx, spec) is not None:
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="VERIFYING",
-                reason="verifying_fallback_retry",
-                context=ctx,
-                attempt_records=attempt_records,
-                now=end_now,
-            )
-        resets = _verifier_resets(ctx, [spec], end_now)
-        if resets:
-            ctx["paused_from_state"] = "VERIFYING"
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="PAUSED_QUOTA",
-                reason="verifying_quota_exhausted",
-                context=ctx,
-                pause_reason="quota_exhausted",
-                resume_after=min(resets),
-                attempt_records=attempt_records,
-                now=end_now,
-            )
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="verifying_no_unblocked_candidates",
-            context=ctx,
-            attempt_records=attempt_records,
-            now=end_now,
-        )
+        # Re-enter verification to refresh pending routes after this attempt.
+        return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifying_fallback_retry",
+                                 context=ctx, attempt_records=attempt_records, now=end_now)
 
     remaining_after = [s for s in specs if s["role"] not in ctx["verification_results"]]
     next_state = "GATING" if not remaining_after else "VERIFYING"
