@@ -299,6 +299,8 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
         resets = list(ctx.get("quota_resets", []))
+        timers = ctx.setdefault("runtime_cooldowns", {})
+        timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
     elif res.status == "auth_error":

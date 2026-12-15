@@ -531,6 +531,20 @@ class PolicyPreflightTests(unittest.TestCase):
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
 
+    def test_runtime_cooldowns_only_pause_authorized_verifiers(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "quota_resets": [1200, 1500],
+               "blocked_quota_groups": ["chatgpt-primary", "opengateway"],
+               "runtime_cooldowns": {"chatgpt-primary": 1200, "opengateway": 1500}}
+        spec = {"role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]}}
+        rc, response, err = state_machine.integrations.verifier_candidates(
+            RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
+        self.assertEqual(rc, 0, err)
+        ctx["verifier_selections"] = {"code-tester": response}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        ctx["disabled_profiles"] = [c["id"] for c in response["cooldowns"]]
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
     def test_auth_failure_waits_for_other_eligible_cooling_verifier(self):
         self.set_policy(pr_commands=["true"])
         self.use_local_routes()

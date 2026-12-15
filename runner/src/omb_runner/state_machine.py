@@ -1672,6 +1672,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
         resets = list(ctx.get("quota_resets", []))
+        timers = ctx.setdefault("runtime_cooldowns", {})
+        timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
         ctx["active_candidate_idx"] = idx + 1
@@ -2086,6 +2088,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 )
             if cand["quota_group"] not in blocked_groups:
                 blocked_groups.append(cand["quota_group"])
+            timers = ctx.setdefault("runtime_cooldowns", {})
+            timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
             quota_resets.append(reset_ts)
             needs_retry = True
         elif res.status == "auth_error":
@@ -2349,16 +2353,23 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
 
 def _verifier_resets(ctx, specs, now):
     """Consult only the pending roles when a verifier runs out of candidates."""
-    resets = {r for r in ctx.get("quota_resets", []) if type(r) is int and r > now}
+    resets = set()
+    disabled = set(ctx.get("disabled_profiles", []))
+    timers = ctx.get("runtime_cooldowns", {})
     for spec in specs:
         if "selection" not in spec:
+            resets.update(r for r in ctx.get("quota_resets", []) if type(r) is int and r > now)
             continue
         role = spec["role"]
         completed = ctx.get("verifier_substeps", {}).get(role, {}).get("lenses", {})
         needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in completed
         response = ctx.get("verifier_selections", {}).get(role, {})
+        for candidate in response.get("candidates", []):
+            until = timers.get(candidate["quota_group"])
+            if until and candidate["id"] not in disabled and (not needs_jobs or candidate["executor"] == "opencode"):
+                resets.add(max(now, until))
         for row in response.get("cooldowns", []):
-            if not needs_jobs or row["executor"] == "opencode":
+            if row.get("id") not in disabled and (not needs_jobs or row["executor"] == "opencode"):
                 # A timer can expire during an attempt. Request an immediate
                 # refresh on resume rather than interpreting stale results as denial.
                 resets.add(max(now, row["until"]))
@@ -2369,6 +2380,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    expired = {g for g, until in ctx.get("runtime_cooldowns", {}).items() if until <= now}
+    if expired:
+        permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+        ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) - (expired - permanent))
+        ctx["runtime_cooldowns"] = {g: t for g, t in ctx["runtime_cooldowns"].items() if t > now}
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
@@ -2594,6 +2610,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 for p in local_ctx.get("disabled_profiles") or []:
                     if p not in disabled_profiles:
                         disabled_profiles.append(p)
+                timers = ctx.setdefault("runtime_cooldowns", {})
+                for group, until in local_ctx.get("runtime_cooldowns", {}).items():
+                    timers[group] = max(timers.get(group, 0), until)
                 for rts in local_ctx.get("quota_resets") or []:
                     if rts not in quota_resets:
                         quota_resets.append(rts)
@@ -3448,8 +3467,10 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         task = ctx["task_snapshot"]
-        ctx["blocked_quota_groups"] = list(task.get("blocked_quota_groups", []))
-        ctx["quota_resets"] = []
+        timers = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
+        ctx["runtime_cooldowns"] = timers
+        ctx["blocked_quota_groups"] = sorted(set(task.get("blocked_quota_groups", [])) | set(timers))
+        ctx["quota_resets"] = sorted(set(timers.values()))
         ctx["active_candidate_idx"] = 0
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None

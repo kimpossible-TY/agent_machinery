@@ -121,7 +121,16 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                         return {"task_id": task["task_id"], "status": "unavailable",
                                 "reason_codes": ["stored_assignment_cooling"], "quota_resets": [until]}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
-            return {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
+            reused = {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
+            if task.get("routing_intent") == "math" and readiness:
+                clock = int(time.time()) if now is None else now
+                cooling = _deadlines(readiness, result["fallbacks"], clock)
+                if cooling:
+                    peers = current_candidates(task, resolve_catalog(raw_catalog, readiness, now=max(cooling.values())),
+                                               result["fallbacks"], assessment, fallback_ids=fallback_ids)
+                    reused["deferred_fallbacks"] = [p for p in peers if p["id"] in cooling]
+                    reused["fallback_order"] = fallback_ids
+            return reused
         result = route(task, catalog)
         if result["status"] == "needs_decision":
             if live:
@@ -195,6 +204,7 @@ def main(argv=None):
     verify.add_argument("--tier", type=int, action="append", required=True)
     verify.add_argument("--catalog", required=True)
     verify.add_argument("--readiness")
+    verify.add_argument("--cooling-group", nargs=2, action="append", default=[])
     verify.add_argument("--blocked-group", action="append", default=[])
     verify.add_argument("--disabled-profile", action="append", default=[])
     verify.add_argument("--pricing-cache")
@@ -268,6 +278,11 @@ def main(argv=None):
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             now = int(time.time()) if args.now is None else args.now
+            for group, until in args.cooling_group:
+                if readiness is None:
+                    readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
+                entry = readiness["quota_groups"].setdefault(group, {})
+                entry["blocked_until"] = max(int(until), entry.get("blocked_until") or 0)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
 
@@ -282,7 +297,7 @@ def main(argv=None):
             if cooling:
                 # Re-evaluate all other restrictions with only the timers expired.
                 recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values())))
-                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]]}
+                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"]}
                                        for c in recovered["candidates"] if c["id"] in cooling]
             print(json.dumps(result))
             return 0

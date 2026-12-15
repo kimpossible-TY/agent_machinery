@@ -21,6 +21,14 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def test_oversize_review_snapshot_is_not_parsed(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            path.write_text(json.dumps({"type": "step_start", "sessionID": "parent"}) + "\n")
+            with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
+                self.assertIsNone(read_review_progress(path).session_id)
+
     def test_egm_completion_requires_matching_header_before_report(self):
         from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
         progress = OpenCodeReviewProgress(session_id="parent", report_message_id="m", launched_jobs={"child": "check"})

@@ -624,19 +624,22 @@ def resolve_routing_candidates(
         if s_status == "assigned":
             raw_cands = [sel_out["selection"], *sel_out.get("fallbacks", [])]
             candidates = [_normalize_profile_entry(c) for c in raw_cands]
+            deferred = [_normalize_profile_entry(c) for c in sel_out.get("deferred_fallbacks", [])]
             assignment = {"task": sel_input, "assessment": dict(sel_out.get("assessment") or {})}
             if profile_id:
                 # The Selector authorized these specific non-paid peers when the
                 # operator selected the primary. Preserve the original tier floor.
                 if "minimum_tier" not in assignment["assessment"]:
                     return {"status": "error", "error": "missing_pinned_tier"}
-                assignment["assigned_fallback_ids"] = [c["id"] for c in candidates[1:]]
+                assignment["assigned_fallback_ids"] = [c["id"] for c in candidates[1:] + deferred]
             return {
                 "status": "assigned",
                 "routing_mode": "selector",
                 "selector_task_id": sel_input["task_id"],
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "dispatch_assignment": assignment,
+                "deferred_candidates": deferred,
+                "candidate_order": [candidates[0]["id"], *sel_out.get("fallback_order", [])],
                 "candidates": candidates,
                 "explicit_effort": explicit_effort,
                 "quota_resets": deadlines,

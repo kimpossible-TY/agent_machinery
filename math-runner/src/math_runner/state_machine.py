@@ -104,18 +104,23 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
     )
+    if fresh["status"] not in ("assigned", "paused_quota"):
+        return
+    old = ctx.get("candidates", []) + ctx.get("deferred_candidates", [])
+    active = fresh.get("candidates", [])
+    deferred = fresh.get("deferred_candidates", [])
+    sessions = ctx.get("resume_sessions") or {}
+    ctx["resume_sessions"] = {c["id"]: sessions[c["id"]] for c in active + deferred
+                              if c in old and c["id"] in sessions}
     ctx["candidate_order"] = fresh.get("candidate_order", [])
-    if fresh["status"] == "paused_quota":
-        ctx["candidates"] = fresh["deferred_candidates"]
-        ctx["deferred_candidates"] = []
-        ctx["resume_sessions"] = {}
-    elif fresh["status"] == "assigned":
-        old = ctx.get("candidates", [])
-        ctx["candidates"] = fresh["candidates"]
-        ctx["deferred_candidates"] = fresh.get("deferred_candidates", [])
-        ctx["resume_sessions"] = {c["id"]: ctx["resume_sessions"][c["id"]] for c in fresh["candidates"]
-                                  if c in old and c["id"] in (ctx.get("resume_sessions") or {})}
+    ctx["candidates"] = active or deferred
+    ctx["deferred_candidates"] = deferred if active else []
 
+
+def _record_math_cooldown(ctx, group, until):
+    timers = ctx.setdefault("runtime_cooldowns", {})
+    timers[group] = max(timers.get(group, 0), until)
+    ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) | {group})
 
 
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
@@ -128,8 +133,8 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
         _refresh_default_candidates(config, run_dir, ctx, now)
         candidates = ctx.get("candidates") or []
         ctx["active_candidate_idx"] = 0
-    # Recheck originally cooling peers alongside active candidates. Preserve
-    # the active index and never accept a replacement model under a reused ID.
+    # Recheck originally cooling peers without accepting a replacement model
+    # under a reused ID.
     deferred = ctx.get("deferred_candidates") or []
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, [*candidates, *deferred], now, assignment=ctx.get("dispatch_assignment"),
@@ -142,7 +147,13 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
         ctx["active_candidate_idx"] = 0
         ctx["deferred_candidates"] = [c for c in deferred if c not in current]
     # Keep runtime 429s separate from the latest readiness snapshot.
-    ctx["quota_resets"] = sorted({r for r in ctx.get("runtime_resets", []) if r > now} | set(resets))
+    timers = ctx.get("runtime_cooldowns", {})
+    expired = {group for group, until in timers.items() if until <= now}
+    if expired:
+        ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) - expired)
+        ctx["active_candidate_idx"] = 0
+    ctx["runtime_cooldowns"] = {g: t for g, t in timers.items() if t > now}
+    ctx["quota_resets"] = sorted(set(ctx["runtime_cooldowns"].values()) | set(resets))
     eligible = {c["id"] for c in current}
     excluded = {c["id"] for c in candidates} - eligible
     disabled = set(ctx.get("disabled_profiles") or []) | excluded
@@ -983,14 +994,7 @@ def _execute_cli_with_boundary(
                 source_run_id=run_id,
                 now=finished_at,
             )
-        groups = list(ctx.get("blocked_quota_groups") or [])
-        if cand["quota_group"] not in groups:
-            groups.append(cand["quota_group"])
-        ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets") or [])
-        ctx.setdefault("runtime_resets", []).append(reset_ts)
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
+        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
         ctx["active_candidate_idx"] = 0
 
         next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
@@ -1307,14 +1311,7 @@ def _execute_aci_repair_step(
                 source_run_id=run_id,
                 now=finished_at,
             )
-        groups = list(ctx.get("blocked_quota_groups") or [])
-        if cand["quota_group"] not in groups:
-            groups.append(cand["quota_group"])
-        ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets") or [])
-        ctx.setdefault("runtime_resets", []).append(reset_ts)
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
+        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
         ctx["active_candidate_idx"] = 0
         next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
         has_fallback = next_idx is not None
@@ -2575,7 +2572,7 @@ def resume_run(
     # Refresh cooldown state on resume
     ctx["blocked_quota_groups"] = []
     ctx["quota_resets"] = []
-    ctx["runtime_resets"] = []
+    ctx["runtime_cooldowns"] = {}
     ctx["active_candidate_idx"] = 0
 
     if not override_routing and ctx.get("routing_mode") == "catalog_default":

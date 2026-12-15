@@ -34,6 +34,9 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+EGM_EVENT_LIMIT = 8 * 1024 * 1024
+
+
 def read_review_progress(path: Path) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
@@ -41,6 +44,9 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
     message_id = None
     with path.open("rb") as stream:
         remaining = os.fstat(stream.fileno()).st_size
+        if remaining > EGM_EVENT_LIMIT:
+            # A truncated snapshot cannot prove which report is final.
+            return progress
         while remaining > 0:
             line = stream.readline(remaining)
             if not line.endswith(b"\n"):
@@ -48,7 +54,7 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
             remaining -= len(line)
             try:
                 event = json.loads(line)
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
                 continue
             if not isinstance(event, dict):
                 continue
@@ -91,7 +97,7 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                 if part.get("reason") == "stop":
                     try:
                         report = json.loads("".join(chunks))
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):
                         progress.pending_at_report.clear()

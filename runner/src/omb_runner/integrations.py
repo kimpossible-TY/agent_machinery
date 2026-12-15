@@ -228,7 +228,11 @@ def verifier_candidates(config, ctx, spec, *, now=None):
     for tier in selection["allowed_tiers"]:
         argv.extend(["--tier", str(tier)])
     for group in ctx.get("blocked_quota_groups", []):
-        argv.extend(["--blocked-group", group])
+        until = ctx.get("runtime_cooldowns", {}).get(group)
+        if until is not None and group not in ctx.get("task_snapshot", {}).get("blocked_quota_groups", []):
+            argv.extend(["--cooling-group", group, str(until)])
+        else:
+            argv.extend(["--blocked-group", group])
     for profile in ctx.get("disabled_profiles", []):
         argv.extend(["--disabled-profile", profile])
     if ctx.get("readiness_path"):

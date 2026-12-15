@@ -230,12 +230,15 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(ctx["resume_sessions"], {})
         path.write_text(json.dumps(_sample_catalog()))
         readiness = self.case_dir / "readiness.json"
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 999)
+        ctx["resume_sessions"] = {"codex-sol": "author"}
         ctx["routing_request"]["readiness_path"] = str(readiness)
         readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
                                          "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
         readiness.chmod(0o600)
         _refresh_default_candidates(cfg, self.run_dir, ctx, 1000)
         self.assertNotIn("codex-sol", [c["id"] for c in ctx["candidates"]])
+        self.assertEqual(ctx["resume_sessions"], {"codex-sol": "author"})
         from math_runner.state_machine import _pick_dispatch_candidate
         ctx["routing_mode"] = "catalog_default"
         ctx["disabled_profiles"] = [c["id"] for c in ctx["candidates"]]
@@ -264,6 +267,16 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(sample))
         self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, result["candidates"], 1001,
                                                 assignment=result["dispatch_assignment"]), ([], []))
+
+    def test_runtime_cooldown_expires_during_auth_failure(self):
+        from math_runner.state_machine import _pick_dispatch_candidate, _record_math_cooldown
+        candidates = _sample_catalog()["profiles"][:2]
+        ctx = {"candidates": candidates}
+        _record_math_cooldown(ctx, candidates[0]["quota_group"], 1100)
+        self.assertEqual(_pick_dispatch_candidate(None, None, ctx, 1000)[0], 1)
+        ctx["disabled_profiles"] = [candidates[1]["id"]]
+        self.assertEqual(_pick_dispatch_candidate(None, None, ctx, 1100)[0], 0)
+        self.assertEqual(ctx["quota_resets"], [])
 
     def test_recovered_default_precedes_paid_and_auth_failure_waits(self):
         from math_runner.state_machine import _pick_dispatch_candidate
@@ -360,6 +373,16 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         cooling = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                              scope={}, has_authoring_prompt=False, now=1001, **request)
         self.assertEqual(cooling["resume_after"], 1500)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"google-primary": {"blocked_until": 1500}}}))
+        reused = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1001, **request)
+        reused.update(routing_request=request, disabled_profiles=["codex-sol"])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, reused, 1001), (None, None))
+        self.assertEqual(reused["quota_resets"], [1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, reused, 1500)[1]["id"], "agy-neon-high")
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
         sample["profiles"][1]["capability_tier"] = 2
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))
