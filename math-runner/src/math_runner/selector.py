@@ -62,15 +62,20 @@ def _run_json_tool(
     merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd) if cwd else None,
-        env=merged_env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, None, "json_tool_timeout"
+    except (OSError, ValueError):
+        return 1, None, "json_tool_execution_failed"
     parsed = None
     raw = (proc.stdout or "").strip()
     if raw:
@@ -340,12 +345,11 @@ def _selector_catalog(path, run_dir):
     # Only the original unranked standalone format implied local shell access.
     legacy = all(not {"usage_rank", "latency_rank", "priority", "tools"}.intersection(p)
                  for p in catalog["profiles"])
-    for index, entry in enumerate(catalog["profiles"]):
+    for index, entry in enumerate(catalog["profiles"] if legacy else []):
         entry.setdefault("environment", "local")
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
-        if legacy:
-            entry["tools"] = ["repository", "shell"]
+        entry["tools"] = ["repository", "shell"]
         entry.setdefault("capability_tier", 0)
         entry.setdefault("priority", index)
         entry.setdefault("usage_rank", 0)

@@ -1776,7 +1776,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if res.status in ("quota_429", "auth_error"):
         verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
-        return fallback(f"{res.status}_fallback_from", "all_candidates_auth_error")
+        exhausted = "all_candidates_auth_error" if res.status == "auth_error" else "quota_429_all_candidates_exhausted"
+        return fallback(f"{res.status}_fallback_from", exhausted)
 
     if res.status == "transient_error":
         transient_retries = dict(ctx.get("transient_retries", {}))

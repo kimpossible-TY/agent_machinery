@@ -59,16 +59,21 @@ def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None
     merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd) if cwd else None,
-        env=merged_env,
-        input=input_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, None, "json_tool_timeout"
+    except (OSError, ValueError):
+        return 1, None, "json_tool_execution_failed"
     parsed = None
     raw = (proc.stdout or "").strip()
     if raw:

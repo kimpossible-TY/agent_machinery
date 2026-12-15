@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -229,6 +230,15 @@ exit 1""",
         with patch.object(state_machine, "drive"):
             state_machine.resume_run(conn, cfg, "initial", now_fn=lambda: 1500)
         self.assertEqual(store.load_run(conn, "initial")["state"], "PLAN_VALIDATED")
+
+    def test_selector_timeout_returns_a_recordable_failure(self):
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        ctx = {"catalog_path": "catalog", "readiness_path": "ready"}
+        tools = state_machine.integrations
+        with patch.object(tools.subprocess, "run", side_effect=subprocess.TimeoutExpired("selector", 60)):
+            for response in (tools.check_candidates(cfg, "packet", "catalog", None, 1000),
+                             tools.fixed_review_snapshot(cfg, ctx, 1000, "output")):
+                self.assertEqual(response, (124, None, "json_tool_timeout"))
 
     def test_auth_failure_waits_for_later_worker_group(self):
         conn = store.connect(self.root / "auth.sqlite3")

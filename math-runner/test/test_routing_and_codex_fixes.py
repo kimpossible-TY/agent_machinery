@@ -186,6 +186,16 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1100), (None, None))
         self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1201), (0, candidate))
 
+    def test_pin_timeout_is_a_routing_error(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        with mock.patch("math_runner.selector.subprocess.run", side_effect=subprocess.TimeoutExpired("selector", 60)):
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                                has_authoring_prompt=False, now=1000, catalog_path=str(path),
+                                                profile_id="codex-sol")
+        self.assertEqual((result["status"], result["exit_code"]), ("error", 124))
+
     def test_standalone_catalog_schema_matches_selector(self):
         root = Path(__file__).resolve().parents[2]
         self.assertEqual((root / "model-selector/src/model_selector/readiness_schema.py").read_bytes(),
@@ -230,6 +240,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(assign(str(path))["status"], "error")
         self.assertEqual(path.read_bytes(), original)
         snapshot.unlink()
+        for key in ("availability", "quota_group", "environment", "effort", "priority", "capability_tier"):
+            ranked = _sample_catalog()
+            ranked["profiles"][0].pop(key)
+            path.write_text(json.dumps(ranked))
+            self.assertEqual(assign(str(path))["status"], "error", key)
         ranked = _sample_catalog()
         ranked["profiles"][0].pop("tools")
         path.write_text(json.dumps(ranked))
