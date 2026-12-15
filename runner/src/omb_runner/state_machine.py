@@ -1702,29 +1702,34 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=finished_at,
         )
 
-    if res.status in ("quota_429", "auth_error"):
-        verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
+    def fallback(prefix, exhausted):
         # Another group's cooldown can expire while this CLI runs. Recheck
         # from the start with the failed profile excluded, retaining later timers.
         ctx["active_candidate_idx"] = 0
         _expire_runtime_groups(ctx, finished_at)
         next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
         resets = _worker_resets(ctx, current, finished_at)
-        refresh = next_idx is not None or any(t <= finished_at for t in current.get("quota_resets", []))
-        if refresh:
-            state, reason = "EXECUTING", f"{res.status}_fallback_from_{cand['id']}"
+        expired = any(t <= finished_at for t in current.get("quota_resets", []))
+        if next_idx is not None or expired:
+            ctx["active_candidate_idx"] = 0 if expired else next_idx
+            state, reason = "EXECUTING", f"{prefix}_{cand['id']}"
         elif resets:
             state = "PAUSED_QUOTA"
-            reason = "quota_exhausted_after_auth_error" if res.status == "auth_error" else "quota_429_all_candidates_exhausted"
+            reason = {"auth_error": "quota_exhausted_after_auth_error",
+                      "quota_429": "quota_429_all_candidates_exhausted"}.get(res.status, exhausted)
             ctx["paused_from_state"] = "EXECUTING"
         else:
-            state, reason = "BLOCKED", "all_candidates_auth_error"
+            state, reason = "BLOCKED", exhausted
         return store.commit_step(
             conn, run_id, next_state=state, reason=reason, context=ctx,
             pause_reason="quota_exhausted" if state == "PAUSED_QUOTA" else None,
             resume_after=min(resets) if state == "PAUSED_QUOTA" else None,
             attempt_record=attempt_rec, now=finished_at,
         )
+
+    if res.status in ("quota_429", "auth_error"):
+        verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
+        return fallback(f"{res.status}_fallback_from", "all_candidates_auth_error")
 
     if res.status == "transient_error":
         transient_retries = dict(ctx.get("transient_retries", {}))
@@ -1741,27 +1746,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_record=attempt_rec,
                 now=finished_at,
             )
-        ctx["active_candidate_idx"] = idx + 1
-        next_idx, _ = _pick_next_candidate(ctx)
-        if next_idx is not None:
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="EXECUTING",
-                reason=f"transient_error_fallback_from_{cand['id']}",
-                context=ctx,
-                attempt_record=attempt_rec,
-                now=finished_at,
-            )
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="transient_error_all_candidates_exhausted",
-            context=ctx,
-            attempt_record=attempt_rec,
-            now=finished_at,
-        )
+        ctx.setdefault("disabled_profiles", []).append(cand["id"])
+        return fallback("transient_error_fallback_from", "transient_error_all_candidates_exhausted")
 
     if res.status == "timed_out":
         zero_output = _is_zero_output_timeout(res)
@@ -1776,19 +1762,10 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if zero_output:
                 remaining = list(ctx.get("candidates", [])[idx + 1 :])
                 ctx["candidates"] = ctx["candidates"][:idx + 1] + _timeout_order(ctx, remaining, cand["executor"])
-            next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
-            if next_idx is not None:
-                ctx["timeout_fallbacks"] = timeout_fallbacks + 1
-                reason_prefix = "cli_timeout_zero_output_fallback_from" if zero_output else "cli_timeout_fallback_from"
-                return store.commit_step(
-                    conn,
-                    run_id,
-                    next_state="EXECUTING",
-                    reason=f"{reason_prefix}_{cand['id']}",
-                    context=ctx,
-                    attempt_record=attempt_rec,
-                    now=finished_at,
-                )
+            ctx["timeout_fallbacks"] = timeout_fallbacks + 1
+            prefix = "cli_timeout_zero_output_fallback_from" if zero_output else "cli_timeout_fallback_from"
+            return fallback(prefix, "cli_timeout_all_candidates_exhausted" if timeout_fallbacks else
+                            (res.error_detail or "cli_timeout_expired"))
         return store.commit_step(
             conn,
             run_id,
@@ -1947,6 +1924,11 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
         return None
+    if "fixed_review_profiles" in ctx:
+        allowed = ctx["fixed_review_profiles"]
+        disabled_profiles.update(ctx.get("fixed_review_timers", {}))
+        disabled_profiles.update(c["id"] for c in ctx.get("candidates", []) if c["id"] not in allowed)
+        ctx = dict(ctx, disabled_profiles=list(disabled_profiles), resolved_catalog_path=ctx["fixed_review_catalog"])
     explicit_id = spec.get("profile")
     if explicit_id:
         for cand in ctx.get("candidates", []):
@@ -2335,14 +2317,15 @@ def _verifier_resets(ctx, specs, now):
             # disabled pin or a permanent exclusion cannot justify waiting.
             checks = _pending_verifier_steps(ctx, spec)
             permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
-            for group, until in timers.items():
-                if group in permanent:
-                    continue
-                restored = dict(ctx, blocked_quota_groups=list(set(ctx.get("blocked_quota_groups", [])) - {group}),
-                                active_candidate_idx=0)
+            fixed = ctx.get("fixed_review_timers", {})
+            for until in sorted(set(timers.values()) | set(fixed.values())):
+                restored = dict(ctx, active_candidate_idx=0,
+                                fixed_review_timers={k: v for k, v in fixed.items() if v > until},
+                                blocked_quota_groups=[g for g in ctx.get("blocked_quota_groups", [])
+                                                      if g in permanent or timers.get(g, until + 1) > until])
                 for check in checks:
                     candidate = _pick_verifier_candidate(restored, check)
-                    if candidate and candidate["quota_group"] == group and (
+                    if candidate and max(timers.get(candidate["quota_group"], 0), fixed.get(candidate["id"], 0)) == until and (
                         not needs_jobs or check.get("substep") != "codebase-details"
                         or candidate["executor"] == "opencode"
                     ):
@@ -2420,6 +2403,22 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
+
+    if ctx.get("readiness_path") and any("selection" not in spec for spec in pending):
+        output = _run_dir(config, run_id) / "fixed-review-catalog.json"
+        rc, snapshot, _ = integrations.fixed_review_snapshot(config, ctx, now, output)
+        if rc or not snapshot:
+            return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                     reason="verifier_selector_failed", context=ctx, now=now)
+        profiles = json.loads(output.read_text())["profiles"]
+        ctx["fixed_review_catalog"] = str(output)
+        ctx["fixed_review_profiles"] = [p["id"] for p in profiles
+                                        if p["availability"] == "available" and p["environment"] == "local"]
+        ctx["fixed_review_timers"] = {
+            p["id"]: until for p in profiles if p["id"] in ctx["fixed_review_profiles"]
+            and (until := max(snapshot["profiles"].get(p["id"], 0),
+                              snapshot["quota_groups"].get(p["quota_group"], 0))) > now
+        }
 
     for spec in pending:
         if "selection" in spec:

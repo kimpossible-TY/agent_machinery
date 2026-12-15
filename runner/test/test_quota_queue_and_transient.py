@@ -186,6 +186,8 @@ exit 1""",
             after2 = state_machine._handle_executing(conn, cfg, after1, lambda: 1002)
             self.assertEqual(after2["state"], "EXECUTING")
             self.assertEqual(after2["context"]["active_candidate_idx"], 1)
+            restarted = {**after2["context"], "active_candidate_idx": 0}
+            self.assertEqual(state_machine._pick_next_candidate(restarted)[0], 1)
             self.assertEqual(after2["context"].get("blocked_quota_groups", []), [])
             mock_readiness.assert_not_called()
 

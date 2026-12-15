@@ -39,6 +39,8 @@ class CliRunnerTests(unittest.TestCase):
         transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m", "type": "assistant"}]}
         notice["text"] = '<background-result kind="subagent" sessionID="child" state="completed">'
         self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
+        transcript["messages"].append(dict(notice))
+        self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
         transcript["messages"].append({"id": "later", "type": "assistant"})
         self.assertFalse(completed_review_jobs(progress, transcript))
         transcript["messages"].pop()

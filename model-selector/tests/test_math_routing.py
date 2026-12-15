@@ -21,6 +21,18 @@ class MathRoutingTests(unittest.TestCase):
                 cli.main(["math-readiness", "--now", "1", option, "unused"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_default_clock_reports_candidate_reset(self):
+        candidate = {"id": "worker", "quota_group": "shared"}
+        packet = {"candidates": [candidate], "task": {}, "assessment": {},
+                  "runtime_cooldowns": {"shared": 1500}, "include_quota_resets": True}
+        with (patch.object(cli.time, "time", return_value=1000),
+              patch.object(cli, "load", side_effect=[packet, self.catalog]),
+              patch.object(cli, "current_candidates", side_effect=[[], [candidate]]),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
+                                       "--no-opengateway-pricing"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["quota_resets"], [1500])
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="1"))
         self.task, self.catalog, self.response = [

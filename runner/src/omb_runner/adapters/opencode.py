@@ -133,8 +133,10 @@ def completed_review_jobs(progress, transcript):
                 return set()
             found = True
             continue
-        if found and (info.get("type") or info.get("role")) in ("assistant", "synthetic"):
-            return set()
+        if found:
+            if (info.get("type") or info.get("role")) == "assistant":
+                return set()
+            continue
         if info.get("type") != "synthetic" and info.get("role") != "synthetic":
             continue
         metadata = _object(info.get("metadata"))

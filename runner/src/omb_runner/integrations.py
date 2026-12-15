@@ -249,6 +249,13 @@ def verifier_candidates(config, ctx, spec, *, now=None):
         return 1, None, str(exc)
 
 
+def fixed_review_snapshot(config, ctx, now, output):
+    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness",
+            "--catalog", ctx["catalog_path"], "--readiness", ctx["readiness_path"],
+            "--output", str(output), "--now", str(now)]
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+
+
 def check_candidates(config, packet_path, catalog_path, readiness_path, now):
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
             "--packet", str(packet_path), "--catalog", catalog_path, "--now", str(now)]

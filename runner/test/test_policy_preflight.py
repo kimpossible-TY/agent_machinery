@@ -543,6 +543,18 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
 
+    def test_deferred_pin_waits_for_both_profile_and_group(self):
+        spec = {"role": "reviewer", "profile": "standard"}
+        ctx = {"candidates": [{"id": "standard", "quota_group": "shared"}],
+               "fixed_review_profiles": ["standard"], "fixed_review_catalog": str(self.catalog),
+               "fixed_review_timers": {"standard": 1600}, "runtime_cooldowns": {"shared": 1500},
+               "blocked_quota_groups": ["shared"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1600])
+        ctx["blocked_quota_groups"] = []
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
+        ctx["fixed_review_timers"] = {}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec)["id"], "standard")
+
     def test_pinned_egm_waits_for_preset_then_synth_only(self):
         spec = {"role": "docs", "strategy": "egm-docs", "preset": "light",
                 "profile": "primary", "lens_profiles": {"synth": "final"}}
