@@ -546,14 +546,27 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_deferred_pin_waits_for_both_profile_and_group(self):
         spec = {"role": "reviewer", "profile": "standard"}
         ctx = {"candidates": [{"id": "standard", "quota_group": "shared"}],
-               "fixed_review_profiles": ["standard"], "fixed_review_catalog": str(self.catalog),
+               "fixed_review_profiles": {"standard": {"id": "standard", "quota_group": "shared", "model": "fresh"}}, "fixed_review_catalog": str(self.catalog),
                "fixed_review_timers": {"standard": 1600}, "runtime_cooldowns": {"shared": 1500},
                "blocked_quota_groups": ["shared"]}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1600])
         ctx["blocked_quota_groups"] = []
         self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
         ctx["fixed_review_timers"] = {}
-        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec)["id"], "standard")
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec)["model"], "fresh")
+
+    def test_lens_pin_keeps_delegation_for_unpinned_jobs(self):
+        spec = {"role": "docs-auditor", "strategy": "egm-docs", "lens_profiles": {"style": "fixed"},
+                "codebase_required_jobs": ["check"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "catalog.json"
+            path.write_text(json.dumps({"verifier_routes": {"docs-auditor": {"egm-docs": []}}}))
+            spec, = state_machine._with_verifier_defaults([spec], path)
+        fixed = {"id": "fixed", "quota_group": "a", "executor": "codex"}
+        jobs = {"id": "jobs", "quota_group": "b", "executor": "opencode"}
+        ctx = {"candidates": [fixed], "verifier_selections": {"docs-auditor": {"candidates": [fixed, jobs]}}}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="codebase-details")), jobs)
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="style", profile="fixed")), fixed)
 
     def test_pinned_egm_waits_for_preset_then_synth_only(self):
         spec = {"role": "docs", "strategy": "egm-docs", "preset": "light",

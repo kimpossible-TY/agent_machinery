@@ -213,7 +213,7 @@ def _with_verifier_defaults(specs, catalog_path):
     result = []
     for spec in specs:
         strategy = spec["strategy"]
-        if (not (spec.get("profile") or spec.get("lens_profiles") or spec.get("selection"))
+        if (not (spec.get("profile") or spec.get("selection"))
                 and any(key.partition(".")[0] == strategy for key in routes.get(spec["role"], {}))):
             spec = {**spec, "selection": {
                 "required_tools": ["repository", "shell"],
@@ -1591,7 +1591,11 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                  context=ctx, now=now)
     # These worker adapters launch local processes. Cloud jobs need a cloud executor.
     eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
+    # A higher priority profile can recover between attempts.
+    ctx["active_candidate_idx"] = 0
     idx, cand = _pick_next_candidate(ctx, eligible_ids)
+    if idx is not None:
+        ctx["active_candidate_idx"] = idx
     if cand is None:
         resets = _worker_resets(ctx, current, now)
         if resets:
@@ -1889,7 +1893,7 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
 def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
-    if "selection" in spec:
+    if "selection" in spec and spec.get("substep") not in spec.get("lens_profiles", {}):
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
         candidates = response.get("candidates", [])
         order = response.get("substeps", {}).get(spec.get("substep"))
@@ -1925,10 +1929,16 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                 return cand
         return None
     if "fixed_review_profiles" in ctx:
+        # Only use routes from the current catalog, including for saved worker IDs.
         allowed = ctx["fixed_review_profiles"]
         disabled_profiles.update(ctx.get("fixed_review_timers", {}))
-        disabled_profiles.update(c["id"] for c in ctx.get("candidates", []) if c["id"] not in allowed)
-        ctx = dict(ctx, disabled_profiles=list(disabled_profiles), resolved_catalog_path=ctx["fixed_review_catalog"])
+        ctx = dict(ctx, resolved_catalog_path=ctx["fixed_review_catalog"],
+                   candidates=[allowed[c["id"]] for c in ctx.get("candidates", []) if c["id"] in allowed],
+                   active_candidate_idx=0)
+    if spec.get("substep") == "codebase-details" and spec.get("codebase_required_jobs") and not spec.get("profile"):
+        pool = [*ctx.get("candidates", []), *_load_catalog_dict(ctx).get("profiles", [])]
+        disabled_profiles.update(c["id"] for c in pool if c.get("executor") != "opencode")
+    ctx = dict(ctx, disabled_profiles=list(disabled_profiles))
     explicit_id = spec.get("profile")
     if explicit_id:
         for cand in ctx.get("candidates", []):
@@ -2312,10 +2322,9 @@ def _verifier_resets(ctx, specs, now):
         sub = ctx.get("verifier_substeps", {}).get(role, {})
         settled = set(sub.get("lenses", {})) | set(sub.get("not_run", []))
         needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in settled
-        if "selection" not in spec:
-            # Re-run the same picker with one temporary group restored. A
-            # disabled pin or a permanent exclusion cannot justify waiting.
-            checks = _pending_verifier_steps(ctx, spec)
+        steps = _pending_verifier_steps(ctx, spec)
+        checks = [step for step in steps if "selection" not in step or step.get("profile")]
+        if checks:
             permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
             fixed = ctx.get("fixed_review_timers", {})
             for until in sorted(set(timers.values()) | set(fixed.values())):
@@ -2330,7 +2339,10 @@ def _verifier_resets(ctx, specs, now):
                         or candidate["executor"] == "opencode"
                     ):
                         resets.add(max(now, until))
+        if len(checks) == len(steps):
             continue
+        if "codebase-details" in spec.get("lens_profiles", {}):
+            needs_jobs = False
         response = ctx.get("verifier_selections", {}).get(role, {})
         for candidate in response.get("candidates", []):
             until = timers.get(candidate["quota_group"])
@@ -2404,16 +2416,23 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
 
-    if ctx.get("readiness_path") and any("selection" not in spec for spec in pending):
-        output = _run_dir(config, run_id) / "fixed-review-catalog.json"
-        rc, snapshot, _ = integrations.fixed_review_snapshot(config, ctx, now, output)
-        if rc or not snapshot:
-            return store.commit_step(conn, run_id, next_state="BLOCKED",
-                                     reason="verifier_selector_failed", context=ctx, now=now)
-        profiles = json.loads(output.read_text())["profiles"]
+    catalog_path = ctx.get("catalog_path")
+    if (ctx.get("readiness_path") or catalog_path and Path(catalog_path).is_file()) and any(
+            "selection" not in spec or spec.get("lens_profiles") for spec in pending):
+        output = Path(catalog_path)
+        snapshot = {"profiles": {}, "quota_groups": {}}
+        if ctx.get("readiness_path"):
+            output = _run_dir(config, run_id) / "fixed-review-catalog.json"
+            rc, snapshot, _ = integrations.fixed_review_snapshot(config, ctx, now, output)
+            if rc or not snapshot:
+                return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                         reason="verifier_selector_failed", context=ctx, now=now)
+        profiles = _load_catalog_dict({"catalog_path": str(output)}).get("profiles", [])
         ctx["fixed_review_catalog"] = str(output)
-        ctx["fixed_review_profiles"] = [p["id"] for p in profiles
-                                        if p["availability"] == "available" and p["environment"] == "local"]
+        ctx["fixed_review_profiles"] = {
+            p["id"]: {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+            for p in profiles if p["availability"] == "available" and p["environment"] == "local"
+        }
         ctx["fixed_review_timers"] = {
             p["id"]: until for p in profiles if p["id"] in ctx["fixed_review_profiles"]
             and (until := max(snapshot["profiles"].get(p["id"], 0),
