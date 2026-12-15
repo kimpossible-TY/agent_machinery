@@ -1926,6 +1926,8 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
             # Substeps may only reorder profiles within the selector's eligible pool.
             by_id = {cand["id"]: cand for cand in candidates}
             candidates = [by_id[pid] for pid in order if pid in by_id]
+        if spec.get("substep") == "codebase-details" and spec.get("codebase_required_jobs"):
+            candidates = [c for c in candidates if c["executor"] == "opencode"]
         # Reuse the previous reviewer only within the freshly authorized pool.
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)

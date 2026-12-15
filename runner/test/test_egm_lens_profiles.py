@@ -250,6 +250,18 @@ class EgmLensProfilesTest(unittest.TestCase):
         report = Path(result["evidence"][0]).read_text(encoding="utf-8")
         self.assertIn("| `comprehension` | not run |", report)
 
+    def test_required_jobs_only_run_on_eligible_opencode_profiles(self):
+        self.raw_spec.update(lenses=["codebase-details"], lens_profiles={}, codebase_required_jobs=["Check references"])
+        with patch.object(verifiers, "_run_fresh_verifier_cli") as launch:
+            self._run_egm()
+            launch.assert_not_called()
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
+        primary = self.ctx["candidates"][0]
+        alternate = dict(primary, id="alternate", executor="opencode")
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": [primary, alternate]}}
+        spec = dict(self.raw_spec, selection={}, substep="codebase-details")
+        self.assertEqual(state_machine._pick_verifier_candidate(self.ctx, spec), alternate)
+
     def test_codebase_deadline_report_bypasses_retry_and_synthesis(self):
         for verdict, status, detail in (
             ("fail", "ok", EGM_DEADLINE_FAIL),

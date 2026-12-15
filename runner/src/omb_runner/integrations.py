@@ -208,7 +208,13 @@ def verifier_candidates(config, ctx, spec):
             "--strategy", spec.get("strategy", "standard")]
     intent = (ctx.get("selector_input", {}).get("routing_intent")
               or (ctx.get("assessment") or {}).get("routing_intent"))
-    goal = ctx.get("review_routing_goal") if not intent else None
+    goal = None
+    if ctx.get("merge_candidate"):
+        intent = None
+    elif not intent:
+        # Older cached worker assignments predate assessment.routing_intent.
+        goal = (ctx.get("review_routing_goal") if ctx.get("review_only")
+                else ctx.get("selector_input", {}).get("goal"))
     if intent:
         argv.append(f"--routing-intent={intent}")
     elif goal:

@@ -213,10 +213,19 @@ def main(argv=None):
             packet = load(args.packet)
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
-            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness))
-                                      if args.readiness else None, now=args.now, pricing=pricing)
+            readiness = load_readiness(Path(args.readiness)) if args.readiness else None
+            catalog = resolve_catalog(raw_cat, readiness, now=args.now, pricing=pricing)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"])
-            print(json.dumps({"candidates": current, "execution_authorized": False}))
+            result = {"candidates": current, "execution_authorized": False}
+            if readiness and packet.get("include_quota_resets") and args.now is not None:
+                # Use the same validated snapshot as the eligibility check.
+                result["quota_resets"] = sorted({
+                    until for candidate in packet["candidates"]
+                    for section, key in (("profiles", "id"), ("quota_groups", "quota_group"))
+                    if (until := readiness[section].get(candidate[key], {}).get("blocked_until")) is not None
+                    and until > args.now
+                })
+            print(json.dumps(result))
             return 0
         if args.command == "recommend":
             raw_cat = load(args.catalog)

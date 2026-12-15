@@ -89,7 +89,9 @@ def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
-    current = selector.checked_math_candidates(config, run_dir, request, candidates, now)
+    current, resets = selector.checked_math_candidates(config, run_dir, request, candidates, now)
+    if resets:
+        ctx["quota_resets"] = sorted(set(ctx.get("quota_resets") or []) | set(resets))
     eligible = {c["id"] for c in current}
     excluded = {c["id"] for c in candidates} - eligible
     disabled = set(ctx.get("disabled_profiles") or []) | excluded

@@ -365,7 +365,14 @@ def checked_math_candidates(config, run_dir, request, candidates, now):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
     if request.get("cli") or not path:
-        return candidates
+        return candidates, []
+    readiness = request.get("readiness_path")
+    if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and not Path(path).exists():
+        resets, disabled = _read_readiness_cooldowns(readiness, now=now)
+        group = candidates[0]["quota_group"]
+        if group in resets:
+            return [], [resets[group]]
+        return ([] if candidates[0]["id"] in disabled else candidates), []
     try:
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
         profiles = catalog["profiles"]
@@ -373,22 +380,24 @@ def checked_math_candidates(config, run_dir, request, candidates, now):
         if not catalog.get("require_verified_math_profiles") and not any(
             "capability_tier" in p or p.get("fallback_only") for p in profiles
         ):
-            return candidates
+            resets, disabled = _read_readiness_cooldowns(readiness, now=now)
+            return ([c for c in candidates if c["id"] not in disabled and c["quota_group"] not in resets],
+                    [resets[c["quota_group"]] for c in candidates if c["quota_group"] in resets])
         packet = run_dir / "math-check-candidates.json"
         packet.write_text(json.dumps({
             "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
-            "candidates": candidates, "assessment": {},
+            "candidates": candidates, "assessment": {}, "include_quota_resets": True,
         }), encoding="utf-8")
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
                 "--packet", str(packet), "--catalog", str(path), "--now", str(now),
                 "--no-opengateway-pricing"]
-        if request.get("readiness_path"):
+        if readiness and Path(readiness).exists():
             argv.extend(["--readiness", str(request["readiness_path"])])
         rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
-        return result["candidates"] if not rc and result else []
+        return (result["candidates"], result.get("quota_resets", [])) if not rc and result else ([], [])
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
-        return []
+        return [], []
 
 
 def _resolve_deterministic_catalog_candidates(
@@ -466,7 +475,7 @@ def _resolve_deterministic_catalog_candidates(
             }
         if not profiles_by_id and not (cat_source and Path(cat_source).is_file()):
             # Synthesize local fallback if catalog is absent
-            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol-62")]
+            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"])]
         else:
             return {"status": "error", "error": "no_available_profiles"}
 

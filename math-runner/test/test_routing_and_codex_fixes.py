@@ -169,6 +169,30 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(catalog))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
 
+    def test_dispatch_refreshes_quota_and_accepts_initially_missing_optional_files(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        catalog = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(catalog), "readiness_path": str(readiness)}
+        def assign():
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000, **request)
+            return {"routing_request": request, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, assign(), 1000)[0], 0)
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        catalog.write_text(json.dumps(sample))
+        ctx = assign()
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(ctx["quota_resets"], [1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[0], 0)
+
     def test_empty_and_legacy_catalogs(self):
         path = self.case_dir / "legacy.json"
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")

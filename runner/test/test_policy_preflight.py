@@ -293,6 +293,16 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["previous_reviewers"][role]["finder1"] = sol["id"]
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), sol)
 
+    def test_cached_assignment_without_intent_uses_original_planner_goal(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "selector_input": {"goal": "PDE solver"},
+               "assessment": {"spec_status": "sufficient"}}
+        spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2, 3], "required_tools": ["shell"]}}
+        rc, out, err = state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["routing_intent"], "math")
+        self.assertEqual(out["candidates"][0]["model"], "gpt-6.2-sol")
+
     def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
         self.use_local_routes()
         self.set_policy(pr_commands=["true"])
