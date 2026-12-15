@@ -214,6 +214,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))
         self.assertEqual(assign("/dev/null")["status"], "error")
+        ranked = _sample_catalog()
+        ranked["profiles"][0].pop("tools")
+        path.write_text(json.dumps(ranked))
+        self.assertEqual(assign(str(path))["status"], "error")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": str(path)},
+                                                 candidates, 1000), ([], []))
         path.write_text(json.dumps(dict(_sample_catalog(), require_verified_math_profiles=None)))
         self.assertEqual(assign(str(path))["status"], "error")
         path.write_text(json.dumps(dict(_sample_catalog(), routing_preferences={"math": "bad"})))

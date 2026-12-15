@@ -126,7 +126,15 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
         allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
         # Older rows only recorded a selection followed by ordered peers.
         order = result.get("candidate_order", [result["selection"]["id"], *ids])
-        available["candidate_order"] = [pid for pid in order if pid in allowed]
+        paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
+        pin = task.get("requested_profile")
+        order = sorted((pid for pid in order if pid in allowed), key=lambda pid: (pid != pin, pid in paid))
+        available["candidate_order"] = order
+        ready = {c["id"]: c for c in [result["selection"], *active]}
+        ranked = [ready[pid] for pid in order if pid in ready]
+        available["selection"], available["fallbacks"] = ranked[0], ranked[1:]
+        if "fallback_order" in available:
+            available["fallback_order"] = [pid for pid in order if pid != ranked[0]["id"]]
     if "review_checksum" in available:
         available["review_checksum"] = checksum(digest, available)
     return available

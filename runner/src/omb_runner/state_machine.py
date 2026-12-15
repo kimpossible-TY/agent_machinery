@@ -1984,7 +1984,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                 return cand
         return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
     paid = _fallback_only_ids(ctx)
-    if paid and not ctx.get("selector_input", {}).get("requested_profile"):
+    if paid:
         regular = _pick_automatic_reviewer(ctx, spec, blocked_groups, disabled_profiles | paid)
         if regular is not None:
             return regular
@@ -2095,6 +2095,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 finished_at=finished_at,
             )
         )
+        ctx.get("pending_verifier_timeouts", {}).pop(role, None)
         if res.status == "ok":
             results_map[role] = res.structured_output
         elif res.status in ("quota_429", "auth_error"):
@@ -2117,21 +2118,20 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             prev_fallbacks = int(verifier_timeout_fallbacks.get(role, 0))
             disabled_profiles = ctx.get("disabled_profiles", [])
             probe_disabled = disabled_profiles + ([cand["id"]] if cand["id"] not in disabled_profiles else [])
+            timeout_result = {
+                "role": role, "verdict": "blocked", "findings": [res.error_detail or res.status],
+                "checked_sha": run["current_sha"],
+                "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
+                "unverified_items": [role], "next_action": "inspect verifier logs",
+            }
             if prev_fallbacks < config.max_timeout_fallbacks:
                 verifier_timeout_fallbacks[role] = prev_fallbacks + 1
                 ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
                 ctx["disabled_profiles"] = probe_disabled
+                ctx.setdefault("pending_verifier_timeouts", {})[role] = timeout_result
                 needs_retry = True
             else:
-                results_map[role] = {
-                    "role": role,
-                    "verdict": "blocked",
-                    "findings": [res.error_detail or res.status],
-                    "checked_sha": run["current_sha"],
-                    "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
-                    "unverified_items": [role],
-                    "next_action": "inspect verifier logs",
-                }
+                results_map[role] = timeout_result
         else:
             results_map[role] = {
                 "role": role,
@@ -2509,6 +2509,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
+
+    # Settle a timeout only after checking the refreshed fallback pool.
+    timeouts = ctx.get("pending_verifier_timeouts", {})
+    for spec in pending:
+        role = spec["role"]
+        if (role in timeouts and _pick_verifier_candidate(ctx, spec) is None
+                and not _verifier_resets(ctx, [spec], now)):
+            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role)
+            bind_work_item_evidence()
+            return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                     reason="verifier_timeout_exhausted", context=ctx, now=now)
 
     parallel_specs = [
         s for s in pending

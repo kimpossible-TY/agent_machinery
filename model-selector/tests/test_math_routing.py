@@ -68,10 +68,11 @@ class MathRoutingTests(unittest.TestCase):
             swapped = json.loads(row)
             swapped["fallback_order"] = swapped.pop("candidate_order")
             self.assertFalse(valid_assignment(self.task["task_id"], digest, swapped))
-            self.assertEqual(result["selection"]["id"], "deep")
+            self.assertEqual(json.loads(row)["selection"]["id"], "deep")
+            self.assertEqual(result["selection"]["id"], "deep" if now == 1000 else "standard")
             self.assertEqual(result["candidate_order"], ["standard", "deep"])
             key = "deferred_fallbacks" if now == 1000 else "fallbacks"
-            self.assertEqual(result[key][0]["id"], "standard")
+            self.assertEqual(result[key][0]["id"], "standard" if now == 1000 else "deep")
 
     def test_dispatch_demotes_newly_paid_route(self):
         self.task.update(routing_intent="math")

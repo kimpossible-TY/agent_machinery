@@ -566,6 +566,8 @@ class PolicyPreflightTests(unittest.TestCase):
             ctx = {"catalog_path": str(path), "candidates": [paid, normal]}
             spec = {"strategy": "gui-background"}
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
+            ctx["selector_input"] = {"requested_profile": "normal"}
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
             ctx["verifier_profile_id"] = "paid"
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, profile="paid")), paid)

@@ -334,11 +334,15 @@ def _selector_catalog(path, run_dir):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     if catalog.get("require_verified_math_profiles"):
         return path
+    # Only the original unranked standalone format implied local shell access.
+    legacy = all(not {"usage_rank", "latency_rank", "priority", "tools"}.intersection(p)
+                 for p in catalog["profiles"])
     for index, entry in enumerate(catalog["profiles"]):
         entry.setdefault("environment", "local")
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
-        entry.setdefault("tools", ["repository", "shell"])
+        if legacy:
+            entry["tools"] = ["repository", "shell"]
         entry.setdefault("capability_tier", 0)
         entry.setdefault("priority", index)
         entry.setdefault("usage_rank", 0)
