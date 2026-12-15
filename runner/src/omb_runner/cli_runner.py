@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
@@ -287,6 +288,40 @@ def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
     line = json.dumps({"event": event, "timestamp": time.time(), **details})
     stream.write(f"[omb-runner] {line}\n".encode())
     stream.flush()
+
+
+EGM_EXPORT_LIMIT = 8 * 1024 * 1024
+
+
+def _export_completed_jobs(progress, config, cmd, env):
+    # OpenCode run omits synthetic completion events. Keep the standalone
+    # session export private and bound both the process and the JSON input.
+    sid = progress.session_id
+    if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
+        return set()
+    try:
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(
+                [config.opencode_bin, "session", "export", "--standalone", sid],
+                cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            ) as proc:
+                code, reason, _ = _wait_with_memory_guard(
+                    proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
+                    report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
+                )
+                if reason:
+                    _terminate_process_group(proc)
+                    return set()
+                if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
+                    return set()
+            output.seek(0)
+            data = output.read(EGM_EXPORT_LIMIT + 1)
+            if len(data) <= EGM_EXPORT_LIMIT:
+                return completed_review_jobs(progress, json.loads(data))
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        pass
+    return set()
 
 
 def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> dict | None:
@@ -665,7 +700,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     if req.result_kind == "verifier":
         if req.egm_required_jobs:
             progress = read_review_progress(stdout_path)
-            finished = completed_review_jobs(progress, config, cmd, env)
+            finished = _export_completed_jobs(progress, config, cmd, env)
             if (not set(req.egm_required_jobs).issubset(finished)
                     or not progress.report_is_current or _checked_egm_report(req, progress) != structured):
                 return CliResult(

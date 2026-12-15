@@ -178,6 +178,12 @@ def main(argv=None):
     queue.add_argument("--order", choices=("lower_mass", "down_kl"), default="lower_mass")
     queue.add_argument("--fixtures", action="store_true", help="Show only simulated assignments")
 
+    snapshot = sub.add_parser("math-readiness", help="Resolve math timers and availability from one validated snapshot")
+    snapshot.add_argument("--readiness", required=True)
+    snapshot.add_argument("--now", required=True, type=int)
+    snapshot.add_argument("--catalog")
+    snapshot.add_argument("--output")
+
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
     verify.add_argument("--strategy", default="standard")
@@ -233,6 +239,28 @@ def main(argv=None):
         if args.command == "review-queue":
             result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+            return 0
+        if args.command == "math-readiness":
+            state = load_readiness(Path(args.readiness))
+            timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
+                                if (row.get("blocked_until") or 0) > args.now}
+                      for section in ("profiles", "quota_groups")}
+            if args.catalog:
+                raw = load(args.catalog)
+                after = max([args.now, *timers["profiles"].values(), *timers["quota_groups"].values()])
+                if raw.get("require_verified_math_profiles"):
+                    recovered = resolve_catalog(raw, state, now=after)
+                else:
+                    # Minimal standalone catalogs may omit Selector ranking fields.
+                    recovered = raw
+                    for profile in recovered["profiles"]:
+                        override = state["profiles"].get(profile["id"], {}).get("availability")
+                        if override is not None:
+                            profile["availability"] = override
+                write_json_atomic(Path(args.output), recovered)
+            timers["disabled"] = [pid for pid, row in state["profiles"].items()
+                                  if row.get("availability") == "unavailable"]
+            print(json.dumps(timers))
             return 0
         if args.command == "verifier-candidates":
             raw_cat = load(args.catalog)

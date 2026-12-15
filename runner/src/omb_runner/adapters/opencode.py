@@ -2,8 +2,6 @@
 from dataclasses import dataclass, field
 import json
 import os
-import re
-import subprocess
 from pathlib import Path
 
 from ..config import RunnerConfig
@@ -106,22 +104,12 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
     return progress
 
 
-def completed_review_jobs(progress, config, cmd, env):
+def completed_review_jobs(progress, transcript):
     """Only parent-session completion notices before the final answer count."""
     sid = progress.session_id
-    if not sid or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid) or not progress.report_message_id:
+    if not sid or not progress.report_message_id:
         return set()
-    # OpenCode run --format json omits session.synthetic events. Read the
-    # standalone parent transcript in memory, never log the export.
-    try:
-        output = subprocess.run(
-            [config.opencode_bin, "session", "export", "--standalone", sid],
-            cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, check=True, timeout=15,
-        )
-        transcript = _object(json.loads(output.stdout))
-    except (ValueError, OSError, subprocess.SubprocessError):
-        return set()
+    transcript = _object(transcript)
     messages = transcript.get("messages")
     if _object(transcript.get("info")).get("id") != sid or not isinstance(messages, list):
         return set()

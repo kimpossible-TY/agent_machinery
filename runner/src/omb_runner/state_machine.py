@@ -2347,6 +2347,24 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
         ctx["verification_preflight_invalidated"] = True
 
 
+def _verifier_resets(ctx, specs, now):
+    """Consult only the pending roles when a verifier runs out of candidates."""
+    resets = {r for r in ctx.get("quota_resets", []) if type(r) is int and r > now}
+    for spec in specs:
+        if "selection" not in spec:
+            continue
+        role = spec["role"]
+        completed = ctx.get("verifier_substeps", {}).get(role, {}).get("lenses", {})
+        needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in completed
+        response = ctx.get("verifier_selections", {}).get(role, {})
+        for row in response.get("cooldowns", []):
+            if not needs_jobs or row["executor"] == "opencode":
+                # A timer can expire during an attempt. Request an immediate
+                # refresh on resume rather than interpreting stale results as denial.
+                resets.add(max(now, row["until"]))
+    return sorted(resets)
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2412,13 +2430,6 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if rc or not response or not isinstance(response.get("candidates"), list):
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
-            needs_jobs = (spec.get("codebase_required_jobs") and "codebase-details" not in
-                          ctx.get("verifier_substeps", {}).get(spec["role"], {}).get("lenses", {}))
-            if not response["candidates"] or (needs_jobs and not any(
-                    c["executor"] == "opencode" for c in response["candidates"])):
-                resets = {row["until"] for row in response.get("cooldowns", [])
-                          if not needs_jobs or row["executor"] == "opencode"}
-                ctx["quota_resets"] = sorted(set(ctx.get("quota_resets", [])) | resets)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
 
     parallel_specs = [
@@ -2436,7 +2447,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         for spec in parallel_specs:
             cand = _pick_verifier_candidate(ctx, spec)
             if cand is None:
-                resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
+                resets = _verifier_resets(ctx, [spec], now)
                 if resets:
                     ctx["paused_from_state"] = "VERIFYING"
                     return store.commit_step(
@@ -2484,7 +2495,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
-            resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > end_now]
+            resets = _verifier_resets(ctx, still_pending, end_now)
             if resets:
                 ctx["paused_from_state"] = "VERIFYING"
                 return store.commit_step(
@@ -2610,7 +2621,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         attempt_records=attempt_records,
                         now=end_now,
                     )
-                resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > end_now]
+                resets = _verifier_resets(ctx, [*retry_specs, *no_cand_specs], end_now)
                 if resets:
                     ctx["paused_from_state"] = "VERIFYING"
                     return store.commit_step(
@@ -2723,7 +2734,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
-            resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > end_now]
+            resets = _verifier_resets(ctx, [spec], end_now)
             if resets:
                 ctx["paused_from_state"] = "VERIFYING"
                 return store.commit_step(
@@ -2763,7 +2774,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     spec = serial_specs[0]
     cand = _pick_verifier_candidate(ctx, spec)
     if cand is None:
-        resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
+        resets = _verifier_resets(ctx, [spec], now)
         if resets:
             ctx["paused_from_state"] = "VERIFYING"
             return store.commit_step(
@@ -2831,7 +2842,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_records=attempt_records,
                 now=end_now,
             )
-        resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > end_now]
+        resets = _verifier_resets(ctx, [spec], end_now)
         if resets:
             ctx["paused_from_state"] = "VERIFYING"
             return store.commit_step(

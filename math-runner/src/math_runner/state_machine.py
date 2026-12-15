@@ -104,23 +104,40 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
     )
-    if fresh["status"] == "assigned":
+    if fresh["status"] == "paused_quota":
+        ctx["candidates"] = fresh["deferred_candidates"]
+        ctx["deferred_candidates"] = []
+        ctx["resume_sessions"] = {}
+    elif fresh["status"] == "assigned":
         old = ctx.get("candidates", [])
         ctx["candidates"] = fresh["candidates"]
+        ctx["deferred_candidates"] = fresh.get("deferred_candidates", [])
         ctx["resume_sessions"] = {c["id"]: ctx["resume_sessions"][c["id"]] for c in fresh["candidates"]
                                   if c in old and c["id"] in (ctx.get("resume_sessions") or {})}
-    ctx["deferred_resets"] = fresh.get("quota_resets", [])
+
 
 
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
+    if ctx.get("routing_mode") == "selector" and not ctx.get("dispatch_assignment"):
+        ctx["quota_resets"] = []
+        return None, None
+    if ctx.get("routing_mode") == "catalog_default" and "deferred_candidates" not in ctx:
+        _refresh_default_candidates(config, run_dir, ctx, now)
+        candidates = ctx.get("candidates") or []
+        ctx["active_candidate_idx"] = 0
+    # Recheck originally cooling peers alongside active candidates. Preserve
+    # the active index and never accept a replacement model under a reused ID.
+    deferred = ctx.get("deferred_candidates") or []
     current, resets = selector.checked_math_candidates(
-        config, run_dir, request, candidates, now, assignment=ctx.get("dispatch_assignment"),
+        config, run_dir, request, [*candidates, *deferred], now, assignment=ctx.get("dispatch_assignment"),
     )
+    if deferred:
+        ctx["candidates"] = candidates = [*candidates, *(c for c in deferred if c in current)]
+        ctx["deferred_candidates"] = [c for c in deferred if c not in current]
     # Keep runtime 429s separate from the latest readiness snapshot.
-    ctx["quota_resets"] = sorted(set(ctx.get("runtime_resets", [])) | set(resets)
-                                 | set(ctx.get("deferred_resets", [])))
+    ctx["quota_resets"] = sorted(set(ctx.get("runtime_resets", [])) | set(resets))
     eligible = {c["id"] for c in current}
     excluded = {c["id"] for c in candidates} - eligible
     disabled = set(ctx.get("disabled_profiles") or []) | excluded
@@ -632,13 +649,10 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
         ctx["dispatch_assignment"] = routing.get("dispatch_assignment")
         ctx["candidates"] = routing["candidates"]
         ctx["active_candidate_idx"] = 0
-        # Merge active cooldowns from readiness file so _pick_next_candidate skips cooling quota_groups
-        bg = list(ctx.get("blocked_quota_groups") or [])
-        for g in routing.get("blocked_quota_groups_from_readiness") or []:
-            if g not in bg:
-                bg.append(g)
-        ctx["blocked_quota_groups"] = bg
-        ctx["deferred_resets"] = routing.get("quota_resets", [])
+        # Active runtime 429s stay separate from transient readiness snapshots.
+        ctx["deferred_candidates"] = routing.get("deferred_candidates", [])
+        if routing["routing_mode"] == "selector_fallback":
+            ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assessment": {}}
         qr = list(ctx.get("quota_resets") or [])
         for ts in routing.get("quota_resets") or []:
             if ts not in qr:

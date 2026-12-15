@@ -92,6 +92,8 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.assertTrue(all(order == [] for order in empty["substeps"].values()))
 
     def test_unknown_substep_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unsupported verifier strategy"):
+            verifier_candidates(self.catalog, "code-reviewer", ["shell"], [3], strategy="code-review-deeep")
         steps = self.catalog["verifier_routes"]["code-reviewer"]
         steps["code-review-deep.findre2"] = steps.pop("code-review-deep.finder2")
         with self.assertRaisesRegex(ValueError, "unknown verifier_routes"):

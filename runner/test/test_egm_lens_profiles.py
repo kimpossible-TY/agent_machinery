@@ -285,6 +285,7 @@ class EgmLensProfilesTest(unittest.TestCase):
         for verdict, status, detail in (
             ("fail", "ok", EGM_DEADLINE_FAIL),
             ("unverified", "timed_out", EGM_DEADLINE_UNVERIFIED),
+            ("unverified", "invalid_output", "egm_required_jobs_unverified"),
         ):
             with self.subTest(verdict=verdict):
                 self.ctx.pop("verifier_substeps", None)

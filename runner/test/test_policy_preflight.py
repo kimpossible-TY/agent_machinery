@@ -531,6 +531,26 @@ class PolicyPreflightTests(unittest.TestCase):
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
 
+    def test_auth_failure_waits_for_other_eligible_cooling_verifier(self):
+        self.set_policy(pr_commands=["true"])
+        self.use_local_routes()
+        spec = self.root / "tester.json"
+        spec.write_text(json.dumps([{
+            "role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
+        }]))
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"opengateway": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.object(state_machine, "run_cli", return_value=failed) as launch:
+            code, result = self.review("--verify-spec", str(spec), now_fn=lambda: 1000)
+        launch.assert_called_once()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1500)
+
     def test_selector_quota_exhaustion_never_launches_premium(self):
         self.set_policy(pr_commands=["true"])
         self.use_local_routes()

@@ -315,9 +315,9 @@ def _run_egm_docs(
                     "evidence": [*res.structured_output["evidence"], res.stdout_log_path, res.stderr_log_path],
                 }
                 lenses_done[lens] = deadline_failure
-            elif res.error_detail == EGM_DEADLINE_UNVERIFIED:
+            elif res.error_detail in (EGM_DEADLINE_UNVERIFIED, "egm_required_jobs_unverified"):
                 not_run.append(lens)
-                if res.structured_output:
+                if res.structured_output and res.structured_output.get("checked_sha") == run["current_sha"]:
                     partial_lenses[lens] = res.structured_output
             elif res.status == "ok":
                 lenses_done[lens] = res.structured_output
