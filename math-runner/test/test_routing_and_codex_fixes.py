@@ -149,6 +149,21 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(result.get("error"), "no_available_profiles")
 
+    def test_standalone_catalog_without_selector_rejects_devices(self):
+        from math_runner.selector import checked_math_candidates
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
+                               model_selector_root=self.case_dir / "absent")
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        def assign(source):
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, catalog_path=source, now=1000)
+        candidates = assign(str(path))["candidates"]
+        for source, expected in ((str(path), candidates), ("/dev/null", [])):
+            self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
+                                                     candidates, 1000), (expected, []))
+        self.assertEqual(assign("/dev/null")["status"], "error")
+
     def test_dispatch_rechecks_stored_profile_and_shell_access(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 

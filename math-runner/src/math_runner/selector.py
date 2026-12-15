@@ -87,13 +87,19 @@ def _has_readiness(path):
 
 
 def _math_snapshot(config, readiness, catalog, output, now):
+    if catalog and (Path(catalog).exists() or Path(catalog).is_symlink()) and not Path(catalog).is_file():
+        raise ValueError("invalid_catalog_path")
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness", "--now", str(now)]
     if _has_readiness(readiness):
+        if not Path(readiness).is_file():
+            raise ValueError("invalid_readiness_path")
         argv.extend(["--readiness", str(readiness)])
     elif not catalog or not Path(catalog).is_file():
         return {}, set(), {}, catalog
     if catalog and Path(catalog).is_file():
         normalized = _selector_catalog(catalog, output.parent)
+        if not _has_readiness(readiness) and str(normalized) != str(catalog):
+            return {}, set(), {}, normalized
         argv.extend(["--catalog", str(normalized), "--output", str(output)])
     rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
     if rc or not result:
@@ -321,7 +327,11 @@ def _selector_catalog(path, run_dir):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     if catalog.get("require_verified_math_profiles"):
         return path
+    seen = set()
     for index, entry in enumerate(catalog["profiles"]):
+        if entry["id"] in seen:
+            raise ValueError("duplicate profile")
+        seen.add(entry["id"])
         entry.setdefault("environment", "local")
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
@@ -331,6 +341,13 @@ def _selector_catalog(path, run_dir):
         entry.setdefault("usage_rank", 0)
         entry.setdefault("latency_rank", 0)
         entry.setdefault("availability", "unknown" if entry.get("fallback_only") else "available")
+        if (not all(isinstance(entry[key], str) and entry[key].strip()
+                    for key in ("id", "model", "executor", "quota_group", "environment", "effort"))
+                or not isinstance(entry["tools"], list)
+                or not all(isinstance(tool, str) for tool in entry["tools"])
+                or type(entry.get("fallback_only", False)) is not bool
+                or entry["availability"] not in ("available", "unavailable", "blocked", "disabled", "unknown")):
+            raise ValueError("invalid math profile")
         if entry["availability"] in ("blocked", "disabled"):
             entry["availability"] = "unavailable"
     output = run_dir / "normalized-math-catalog.json"
@@ -373,6 +390,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 resets[group] = max(until, resets.get(group, 0))
             deadlines = _reset_times(candidates, resets, by_profile)
             return ([] if deadlines else candidates), deadlines
+        if not Path(path).is_file():
+            return [], []
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.

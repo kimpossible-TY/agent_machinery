@@ -73,6 +73,21 @@ class MathRoutingTests(unittest.TestCase):
         self.assertEqual(cli.current_candidates(self.task, self.catalog, candidates, result["assessment"]),
                          candidates[1:] + candidates[:1])
 
+    def test_cached_math_uses_active_peer_until_primary_recovers(self):
+        self.task.update(routing_intent="math")
+        def assign(now, profiles):
+            return cli.recommend(self.task, self.catalog, self.response, self.state, now=now,
+                                 readiness={"schema_version": 1, "updated_at": 1000,
+                                            "profiles": profiles, "quota_groups": {}})
+        primary = assign(1000, {})["selection"]
+        timers = {primary["id"]: {"blocked_until": 1500}}
+        active = assign(1100, timers)
+        self.assertNotEqual(active["selection"], primary)
+        self.assertEqual(active["deferred_fallbacks"], [primary])
+        timers[active["selection"]["id"]] = {"blocked_until": 1300}
+        self.assertEqual(assign(1100, timers)["quota_resets"], [1300, 1500])
+        self.assertEqual(assign(1500, timers)["selection"], primary)
+
     def test_cached_math_order_survives_priority_change(self):
         self.task.update(routing_intent="math")
         self.catalog["routing_preferences"] = {"math": ["standard", "deep"]}

@@ -1943,6 +1943,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         # Only use routes from the current catalog, including for saved worker IDs.
         allowed = ctx["fixed_review_profiles"]
         disabled_profiles.update(ctx.get("fixed_review_timers", {}))
+        disabled_profiles.update(ctx.get("fixed_review_ineligible", []))
         ctx = dict(ctx, resolved_catalog_path=ctx["fixed_review_catalog"],
                    candidates=[allowed[c["id"]] for c in ctx.get("candidates", []) if c["id"] in allowed],
                    active_candidate_idx=0)
@@ -2439,6 +2440,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
         profiles = _load_catalog_dict({"catalog_path": str(output)}).get("profiles", [])
+        required = set(ctx.get("selector_input", {}).get("required_tools", []))
+        ctx["fixed_review_ineligible"] = [
+            p["id"] for p in profiles if not isinstance(p.get("tools"), list) or not required.issubset(p["tools"])
+        ]
         ctx["fixed_review_catalog"] = str(output)
         ctx["fixed_review_profiles"] = {
             p["id"]: {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}

@@ -199,6 +199,7 @@ class MergePolicyGateTest(unittest.TestCase):
             "id": "codex-sol",
             "executor": "codex",
             "model": "test-premium-model",
+            "tools": ["repository", "shell"],
             "effort": "high",
             "environment": "local",
             "quota_group": "test-premium",

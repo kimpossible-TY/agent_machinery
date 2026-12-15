@@ -152,11 +152,27 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                                          fallback_ids=fallback_ids)
             if selected not in current:
                 if readiness and task.get("routing_intent") == "math":
-                    until = _deadlines(readiness, [selected], now).get(selected["id"])
-                    if until and current_candidates(task, resolve_catalog(raw_catalog, readiness, now=until),
-                                                    [selected], assessment):
-                        return {"task_id": task["task_id"], "status": "unavailable",
-                                "reason_codes": ["stored_assignment_cooling"], "quota_resets": [until]}
+                    pool = [selected, *result["fallbacks"]]
+                    cooling = _deadlines(readiness, pool, now)
+                    if selected["id"] in cooling:
+                        recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()))
+                        peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
+                        if selected in peers:
+                            if task.get("requested_profile"):
+                                # Explicit pins must be available at assignment, even on cache hits.
+                                return {"task_id": task["task_id"], "status": "unavailable",
+                                        "reason_codes": ["stored_assignment_cooling"],
+                                        "quota_resets": [cooling[selected["id"]]]}
+                            if current:
+                                # Rotate only the response. SQLite retains the original assignment.
+                                primary = current[0]
+                                rotated = {**result, "reused": True, "assessment": assessment,
+                                           "selection": primary, "fallbacks": [c for c in pool if c != primary],
+                                           "candidate_order": result.get("candidate_order", [c["id"] for c in pool])}
+                                return _available_assignment(rotated, task, catalog, raw_catalog, readiness, now, digest)
+                            return {"task_id": task["task_id"], "status": "unavailable",
+                                    "reason_codes": ["stored_assignment_cooling"],
+                                    "quota_resets": sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return _available_assignment({**result, "reused": True, "assessment": assessment},
                                          task, catalog, raw_catalog, readiness, now, digest)
