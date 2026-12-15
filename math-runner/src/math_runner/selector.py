@@ -413,10 +413,9 @@ def _resolve_deterministic_catalog_candidates(
         if not p:
             continue
         avail = p.get("availability")
-        if require_verified and avail != "available":
-            continue
-        # Paid/fallback_only profiles require explicit availability="available" unless directly requested.
-        if p.get("fallback_only") and pid != profile_id and avail != "available":
+        if (require_verified or p.get("fallback_only")) and avail != "available":
+            if pid == profile_id and avail == "unknown":
+                return {"status": "error", "error": f"profile_not_verified:{pid}"}
             continue
         # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
         # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.

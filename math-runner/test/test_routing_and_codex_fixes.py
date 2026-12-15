@@ -149,6 +149,19 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(result.get("error"), "no_available_profiles")
 
+    def test_pinned_paid_profile_requires_verified_availability(self):
+        path = self.case_dir / "catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True,
+                                        availability="unknown"))
+        path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), profile_id="paid", now=1000,
+        )
+        self.assertEqual(result.get("error"), "profile_not_verified:paid")
+
     def test_math_order_uses_catalog_and_keeps_paid_fallback_last(self):
         cat_path = self.case_dir / "math-catalog.json"
         catalog = _sample_catalog()
