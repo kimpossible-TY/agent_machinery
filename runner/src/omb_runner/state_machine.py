@@ -1917,24 +1917,17 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         # Reuse the previous reviewer only within the freshly authorized pool.
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
-        if prior and any(c["id"] == prior and not c.get("fallback_only") for c in candidates):
-            profiles = {p["id"]: p for p in _load_catalog_dict(ctx).get("profiles", [])
-                        if isinstance(p, dict) and p.get("id")}
-            worker = profiles.get(ctx.get("last_exec_profile_id"), {})
-            previous = profiles.get(prior, {})
-            family = worker.get("family")
-            # Preserve continuity unless the fixer now belongs to the reviewer's
-            # family. In that case keep the tier and prefer independent primaries.
-            if step in ("default", "synth") and family and previous.get("family") == family:
-                tier = previous["capability_tier"]
+        same_family = set(response.get("same_worker_family", []))
+        if isinstance(prior, dict) and prior in candidates and not prior.get("fallback_only"):
+            if step in ("default", "synth") and prior["id"] in same_family:
                 candidates = sorted(candidates, key=lambda c: (
                     bool(c.get("fallback_only")),
-                    c["capability_tier"] < tier,
-                    profiles.get(c["id"], {}).get("family") == family,
-                    c["id"] != prior,
+                    c["capability_tier"] < prior["capability_tier"],
+                    c["id"] in same_family,
+                    c != prior,
                 ))
             else:
-                candidates = sorted(candidates, key=lambda c: c["id"] != prior)
+                candidates = sorted(candidates, key=lambda c: c != prior)
         for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
@@ -1964,6 +1957,15 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                     return None
                 return cand
         return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
+    paid = _fallback_only_ids(ctx)
+    if paid and not ctx.get("selector_input", {}).get("requested_profile") and not ctx.get("verifier_profile_id"):
+        regular = _pick_automatic_reviewer(ctx, spec, blocked_groups, disabled_profiles | paid)
+        if regular is not None:
+            return regular
+    return _pick_automatic_reviewer(ctx, spec, blocked_groups, disabled_profiles)
+
+
+def _pick_automatic_reviewer(ctx, spec, blocked_groups, disabled_profiles):
     if spec.get("strategy") in ("gui-background", "gui-live", "gui-design"):
         gui_cand = _pick_routing_preference_candidate(ctx, "gui_verification", blocked_groups, disabled_profiles)
         if gui_cand is not None:
@@ -1981,7 +1983,8 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         review_cand = _pick_review_preference_candidate(ctx, blocked_groups, disabled_profiles)
         if review_cand is not None:
             return review_cand
-    _, cand = _pick_next_candidate(dict(ctx, exhausted_workers=[], active_candidate_idx=0))
+    _, cand = _pick_next_candidate(dict(ctx, disabled_profiles=list(disabled_profiles),
+                                        exhausted_workers=[], active_candidate_idx=0))
     return cand
 
 
@@ -3303,9 +3306,11 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             role = parts[1]
             response = ctx["verifier_selections"].get(role, {})
             step = parts[-1] if parts[-1] in response.get("substeps", {}) else "default"
-            if any(c["id"] == attempt["profile_id"] and not c.get("fallback_only")
-                   for c in response.get("candidates", [])):
-                reviewers.setdefault(role, {}).setdefault(step, attempt["profile_id"])
+            for candidate in response.get("candidates", []):
+                if (candidate["id"] == attempt["profile_id"] and not candidate.get("fallback_only")
+                        and all(candidate.get(k) == attempt.get(k) for k in ("model", "executor", "quota_group"))):
+                    reviewers.setdefault(role, {}).setdefault(step, dict(candidate))
+                    break
         ctx["previous_reviewers"] = reviewers
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)

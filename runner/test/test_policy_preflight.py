@@ -264,7 +264,8 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertIsNone(state_machine._escalate_exec_candidates(pinned))
         self.assertEqual(pinned["candidates"], [eco, neon, paid])
         for retry in (1, 2):
-            history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok"}]
+            history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok",
+                        **{k: sol[k] for k in ("model", "executor", "quota_group")}}]
             with patch.object(store, "list_step_attempts", return_value=history), patch.object(
                 store, "commit_step", side_effect=lambda *a, **kw: kw,
             ):
@@ -284,17 +285,20 @@ class PolicyPreflightTests(unittest.TestCase):
             "opencode-deepseek-eco", "agy-neon-xhigh", "opencode-openai-sol", "codex-sol-62-deep"))
         role = "code-reviewer"
         ctx = {"catalog_path": str(self.catalog), "last_exec_profile_id": eco["id"],
-               "previous_reviewers": {role: {"default": eco["id"]}},
-               "verifier_selections": {role: {"candidates": [sol, eco, paid]}}}
+               "previous_reviewers": {role: {"default": eco}},
+               "verifier_selections": {role: {"candidates": [sol, eco, paid], "same_worker_family": [eco["id"]]}}}
         self.assertEqual(state_machine._timeout_order(ctx, [sol, neon, paid], "codex"), [neon, sol, paid])
         spec = {"role": role, "selection": {}}
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
         ctx["last_exec_profile_id"] = "codex-sol-62"
-        ctx["previous_reviewers"][role]["default"] = sol["id"]
+        ctx["previous_reviewers"][role]["default"] = sol
+        ctx["verifier_selections"][role]["same_worker_family"] = [sol["id"], paid["id"]]
         ctx["verifier_selections"][role]["candidates"] = [eco, sol, neon, paid]
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), neon)
-        ctx["previous_reviewers"][role]["finder1"] = sol["id"]
+        ctx["previous_reviewers"][role]["finder1"] = sol
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), sol)
+        ctx["previous_reviewers"][role]["finder1"] = dict(sol, model="old")
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), eco)
 
     def test_standalone_review_rejects_pin_with_delegated_selection(self):
         spec = self.root / "verify.json"
@@ -542,6 +546,19 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
+
+    def test_gui_preference_cannot_promote_paid_fallback(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "catalog.json"
+            paid = {"id": "paid", "quota_group": "api", "fallback_only": True}
+            normal = {"id": "normal", "quota_group": "local"}
+            path.write_text(json.dumps({"profiles": [normal, paid],
+                                        "routing_preferences": {"gui_verification": ["paid"]}}))
+            ctx = {"catalog_path": str(path), "candidates": [paid, normal]}
+            spec = {"strategy": "gui-background"}
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
+            ctx["blocked_quota_groups"] = ["local"]
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), paid)
 
     def test_group_extension_supersedes_worker_and_review_timers(self):
         row = {"id": "peer", "quota_group": "shared", "until": 1100}

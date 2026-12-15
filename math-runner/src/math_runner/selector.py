@@ -86,9 +86,13 @@ def _has_readiness(path):
     return bool(path and (Path(path).exists() or Path(path).is_symlink()))
 
 
-def _math_snapshot(config, readiness, catalog, output, now):
+def _validate_catalog_path(catalog):
     if catalog and (Path(catalog).exists() or Path(catalog).is_symlink()) and not Path(catalog).is_file():
         raise ValueError("invalid_catalog_path")
+
+
+def _math_snapshot(config, readiness, catalog, output, now):
+    _validate_catalog_path(catalog)
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness", "--now", str(now)]
     if _has_readiness(readiness):
         if not Path(readiness).is_file():
@@ -384,6 +388,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         return [], []
     readiness = request.get("readiness_path")
     try:
+        _validate_catalog_path(path)
         if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and not Path(path).exists():
             resets, disabled, by_profile, _ = _math_snapshot(config, readiness, None, None, now)
             if candidates[0]["id"] in disabled:
@@ -698,7 +703,9 @@ def resolve_routing_candidates(
             # `decision_file`), fall back cleanly to the deterministic catalog + readiness chain
             # (`DEFAULT_MATH_PROFILE_ORDER`) while preserving `selector_raw` metadata instead of
             # stranding the run in PAUSED_APPROVAL with active_candidate=None.
-            if live_selector and not decision_file and not profile_id:
+            stored_review = any(str(code).startswith("stored_assignment_")
+                                for code in sel_out.get("reason_codes", []))
+            if live_selector and not decision_file and not profile_id and not stored_review:
                 fallback = _resolve_deterministic_catalog_candidates(
                     effective_catalog_path=effective_catalog_path,
                     catalog_path=catalog_path,

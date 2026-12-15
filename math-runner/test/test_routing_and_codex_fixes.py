@@ -149,6 +149,19 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(result.get("error"), "no_available_profiles")
 
+    def test_live_selector_respects_stored_review(self):
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        for code in ("stored_assignment_no_longer_available", "stored_assignment_metadata_mismatch"):
+            response = {"status": "needs_review", "reason_codes": [code]}
+            with mock.patch("math_runner.selector.recommend_model", return_value=(2, response, "")):
+                result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                    scope={}, has_authoring_prompt=False, catalog_path=str(path),
+                                                    live_selector=True, now=1000)
+            self.assertEqual(result["status"], "paused_approval")
+            self.assertNotIn("candidates", result)
+
     def test_standalone_catalog_without_selector_rejects_devices(self):
         from math_runner.selector import checked_math_candidates
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",

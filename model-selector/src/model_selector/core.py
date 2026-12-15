@@ -314,6 +314,8 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
     return {"candidates": [{**{k: p[k] for k in fields},
                             **({"fallback_only": True} if p.get("fallback_only") else {})} for p in candidates],
+            **({"same_worker_family": [p["id"] for p in candidates if p.get("family") == worker_family]}
+               if worker_family else {}),
             **({"substeps": substeps} if substeps else {}),
             **({"routing_intent": routing_intent} if routing_intent else {}),
             "catalog_version": catalog.get("version"),
