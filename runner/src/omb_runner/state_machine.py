@@ -166,6 +166,7 @@ def _build_initial_context(
         "blocked_quota_groups": list(blocked_quota_groups),
         "disabled_profiles": [],
         "quota_resets": [],
+        "runtime_cooldowns": {},
         "resume_sessions": {},
         "fix_feedback": None,
         "human_note": None,
@@ -1543,7 +1544,21 @@ def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[in
     return None, None
 
 
+def _restore_legacy_cooldowns(ctx):
+    if "runtime_cooldowns" in ctx:
+        return
+    permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+    groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
+    resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
+    # Old runs stored parallel lists. If deduplication lost the mapping,
+    # recheck current readiness at the earliest possible recovery.
+    if resets and len(groups) != len(resets):
+        resets = [min(resets)] * len(groups)
+    ctx["runtime_cooldowns"] = dict(zip(groups, resets))
+
+
 def _expire_runtime_groups(ctx, now):
+    _restore_legacy_cooldowns(ctx)
     expired = {g for g, until in ctx.get("runtime_cooldowns", {}).items() if until <= now}
     if expired:
         permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
@@ -2340,47 +2355,45 @@ def _can_retry_verifier(ctx, spec):
     return all(_pick_verifier_candidate(ctx, step) is not None for step in _pending_verifier_steps(ctx, spec))
 
 
-def _verifier_resets(ctx, specs, now):
-    """Consult only the pending roles when a verifier runs out of candidates."""
-    resets = set()
-    disabled = set(ctx.get("disabled_profiles", []))
+def _step_resets(ctx, step, now):
     timers = ctx.get("runtime_cooldowns", {})
-    for spec in specs:
-        role = spec["role"]
-        sub = ctx.get("verifier_substeps", {}).get(role, {})
-        settled = set(sub.get("lenses", {})) | set(sub.get("not_run", []))
-        needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in settled
-        steps = _pending_verifier_steps(ctx, spec)
-        checks = [step for step in steps if "selection" not in step or step.get("profile")]
-        if checks:
-            permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
-            fixed = ctx.get("fixed_review_timers", {})
-            for until in sorted(set(timers.values()) | set(fixed.values())):
-                restored = dict(ctx, active_candidate_idx=0,
-                                fixed_review_timers={k: v for k, v in fixed.items() if v > until},
-                                blocked_quota_groups=[g for g in ctx.get("blocked_quota_groups", [])
-                                                      if g in permanent or timers.get(g, until + 1) > until])
-                for check in checks:
-                    candidate = _pick_verifier_candidate(restored, check)
-                    if candidate and max(timers.get(candidate["quota_group"], 0), fixed.get(candidate["id"], 0)) == until and (
-                        not needs_jobs or check.get("substep") != "codebase-details"
-                        or candidate["executor"] == "opencode"
-                    ):
-                        resets.add(max(now, until))
-        if len(checks) == len(steps):
-            continue
-        if "codebase-details" in spec.get("lens_profiles", {}):
-            needs_jobs = False
-        response = ctx.get("verifier_selections", {}).get(role, {})
-        for candidate in response.get("candidates", []):
-            until = timers.get(candidate["quota_group"])
-            if until and candidate["id"] not in disabled and (not needs_jobs or candidate["executor"] == "opencode"):
+    needs_jobs = step.get("codebase_required_jobs") and step.get("substep") == "codebase-details"
+    if "selection" in step and not step.get("profile"):
+        response = ctx.get("verifier_selections", {}).get(step["role"], {})
+        disabled = set(ctx.get("disabled_profiles", []))
+        resets = set()
+        for row in [*response.get("candidates", []), *response.get("cooldowns", [])]:
+            if row.get("id") in disabled or (needs_jobs and row["executor"] != "opencode"):
+                continue
+            until = max(row.get("until", 0), timers.get(row.get("quota_group"), 0))
+            if until:
                 resets.add(max(now, until))
-        for row in response.get("cooldowns", []):
-            if row.get("id") not in disabled and (not needs_jobs or row["executor"] == "opencode"):
-                # A timer can expire during an attempt. Request an immediate
-                # refresh on resume rather than interpreting stale results as denial.
-                resets.add(max(now, row["until"], timers.get(row.get("quota_group"), 0)))
+        return resets
+
+    permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+    fixed = ctx.get("fixed_review_timers", {})
+    for until in sorted(set(timers.values()) | set(fixed.values())):
+        restored = dict(ctx, active_candidate_idx=0,
+                        fixed_review_timers={k: v for k, v in fixed.items() if v > until},
+                        blocked_quota_groups=[g for g in ctx.get("blocked_quota_groups", [])
+                                              if g in permanent or timers.get(g, until + 1) > until])
+        candidate = _pick_verifier_candidate(restored, step)
+        if candidate and (not needs_jobs or candidate["executor"] == "opencode"):
+            return {max(now, until)}
+    return set()
+
+
+def _verifier_resets(ctx, specs, now):
+    """Only wait when each missing step can recover from its own cooldown."""
+    resets = set()
+    for spec in specs:
+        for step in _pending_verifier_steps(ctx, spec):
+            if _pick_verifier_candidate(ctx, step) is not None:
+                continue
+            deadlines = _step_resets(ctx, step, now)
+            if not deadlines:
+                return []
+            resets.update(deadlines)
     return sorted(resets)
 
 
@@ -3523,6 +3536,7 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         task = ctx["task_snapshot"]
+        _restore_legacy_cooldowns(ctx)
         timers = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
         ctx["runtime_cooldowns"] = timers
         ctx["blocked_quota_groups"] = sorted(set(task.get("blocked_quota_groups", [])) | set(timers))

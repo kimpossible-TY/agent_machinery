@@ -541,11 +541,12 @@ class PolicyPreflightTests(unittest.TestCase):
         ))
 
     def test_egm_unverified_codebase_lens_does_not_restrict_remaining_roles(self):
-        spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"]}
+        spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"],
+                "strategy": "egm-docs", "lenses": ["codebase-details", "style"]}
         ctx = {"verifier_selections": {"docs-auditor": {"cooldowns": [
             {"until": 1500, "executor": "opencode"}, {"until": 1200, "executor": "codex"},
         ]}}}
-        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
 
@@ -567,6 +568,22 @@ class PolicyPreflightTests(unittest.TestCase):
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
             ctx["blocked_quota_groups"] = ["local"]
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), paid)
+
+    def test_unrecoverable_pin_cannot_wait_for_style_fallback(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "selection": {},
+                "lenses": ["style", "codebase-details"], "codebase_required_jobs": ["check"],
+                "lens_profiles": {"codebase-details": "removed"}}
+        ctx = {"verifier_selections": {"docs": {
+            "candidates": [{"id": "style", "quota_group": "a", "executor": "codex"}],
+            "cooldowns": [{"id": "other", "executor": "opencode", "until": 1500}]}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_legacy_timers_keep_explicit_blocks(self):
+        ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],
+               "task_snapshot": {"blocked_quota_groups": ["never"]}}
+        state_machine._expire_runtime_groups(ctx, 1201)
+        self.assertEqual(ctx["runtime_cooldowns"], {"b": 1500})
+        self.assertEqual(ctx["blocked_quota_groups"], ["b", "never"])
 
     def test_group_extension_supersedes_worker_and_review_timers(self):
         row = {"id": "peer", "quota_group": "shared", "until": 1100}
@@ -633,8 +650,9 @@ class PolicyPreflightTests(unittest.TestCase):
             RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
         self.assertEqual(rc, 0, err)
         ctx["verifier_selections"] = {"code-tester": response}
+        ctx["disabled_profiles"] = [c["id"] for c in response["candidates"]]
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
-        ctx["disabled_profiles"] = [c["id"] for c in response["cooldowns"]]
+        ctx["disabled_profiles"].extend(c["id"] for c in response["cooldowns"])
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
 
     def test_auth_failure_waits_for_other_eligible_cooling_verifier(self):

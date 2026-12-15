@@ -117,6 +117,19 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     ctx["deferred_candidates"] = deferred if active else []
 
 
+def _restore_legacy_cooldowns(ctx):
+    if "runtime_cooldowns" in ctx:
+        return
+    permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+    groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
+    resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
+    # Old runs stored parallel lists. If deduplication lost the mapping,
+    # recheck current readiness at the earliest possible recovery.
+    if resets and len(groups) != len(resets):
+        resets = [min(resets)] * len(groups)
+    ctx["runtime_cooldowns"] = dict(zip(groups, resets))
+
+
 def _record_math_cooldown(ctx, group, until):
     timers = ctx.setdefault("runtime_cooldowns", {})
     timers[group] = max(timers.get(group, 0), until)
@@ -124,6 +137,7 @@ def _record_math_cooldown(ctx, group, until):
 
 
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
+    _restore_legacy_cooldowns(ctx)
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
     if ctx.get("routing_mode") == "selector" and not ctx.get("dispatch_assignment"):
@@ -528,6 +542,7 @@ def start_run(
         "blocked_quota_groups": [],
         "disabled_profiles": [],
         "quota_resets": [],
+        "runtime_cooldowns": {},
         "resume_sessions": {},
         "human_note": None,
         "pending_approval_step": None,
@@ -644,6 +659,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "model_select")
     rreq = ctx["routing_request"]
+    _restore_legacy_cooldowns(ctx)
 
     routing = selector.resolve_routing_candidates(
         config,
@@ -2578,6 +2594,7 @@ def resume_run(
     ctx["routing_request"] = rreq
 
     # Refresh cooldown state on resume
+    _restore_legacy_cooldowns(ctx)
     ctx["quota_resets"] = []
     ctx["runtime_cooldowns"] = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
     ctx["blocked_quota_groups"] = sorted(ctx["runtime_cooldowns"])

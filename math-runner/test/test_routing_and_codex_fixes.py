@@ -162,6 +162,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(result["status"], "paused_approval")
             self.assertNotIn("candidates", result)
 
+    def test_legacy_dispatch_rechecks_expired_group(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        candidate = {"id": "local", "quota_group": "g"}
+        ctx = {"candidates": [candidate], "blocked_quota_groups": ["g"], "quota_resets": [1200]}
+        self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1201), (0, candidate))
+
     def test_standalone_catalog_schema_matches_selector(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
@@ -182,6 +189,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))
         self.assertEqual(assign("/dev/null")["status"], "error")
+        path.write_text(json.dumps(dict(_sample_catalog(), require_verified_math_profiles=None)))
+        self.assertEqual(assign(str(path))["status"], "error")
         path.write_text(json.dumps(dict(_sample_catalog(), routing_preferences={"math": "bad"})))
         self.assertEqual(assign(str(path))["status"], "error")
         for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):

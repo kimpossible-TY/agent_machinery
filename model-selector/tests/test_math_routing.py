@@ -21,6 +21,11 @@ class MathRoutingTests(unittest.TestCase):
                 cli.main(["math-readiness", "--now", "1", option, "unused"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_cli_cooldown_rejects_invalid_timestamps(self):
+        for value in ("-5", "1.5", "true"):
+            with self.assertRaises(core.InvalidInput):
+                cli._with_cooldowns(None, [("shared", value)], 1000)
+
     def test_packet_timers_require_nonnegative_integers(self):
         for value in (1500.9, True, -5, "1500", None):
             with self.assertRaises(core.InvalidInput):

@@ -55,6 +55,8 @@ def validate_catalog(catalog):
             if not isinstance(intent_name, str) or not intent_name.strip():
                 raise InvalidInput("routing_preferences keys must be nonempty strings")
             strings(profile_ids, f"routing_preferences.{intent_name}")
+    if type(catalog.get("require_verified_math_profiles", False)) is not bool:
+        raise InvalidInput("require_verified_math_profiles must be a boolean")
     if type(catalog.get("infer_intent", False)) is not bool:
         raise InvalidInput("infer_intent must be a boolean")
     routes = catalog.get("verifier_routes", {})
