@@ -273,6 +273,10 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    # Persist completed work and refresh live routes before synthesis.
+    if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
+        return attempt_records, "retry", None
+
     # Otherwise run Parent Synthesizer
     cand = pick_candidate_fn(ctx, {**spec, "substep": "synth"})
     if cand is None:

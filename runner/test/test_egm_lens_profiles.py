@@ -278,8 +278,13 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.ctx["blocked_quota_groups"] = []
         with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
             records, outcome, _ = self._run_egm()
+            self.assertEqual(outcome, "retry")
+            self.assertEqual([r.profile_id for r in records], ["alternate"])
+            refreshed = dict(primary, id="recovered")
+            self.ctx["verifier_selections"]["docs-auditor"]["candidates"] = [refreshed, alternate]
+            records, outcome, _ = self._run_egm()
         self.assertEqual(outcome, "done")
-        self.assertEqual(records[0].profile_id, "alternate")
+        self.assertEqual([r.profile_id for r in records], ["recovered"])
 
     def test_codebase_deadline_report_bypasses_retry_and_synthesis(self):
         for verdict, status, detail in (

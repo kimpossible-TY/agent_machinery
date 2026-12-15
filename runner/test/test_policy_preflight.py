@@ -553,7 +553,8 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
         self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
-        for bad in (None, [], [None], [{}], rows * 2, [dict(rows[0], tools=[{}])]):
+        partial = dict(rows[0], usage_rank=0, latency_rank=0, priority=0)
+        for bad in (None, [], [None], [{}], [partial], rows * 2, [dict(rows[0], tools=[{}])]):
             self.assertFalse(state_machine._normalized_review_catalog({"profiles": bad}))
 
     def test_gui_preference_cannot_promote_paid_fallback(self):

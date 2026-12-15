@@ -338,6 +338,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                               scope={}, has_authoring_prompt=False, now=now, **request)
         self.assertEqual(assign(1100)["resume_after"], 1500)
+        snapshot = self.run_dir / "resolved-catalog.json"
+        self.assertEqual(json.loads(snapshot.read_text())["profiles"][0]["availability"], "unavailable")
         ctx = {"routing_request": request, "candidates": assign(1501)["candidates"],
                "dispatch_assignment": {"task": {"task_id": "math", "goal": "PDE", "required_tools": ["shell"]},
                                        "assessment": {"minimum_tier": 3}}}

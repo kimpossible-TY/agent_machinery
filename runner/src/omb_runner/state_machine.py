@@ -2400,8 +2400,11 @@ def _verifier_resets(ctx, specs, now):
 def _normalized_review_catalog(catalog):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
-        profiles = [{**{"priority": 0, "usage_rank": 0, "latency_rank": 0, "capability_tier": 0}, **p}
-                    for p in catalog["profiles"]]
+        profiles = catalog["profiles"]
+        ranks = {"priority": 0, "usage_rank": 0, "latency_rank": 0, "capability_tier": 0}
+        if (not catalog.get("require_verified_math_profiles") and not catalog.get("routing_preferences")
+                and all(not ranks.keys() & p.keys() for p in profiles if isinstance(p, dict))):
+            profiles = [{**ranks, **p} for p in profiles]
         validate_catalog({**catalog, "profiles": profiles})
         return {**catalog, "profiles": profiles} if profiles else None
     except (ValueError, KeyError, TypeError):
@@ -2542,8 +2545,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     missing = [spec for spec in pending if spec.get("strategy", "standard") == "standard"
                and _pick_verifier_candidate(ctx, spec) is None]
-    optional = [spec for spec in missing if not spec.get("required", True)]
-    if optional:
+    optional = [spec for spec in missing if not spec.get("required", True)
+                and not _verifier_resets(ctx, [spec], now)]
+    def record_unavailable(optional):
         for spec in optional:
             role = spec["role"]
             ctx.setdefault("verification_results", {})[role] = timeouts.pop(role, {
@@ -2551,9 +2555,20 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "checked_sha": run["current_sha"], "evidence": [],
                 "unverified_items": [role], "next_action": "check verifier availability",
             })
+
+    if optional:
+        record_unavailable(optional)
         bind_work_item_evidence()
         return store.commit_step(conn, run_id, next_state="VERIFYING",
                                  reason="optional_verifiers_unavailable", context=ctx, now=now)
+    # Run available reviews first when only optional roles are cooling.
+    required_missing = [spec for spec in missing if spec.get("required", True)]
+    deferred = [spec for spec in missing if not spec.get("required", True)]
+    if required_missing:
+        missing = required_missing
+    elif len(deferred) < len(pending):
+        pending = [spec for spec in pending if spec not in deferred]
+        missing = []
     if missing:
         resets = _verifier_resets(ctx, missing, now)
         if resets:
@@ -2598,12 +2613,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifying_fallback_retry",
                                      context=ctx, attempt_records=attempt_records, now=end_now)
 
-        next_state = "GATING" if not (serial_specs or specialized_specs) else "VERIFYING"
+        next_state = "GATING" if not (serial_specs or specialized_specs or deferred) else "VERIFYING"
         return store.commit_step(
             conn,
             run_id,
             next_state=next_state,
-            reason="parallel_verifiers_completed" if (serial_specs or specialized_specs) else "verifying_complete",
+            reason="parallel_verifiers_completed" if next_state == "VERIFYING" else "verifying_complete",
             context=ctx,
             attempt_records=attempt_records,
             now=end_now,
@@ -2703,6 +2718,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         attempt_records=attempt_records,
                         now=end_now,
                     )
+                optional = [item for item in no_cand_specs if not item.get("required", True)
+                            and not _verifier_resets(ctx, [item], end_now)]
+                if optional:
+                    record_unavailable(optional)
+                    bind_work_item_evidence()
+                    return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                             reason="optional_verifiers_unavailable", context=ctx, now=end_now)
                 resets = _verifier_resets(ctx, [*retry_specs, *no_cand_specs], end_now)
                 if resets:
                     ctx["paused_from_state"] = "VERIFYING"
@@ -2817,6 +2839,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=end_now,
                 )
             resets = _verifier_resets(ctx, [spec], end_now)
+            if not resets and not spec.get("required", True):
+                record_unavailable([spec])
+                bind_work_item_evidence()
+                return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                         reason="optional_verifiers_unavailable", context=ctx, now=end_now)
             if resets:
                 ctx["paused_from_state"] = "VERIFYING"
                 return store.commit_step(
@@ -2855,29 +2882,6 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     # Serial / resource-scoped verifier
     spec = serial_specs[0]
     cand = _pick_verifier_candidate(ctx, spec)
-    if cand is None:
-        resets = _verifier_resets(ctx, [spec], now)
-        if resets:
-            ctx["paused_from_state"] = "VERIFYING"
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="PAUSED_QUOTA",
-                reason="verifying_quota_exhausted",
-                context=ctx,
-                pause_reason="quota_exhausted",
-                resume_after=min(resets),
-                now=now,
-            )
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="verifying_no_unblocked_candidates",
-            context=ctx,
-            now=now,
-        )
-
     res_keys = store.build_resource_keys(run["repo_root"], [], spec["resources"])
     if res_keys:
         ok, conflicts = store.acquire_leases(

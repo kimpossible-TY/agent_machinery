@@ -1,4 +1,5 @@
 """Shared readiness validation, updates and legacy timer recovery."""
+import hashlib
 import fcntl
 import time
 import json
@@ -123,6 +124,27 @@ def load_readiness(path: Path) -> dict:
     if len(raw) > MAX_READINESS_BYTES:
         raise InvalidInput("readiness_too_large")
     return validate_readiness(_parse_json_strict(raw))
+
+def apply_readiness(resolved, readiness, current_now):
+    """Overlay validated availability and active timers on a catalog copy."""
+    canonical = json.dumps(readiness, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    r_sha = hashlib.sha256(canonical).hexdigest()[:12]
+    resolved["version"] = f"{resolved.get('version', 'unspecified')}+readiness:{r_sha}"
+
+    r_profiles = readiness["profiles"]
+    r_groups = readiness["quota_groups"]
+    for profile in resolved["profiles"]:
+        eff = profile["availability"]
+        pr = r_profiles.get(profile["id"])
+        if pr is not None and pr.get("availability") is not None:
+            eff = pr["availability"]
+        p_until = pr.get("blocked_until") if pr is not None else None
+        qg_entry = r_groups.get(profile["quota_group"])
+        qg_until = qg_entry.get("blocked_until") if qg_entry is not None else None
+        if (type(p_until) is int and p_until > current_now) or (type(qg_until) is int and qg_until > current_now):
+            eff = "unavailable"
+        profile["availability"] = eff
+
 
 def legacy_cooldowns(groups, resets, path):
     """Old snapshots sorted groups and deadlines independently."""

@@ -402,6 +402,10 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    # Persist completed work and refresh live routes before synthesis.
+    if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
+        return attempt_records, "retry", None
+
     # Synthesize all completed lenses
     cand = lens_candidate("synth")
     if cand is None:

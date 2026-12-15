@@ -1,6 +1,7 @@
 """Model-selector and direct `--cli` routing, readiness cooldown updates, and cross-quota-group fallback."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import subprocess
 
 from .catalog_schema import sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
-from .readiness_schema import load_readiness
+from .readiness_schema import apply_readiness, load_readiness
 from .workspace_guard import sha256_file
 
 # Compatibility order for standalone catalogs without routing_preferences.math.
@@ -100,27 +101,35 @@ def _validate_catalog_path(catalog):
 
 def _math_snapshot(config, readiness, catalog, output, now):
     _validate_catalog_path(catalog)
+    original = catalog
+    digest = None
     state = load_readiness(Path(readiness)) if _has_readiness(readiness) else None
     if catalog and Path(catalog).is_file():
         catalog = _selector_catalog(catalog, output.parent)
         data = json.loads(Path(catalog).read_text(encoding="utf-8"))
         validate_catalog(data)
         if state:
+            snapshot = copy.deepcopy(data)
+            apply_readiness(snapshot, state, now)
+            write_json_atomic(output, snapshot)
+            digest = sha256_file(output)
+            # Keep cooling candidates in the pool for deferred dispatch.
             for profile in data["profiles"]:
                 availability = state["profiles"].get(profile["id"], {}).get("availability")
                 if availability is not None:
                     profile["availability"] = availability
-            write_json_atomic(output, data)
-            catalog = str(output)
+            pool_path = output.with_suffix(".pool.json")
+            write_json_atomic(pool_path, data)
+            catalog = str(pool_path)
     if not state:
-        return {}, set(), {}, catalog
+        return {}, set(), {}, catalog, sha256_file(Path(catalog)) if catalog != original else None
 
     def deadlines(section):
         return {key: row["blocked_until"] for key, row in state[section].items()
                 if (row.get("blocked_until") or 0) > now}
 
     disabled = {pid for pid, row in state["profiles"].items() if row.get("availability") == "unavailable"}
-    return deadlines("quota_groups"), disabled, deadlines("profiles"), catalog
+    return deadlines("quota_groups"), disabled, deadlines("profiles"), catalog, digest
 
 
 def recommend_model(
@@ -410,7 +419,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     try:
         _validate_catalog_path(path)
         if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and not Path(path).exists():
-            resets, disabled, by_profile, _ = _math_snapshot(config, readiness, None, None, now)
+            resets, disabled, by_profile, _, _ = _math_snapshot(config, readiness, None, None, now)
             if candidates[0]["id"] in disabled:
                 return [], []
             for group, until in runtime.items():
@@ -420,7 +429,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         if not Path(path).is_file():
             return [], []
         if assignment is None or "standalone_minimum_tier" in assignment:
-            resets, disabled, by_profile, effective = _math_snapshot(
+            resets, disabled, by_profile, effective, _ = _math_snapshot(
                 config, readiness, path, run_dir / "dispatch-catalog.json", now)
             catalog = json.loads(Path(effective).read_text(encoding="utf-8"))
             pin = request.get("profile_id")
@@ -641,7 +650,7 @@ def resolve_routing_candidates(
         }
 
     try:
-        group_resets, readiness_disabled, profile_resets, effective_catalog_path = _math_snapshot(
+        group_resets, readiness_disabled, profile_resets, effective_catalog_path, resolved_catalog_sha = _math_snapshot(
             config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         return {"status": "error", "error": "invalid_readiness_or_catalog"}
@@ -649,7 +658,6 @@ def resolve_routing_candidates(
         if until > now:
             group_resets[group] = max(until, group_resets.get(group, 0))
     blocked_groups = set(blocked_quota_groups or [])
-    resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None
 
     if (profile_id and not live_selector and not decision_file
             and effective_catalog_path and Path(effective_catalog_path).is_file()
