@@ -90,6 +90,13 @@ def _discover_egm_context(repo: Path, target_paths: list[Path], explicit_ctx: li
                 seen[str(resolved)] = resolved
     return [seen[k] for k in sorted(seen)]
 
+def pending_egm_steps(spec, sub):
+    lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
+    settled = set(sub.get("lenses", {})) | set(sub.get("not_run", []))
+    pending = [lens for lens in lenses if lens not in settled]
+    return pending or ([] if sub.get("not_run") else ["synth"])
+
+
 def _run_egm_docs(
     conn,
     config: RunnerConfig,
@@ -159,7 +166,7 @@ def _run_egm_docs(
     partial_lenses = dict(sub.get("partial_lenses") or {})
     deadline_failure = None
 
-    uncompleted = [l for l in lenses if l not in lenses_done and l not in not_run]
+    uncompleted = [lens for lens in pending_egm_steps(spec, sub) if lens != "synth"]
     attempt_records: list[_pkg().store.AttemptRecord] = []
     lens_profiles = spec.get("lens_profiles", {})
 

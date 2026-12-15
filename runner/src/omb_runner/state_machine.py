@@ -46,6 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .verifiers.egm_docs import pending_egm_steps
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
@@ -1701,43 +1702,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=finished_at,
         )
 
-    if res.status == "quota_429":
-        cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
-        reset_ts = finished_at + cooldown
-        if ctx.get("readiness_path"):
-            integrations.update_readiness(
-                config,
-                readiness_path=ctx["readiness_path"],
-                event="quota_429",
-                quota_group=cand["quota_group"],
-                blocked_until=reset_ts,
-                source_run_id=run_id,
-                now=finished_at,
-            )
-        groups = list(ctx.get("blocked_quota_groups", []))
-        if cand["quota_group"] not in groups:
-            groups.append(cand["quota_group"])
-        ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets", []))
-        timers = ctx.setdefault("runtime_cooldowns", {})
-        timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
-    elif res.status == "auth_error":
-        if ctx.get("readiness_path"):
-            integrations.update_readiness(
-                config,
-                readiness_path=ctx["readiness_path"],
-                event="auth_error",
-                profile_id=cand["id"],
-                now=finished_at,
-            )
-        disabled = list(ctx.get("disabled_profiles", []))
-        if cand["id"] not in disabled:
-            disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
-
     if res.status in ("quota_429", "auth_error"):
+        verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
         # Another group's cooldown can expire while this CLI runs. Recheck
         # from the start with the failed profile excluded, retaining later timers.
         ctx["active_candidate_idx"] = 0
@@ -2066,9 +2032,6 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
 def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcomes: list[tuple]) -> tuple[list[store.AttemptRecord], bool]:
     run_id = run["run_id"]
     results_map = dict(ctx.get("verification_results", {}))
-    blocked_groups = list(ctx.get("blocked_quota_groups", []))
-    disabled_profiles = list(ctx.get("disabled_profiles", []))
-    quota_resets = list(ctx.get("quota_resets", []))
     attempt_records: list[store.AttemptRecord] = []
     needs_retry = False
 
@@ -2096,36 +2059,8 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
         )
         if res.status == "ok":
             results_map[role] = res.structured_output
-        elif res.status == "quota_429":
-            cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
-            reset_ts = finished_at + cooldown
-            if ctx.get("readiness_path"):
-                integrations.update_readiness(
-                    config,
-                    readiness_path=ctx["readiness_path"],
-                    event="quota_429",
-                    quota_group=cand["quota_group"],
-                    blocked_until=reset_ts,
-                    source_run_id=run_id,
-                    now=finished_at,
-                )
-            if cand["quota_group"] not in blocked_groups:
-                blocked_groups.append(cand["quota_group"])
-            timers = ctx.setdefault("runtime_cooldowns", {})
-            timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
-            quota_resets.append(reset_ts)
-            needs_retry = True
-        elif res.status == "auth_error":
-            if ctx.get("readiness_path"):
-                integrations.update_readiness(
-                    config,
-                    readiness_path=ctx["readiness_path"],
-                    event="auth_error",
-                    profile_id=cand["id"],
-                    now=finished_at,
-                )
-            if cand["id"] not in disabled_profiles:
-                disabled_profiles.append(cand["id"])
+        elif res.status in ("quota_429", "auth_error"):
+            verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
             needs_retry = True
         elif res.status == "transient_error":
             transient_retries = dict(ctx.get("verifier_transient_retries", {}))
@@ -2135,22 +2070,23 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 transient_retries[key] = prev_retries + 1
                 ctx["verifier_transient_retries"] = transient_retries
             else:
+                disabled_profiles = ctx.setdefault("disabled_profiles", [])
                 if cand["id"] not in disabled_profiles:
                     disabled_profiles.append(cand["id"])
             needs_retry = True
         elif res.status == "timed_out":
             verifier_timeout_fallbacks = dict(ctx.get("verifier_timeout_fallbacks", {}))
             prev_fallbacks = int(verifier_timeout_fallbacks.get(role, 0))
+            disabled_profiles = ctx.get("disabled_profiles", [])
             probe_disabled = disabled_profiles + ([cand["id"]] if cand["id"] not in disabled_profiles else [])
             probe_ctx = {
                 **ctx,
-                "blocked_quota_groups": blocked_groups,
                 "disabled_profiles": probe_disabled,
             }
             if prev_fallbacks < config.max_timeout_fallbacks and _pick_verifier_candidate(probe_ctx, spec) is not None:
                 verifier_timeout_fallbacks[role] = prev_fallbacks + 1
                 ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
-                disabled_profiles = probe_disabled
+                ctx["disabled_profiles"] = probe_disabled
                 needs_retry = True
             else:
                 results_map[role] = {
@@ -2174,9 +2110,6 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             }
 
     ctx["verification_results"] = results_map
-    ctx["blocked_quota_groups"] = blocked_groups
-    ctx["disabled_profiles"] = disabled_profiles
-    ctx["quota_resets"] = quota_resets
     return attempt_records, needs_retry
 
 
@@ -2374,6 +2307,19 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
         ctx["verification_preflight_invalidated"] = True
 
 
+def _pending_verifier_steps(ctx, spec):
+    if spec.get("strategy") != "egm-docs":
+        return [spec]
+    sub = ctx.get("verifier_substeps", {}).get(spec["role"], {})
+    pins = spec.get("lens_profiles", {})
+    return [{**spec, "profile": pins.get(step, spec.get("profile")), "substep": step}
+            for step in pending_egm_steps(spec, sub)]
+
+
+def _can_retry_verifier(ctx, spec):
+    return all(_pick_verifier_candidate(ctx, step) is not None for step in _pending_verifier_steps(ctx, spec))
+
+
 def _verifier_resets(ctx, specs, now):
     """Consult only the pending roles when a verifier runs out of candidates."""
     resets = set()
@@ -2387,10 +2333,7 @@ def _verifier_resets(ctx, specs, now):
         if "selection" not in spec:
             # Re-run the same picker with one temporary group restored. A
             # disabled pin or a permanent exclusion cannot justify waiting.
-            pins = spec.get("lens_profiles", {})
-            remaining = set(spec.get("lenses") or pins) - settled
-            checks = [{**spec, "profile": pins.get(lens, spec.get("profile")), "substep": lens}
-                      for lens in remaining] or [spec]
+            checks = _pending_verifier_steps(ctx, spec)
             permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
             for group, until in timers.items():
                 if group in permanent:
@@ -2668,7 +2611,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
             end_now = int(now_fn())
             if retry_specs or no_cand_specs:
-                if retry_specs and all(_pick_verifier_candidate(ctx, s) is not None for s in retry_specs):
+                if retry_specs and not no_cand_specs and all(_can_retry_verifier(ctx, s) for s in retry_specs):
                     return store.commit_step(
                         conn,
                         run_id,
@@ -2781,7 +2724,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
 
         if outcome_kind in ("retry", "no_candidate"):
-            if outcome_kind == "retry" and _pick_verifier_candidate(ctx, spec) is not None:
+            if outcome_kind == "retry" and _can_retry_verifier(ctx, spec):
                 return store.commit_step(
                     conn,
                     run_id,

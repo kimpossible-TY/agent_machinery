@@ -15,6 +15,12 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class MathRoutingTests(unittest.TestCase):
+    def test_snapshot_options_require_each_other(self):
+        for option in ("--catalog", "--output"):
+            with self.subTest(option=option), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                cli.main(["math-readiness", "--now", "1", option, "unused"])
+            self.assertEqual(error.exception.code, 2)
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="1"))
         self.task, self.catalog, self.response = [
@@ -36,6 +42,9 @@ class MathRoutingTests(unittest.TestCase):
                 digest, row = db.execute("SELECT digest, result FROM assignments").fetchone()
             self.assertTrue(valid_assignment(self.task["task_id"], digest, result))
             self.assertTrue(valid_assignment(self.task["task_id"], digest, json.loads(row)))
+            swapped = json.loads(row)
+            swapped["fallback_order"] = swapped.pop("candidate_order")
+            self.assertFalse(valid_assignment(self.task["task_id"], digest, swapped))
             self.assertEqual(result["selection"]["id"], "deep")
             self.assertEqual(result["candidate_order"], ["standard", "deep"])
             key = "deferred_fallbacks" if now == 1000 else "fallbacks"

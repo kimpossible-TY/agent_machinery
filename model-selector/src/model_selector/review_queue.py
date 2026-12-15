@@ -16,7 +16,7 @@ def checksum(digest, result):
               result["selection"], result["fallbacks"], result.get("floor_policy"), result["decision_engine"])
     for key in ("candidate_order", "deferred_fallbacks", "fallback_order", "quota_resets"):
         if key in result:
-            fields += (result[key],)
+            fields += ((key, result[key]),)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 

@@ -543,6 +543,18 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
 
+    def test_pinned_egm_waits_for_preset_then_synth_only(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "preset": "light",
+                "profile": "primary", "lens_profiles": {"synth": "final"}}
+        ctx = {"candidates": [{"id": "primary", "quota_group": "a"}, {"id": "final", "quota_group": "b"}],
+               "runtime_cooldowns": {"a": 1500, "b": 1700}, "blocked_quota_groups": ["a", "b"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        spec["lenses"] = ["comprehension"]
+        ctx["verifier_substeps"] = {"docs": {"lenses": {"comprehension": {}}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
+        ctx["blocked_quota_groups"] = ["b"]
+        self.assertFalse(state_machine._can_retry_verifier(ctx, spec))
+
     def test_pinned_verifier_only_waits_for_its_own_group(self):
         spec = {"role": "reviewer", "profile": "sol"}
         ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"}],

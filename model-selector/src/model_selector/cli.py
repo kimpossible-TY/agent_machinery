@@ -234,8 +234,8 @@ def main(argv=None):
     snapshot = sub.add_parser("math-readiness", help="Resolve math timers and availability from one validated snapshot")
     snapshot.add_argument("--readiness")
     snapshot.add_argument("--now", required=True, type=int)
-    snapshot.add_argument("--catalog")
-    snapshot.add_argument("--output")
+    snapshot.add_argument("--catalog", help="Catalog to resolve (requires --output)")
+    snapshot.add_argument("--output", help="Resolved snapshot path (requires --catalog)")
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
@@ -290,6 +290,8 @@ def main(argv=None):
     upd.add_argument("--now", type=int, help="Optional Unix epoch timestamp")
 
     args = parser.parse_args(argv)
+    if args.command == "math-readiness" and bool(args.catalog) != bool(args.output):
+        snapshot.error("--catalog and --output must be supplied together")
     try:
         if args.command == "review-queue":
             result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
