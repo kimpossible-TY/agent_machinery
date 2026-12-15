@@ -66,6 +66,13 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
             kind, sid = event.get("type"), event.get("sessionID")
             if not progress.session_id and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
+            if not progress.session_id and kind == "error":
+                # Before step_start only classify errors. Never accept a report
+                # or bind the parent session from an error event.
+                error = event.get("error", event.get("message"))
+                if isinstance(error, (dict, str)):
+                    progress.provider_error = json.dumps(error, ensure_ascii=False)
+                continue
             if not progress.session_id or sid != progress.session_id:
                 continue
             if kind == "error":

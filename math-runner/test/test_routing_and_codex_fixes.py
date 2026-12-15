@@ -454,6 +454,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                                 catalog_path=str(path), profile_id="codex-sol",
                                                 runtime_cooldowns={"chatgpt-primary": 1500})
             self.assertEqual(paused["resume_after"], 1500, paused)
+            snapshot = json.loads((self.run_dir / "resolved-catalog.json").read_text())
+            self.assertEqual(snapshot["profiles"][0]["availability"], "unavailable")
 
     def test_ineligible_cooling_profile_cannot_trigger_quota_wait(self):
         from math_runner.selector import checked_math_candidates

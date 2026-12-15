@@ -9,6 +9,7 @@ import sys
 import time
 
 from . import floors
+from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
@@ -48,20 +49,6 @@ def _packet_cooldowns(packet):
         _require_nonempty_str(group, "quota_group")
         _require_nonneg_int(until, "blocked_until")
     return groups.items()
-
-
-def _with_cooldowns(readiness, groups, now):
-    now = int(time.time()) if now is None else now
-    for group, until in groups:
-        _require_nonempty_str(group, "quota_group")
-        if isinstance(until, str) and until.isascii() and until.isdecimal():
-            until = int(until)
-        _require_nonneg_int(until, "blocked_until")
-        if readiness is None:
-            readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
-        entry = readiness["quota_groups"].setdefault(group, {})
-        entry["blocked_until"] = max(until, entry.get("blocked_until") or 0)
-    return readiness
 
 
 def _deadlines(readiness, candidates, now):

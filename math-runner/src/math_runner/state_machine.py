@@ -103,9 +103,11 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     fresh = selector.resolve_routing_candidates(
         config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
+        runtime_cooldowns=ctx.get("runtime_cooldowns"),
     )
     if fresh["status"] not in ("assigned", "paused_quota"):
         return
+    ctx["resolved_catalog_sha"] = fresh.get("resolved_catalog_sha")
     old = ctx.get("candidates", []) + ctx.get("deferred_candidates", [])
     active = fresh.get("candidates", [])
     deferred = fresh.get("deferred_candidates", [])
@@ -678,6 +680,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
         now=now,
     )
 
+    ctx.pop("resolved_catalog_sha", None)
     r_status = routing.get("status")
     if r_status == "assigned":
         ctx["routing_mode"] = routing["routing_mode"]

@@ -2099,7 +2099,6 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 finished_at=finished_at,
             )
         )
-        ctx.get("pending_verifier_timeouts", {}).pop(role, None)
         if res.status == "ok":
             results_map[role] = res.structured_output
         elif res.status in ("quota_429", "auth_error"):
@@ -2146,6 +2145,9 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 "unverified_items": [role],
                 "next_action": "inspect verifier logs",
             }
+
+        if role in results_map:
+            ctx.get("pending_verifier_timeouts", {}).pop(role, None)
 
     ctx["verification_results"] = results_map
     return attempt_records, needs_retry

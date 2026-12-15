@@ -164,9 +164,10 @@ class CliRunnerTests(unittest.TestCase):
 
             for message, expected, retry in (("429 Retry-After: 30", "quota_429", 30),
                                               ("unauthorized", "auth_error", None)):
-                result, _ = run_case(root, [start, event("error", error={"message": message})],
-                                     ("check docs",), stop=False, early=True)
-                self.assertEqual((result.status, result.retry_after_sec), (expected, retry))
+                for prefix in ([], [start]):
+                    result, _ = run_case(root, prefix + [event("error", error={"message": message})],
+                                         ("check docs",), stop=False, early=True)
+                    self.assertEqual((result.status, result.retry_after_sec), (expected, retry))
 
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 result, _ = run_case(root, [start, event("text", part={"text": "429 rate limit"})],

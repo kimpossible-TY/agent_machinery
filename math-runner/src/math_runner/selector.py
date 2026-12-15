@@ -10,7 +10,7 @@ import subprocess
 
 from .catalog_schema import sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
-from .readiness_schema import apply_readiness, load_readiness
+from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
 from .workspace_guard import sha256_file
 
 # Compatibility order for standalone catalogs without routing_preferences.math.
@@ -99,11 +99,12 @@ def _validate_catalog_path(catalog):
         raise ValueError("invalid_catalog_path")
 
 
-def _math_snapshot(config, readiness, catalog, output, now):
+def _math_snapshot(config, readiness, catalog, output, now, runtime=None):
     _validate_catalog_path(catalog)
     original = catalog
     digest = None
     state = load_readiness(Path(readiness)) if _has_readiness(readiness) else None
+    state = with_cooldowns(state, (runtime or {}).items(), now)
     if catalog and Path(catalog).is_file():
         catalog = _selector_catalog(catalog, output.parent)
         data = json.loads(Path(catalog).read_text(encoding="utf-8"))
@@ -419,18 +420,16 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     try:
         _validate_catalog_path(path)
         if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and not Path(path).exists():
-            resets, disabled, by_profile, _, _ = _math_snapshot(config, readiness, None, None, now)
+            resets, disabled, by_profile, _, _ = _math_snapshot(config, readiness, None, None, now, runtime)
             if candidates[0]["id"] in disabled:
                 return [], []
-            for group, until in runtime.items():
-                resets[group] = max(until, resets.get(group, 0))
             deadlines = _reset_times(candidates, resets, by_profile)
             return ([] if deadlines else candidates), deadlines
         if not Path(path).is_file():
             return [], []
         if assignment is None or "standalone_minimum_tier" in assignment:
             resets, disabled, by_profile, effective, _ = _math_snapshot(
-                config, readiness, path, run_dir / "dispatch-catalog.json", now)
+                config, readiness, path, run_dir / "dispatch-catalog.json", now, runtime)
             catalog = json.loads(Path(effective).read_text(encoding="utf-8"))
             pin = request.get("profile_id")
             if pin:
@@ -446,8 +445,6 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 recovered = [c for c in candidates if c in fresh.get("candidates", [])]
                 paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
                 recovered.sort(key=lambda c: c["id"] in paid)
-            for group, until in runtime.items():
-                resets[group] = max(until, resets.get(group, 0))
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
                     _reset_times(recovered, resets, by_profile))
         if request.get("profile_id"):
@@ -651,12 +648,9 @@ def resolve_routing_candidates(
 
     try:
         group_resets, readiness_disabled, profile_resets, effective_catalog_path, resolved_catalog_sha = _math_snapshot(
-            config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now)
+            config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now, runtime_cooldowns)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         return {"status": "error", "error": "invalid_readiness_or_catalog"}
-    for group, until in (runtime_cooldowns or {}).items():
-        if until > now:
-            group_resets[group] = max(until, group_resets.get(group, 0))
     blocked_groups = set(blocked_quota_groups or [])
 
     if (profile_id and not live_selector and not decision_file

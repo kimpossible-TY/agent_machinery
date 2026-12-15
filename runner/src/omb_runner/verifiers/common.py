@@ -247,6 +247,7 @@ def _capture_diff_bundle(
 
     return {
         "diff_base_sha": effective_base,
+        "diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
         "diff_path": diff_path,
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
