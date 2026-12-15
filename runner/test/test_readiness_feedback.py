@@ -307,6 +307,118 @@ print(json.dumps({{
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
 
+    def test_codex_subscription_429_falls_back_to_opencode_openai_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            rpath = _seed_readiness(root, ["codex-sol", "opencode-openai-sol"], now=1000)
+
+            decision_path = root / "decision.json"
+            decision_path.write_text(json.dumps({
+                "answers": {
+                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+                    "complexity": {"type": "score", "score": 3.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 0.0, "3": 1.0}, "confidence": 0.95},
+                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.95},
+                }
+            }), encoding="utf-8")
+
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1,
+                "plan_id": "opencode-openai-fallback-plan",
+                "project_root": str(repo),
+                "goal": "Fallback from chatgpt-primary to opencode openai-api on 429",
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "Task 1",
+                        "goal": "Update a.txt",
+                        "depends_on": [],
+                        "acceptance": ["a.txt updated"],
+                        "verification": ["grep -q from-opencode-api a.txt"],
+                        "write_paths": ["a.txt"],
+                        "read_paths": [],
+                        "resources": [],
+                        "required_tools": ["repository", "shell"],
+                        "environment": "local",
+                        "preference": "quality",
+                        "role": "worker",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            codex_calls = root / "codex_calls.txt"
+            opencode_models = root / "opencode_models.txt"
+            mock_codex = _write_exec(
+                root / "mock-codex",
+                f"""
+import sys
+with open({str(codex_calls)!r}, "a") as f:
+    f.write("called\\n")
+sys.stderr.write("429 usage limit reached. Retry-After: 600\\n")
+sys.exit(1)
+""",
+            )
+            mock_opencode = _write_exec(
+                root / "mock-opencode",
+                f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+with open({str(opencode_models)!r}, "a") as f:
+    f.write(model + "\\n")
+Path("a.txt").write_text("from-opencode-api\\n", encoding="utf-8")
+payload = {{
+    "status": "completed",
+    "changed_files": ["a.txt"],
+    "commit_sha": None,
+    "test_summary": "ok",
+    "remaining_issues": [],
+    "question": None,
+}}
+print(json.dumps({{"type": "step_start", "sessionID": "ses-openai-api"}}))
+print(json.dumps({{"type": "text", "sessionID": "ses-openai-api", "part": {{"messageID": "m1", "text": json.dumps(payload)}}}}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses-openai-api", "part": {{"messageID": "m1", "reason": "stop"}}}}))
+""",
+            )
+
+            env_keys = ("OMB_CODEX_BIN", "OMB_OPENCODE_BIN")
+            prev = {k: os.environ.get(k) for k in env_keys}
+            os.environ["OMB_CODEX_BIN"] = mock_codex
+            os.environ["OMB_OPENCODE_BIN"] = mock_opencode
+            try:
+                sel_state = root / "selector.sqlite3"
+                db_path = root / "runner.sqlite3"
+                sdir = root / "rstate"
+                c_dry, r_dry = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--decision-file", str(decision_path),
+                    "--dry-run", "--run-id", "run-opencode-api-fb",
+                ], now_val=1000)
+                self.assertEqual(c_dry, 11, msg=r_dry)
+                code, out = self._run_cli([
+                    "--db", str(db_path), "--state-dir", str(sdir),
+                    "approve", "--run-id", "run-opencode-api-fb", "--run-now",
+                ], now_val=1000)
+                self.assertEqual(code, 0, msg=out)
+                self.assertEqual(out["state"], "DONE")
+                self.assertEqual(codex_calls.read_text().splitlines(), ["called"])
+                self.assertEqual(opencode_models.read_text().splitlines(), ["openai/gpt-6.2-sol"])
+                readiness = json.loads(rpath.read_text(encoding="utf-8"))
+                self.assertGreater(readiness["quota_groups"]["chatgpt-primary"]["blocked_until"], 1000)
+                self.assertNotIn("openai-api", readiness["quota_groups"])
+            finally:
+                for k, v in prev.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

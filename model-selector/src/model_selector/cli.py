@@ -8,10 +8,10 @@ import sqlite3
 import sys
 
 from . import floors
-from .core import InvalidInput, eligible, route, validate, verifier_candidates
+from .core import InvalidInput, eligible, route, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import load_or_refresh_pricing, ranking_summary
+from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
 from .readiness import load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
@@ -21,6 +21,8 @@ _FALSY = frozenset({"0", "false", "no", "off"})
 def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no_pricing=False, now=None):
     if no_pricing or os.environ.get("MODEL_SELECTOR_OPENGATEWAY_PRICING", "1").strip().lower() in _FALSY:
         return None
+    if len(collect_tracked_model_ids(catalog)) < 2:
+        return None  # A single provider model cannot change relative price order.
     if pricing_cache_arg:
         cache_path = Path(pricing_cache_arg)
     elif readiness_path and now is None:
@@ -141,6 +143,11 @@ def main(argv=None):
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
+    verify.add_argument("--strategy", default="standard")
+    domain = verify.add_mutually_exclusive_group()
+    domain.add_argument("--routing-intent", help="Original work domain, e.g. math or analysis")
+    domain.add_argument("--goal-stdin", action="store_true", help="Infer the domain locally from a goal on stdin")
+    verify.add_argument("--worker-profile", help="Prefer an independent family for the verdict")
     verify.add_argument("--tool", action="append", default=[])
     verify.add_argument("--tier", type=int, action="append", required=True)
     verify.add_argument("--catalog", required=True)
@@ -195,7 +202,10 @@ def main(argv=None):
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
             catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)) if args.readiness else None,
                                       now=args.now, pricing=pricing)
+            intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
             result = verifier_candidates(catalog, args.role, args.tool, args.tier,
+                                         strategy=args.strategy, routing_intent=intent,
+                                         worker_profile=args.worker_profile,
                                          blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
             print(json.dumps(result))
             return 0

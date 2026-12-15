@@ -75,7 +75,7 @@ math-runner run <file.typ> \
 - **Without `--prompt` / `--prompt-file`**: starts directly at `GATING` on existing `<file.typ>` and routes repairs through `ARCHITECT_REWRITE` (`expand_structure`) or `SCOPED_FIX_LOOP` (`patch_local`) via `aci.py` if defects are found.
 - **Routing**:
   - Direct local CLI mode for interactive sessions: `--cli codex|agy|opencode [--model <id>]`
-  - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or default catalog+readiness fallback order (`codex-sol` → `agy-neon-high` → `opencode-neon-high` → `agy-hydrogen-high` → `opencode-deepseek`), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
+  - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or the catalog’s `routing_preferences.math` order (Sol 6.2 → Neon → DeepSeek Eco → Ember, with verified paid fallback profiles last), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
 
 ### 3. Lifecycle Management
 

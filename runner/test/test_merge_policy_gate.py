@@ -246,6 +246,45 @@ class MergePolicyGateTest(unittest.TestCase):
             ["finder1", "finder2"],
         )
 
+    def test_merge_uses_two_specialties_from_trusted_tier_three_pool(self):
+        profile = self.profile()
+        policy = profile["verification_policy"]
+        del policy["merge_review_profile"]
+        policy["merge_review_selection"] = {"allowed_tiers": [3], "required_tools": ["shell", "repository"]}
+        base = self.commit(".omb-runner.json", json.dumps(profile))
+        candidate = self.commit("src/changed.py", "value = 2")
+        source = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(source.read_text())
+        for item in catalog["profiles"]:
+            item["availability"] = "available"
+        path = self.state.parent / "catalog.json"
+        path.write_text(json.dumps(catalog))
+
+        def verify(request, config):
+            self.assertEqual(self.test_marker.read_text(), "x")
+            self.assertTrue(request.read_only)
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "verdict": "pass", "findings": [],
+                "checked_sha": candidate, "evidence": ["src/changed.py:1"],
+                "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "unused")}), patch.object(
+            verifiers, "run_cli", side_effect=verify,
+        ) as launch:
+            code, _ = self.merge_review(candidate, "--routing-intent", "routine", base=base)
+            self.assertEqual(code, 2)
+            launch.assert_not_called()
+            code, result = self.merge_review(candidate, "--catalog", str(path),
+                                             "--goal", "Analyze the repository", base=base)
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("routing_intent", result["verifier_selections"]["code-reviewer"])
+        self.assertCountEqual([(call.args[0].step_name, call.args[0].model) for call in launch.call_args_list], [
+            ("verify:code-reviewer:finder1", "gpt-6.2-sol"),
+            ("verify:code-reviewer:finder2", "gemini-4-neon-xhigh"),
+        ])
+        self.assertTrue(result["verification_results"]["code-reviewer"]["synthesizer_skipped"])
+
     def test_candidate_mutation_by_a_passing_test_blocks_before_model(self):
         self.git("switch", "-q", "main")
         profile = self.profile()

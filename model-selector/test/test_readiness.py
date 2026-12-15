@@ -67,7 +67,7 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(by_id["agy-neon-high"]["availability"], "available")
             # Every other profile in catalog.local.json stays unknown.
             self.assertEqual(by_id["codex-sol"]["availability"], "unknown")
-            self.assertEqual(by_id["agy-hydrogen-low"]["availability"], "unknown")
+            self.assertEqual(by_id["opencode-deepseek-eco"]["availability"], "unknown")
 
     def test_unverified_available_promotion_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -96,7 +96,7 @@ class ReadinessTests(unittest.TestCase):
     def test_quota_429_masks_group_until_expiry_without_promoting_unknown(self):
         with tempfile.TemporaryDirectory() as directory:
             rpath = Path(directory) / "readiness.local.json"
-            # Verify only agy-neon-high; leave agy-hydrogen-low as unknown.
+            # Verify only agy-neon-high; leave opencode-deepseek-eco as unknown.
             update_readiness(
                 rpath,
                 event="set-availability",

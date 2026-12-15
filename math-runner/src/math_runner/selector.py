@@ -10,22 +10,23 @@ import subprocess
 from .config import MathRunnerConfig
 from .workspace_guard import sha256_file
 
-# Default ordered profile priority for Math + Typst from GLOBAL.md:
-# 1. codex Sol (high) -> 2. agy Gemini 4 Neon -> 3. opencode Gemini 4 Neon
-# -> 4. agy Gemini 4 Hydrogen (high) -> 5. opencode DeepSeek
+# Compatibility order for standalone catalogs without routing_preferences.math.
 DEFAULT_MATH_PROFILE_ORDER: tuple[str, ...] = (
     "codex-sol",
     "agy-neon-high",
     "opencode-neon-high",
-    "agy-hydrogen-high",
-    "opencode-deepseek",
+    "codex-sol-deep",
+    "agy-neon-xhigh",
+    "opencode-neon-xhigh",
+    "opencode-deepseek-eco",
+    "opencode-ember",
 )
 
 DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
     "codex": {
         "id": "direct-codex",
         "executor": "codex",
-        "model": "gpt-6.1-sol",
+        "model": "gpt-6.2-sol",
         "effort": "high",
         "quota_group": "chatgpt-primary",
     },
@@ -276,6 +277,7 @@ def build_math_selector_input(
 
     task_body: dict = {
         "goal": goal,
+        "routing_intent": "math",
         "acceptance": acceptance,
         "required_tools": ["repository", "shell"],
         "preference": "quality",
@@ -373,10 +375,14 @@ def _resolve_deterministic_catalog_candidates(
     resolved_catalog_sha: str | None,
 ) -> dict:
     profiles_by_id: dict[str, dict] = {}
+    math_order = DEFAULT_MATH_PROFILE_ORDER
     cat_source = effective_catalog_path or catalog_path
     if cat_source and Path(cat_source).is_file():
         try:
             cat_data = json.loads(Path(cat_source).read_text(encoding="utf-8"))
+            preferences = cat_data.get("routing_preferences")
+            if isinstance(preferences, dict) and isinstance(preferences.get("math"), list):
+                math_order = tuple(pid for pid in preferences["math"] if isinstance(pid, str))
             for p in cat_data.get("profiles", []):
                 if isinstance(p, dict) and "id" in p:
                     profiles_by_id[str(p["id"])] = p
@@ -389,12 +395,15 @@ def _resolve_deterministic_catalog_candidates(
     ordered_ids: list[str] = []
     if profile_id:
         ordered_ids.append(profile_id)
-    for pid in DEFAULT_MATH_PROFILE_ORDER:
-        if pid in profiles_by_id and pid not in ordered_ids:
-            ordered_ids.append(pid)
-    for pid, p in profiles_by_id.items():
-        if pid not in ordered_ids and p.get("environment", "local") == "local":
-            ordered_ids.append(pid)
+    for is_fallback in (False, True):
+        for pid in dict.fromkeys((*math_order, *profiles_by_id)):
+            p = profiles_by_id.get(pid)
+            if (
+                p and pid not in ordered_ids
+                and p.get("environment", "local") == "local"
+                and bool(p.get("fallback_only", False)) is is_fallback
+            ):
+                ordered_ids.append(pid)
 
     candidates: list[dict] = []
     for pid in ordered_ids:
@@ -402,6 +411,9 @@ def _resolve_deterministic_catalog_candidates(
         if not p:
             continue
         avail = p.get("availability")
+        # Paid/fallback_only profiles require explicit availability="available" unless directly requested.
+        if p.get("fallback_only") and pid != profile_id and avail != "available":
+            continue
         # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
         # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
         if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:

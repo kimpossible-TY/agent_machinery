@@ -111,8 +111,8 @@ def _run_code_review_deep(
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     if pending_finders:
-        cand = pick_candidate_fn(ctx, spec)
-        if cand is None:
+        candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key}) for key in pending_finders}
+        if any(cand is None for cand in candidates.values()):
             return attempt_records, "no_candidate", None
 
         shared_diff_lines = [
@@ -174,7 +174,7 @@ def _run_code_review_deep(
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
+                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", candidates[fkey], pr, att, now_fn))
                 for fkey, att, pr in jobs
             ]
             raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
@@ -182,6 +182,7 @@ def _run_code_review_deep(
         needs_retry = False
         failed_finder = None
         for fkey, att, (st, fn, res) in raw_outcomes:
+            cand = candidates[fkey]
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
                 finders_done[fkey] = res.structured_output
@@ -273,7 +274,7 @@ def _run_code_review_deep(
         return attempt_records, "done", None
 
     # Otherwise run Parent Synthesizer
-    cand = pick_candidate_fn(ctx, spec)
+    cand = pick_candidate_fn(ctx, {**spec, "substep": "synth"})
     if cand is None:
         return attempt_records, "no_candidate", None
 

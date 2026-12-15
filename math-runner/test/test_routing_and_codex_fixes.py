@@ -107,8 +107,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(repair_task["preference"], "quality")
         self.assertEqual(repair_task["environment"], "local")
         self.assertEqual(repair_task["required_tools"], ["repository", "shell"])
-        # Ensure provisional routing_intent override is absent so catalog priority (codex-sol #1) holds
-        self.assertNotIn("routing_intent", repair_task)
+        self.assertEqual(repair_task["routing_intent"], "math")
 
         joined_acc = "\n".join(repair_task["acceptance"])
         for marker in ("SHA-256", "Stage 1", "Stage 2", "Stage 3", "Stage 4", target):
@@ -140,6 +139,20 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             has_authoring_prompt=False,
         )
         self.assertEqual(repair_task["task_id"], repair_task_again["task_id"])
+
+    def test_math_order_uses_catalog_and_keeps_paid_fallback_last(self):
+        cat_path = self.case_dir / "math-catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True))
+        catalog["routing_preferences"] = {"math": ["paid", "agy-neon-high", "codex-sol"]}
+        cat_path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(cat_path), now=1000,
+        )
+        self.assertEqual([c["id"] for c in result["candidates"]],
+                         ["agy-neon-high", "codex-sol", "opencode-deepseek", "paid"])
 
     def test_live_selector_defense_in_depth_falls_back_to_catalog_chain_instead_of_stranding(self) -> None:
         cat_path = self.case_dir / "catalog.json"

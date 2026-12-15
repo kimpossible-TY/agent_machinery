@@ -198,6 +198,30 @@ def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list
     return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
+def _with_verifier_defaults(specs, catalog_path):
+    """Opt in through the catalog. Leave fixed profiles and explicit limits intact."""
+    if not specs or not Path(catalog_path).is_file():
+        return specs
+    try:
+        catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RunnerError("invalid_verifier_catalog") from exc
+    routes = catalog.get("verifier_routes", {}) if isinstance(catalog, dict) else {}
+    if not isinstance(routes, dict) or any(not isinstance(steps, dict) for steps in routes.values()):
+        raise RunnerError("invalid_verifier_catalog")
+    result = []
+    for spec in specs:
+        strategy = spec["strategy"]
+        if (not (spec.get("profile") or spec.get("lens_profiles") or spec.get("selection"))
+                and any(key.partition(".")[0] == strategy for key in routes.get(spec["role"], {}))):
+            spec = {**spec, "selection": {
+                "required_tools": ["repository", "shell"],
+                "allowed_tiers": [3] if strategy == "code-review-deep" else [2, 3],
+            }}
+        result.append(spec)
+    return result
+
+
 def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
     plan = verification_policy.build_plan(
         policy, stage=stage, changed_paths=changed_paths, review_base=base_sha,
@@ -322,6 +346,7 @@ def start_run(
         review_base=review_base,
     )
 
+    verification_specs = _with_verifier_defaults(verification_specs, resolved_cat)
     clean_review_base = review_base.strip() if isinstance(review_base, str) and review_base.strip() else None
     resolved_review_base_sha = (
         repo_profile.resolve_merge_base(Path(target_repo), clean_review_base, base_sha)
@@ -460,6 +485,7 @@ def start_review_run(
     base_ref: str | None = None,
     candidate_sha: str | None = None,
     goal: str | None = None,
+    routing_intent: str | None = None,
     requested_profile: str | None = None,
     catalog_path: str | None = None,
     readiness_path: str | None = None,
@@ -494,6 +520,8 @@ def start_review_run(
     if (plan_path is None) != (task_id is None):
         raise RunnerError("review_plan_and_task_id_required_together")
     task = _read_plan_task(plan_path, task_id)[2] if plan_path is not None else {}
+    if routing_intent is not None and (not isinstance(routing_intent, str) or not routing_intent.strip()):
+        raise RunnerError("invalid_review_routing_intent")
     work_item_id = _resolve_work_item(task, work_item_id)
     target_repo = str(Path(repo_root).resolve())
     if not Path(target_repo).is_dir():
@@ -510,7 +538,7 @@ def start_review_run(
             raise RunnerError("candidate_sha_requires_merge_stage")
         if any((verify_roles, verify_spec_path, verify_deep_code, verify_code_test, test_commands,
                 verify_egm_docs, verify_gui_background, verify_gui_live, verify_gui_design,
-                requested_profile, decision_file, authorize_live_gui, live_egm, acceptance_plan_path)):
+                requested_profile, routing_intent, decision_file, authorize_live_gui, live_egm, acceptance_plan_path)):
             raise RunnerError("merge_evidence_requires_base_policy_without_verifier_overrides")
         profile, merge_candidate = _merge_review_identity(config, target_repo, base_ref, candidate_sha)
         if head_sha != candidate_sha:
@@ -569,6 +597,14 @@ def start_review_run(
         review_base=effective_base_ref,
     )
 
+    resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
+        config,
+        catalog_path=catalog_path,
+        readiness_path=readiness_path,
+        selector_state_path=selector_state_path,
+    )
+    if not requested_profile:
+        verification_specs = _with_verifier_defaults(verification_specs, resolved_cat)
     if policy is not None and requested_profile:
         if any(spec.get("selection") for spec in verification_specs):
             raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
@@ -592,13 +628,6 @@ def start_review_run(
                 "status": "preview", "verification_plan": verification_plan,
                 **({"merge_candidate": merge_candidate} if merge_candidate else {}),
             }
-
-    resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
-        config,
-        catalog_path=catalog_path,
-        readiness_path=readiness_path,
-        selector_state_path=selector_state_path,
-    )
 
     branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
     changed_summary = (
@@ -632,6 +661,8 @@ def start_review_run(
     }
     if isinstance(requested_profile, str) and requested_profile.strip():
         synthetic_task["requested_profile"] = requested_profile.strip()
+    if not merge_candidate and (routing_intent or task.get("routing_intent")):
+        synthetic_task["routing_intent"] = routing_intent or task["routing_intent"]
     synthetic_plan = {
         "plan_id": f"branch-review-{head_sha[:8]}",
         "project_root": target_repo,
@@ -665,6 +696,12 @@ def start_review_run(
         authorize_live_gui=authorize_live_gui,
     )
 
+    # Only user or Planner goals may hint at the domain. The synthetic branch
+    # summary includes filenames, and a protected merge uses the base policy.
+    if not merge_candidate and "routing_intent" not in synthetic_task:
+        routing_goal = goal if isinstance(goal, str) and goal.strip() else task.get("goal")
+        if isinstance(routing_goal, str) and routing_goal.strip():
+            context["review_routing_goal"] = routing_goal
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
     if verification_plan is not None:
@@ -1874,7 +1911,13 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     disabled_profiles = set(ctx.get("disabled_profiles", []))
     if "selection" in spec:
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
-        for cand in response.get("candidates", []):
+        candidates = response.get("candidates", [])
+        order = response.get("substeps", {}).get(spec.get("substep"))
+        if order is not None:
+            # Substeps may only reorder profiles within the selector's eligible pool.
+            by_id = {cand["id"]: cand for cand in candidates}
+            candidates = [by_id[pid] for pid in order if pid in by_id]
+        for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
         return None

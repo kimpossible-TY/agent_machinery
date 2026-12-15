@@ -133,12 +133,8 @@ or demote failing credentials (`--event auth_error --profile ...`). Promoting a 
 
 ## Installed model candidates
 
-See [local model candidates](docs/MODEL_CANDIDATES.md) for the local model-list
-inventory (updated 2026-11-20 for the 15-profile Gemini Hydrogen + Neon scheme,
-with Flash, Argon, `hydrogen-xhigh`, and Carbon excluded), supported intents,
-shared `google-primary` quota handling, refresh command, and readiness boundaries
-(validated with offline Decisions fixtures and local model lists; see
-[LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) for earlier API authentication
-evidence). `config/catalog.local.json` holds candidate profiles with
-`availability: unknown` until verified profiles are marked `available`; the
-smoke-test examples remain unchanged.
+See [local model candidates](docs/MODEL_CANDIDATES.md) for the four model families,
+task and verifier routing, and readiness checks. The local catalog uses Ember 1.1,
+DeepSeek V4.1 Flash Eco, GPT-6.2 Sol and Gemini 4 Neon. Each route starts with
+`availability: unknown`. Run the inventory check and verify the relevant execution
+path before activating a profile. Offline fixtures use separate catalogs.

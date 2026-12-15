@@ -54,7 +54,8 @@ def build_selector_input(plan: dict, task: dict) -> dict:
     return result
 
 
-def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None = None, timeout: int = 60) -> tuple[int, dict | None, str]:
+def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None = None,
+                   timeout: int = 60, input_text: str | None = None) -> tuple[int, dict | None, str]:
     merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     if env:
         merged_env.update(env)
@@ -62,6 +63,7 @@ def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None
         argv,
         cwd=str(cwd) if cwd else None,
         env=merged_env,
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -202,7 +204,17 @@ def resolve_catalog(
 def verifier_candidates(config, ctx, spec):
     selection = spec["selection"]
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "verifier-candidates",
-            "--catalog", ctx["catalog_path"], "--role", spec["role"]]
+            "--catalog", ctx["catalog_path"], "--role", spec["role"],
+            "--strategy", spec.get("strategy", "standard")]
+    intent = (ctx.get("selector_input", {}).get("routing_intent")
+              or (ctx.get("assessment") or {}).get("routing_intent"))
+    goal = ctx.get("review_routing_goal") if not intent else None
+    if intent:
+        argv.append(f"--routing-intent={intent}")
+    elif goal:
+        argv.append("--goal-stdin")
+    if ctx.get("last_exec_profile_id"):
+        argv.append(f"--worker-profile={ctx['last_exec_profile_id']}")
     for tool in selection["required_tools"]:
         argv.extend(["--tool", tool])
     for tier in selection["allowed_tiers"]:
@@ -214,7 +226,7 @@ def verifier_candidates(config, ctx, spec):
     if ctx.get("readiness_path"):
         argv.extend(["--readiness", ctx["readiness_path"]])
     try:
-        return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+        return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config), input_text=goal)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, None, str(exc)
 

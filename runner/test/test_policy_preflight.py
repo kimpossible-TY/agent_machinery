@@ -244,14 +244,113 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(evidence["exit_code"], 0)
         self.assertIn("matched-pr", Path(evidence["log_path"]).read_text(encoding="utf-8"))
 
-    def test_timeout_fallback_reuses_preflight_and_can_report_a_defect(self):
-        command = "echo matched-pr"
-        self.set_policy(pr_commands=[command])
-        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
-        catalog = json.loads(catalog_path.read_text())
+    def use_local_routes(self):
+        source = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(source.read_text())
         for profile in catalog["profiles"]:
             profile["availability"] = "available"
         self.catalog.write_text(json.dumps(catalog))
+
+    def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        sha = self.git("rev-parse", "HEAD")
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({"tasks": [{"task_id": "T", "goal": "저장소 구조 분석"}]}))
+
+        def verify(request, config):
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "checked_sha": sha, "verdict": "pass",
+                "findings": [], "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        for args, intent, model in [
+            (["--goal", "수렴성을 증명해줘"], "math", "gpt-6.2-sol"),
+            (["--plan", str(plan), "--task-id", "T"], "analysis", "gemini-4-neon-high"),
+            (["--goal", "수학", "--routing-intent", "analysis"], "analysis", "gemini-4-neon-high"),
+            ([], None, "opengateway/deepseek/deepseek-v4.1-flash-eco"),
+        ]:
+            with self.subTest(args=args), patch.object(state_machine, "run_cli", side_effect=verify) as launch:
+                code, result = self.review("--verify-role", "code-reviewer", *args)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["verifier_selections"]["code-reviewer"].get("routing_intent"), intent)
+                self.assertEqual(launch.call_args.args[0].model, model)
+
+    def test_deep_review_distinct_finders_and_tier_scoped_quota_retry(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        sha = self.git("rev-parse", "HEAD")
+        calls = []
+
+        def verify(request, config):
+            part = request.step_name.split(":")[-1]
+            calls.append((part, request.model))
+            if part == "finder2" and request.quota_group == "google-primary":
+                return CliResult("quota_429", 1, None, None, "", "", "limited", 300)
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "checked_sha": sha, "verdict": "pass",
+                "findings": ["NIT: code.py:1"] if part == "finder1" else [],
+                "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        with patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1"}), patch.object(
+            verifiers, "run_cli", side_effect=verify,
+        ):
+            code, result = self.review("--verify-deep-code")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(calls, [
+            ("finder1", "gpt-6.2-sol"), ("finder2", "gemini-4-neon-xhigh"),
+            ("finder2", "gpt-6.2-sol"), ("synth", "gpt-6.2-sol"),
+        ])
+        choice = result["verifier_selections"]["code-reviewer"]
+        self.assertTrue(all(p["capability_tier"] == 3 and p["quota_group"] != "google-primary"
+                            for p in choice["candidates"]))
+
+    def test_egm_full_routes_and_math_override_via_selector_cli(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        plugin = self.root / "egm"
+        for pair in verifiers.EGM_LENS_MAP.values():
+            for rel in filter(None, pair):
+                target = plugin / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(rel)
+        (plugin / "agents/synthesizer.md").write_text("Synth")
+        sha = self.git("rev-parse", "HEAD")
+        calls = {}
+
+        def verify(request, config):
+            part = request.step_name.split(":")[-1]
+            calls[part] = request.model
+            if part == "comprehension":
+                self.assertNotIn("GoldfishContext", request.prompt)
+                self.assertNotIn("Target Standard", request.prompt)
+                self.assertNotIn("hidden goal", request.prompt)
+            return CliResult("ok", 0, None, {
+                "role": "docs-auditor", "checked_sha": sha, "verdict": "pass", "findings": [],
+                "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        for intent, implementation in [("implementation", "opengateway/deepseek/deepseek-v4.1-flash-eco"),
+                                       ("math", "gpt-6.2-sol")]:
+            calls.clear()
+            with patch.dict(os.environ, {"OMB_EGM_PLUGIN_ROOT": str(plugin)}), patch.object(
+                verifiers, "run_cli", side_effect=verify,
+            ):
+                code, result = self.review("--verify-egm-docs", "code.py", "--egm-preset", "full",
+                                           "--routing-intent", intent, "--goal", "hidden goal")
+            self.assertEqual(code, 0, result)
+            self.assertEqual(calls, {
+                "zoom-out": "gemini-4-neon-high", "structural": "gemini-4-neon-high",
+                "style": "meta/muse-ember-1.1", "comprehension": "meta/muse-ember-1.1",
+                "design": "gpt-6.2-sol", "codebase-details": implementation,
+                "implementation-readiness": implementation, "synth": "gpt-6.2-sol",
+            })
+
+    def test_timeout_fallback_reuses_preflight_and_can_report_a_defect(self):
+        command = "echo matched-pr"
+        self.set_policy(pr_commands=[command])
+        self.use_local_routes()
         spec = self.root / "review.json"
         spec.write_text(json.dumps([{
             "role": "code-reviewer", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
@@ -318,11 +417,7 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_selector_quota_exhaustion_never_launches_premium(self):
         self.set_policy(pr_commands=["true"])
-        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
-        catalog = json.loads(catalog_path.read_text())
-        for profile in catalog["profiles"]:
-            profile["availability"] = "available"
-        self.catalog.write_text(json.dumps(catalog))
+        self.use_local_routes()
         spec = self.root / "tester.json"
         spec.write_text(json.dumps([{
             "role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
@@ -333,9 +428,10 @@ class PolicyPreflightTests(unittest.TestCase):
             code, result = self.review("--verify-spec", str(spec))
         self.assertEqual(code, 10, result)
         self.assertEqual(result["state"], "PAUSED_QUOTA")
-        model.assert_called_once()
-        self.assertEqual(model.call_args.args[0].quota_group, "opengateway")
+        self.assertEqual([call.args[0].quota_group for call in model.call_args_list],
+                         ["meta-api", "opengateway"])
 
+        catalog = json.loads(self.catalog.read_text())
         for profile in catalog["profiles"]:
             if profile["capability_tier"] == 2:
                 profile["availability"] = "unavailable"

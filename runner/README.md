@@ -299,9 +299,33 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 파일럿에서 검수 역할별 모델 선택은 model-selector에 위임합니다.
 검수 명세의 `selection`에는 `required_tools`와 `allowed_tiers`를 지정합니다.
 병합 deep review에는 동일한 형식의 `merge_review_selection`을 사용합니다.
-selector는 카탈로그의 역할별 후보 목록에 기존 OpenGateway 가격 순위와 가용성을 적용한 뒤
-허용 등급과 도구 조건을 충족하는 후보만 반환합니다. 사용 가능한 후보가 없으면 대기 또는
-차단되며, 실제 호출 프로필은 실행 이력에서 확인할 수 있습니다. 기존 고정 프로필 명세도 지원합니다.
+Selector는 역할과 가용성, 허용 등급, 도구를 확인하고 [분야별 배정표](../model-selector/docs/MODEL_CANDIDATES.md)에 따라 후보를 정렬합니다.
+작업의 `routing_intent`가 검수에도 전달됩니다. 단독 검수에서는 `--routing-intent math`처럼
+분야를 지정하거나 `--plan`과 `--task-id`로 작업을 연결할 수 있습니다. 분야가 없으면
+Selector가 `--goal` 또는 계획에 적힌 작업 목표에서 분야를 추론합니다. 자동 생성된 파일 목록은
+추론에 쓰지 않습니다. 보호된 병합 후보는 기준 커밋의 정책을 따르며 분야 재지정을 허용하지 않습니다.
+
+기본 카탈로그에서 고정 프로필이나 별도 제약이 없는 일반 검수, 격리 테스트 및 EGM은
+Tier 2·3을 사용하고, 심층 코드 리뷰는 Tier 3을 사용합니다. 저장소에서 명시한
+`selection`은 재시도에도 그대로 유지합니다. 후보가 소진되면 대기하거나 차단합니다.
+`status --history`의 `verifier_selections`에는 후보 순서가, 실행 이력에는 실제 호출한
+프로필이 기록됩니다.
+
+| 단계 | 기본 배정 |
+| --- | --- |
+| 일반 테스트 및 문서 감사 | Ember |
+| 격리 테스트 및 일반 코드 리뷰 | DeepSeek Eco |
+| EGM 이해도·스타일 | Ember |
+| EGM 전체 방향·구조 | Neon |
+| EGM 설계 | Sol |
+| EGM 구현 준비·코드 대조 | DeepSeek Eco, 수학은 Sol |
+| 심층 코드 리뷰의 정확성·회귀 / 설계·중복 | Finder 1은 Sol, Finder 2는 Neon |
+| EGM 및 심층 코드 리뷰 종합 판정 | 기본 Sol, 분석·GUI는 Neon |
+
+수학 작업의 테스트와 일반 검수는 Sol을 우선합니다. 구현자를 아는 경우 일반 검수와
+종합 판정에는 다른 모델 계열을 우선합니다. 각 Finder와 EGM 렌즈는 독립적인
+컨텍스트에서 실행합니다. 두 Finder가 모두 지적과 미검증 항목 없이 통과하고
+diff가 잘리지 않았을 때만 심층 코드 리뷰의 종합 호출을 생략할 수 있습니다.
 
 EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다.
 아래 명세에서 `comprehension`과 `synth`는 역할의 기본 프로필을 사용합니다.
@@ -310,7 +334,7 @@ EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지
 {
   "role": "docs-auditor",
   "strategy": "egm-docs",
-  "profile": "opencode-deepseek-ultrafast",
+  "profile": "opencode-deepseek-eco",
   "target_files": ["docs/design.md"],
   "lenses": ["comprehension", "codebase-details"],
   "lens_profiles": {"codebase-details": "codex-sol"}
@@ -405,7 +429,8 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 이미 기준 커밋에 정책이 있으면 등록으로 덮어쓸 수 없습니다. 기준이 바뀌면 등록은 만료됩니다.
 
 **별도 Runner 검수**를 사용하는 Lagrangian은 위 `gui-external` 역할에
-`"runner_gui_profile": "agy-hydrogen-high"`를 지정합니다. 이 경우 서명 키를 사용하지 않습니다.
+검수 프로필을 기준 정책에 고정합니다. 아래는 `"runner_gui_profile": "agy-neon-high"`를
+지정한 예입니다. 이 경우 서명 키를 사용하지 않습니다.
 신뢰된 운영 환경에서 기준 정책의 계획을 추출하고 후보 빌드의 실제 엔진 파일을 지정합니다.
 후보 코드와 테스트에서 운영 DB, 검수 기록, 등록 디렉터리를 수정할 수 없도록 격리합니다.
 검수 프로필과 카탈로그, GUI 도구는 검수 담당자가 관리합니다.
@@ -414,7 +439,7 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 git -C "$checkout" show "$policy_commit:.github/acceptance/paged-reader.json" > "$plan"
 omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$base_sha" \
   --run-id "$review_id" --verify-gui-background --gui-backend cua \
-  --profile agy-hydrogen-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
+  --profile agy-neon-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
 ```
 
 실제 제공 중인 엔진과 빌드 해시가 일치하는지 확인한 뒤 검수 담당자가

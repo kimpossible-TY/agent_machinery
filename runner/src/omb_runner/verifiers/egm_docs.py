@@ -163,21 +163,20 @@ def _run_egm_docs(
     attempt_records: list[_pkg().store.AttemptRecord] = []
     lens_profiles = spec.get("lens_profiles", {})
 
+    def lens_candidate(lens):
+        return pick_candidate_fn(ctx, {**spec, "substep": lens, "profile": lens_profiles.get(lens, spec.get("profile"))})
+
     if uncompleted:
-        candidates = {}
-        for lens in uncompleted:
-            profile = lens_profiles.get(lens, spec.get("profile"))
-            if profile not in candidates:
-                candidates[profile] = pick_candidate_fn(ctx, {**spec, "profile": profile})
-            if candidates[profile] is None:
-                return attempt_records, "no_candidate", None
+        candidates = {lens: lens_candidate(lens) for lens in uncompleted}
+        if any(cand is None for cand in candidates.values()):
+            return attempt_records, "no_candidate", None
 
         jobs = []
         target_list_str = "\n".join(f"- {p}" for p in target_paths)
         ctx_list_str = "\n".join(f"- {p}" for p in goldfish_ctx_paths) or "- (none)"
 
         for lens in uncompleted:
-            cand = candidates[lens_profiles.get(lens, spec.get("profile"))]
+            cand = candidates[lens]
             persona_rel, std_rel = EGM_LENS_MAP[lens]
             persona_text = (egm_root / persona_rel).read_text(encoding="utf-8", errors="replace")
             if lens == "comprehension":
@@ -388,7 +387,7 @@ def _run_egm_docs(
         return attempt_records, "done", None
 
     # Synthesize all completed lenses
-    cand = pick_candidate_fn(ctx, {**spec, "profile": lens_profiles.get("synth", spec.get("profile"))})
+    cand = lens_candidate("synth")
     if cand is None:
         return attempt_records, "no_candidate", None
 
