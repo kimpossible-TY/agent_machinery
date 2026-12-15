@@ -163,6 +163,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))
         self.assertEqual(assign("/dev/null")["status"], "error")
+        for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
+            sample = _sample_catalog()
+            sample["profiles"][0][key] = -1
+            path.write_text(json.dumps(sample))
+            self.assertEqual(assign(str(path))["status"], "error")
+            self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": str(path)},
+                                                     candidates, 1000), ([], []))
 
     def test_dispatch_rechecks_stored_profile_and_shell_access(self):
         from math_runner.state_machine import _pick_dispatch_candidate

@@ -1944,6 +1944,11 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         allowed = ctx["fixed_review_profiles"]
         disabled_profiles.update(ctx.get("fixed_review_timers", {}))
         disabled_profiles.update(ctx.get("fixed_review_ineligible", []))
+        # A reused ID cannot authorize a different model or quota group.
+        for saved in ctx.get("candidates", []):
+            route = allowed.get(saved["id"])
+            if route is None or any(saved.get(key) != value for key, value in route.items()):
+                disabled_profiles.add(saved["id"])
         ctx = dict(ctx, resolved_catalog_path=ctx["fixed_review_catalog"],
                    candidates=[allowed[c["id"]] for c in ctx.get("candidates", []) if c["id"] in allowed],
                    active_candidate_idx=0)
@@ -2440,7 +2445,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
         profiles = _load_catalog_dict({"catalog_path": str(output)}).get("profiles", [])
-        required = set(ctx.get("selector_input", {}).get("required_tools", []))
+        # Fixed reviews use the same baseline as the catalog's review defaults.
+        required = {"repository", "shell"}
         ctx["fixed_review_ineligible"] = [
             p["id"] for p in profiles if not isinstance(p.get("tools"), list) or not required.issubset(p["tools"])
         ]

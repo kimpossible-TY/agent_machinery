@@ -344,7 +344,9 @@ def _selector_catalog(path, run_dir):
         if (not all(isinstance(entry[key], str) and entry[key].strip()
                     for key in ("id", "model", "executor", "quota_group", "environment", "effort"))
                 or not isinstance(entry["tools"], list)
-                or not all(isinstance(tool, str) for tool in entry["tools"])
+                or not all(isinstance(tool, str) and tool.strip() for tool in entry["tools"])
+                or any(type(entry[key]) is not int or entry[key] < 0
+                       for key in ("capability_tier", "usage_rank", "latency_rank", "priority"))
                 or type(entry.get("fallback_only", False)) is not bool
                 or entry["availability"] not in ("available", "unavailable", "blocked", "disabled", "unknown")):
             raise ValueError("invalid math profile")

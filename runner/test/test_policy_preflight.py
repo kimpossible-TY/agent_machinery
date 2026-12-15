@@ -552,7 +552,7 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_deferred_pin_waits_for_both_profile_and_group(self):
         spec = {"role": "reviewer", "profile": "standard"}
-        ctx = {"candidates": [{"id": "standard", "quota_group": "shared"}],
+        ctx = {"candidates": [{"id": "standard", "quota_group": "shared", "model": "fresh"}],
                "fixed_review_profiles": {"standard": {"id": "standard", "quota_group": "shared", "model": "fresh"}}, "fixed_review_catalog": str(self.catalog),
                "fixed_review_timers": {"standard": 1600}, "runtime_cooldowns": {"shared": 1500},
                "blocked_quota_groups": ["shared"]}
@@ -561,6 +561,8 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
         ctx["fixed_review_timers"] = {}
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec)["model"], "fresh")
+        ctx["fixed_review_profiles"]["standard"]["model"] = "replacement"
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
 
     def test_lens_pin_keeps_delegation_for_unpinned_jobs(self):
         spec = {"role": "docs-auditor", "strategy": "egm-docs", "lens_profiles": {"style": "fixed"},

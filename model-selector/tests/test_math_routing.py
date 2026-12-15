@@ -73,6 +73,17 @@ class MathRoutingTests(unittest.TestCase):
         self.assertEqual(cli.current_candidates(self.task, self.catalog, candidates, result["assessment"]),
                          candidates[1:] + candidates[:1])
 
+    def test_review_pin_waits_without_math_intent(self):
+        self.task.update(requested_profile="standard", routing_intent="review")
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"standard": {"blocked_until": 1500}}}
+        for now in (1000, 1500, 1200):
+            result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=now)
+            if now < 1500:
+                self.assertEqual(result["quota_resets"], [1500])
+            else:
+                self.assertEqual(result["selection"]["id"], "standard")
+
     def test_cached_math_uses_active_peer_until_primary_recovers(self):
         self.task.update(routing_intent="math")
         def assign(now, profiles):

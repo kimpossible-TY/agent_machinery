@@ -151,7 +151,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
-                if readiness and task.get("routing_intent") == "math":
+                if readiness and (task.get("requested_profile") or task.get("routing_intent") == "math"):
                     pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
                     if selected["id"] in cooling:
@@ -193,7 +193,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
-        if result["status"] == "unavailable" and task.get("routing_intent") == "math" and readiness:
+        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task.get("routing_intent") == "math"):
             cooling = _deadlines(readiness, catalog["profiles"], now)
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
