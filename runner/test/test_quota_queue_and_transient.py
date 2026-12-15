@@ -188,6 +188,8 @@ exit 1""",
             self.assertEqual(after2["context"]["active_candidate_idx"], 1)
             restarted = {**after2["context"], "active_candidate_idx": 0}
             self.assertEqual(state_machine._pick_next_candidate(restarted)[0], 1)
+            pin = {"role": "code-reviewer", "profile": cands[0]["id"]}
+            self.assertEqual(state_machine._pick_verifier_candidate(restarted, pin), cands[0])
             self.assertEqual(after2["context"].get("blocked_quota_groups", []), [])
             mock_readiness.assert_not_called()
 
@@ -328,7 +330,7 @@ exit 1""",
         )
 
         cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=2)
-        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=lambda cfg, packet, *_: (0, json.loads(packet.read_text()), "")), \
              patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
             # 1st timeout: 0-byte hang on opencode-ergo -> skips ahead to different executor (agy-neon-high).
             with patch.object(state_machine, "run_cli", return_value=zero_timeout_res):
@@ -340,7 +342,7 @@ exit 1""",
                 [c["id"] for c in after1["context"]["candidates"]],
                 ["opencode-ergo", "agy-neon-high", "opencode-hydrogen-high"],
             )
-            self.assertIn("opencode-ergo", after1["context"]["disabled_profiles"])
+            self.assertIn("opencode-ergo", after1["context"]["exhausted_workers"])
             mock_readiness.assert_not_called()
 
             # 2nd timeout: partial output on agy-neon-high -> falls back to remaining opencode-hydrogen-high.

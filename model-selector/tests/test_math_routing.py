@@ -49,7 +49,8 @@ class MathRoutingTests(unittest.TestCase):
         readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
                      "profiles": {"standard": {"blocked_until": 1500}}}
         for now in (1000, 1500):
-            result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=now)
+            with patch.object(cli.time, "time", side_effect=[now, 1800, 1800, 1800]):
+                result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness)
             with closing(sqlite3.connect(self.state)) as db:
                 digest, row = db.execute("SELECT digest, result FROM assignments").fetchone()
             self.assertTrue(valid_assignment(self.task["task_id"], digest, result))
@@ -61,6 +62,16 @@ class MathRoutingTests(unittest.TestCase):
             self.assertEqual(result["candidate_order"], ["standard", "deep"])
             key = "deferred_fallbacks" if now == 1000 else "fallbacks"
             self.assertEqual(result[key][0]["id"], "standard")
+
+    def test_dispatch_demotes_newly_paid_route(self):
+        self.task.update(routing_intent="math")
+        result = self.route()
+        candidates = [result["selection"], *result["fallbacks"]]
+        self.assertGreater(len(candidates), 1)
+        for profile in self.catalog["profiles"]:
+            profile["fallback_only"] = profile["id"] == candidates[0]["id"]
+        self.assertEqual(cli.current_candidates(self.task, self.catalog, candidates, result["assessment"]),
+                         candidates[1:] + candidates[:1])
 
     def test_cached_math_order_survives_priority_change(self):
         self.task.update(routing_intent="math")

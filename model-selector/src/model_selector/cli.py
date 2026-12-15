@@ -88,7 +88,8 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
         if all(profile[key] == candidate.get(key) for key in
                ("id", "executor", "model", "effort", "environment", "quota_group")):
             current.append(candidate)
-    return current
+    pin = task.get("requested_profile")
+    return sorted(current, key=lambda c: c["id"] != pin and bool(profiles[c["id"]].get("fallback_only")))
 
 
 def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
@@ -99,8 +100,7 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
     active = current_candidates(task, catalog, peers, assessment, fallback_ids=ids)
     available = {**result, "fallbacks": active}
     if ids and readiness:
-        clock = int(time.time()) if now is None else now
-        cooling = _deadlines(readiness, peers, clock)
+        cooling = _deadlines(readiness, peers, now)
         if cooling:
             recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()))
             eligible_peers = current_candidates(task, recovered, peers, assessment, fallback_ids=ids)
@@ -119,6 +119,7 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
 
 
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
+    now = int(time.time()) if now is None else now
     raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
@@ -151,8 +152,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                                          fallback_ids=fallback_ids)
             if selected not in current:
                 if readiness and task.get("routing_intent") == "math":
-                    clock = int(time.time()) if now is None else now
-                    until = _deadlines(readiness, [selected], clock).get(selected["id"])
+                    until = _deadlines(readiness, [selected], now).get(selected["id"])
                     if until and current_candidates(task, resolve_catalog(raw_catalog, readiness, now=until),
                                                     [selected], assessment):
                         return {"task_id": task["task_id"], "status": "unavailable",
@@ -178,8 +178,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 if not live:
                     result["simulation"] = True
         if result["status"] == "unavailable" and task.get("routing_intent") == "math" and readiness:
-            clock = int(time.time()) if now is None else now
-            cooling = _deadlines(readiness, catalog["profiles"], clock)
+            cooling = _deadlines(readiness, catalog["profiles"], now)
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
                 # Replay the same local decision, without another API call or assignment.
@@ -189,8 +188,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         if result["status"] == "assigned":
             math = task.get("routing_intent") == "math"
             if math and readiness:
-                clock = int(time.time()) if now is None else now
-                cooling = _deadlines(readiness, catalog["profiles"], clock)
+                cooling = _deadlines(readiness, catalog["profiles"], now)
                 if cooling:
                     recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
                     # Apply the identical rubric and pin without making another model call.
@@ -332,7 +330,8 @@ def main(argv=None):
             if cooling:
                 # Re-evaluate all other restrictions with only the timers expired.
                 recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values())))
-                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"]}
+                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
+                                        "quota_group": c["quota_group"]}
                                        for c in recovered["candidates"] if c["id"] in cooling]
             print(json.dumps(result))
             return 0
@@ -353,7 +352,9 @@ def main(argv=None):
                     recovered = resolve_catalog(raw_cat, readiness, now=max(cooling.values()))
                     peers = current_candidates(packet["task"], recovered, packet["candidates"], packet["assessment"],
                                                fallback_ids=packet.get("assigned_fallback_ids", []))
-                    result["quota_resets"] = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
+                    result["cooldowns"] = [{"id": c["id"], "quota_group": c["quota_group"],
+                                            "until": cooling[c["id"]]} for c in peers if c["id"] in cooling]
+                    result["quota_resets"] = sorted({row["until"] for row in result["cooldowns"]})
                 else:
                     result["quota_resets"] = []
             print(json.dumps(result))

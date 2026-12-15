@@ -389,6 +389,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 resolved_catalog_sha=None,
             )
             recovered = [c for c in candidates if c in fresh.get("candidates", [])]
+            paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
+            recovered.sort(key=lambda c: c["id"] in paid)
             for group, until in runtime.items():
                 resets[group] = max(until, resets.get(group, 0))
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],

@@ -140,11 +140,12 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     permanent = set(ctx.get("blocked_quota_groups", [])) - set(timers)
     allowed = [c for c in candidates + deferred
                if c["quota_group"] not in permanent and c["id"] not in ctx.get("disabled_profiles", [])]
+    rank = {pid: i for i, pid in enumerate(ctx.get("candidate_order", []))}
+    allowed.sort(key=lambda c: rank.get(c["id"], len(rank)))
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
     )
     if deferred or ctx.get("candidate_order"):
-        rank = {pid: i for i, pid in enumerate(ctx.get("candidate_order", []))}
         candidates = [*candidates, *(c for c in deferred if c in current)]
         candidates.sort(key=lambda c: rank.get(c["id"], len(rank)))
         ctx["candidates"] = candidates
@@ -156,10 +157,12 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
         ctx["active_candidate_idx"] = 0
     ctx["runtime_cooldowns"] = {g: t for g, t in timers.items() if t > now}
     ctx["quota_resets"] = resets
-    eligible = {c["id"] for c in current}
-    excluded = {c["id"] for c in candidates} - eligible
-    disabled = set(ctx.get("disabled_profiles") or []) | excluded
-    return _pick_next_candidate(dict(ctx, disabled_profiles=disabled))
+    positions = {c["id"]: i for i, c in enumerate(candidates)}
+    for candidate in current:
+        if candidate["id"] in positions and candidate["quota_group"] not in ctx.get("blocked_quota_groups", []):
+            ctx["active_candidate_idx"] = positions[candidate["id"]]
+            return ctx["active_candidate_idx"], candidate
+    return None, None
 
 
 def _load_lexicon_guidance(

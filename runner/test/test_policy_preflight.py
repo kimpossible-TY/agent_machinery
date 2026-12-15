@@ -543,6 +543,13 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
 
+    def test_group_extension_supersedes_worker_and_review_timers(self):
+        row = {"id": "peer", "quota_group": "shared", "until": 1100}
+        response = {"candidates": [], "cooldowns": [row], "quota_resets": [1100]}
+        ctx = {"runtime_cooldowns": {"shared": 1200}, "verifier_selections": {"review": response}}
+        self.assertEqual(state_machine._worker_resets(ctx, response, 1000), [1200])
+        self.assertEqual(state_machine._verifier_resets(ctx, [{"role": "review", "selection": {}}], 1000), [1200])
+
     def test_deferred_pin_waits_for_both_profile_and_group(self):
         spec = {"role": "reviewer", "profile": "standard"}
         ctx = {"candidates": [{"id": "standard", "quota_group": "shared"}],

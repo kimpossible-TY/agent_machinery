@@ -1019,7 +1019,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input = dict(ctx["selector_input"])
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    delegated = bool(ctx.get("verification_specs")) and all(
+    delegated = any(
         spec.get("selection") for spec in ctx.get("verification_specs", [])
     )
     if ctx.get("review_only") and ("verification_policy" in ctx or delegated) and all(
@@ -1529,7 +1529,7 @@ def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[in
     candidates = ctx.get("candidates", [])
     start = ctx.get("active_candidate_idx", 0)
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
-    disabled_profiles = set(ctx.get("disabled_profiles", []))
+    disabled_profiles = set(ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", []))
     for idx in range(start, len(candidates)):
         cand = candidates[idx]
         if eligible_ids is not None and cand["id"] not in eligible_ids:
@@ -1553,10 +1553,15 @@ def _expire_runtime_groups(ctx, now):
 
 def _worker_resets(ctx, checked, now):
     timers = ctx.get("runtime_cooldowns", {})
-    disabled = ctx.get("disabled_profiles", [])
+    disabled = ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])
     deadlines = {timers[c["quota_group"]] for c in checked["candidates"]
                  if c["environment"] == "local" and c["id"] not in disabled and c["quota_group"] in timers}
-    return sorted(t for t in deadlines.union(checked.get("quota_resets", [])) if t > now)
+    if "cooldowns" in checked:
+        deadlines.update(max(row["until"], timers.get(row["quota_group"], 0))
+                         for row in checked["cooldowns"] if row["id"] not in disabled)
+    else:
+        deadlines.update(checked.get("quota_resets", []))
+    return sorted(t for t in deadlines if t > now)
 
 
 def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -1579,7 +1584,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             else fix_tier_override
         )
     local = [c for c in ctx["candidates"] if c["environment"] == "local"
-             and c["id"] not in ctx.get("disabled_profiles", [])]
+             and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
     packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
                                        "assessment": dispatch_assessment, "include_quota_resets": True,
                                        "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
@@ -1593,7 +1598,13 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
     # A higher priority profile can recover between attempts.
     ctx["active_candidate_idx"] = 0
-    idx, cand = _pick_next_candidate(ctx, eligible_ids)
+    positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
+    idx = next((positions[c["id"]] for c in current["candidates"]
+                if c["id"] in positions and c["id"] in eligible_ids
+                and c["id"] not in ctx.get("exhausted_workers", [])
+                and c["id"] not in ctx.get("disabled_profiles", [])
+                and c["quota_group"] not in ctx.get("blocked_quota_groups", [])), None)
+    cand = ctx["candidates"][idx] if idx is not None else None
     if idx is not None:
         ctx["active_candidate_idx"] = idx
     if cand is None:
@@ -1750,15 +1761,15 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_record=attempt_rec,
                 now=finished_at,
             )
-        ctx.setdefault("disabled_profiles", []).append(cand["id"])
+        ctx.setdefault("exhausted_workers", []).append(cand["id"])
         return fallback("transient_error_fallback_from", "transient_error_all_candidates_exhausted")
 
     if res.status == "timed_out":
         zero_output = _is_zero_output_timeout(res)
-        disabled = list(ctx.get("disabled_profiles", []))
+        disabled = list(ctx.get("exhausted_workers", []))
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
+        ctx["exhausted_workers"] = disabled
         ctx["active_candidate_idx"] = idx + 1
 
         timeout_fallbacks = int(ctx.get("timeout_fallbacks", 0))
@@ -1964,7 +1975,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         review_cand = _pick_review_preference_candidate(ctx, blocked_groups, disabled_profiles)
         if review_cand is not None:
             return review_cand
-    _, cand = _pick_next_candidate(ctx)
+    _, cand = _pick_next_candidate(dict(ctx, exhausted_workers=[], active_candidate_idx=0))
     return cand
 
 
@@ -2352,7 +2363,7 @@ def _verifier_resets(ctx, specs, now):
             if row.get("id") not in disabled and (not needs_jobs or row["executor"] == "opencode"):
                 # A timer can expire during an attempt. Request an immediate
                 # refresh on resume rather than interpreting stale results as denial.
-                resets.add(max(now, row["until"]))
+                resets.add(max(now, row["until"], timers.get(row.get("quota_group"), 0)))
     return sorted(resets)
 
 
@@ -3268,6 +3279,8 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
+    ctx.pop("exhausted_workers", None)
+    ctx.pop("transient_retries", None)
     if ctx.get("verifier_selections"):
         reviewers = {}
         for attempt in reversed(store.list_step_attempts(conn, run["run_id"])):
