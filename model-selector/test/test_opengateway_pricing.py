@@ -71,7 +71,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
             profiles["opencode-ember"],
             dict(template, id="opencode-deepseek-ultrafast", model="opengateway/deepseek/deepseek-v4.1-flash-ultrafast"),
             dict(template, id="opencode-ergo-ultrafast", model="opengateway/amazon/ergo-1.0-ultrafast"),
-            profiles["codex-sol"],
+            profiles["codex-sol-62"],
         ]
         self.local_catalog = {
             "version": "synthetic-price-fixture", "profiles": mixed,
@@ -100,7 +100,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
         cat = self._activated()
         reordered = resolve_catalog(cat, None, pricing=promo_snap)
         impl = reordered["routing_preferences"]["implementation"]
-        self.assertEqual(impl[:4], ["opencode-ember", "opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-sol"])
+        self.assertEqual(impl[:4], ["opencode-ember", "opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-sol-62"])
         self.assertIn("+ogprice:", reordered["version"])
 
         task = {**self.base_task, "routing_intent": "implementation"}
@@ -116,7 +116,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
         reverted = resolve_catalog(cat, None, pricing=post_promo_snap)
         self.assertEqual(
             reverted["routing_preferences"]["implementation"][:4],
-            ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-sol"],
+            ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-sol-62"],
         )
         res_post = route(task, reverted, _decision_tier2())
         self.assertEqual(res_post["selection"]["id"], "opencode-ember")
@@ -127,7 +127,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
             fetched_at=1000,
         )
         # Only deepseek-ultrafast is verified available (e.g. API key not yet scoped for Ergo).
-        cat = self._activated({"opencode-deepseek-ultrafast", "codex-sol"})
+        cat = self._activated({"opencode-deepseek-ultrafast", "codex-sol-62"})
         reordered = resolve_catalog(cat, None, pricing=promo_snap)
         res = route({**self.base_task, "routing_intent": "implementation"}, reordered, _decision_tier2())
         self.assertEqual(res["selection"]["id"], "opencode-deepseek-ultrafast")

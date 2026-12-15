@@ -140,6 +140,15 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(repair_task["task_id"], repair_task_again["task_id"])
 
+    def test_local_math_catalog_requires_current_readiness(self):
+        path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), now=1000,
+        )
+        self.assertEqual(result.get("error"), "no_available_profiles")
+
     def test_math_order_uses_catalog_and_keeps_paid_fallback_last(self):
         cat_path = self.case_dir / "math-catalog.json"
         catalog = _sample_catalog()

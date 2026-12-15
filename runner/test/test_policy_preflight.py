@@ -251,6 +251,26 @@ class PolicyPreflightTests(unittest.TestCase):
             profile["availability"] = "available"
         self.catalog.write_text(json.dumps(catalog))
 
+    def test_escalation_keeps_paid_fallback_last_and_reuses_eligible_reviewers(self):
+        self.use_local_routes()
+        by_id = {p["id"]: p for p in json.loads(self.catalog.read_text())["profiles"]}
+        eco, neon, paid, sol = (by_id[k] for k in (
+            "opencode-deepseek-eco", "agy-neon-xhigh", "opencode-openai-sol", "codex-sol-62-deep"))
+        spec = {"role": "code-reviewer", "selection": {}}
+        response = {"candidates": [sol, eco]}
+        ctx = {"catalog_path": str(self.catalog), "candidates": [eco, neon, paid],
+               "last_exec_profile_id": eco["id"], "verifier_selections": {"code-reviewer": response}}
+        for retry in (1, 2):
+            with patch.object(store, "commit_step", side_effect=lambda *a, **kw: kw):
+                ctx = state_machine._handle_fix_loop(None, None, {
+                    "run_id": "fixture", "retry_count": retry, "context": ctx,
+                }, lambda: 1000)["context"]
+            self.assertEqual(ctx["candidates"], [neon, eco, paid])
+            response["candidates"] = [eco, sol]
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
+        response["candidates"] = [eco]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), eco)
+
     def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
         self.use_local_routes()
         self.set_policy(pr_commands=["true"])

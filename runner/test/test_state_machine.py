@@ -139,7 +139,7 @@ class StateMachineIntegrationTests(unittest.TestCase):
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            rpath = _seed_readiness(root, ["codex-sol"])
+            rpath = _seed_readiness(root, ["codex-sol-62"])
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps(_make_decision()), encoding="utf-8")
 

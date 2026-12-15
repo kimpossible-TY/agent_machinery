@@ -60,8 +60,8 @@ class ReadinessFeedbackTests(unittest.TestCase):
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            # Catalog has codex-sol, codex-terra (both chatgpt-primary) and agy-neon-high (google-primary).
-            rpath = _seed_readiness(root, ["codex-sol", "codex-terra", "agy-neon-high", "agy-neon-xhigh"], now=1000)
+            # Catalog has codex-sol-62, codex-terra (both chatgpt-primary) and agy-neon-high (google-primary).
+            rpath = _seed_readiness(root, ["codex-sol-62", "codex-terra", "agy-neon-high", "agy-neon-xhigh"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({
@@ -157,7 +157,7 @@ print(json.dumps({{
                 db_path = root / "runner.sqlite3"
                 sdir = root / "rstate"
 
-                # Task 1: selector picks codex-sol (quality), hits 429, skips codex-terra (same chatgpt-primary),
+                # Task 1: selector picks codex-sol-62 (quality), hits 429, skips codex-terra (same chatgpt-primary),
                 # falls back to agy-neon-high, updates readiness.local.json, and reaches DONE!
                 c1, r1 = self._run_cli([
                     "--db", str(db_path), "--state-dir", str(sdir),
@@ -312,7 +312,7 @@ print(json.dumps({{
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            rpath = _seed_readiness(root, ["codex-sol", "opencode-openai-sol"], now=1000)
+            rpath = _seed_readiness(root, ["codex-sol-62", "opencode-openai-sol"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({

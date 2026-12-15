@@ -8,13 +8,17 @@ underlying model when choosing an independent reviewer.
 | --- | --- | --- | --- | --- |
 | `opencode-ember` | `meta/muse-ember-1.1` | default | 2 | meta-api |
 | `opencode-deepseek-eco` | `opengateway/deepseek/deepseek-v4.1-flash-eco` | default | 2 | opengateway |
-| `codex-sol` | `gpt-6.2-sol` | high | 3 | chatgpt-primary |
-| `codex-sol-deep` | `gpt-6.2-sol` | xhigh | 3 | chatgpt-primary |
+| `codex-sol-62` | `gpt-6.2-sol` | high | 3 | chatgpt-primary |
+| `codex-sol-62-deep` | `gpt-6.2-sol` | xhigh | 3 | chatgpt-primary |
 | `opencode-openai-sol` | `openai/gpt-6.2-sol` | default | 3 | openai-api, fallback only |
 | `agy-neon-high` | `gemini-4-neon-high` | high | 3 | google-primary |
 | `opencode-neon-high` | `google/antigravity-gemini-4-neon-high` | model-defined | 3 | google-primary |
 | `agy-neon-xhigh` | `gemini-4-neon-xhigh` | xhigh | 3 | google-primary |
 | `opencode-neon-xhigh` | `google/antigravity-gemini-4-neon-xhigh` | model-defined | 3 | google-primary |
+
+For migration, replace pins to `codex-sol` and `codex-sol-deep` with `codex-sol-62` and
+`codex-sol-62-deep` after checking each new route. Old Sol readiness records stay
+bound to 6.1. Recheck both profiles before enabling them.
 
 Eco is an OpenGateway alias. Its ID does not pin a dated checkpoint. Register
 `deepseek/deepseek-v4.1-flash-eco` under the existing OpenCode `opengateway`

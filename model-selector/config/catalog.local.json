@@ -1,26 +1,27 @@
 {
   "version": "local-candidates-2026-12-15-v9",
   "infer_intent": true,
+  "require_verified_math_profiles": true,
   "readiness_note": "Registry IDs do not establish execution readiness. Verify each route separately in the local overlay. Eco is a rolling alias. OpenCode Sol on openai-api is fallback-only.",
   "routing_preferences": {
     "routine": [
       "opencode-ember",
       "opencode-deepseek-eco",
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high"
     ],
     "implementation": [
       "opencode-deepseek-eco",
       "opencode-ember",
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high",
       "opencode-openai-sol"
     ],
     "debugging": [
       "opencode-deepseek-eco",
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high",
       "opencode-ember",
@@ -30,13 +31,13 @@
       "opencode-deepseek-eco",
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-sol",
+      "codex-sol-62",
       "opencode-ember",
       "opencode-openai-sol"
     ],
     "deep_reasoning": [
-      "codex-sol-deep",
-      "codex-sol",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "agy-neon-high",
@@ -48,13 +49,13 @@
       "opencode-neon-high",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
-      "codex-sol",
-      "codex-sol-deep",
+      "codex-sol-62",
+      "codex-sol-62-deep",
       "opencode-openai-sol"
     ],
     "review": [
       "opencode-deepseek-eco",
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high",
       "opencode-ember",
@@ -66,14 +67,14 @@
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "opencode-deepseek-eco",
-      "codex-sol",
+      "codex-sol-62",
       "opencode-openai-sol"
     ],
     "math": [
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-sol-deep",
+      "codex-sol-62-deep",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "opencode-deepseek-eco",
@@ -85,22 +86,22 @@
       "opencode-deepseek-eco",
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-sol"
+      "codex-sol-62"
     ],
     "structure": [
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-sol-deep",
-      "codex-sol",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "opencode-openai-sol"
     ],
     "code-tester": [
       "opencode-deepseek-eco",
       "opencode-ember",
-      "codex-sol-deep",
-      "codex-sol",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "agy-neon-high",
@@ -109,8 +110,8 @@
     ],
     "code-reviewer": [
       "opencode-deepseek-eco",
-      "codex-sol-deep",
-      "codex-sol",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "agy-neon-high",
@@ -125,8 +126,8 @@
       "opencode-neon-xhigh",
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-sol-deep",
-      "codex-sol",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "opencode-openai-sol"
     ]
   },
@@ -197,7 +198,7 @@
   },
   "profiles": [
     {
-      "id": "codex-sol",
+      "id": "codex-sol-62",
       "executor": "codex",
       "model": "gpt-6.2-sol",
       "effort": "high",
@@ -215,7 +216,7 @@
       "family": "sol"
     },
     {
-      "id": "codex-sol-deep",
+      "id": "codex-sol-62-deep",
       "executor": "codex",
       "model": "gpt-6.2-sol",
       "effort": "xhigh",

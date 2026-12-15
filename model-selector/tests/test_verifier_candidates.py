@@ -46,8 +46,8 @@ class SpecialtyRoutesTests(unittest.TestCase):
         for role, strategy, intent, expected in [
             ("code-tester", "standard", None, "opencode-ember"),
             ("code-tester", "code-test-isolated", None, "opencode-deepseek-eco"),
-            ("code-tester", "code-test-isolated", "math", "codex-sol"),
-            ("code-reviewer", "standard", "math", "codex-sol"),
+            ("code-tester", "code-test-isolated", "math", "codex-sol-62"),
+            ("code-reviewer", "standard", "math", "codex-sol-62"),
             ("code-reviewer", "standard", "analysis", "agy-neon-high"),
             ("code-reviewer", "standard", None, "opencode-deepseek-eco"),
             ("docs-auditor", "standard", None, "opencode-ember"),
@@ -63,18 +63,18 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.assertEqual(first("implementation"), {
             "comprehension": "opencode-ember", "style": "opencode-ember",
             "zoom-out": "agy-neon-high", "structural": "agy-neon-high",
-            "design": "codex-sol", "implementation-readiness": "opencode-deepseek-eco",
-            "codebase-details": "opencode-deepseek-eco", "synth": "codex-sol-deep",
+            "design": "codex-sol-62", "implementation-readiness": "opencode-deepseek-eco",
+            "codebase-details": "opencode-deepseek-eco", "synth": "codex-sol-62-deep",
         })
-        math = first("math", "codex-sol")
-        self.assertEqual(math["codebase-details"], "codex-sol")
-        self.assertEqual(math["implementation-readiness"], "codex-sol")
+        math = first("math", "codex-sol-62")
+        self.assertEqual(math["codebase-details"], "codex-sol-62")
+        self.assertEqual(math["implementation-readiness"], "codex-sol-62")
         self.assertEqual(math["synth"], "agy-neon-xhigh")
-        review = self.select("code-reviewer", intent="math", worker_profile="codex-sol-deep")
+        review = self.select("code-reviewer", intent="math", worker_profile="codex-sol-62-deep")
         self.assertEqual(review["candidates"][0]["id"], "agy-neon-high")
-        solo = self.select("docs-auditor", "egm-docs", "math", worker_profile="codex-sol",
+        solo = self.select("docs-auditor", "egm-docs", "math", worker_profile="codex-sol-62",
                            blocked_groups=["google-primary"])
-        self.assertEqual(solo["substeps"]["synth"][0], "codex-sol-deep")
+        self.assertEqual(solo["substeps"]["synth"][0], "codex-sol-62-deep")
 
     def test_substep_order_never_expands_authority(self):
         # Exclude a profile from the role, another by tool and two more by group / ID.

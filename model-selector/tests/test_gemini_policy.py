@@ -52,7 +52,7 @@ class GeminiPolicyTests(unittest.TestCase):
         eco = by_id["opencode-deepseek-eco"]
         self.assertEqual(eco["model"], "opengateway/deepseek/deepseek-v4.1-flash-eco")
         self.assertEqual((eco["capability_tier"], eco["quota_group"]), (2, "opengateway"))
-        for pid in ("codex-sol", "codex-sol-deep"):
+        for pid in ("codex-sol-62", "codex-sol-62-deep"):
             self.assertEqual(by_id[pid]["model"], "gpt-6.2-sol")
         for order in self.local_catalog["routing_preferences"].values():
             self.assertTrue(set(order) <= by_id.keys())
@@ -90,15 +90,15 @@ class GeminiPolicyTests(unittest.TestCase):
         catalog = self.activated_catalog()
         cases = [
             ("routine", 1, ["opencode-ember", "opencode-deepseek-eco"]),
-            ("implementation", 2, ["opencode-deepseek-eco", "opencode-ember", "codex-sol"]),
-            ("implementation", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
-            ("debugging", 2, ["opencode-deepseek-eco", "codex-sol"]),
+            ("implementation", 2, ["opencode-deepseek-eco", "opencode-ember", "codex-sol-62"]),
+            ("implementation", 3, ["codex-sol-62", "agy-neon-high", "opencode-neon-high"]),
+            ("debugging", 2, ["opencode-deepseek-eco", "codex-sol-62"]),
             ("refactoring", 2, ["opencode-deepseek-eco", "agy-neon-high"]),
-            ("review", 3, ["codex-sol", "agy-neon-high", "opencode-neon-high"]),
-            ("math", 2, ["codex-sol", "agy-neon-high"]),
+            ("review", 3, ["codex-sol-62", "agy-neon-high", "opencode-neon-high"]),
+            ("math", 2, ["codex-sol-62", "agy-neon-high"]),
             ("analysis", 2, ["agy-neon-high", "opencode-neon-high"]),
             ("documentation", 1, ["opencode-ember", "opencode-deepseek-eco"]),
-            ("deep_reasoning", 3, ["codex-sol-deep", "codex-sol"]),
+            ("deep_reasoning", 3, ["codex-sol-62-deep", "codex-sol-62"]),
         ]
         for intent, tier, expected in cases:
             with self.subTest(intent=intent, tier=tier):
@@ -112,8 +112,8 @@ class GeminiPolicyTests(unittest.TestCase):
     def test_bilingual_goal_hints_are_secondary_to_explicit_intent_and_hard_filters(self):
         catalog = self.activated_catalog()
         for goal, expected, intent in (
-            ("수치해석 PDE 구현", "codex-sol", "math"),
-            ("이 알고리즘의 수렴성을 증명해줘", "codex-sol", "math"),
+            ("수치해석 PDE 구현", "codex-sol-62", "math"),
+            ("이 알고리즘의 수렴성을 증명해줘", "codex-sol-62", "math"),
             ("Analyze the repository", "agy-neon-high", "analysis"),
             ("저장소 구조 분석", "agy-neon-high", "analysis"),
             ("오탈자 수정", "opencode-ember", "routine"),
@@ -242,7 +242,7 @@ class GeminiPolicyTests(unittest.TestCase):
         self.assertEqual(explicit_og["selection"]["id"], "opencode-deepseek-eco")
         self.assertEqual(explicit_og["reason_codes"], ["user_selected_profile"])
         og_fb_ids = [f["id"] for f in explicit_og["fallbacks"]]
-        self.assertIn("codex-sol", og_fb_ids)
+        self.assertIn("codex-sol-62", og_fb_ids)
         self.assertIn("agy-neon-high", og_fb_ids)
         self.assertNotIn("opencode-ergo", og_fb_ids)
         self.assertNotIn("codex-luna", og_fb_ids)
@@ -286,7 +286,7 @@ class GeminiPolicyTests(unittest.TestCase):
 
         codex_partial = {**catalog, "profiles": [p for p in catalog["profiles"] if p["executor"] == "codex"]}
         codex_res = route({**self.base_task, "routing_intent": "implementation"}, codex_partial, decision_for_tier(2))
-        self.assertEqual(codex_res["selection"]["id"], "codex-sol")
+        self.assertEqual(codex_res["selection"]["id"], "codex-sol-62")
 
         with self.assertRaises(InvalidInput):
             route({**self.base_task, "routing_intent": "   "}, catalog, decision_for_tier(1))

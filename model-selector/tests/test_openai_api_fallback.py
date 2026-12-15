@@ -67,11 +67,11 @@ class OpenCodeOpenAiApiFallbackTests(unittest.TestCase):
         self.assertNotIn("opencode-openai-astra", checks)
 
     def test_subscription_codex_runs_first_and_falls_back_to_opencode_openai_api(self):
-        cat = self._activate({"codex-sol", "codex-sol-deep", "opencode-openai-sol"})
+        cat = self._activate({"codex-sol-62", "codex-sol-62-deep", "opencode-openai-sol"})
 
         normal = route({**self.base_task, "routing_intent": "review"}, cat, _tier3_decision())
         self.assertEqual(normal["status"], "assigned")
-        self.assertEqual(normal["selection"]["id"], "codex-sol")
+        self.assertEqual(normal["selection"]["id"], "codex-sol-62")
         self.assertEqual(normal["selection"]["quota_group"], "chatgpt-primary")
         fb_ids = [f["id"] for f in normal["fallbacks"]]
         self.assertEqual(fb_ids[-1:], ["opencode-openai-sol"])
@@ -97,7 +97,7 @@ class OpenCodeOpenAiApiFallbackTests(unittest.TestCase):
         v_normal = verifier_candidates(cat, "code-reviewer", ["repository", "shell"], [3])
         self.assertEqual(
             [c["id"] for c in v_normal["candidates"]],
-            ["codex-sol-deep", "codex-sol", "opencode-openai-sol"],
+            ["codex-sol-62-deep", "codex-sol-62", "opencode-openai-sol"],
         )
         v_blocked = verifier_candidates(
             cat, "code-reviewer", ["repository", "shell"], [3], blocked_groups=["chatgpt-primary"],

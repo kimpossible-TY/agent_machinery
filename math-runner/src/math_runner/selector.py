@@ -375,11 +375,13 @@ def _resolve_deterministic_catalog_candidates(
     resolved_catalog_sha: str | None,
 ) -> dict:
     profiles_by_id: dict[str, dict] = {}
+    require_verified = False
     math_order = DEFAULT_MATH_PROFILE_ORDER
     cat_source = effective_catalog_path or catalog_path
     if cat_source and Path(cat_source).is_file():
         try:
             cat_data = json.loads(Path(cat_source).read_text(encoding="utf-8"))
+            require_verified = cat_data.get("require_verified_math_profiles", False)
             preferences = cat_data.get("routing_preferences")
             if isinstance(preferences, dict) and isinstance(preferences.get("math"), list):
                 math_order = tuple(pid for pid in preferences["math"] if isinstance(pid, str))
@@ -411,6 +413,8 @@ def _resolve_deterministic_catalog_candidates(
         if not p:
             continue
         avail = p.get("availability")
+        if require_verified and avail != "available":
+            continue
         # Paid/fallback_only profiles require explicit availability="available" unless directly requested.
         if p.get("fallback_only") and pid != profile_id and avail != "available":
             continue
@@ -434,7 +438,7 @@ def _resolve_deterministic_catalog_candidates(
             }
         if not profiles_by_id:
             # Synthesize local fallback if catalog is absent
-            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol")]
+            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol-62")]
         else:
             return {"status": "error", "error": "no_available_profiles"}
 

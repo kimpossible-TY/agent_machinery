@@ -1451,8 +1451,11 @@ def _escalate_exec_candidates(ctx: dict) -> dict | None:
     if not last_id or last_id not in strength:
         return None
     base = strength[last_id]
+    fallback_only = {p["id"] for p in _load_catalog_dict(ctx).get("profiles", [])
+                     if isinstance(p, dict) and p.get("fallback_only") and p.get("id")}
     stronger = sorted(
-        (c for c in candidates if c.get("id") in strength and strength[c["id"]] > base),
+        (c for c in candidates if c.get("id") in strength
+         and c["id"] not in fallback_only and strength[c["id"]] > base),
         key=lambda c: strength[c["id"]],
     )
     if not stronger:
@@ -1917,6 +1920,11 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
             # Substeps may only reorder profiles within the selector's eligible pool.
             by_id = {cand["id"]: cand for cand in candidates}
             candidates = [by_id[pid] for pid in order if pid in by_id]
+        # Reuse the previous reviewer only within the freshly authorized pool.
+        step = spec.get("substep") or "default"
+        prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
+        if prior:
+            candidates = sorted(candidates, key=lambda c: c["id"] != prior)
         for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
@@ -3197,6 +3205,13 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
+    for role, response in ctx.get("verifier_selections", {}).items():
+        pins = {}
+        for step in (None, *response.get("substeps", {})):
+            candidate = _pick_verifier_candidate(ctx, {"role": role, "selection": {}, "substep": step})
+            if candidate and not candidate.get("fallback_only"):
+                pins[step or "default"] = candidate["id"]
+        ctx.setdefault("previous_reviewers", {})[role] = pins
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
     ctx.pop("work_item_verified_checkout", None)

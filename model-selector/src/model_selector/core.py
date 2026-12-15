@@ -297,7 +297,8 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
                 for step in routes if step.startswith(strategy + ".")}
     candidates = ordered(strategy)
     fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
-    return {"candidates": [{k: p[k] for k in fields} for p in candidates],
+    return {"candidates": [{**{k: p[k] for k in fields},
+                            **({"fallback_only": True} if p.get("fallback_only") else {})} for p in candidates],
             **({"substeps": substeps} if substeps else {}),
             **({"routing_intent": routing_intent} if routing_intent else {}),
             "catalog_version": catalog.get("version"),

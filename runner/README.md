@@ -337,7 +337,7 @@ EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지
   "profile": "opencode-deepseek-eco",
   "target_files": ["docs/design.md"],
   "lenses": ["comprehension", "codebase-details"],
-  "lens_profiles": {"codebase-details": "codex-sol"}
+  "lens_profiles": {"codebase-details": "codex-sol-62"}
 }
 ```
 
@@ -575,7 +575,7 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 cd "$AGENT_MACHINERY_ROOT/model-selector"
 PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
   --readiness .state/readiness.local.json \
-  --event set-availability --profile codex-sol \
+  --event set-availability --profile codex-sol-62 \
   --availability available --verified-by operator
 ```
 
