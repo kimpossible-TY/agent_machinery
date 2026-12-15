@@ -43,6 +43,16 @@ def strings(value, name):
     return value
 
 
+VERIFIER_STEPS = {
+    "code-tester": {"standard", "code-test-isolated"},
+    "code-reviewer": {"standard", "code-review-deep", "code-review-deep.finder1",
+                      "code-review-deep.finder2", "code-review-deep.synth"},
+    "docs-auditor": {"standard", "egm-docs", "egm-docs.zoom-out", "egm-docs.comprehension",
+                     "egm-docs.design", "egm-docs.structural", "egm-docs.style",
+                     "egm-docs.implementation-readiness", "egm-docs.codebase-details", "egm-docs.synth"},
+}
+
+
 def validate(task, catalog):
     if not isinstance(task, dict) or not isinstance(catalog, dict):
         raise InvalidInput("task and catalog must be JSON objects")
@@ -93,6 +103,8 @@ def validate(task, catalog):
     for role, steps in routes.items():
         if role not in (routing_prefs or {}) or not isinstance(steps, dict):
             raise InvalidInput("verifier_routes requires an existing role pool")
+        if not steps.keys() <= VERIFIER_STEPS.get(role, set()):
+            raise InvalidInput("unknown verifier_routes strategy or substep")
         for step, choices in steps.items():
             if (not isinstance(step, str) or not step or not isinstance(choices, dict)
                     or "default" not in choices or any(not isinstance(v, str) or v not in routing_prefs

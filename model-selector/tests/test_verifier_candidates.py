@@ -91,6 +91,12 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.assertEqual(empty["candidates"], [])
         self.assertTrue(all(order == [] for order in empty["substeps"].values()))
 
+    def test_unknown_substep_rejected(self):
+        steps = self.catalog["verifier_routes"]["code-reviewer"]
+        steps["code-review-deep.findre2"] = steps.pop("code-review-deep.finder2")
+        with self.assertRaisesRegex(ValueError, "unknown verifier_routes"):
+            resolve_catalog(self.catalog, None)
+
     def test_bad_route_rejected_before_dispatch(self):
         self.catalog["verifier_routes"]["docs-auditor"]["egm-docs.style"]["default"] = "missing"
         with self.assertRaisesRegex(ValueError, "verifier_routes"):

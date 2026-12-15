@@ -261,7 +261,10 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx = {"catalog_path": str(self.catalog), "candidates": [eco, neon, paid],
                "last_exec_profile_id": eco["id"], "verifier_selections": {"code-reviewer": response}}
         for retry in (1, 2):
-            with patch.object(store, "commit_step", side_effect=lambda *a, **kw: kw):
+            history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok"}]
+            with patch.object(store, "list_step_attempts", return_value=history), patch.object(
+                store, "commit_step", side_effect=lambda *a, **kw: kw,
+            ):
                 ctx = state_machine._handle_fix_loop(None, None, {
                     "run_id": "fixture", "retry_count": retry, "context": ctx,
                 }, lambda: 1000)["context"]
@@ -270,6 +273,25 @@ class PolicyPreflightTests(unittest.TestCase):
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
         response["candidates"] = [eco]
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), eco)
+
+    def test_timeout_and_same_family_recheck_preserve_primary_tiers(self):
+        self.use_local_routes()
+        by_id = {p["id"]: p for p in json.loads(self.catalog.read_text())["profiles"]}
+        eco, neon, paid, sol = (by_id[k] for k in (
+            "opencode-deepseek-eco", "agy-neon-xhigh", "opencode-openai-sol", "codex-sol-62-deep"))
+        role = "code-reviewer"
+        ctx = {"catalog_path": str(self.catalog), "last_exec_profile_id": eco["id"],
+               "previous_reviewers": {role: {"default": eco["id"]}},
+               "verifier_selections": {role: {"candidates": [sol, eco, paid]}}}
+        self.assertEqual(state_machine._timeout_order(ctx, [sol, neon, paid], "codex"), [neon, sol, paid])
+        spec = {"role": role, "selection": {}}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
+        ctx["last_exec_profile_id"] = "codex-sol-62"
+        ctx["previous_reviewers"][role]["default"] = sol["id"]
+        ctx["verifier_selections"][role]["candidates"] = [eco, sol, neon, paid]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), neon)
+        ctx["previous_reviewers"][role]["finder1"] = sol["id"]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), sol)
 
     def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
         self.use_local_routes()

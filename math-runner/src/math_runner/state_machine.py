@@ -86,6 +86,16 @@ def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any
     return None, None
 
 
+def _pick_dispatch_candidate(config, run_dir, ctx, now):
+    request = ctx.get("routing_request") or {}
+    candidates = ctx.get("candidates") or []
+    current = selector.checked_math_candidates(config, run_dir, request, candidates, now)
+    eligible = {c["id"] for c in current}
+    excluded = {c["id"] for c in candidates} - eligible
+    disabled = set(ctx.get("disabled_profiles") or []) | excluded
+    return _pick_next_candidate(dict(ctx, disabled_profiles=disabled))
+
+
 def _load_lexicon_guidance(
     repo_root: Path | None,
     explicit_lexicon: str | None = None,
@@ -783,7 +793,7 @@ def _execute_cli_with_boundary(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_next_candidate(ctx)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:
@@ -1123,7 +1133,7 @@ def _execute_aci_repair_step(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_next_candidate(ctx)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:

@@ -15,11 +15,8 @@ DEFAULT_MATH_PROFILE_ORDER: tuple[str, ...] = (
     "codex-sol",
     "agy-neon-high",
     "opencode-neon-high",
-    "codex-sol-deep",
-    "agy-neon-xhigh",
-    "opencode-neon-xhigh",
-    "opencode-deepseek-eco",
-    "opencode-ember",
+    "agy-hydrogen-high",
+    "opencode-deepseek",
 )
 
 DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
@@ -364,6 +361,36 @@ def _format_selector_question(sel_out: dict, status: str | None) -> str:
     return f"model-selector {status or 'paused'}"
 
 
+def checked_math_candidates(config, run_dir, request, candidates, now):
+    """Recheck stored model identities, tools and readiness without a new model call."""
+    path = request.get("catalog_path")
+    if request.get("cli") or not path:
+        return candidates
+    try:
+        catalog = json.loads(Path(path).read_text(encoding="utf-8"))
+        profiles = catalog["profiles"]
+        # Legacy standalone math catalogs lack the Selector grading schema.
+        if not catalog.get("require_verified_math_profiles") and not any(
+            "capability_tier" in p or p.get("fallback_only") for p in profiles
+        ):
+            return candidates
+        packet = run_dir / "math-check-candidates.json"
+        packet.write_text(json.dumps({
+            "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
+                     "required_tools": ["repository", "shell"], "routing_intent": "math"},
+            "candidates": candidates, "assessment": {},
+        }), encoding="utf-8")
+        argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
+                "--packet", str(packet), "--catalog", str(path), "--now", str(now),
+                "--no-opengateway-pricing"]
+        if request.get("readiness_path"):
+            argv.extend(["--readiness", str(request["readiness_path"])])
+        rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
+        return result["candidates"] if not rc and result else []
+    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+        return []
+
+
 def _resolve_deterministic_catalog_candidates(
     *,
     effective_catalog_path: str | None,
@@ -417,6 +444,8 @@ def _resolve_deterministic_catalog_candidates(
             if pid == profile_id and avail == "unknown":
                 return {"status": "error", "error": f"profile_not_verified:{pid}"}
             continue
+        if "tools" in p and not {"repository", "shell"}.issubset(p["tools"]):
+            continue
         # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
         # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
         if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:
@@ -435,7 +464,7 @@ def _resolve_deterministic_catalog_candidates(
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "resume_after": min(group_resets.values()),
             }
-        if not profiles_by_id:
+        if not profiles_by_id and not (cat_source and Path(cat_source).is_file()):
             # Synthesize local fallback if catalog is absent
             candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol-62")]
         else:

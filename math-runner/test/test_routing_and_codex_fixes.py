@@ -149,6 +149,39 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(result.get("error"), "no_available_profiles")
 
+    def test_dispatch_rechecks_stored_profile_and_shell_access(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True,
+                                         tools=["repository"]))
+        path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), now=1000,
+        )
+        self.assertNotIn("paid", [c["id"] for c in result["candidates"]])
+        ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        catalog["profiles"][0]["availability"] = "unavailable"
+        path.write_text(json.dumps(catalog))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
+
+    def test_empty_and_legacy_catalogs(self):
+        path = self.case_dir / "legacy.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        def resolve(catalog):
+            path.write_text(json.dumps(catalog))
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False,
+                                              catalog_path=str(path), now=1000)
+        self.assertEqual(resolve({"profiles": [], "require_verified_math_profiles": True})["status"], "error")
+        sample = _sample_catalog()["profiles"][0]
+        legacy = {"profiles": [dict(sample, id=pid) for pid in ("opencode-deepseek", "agy-hydrogen-high")]}
+        self.assertEqual(resolve(legacy)["candidates"][0]["id"], "agy-hydrogen-high")
+
     def test_pinned_paid_profile_requires_verified_availability(self):
         path = self.case_dir / "catalog.json"
         catalog = _sample_catalog()

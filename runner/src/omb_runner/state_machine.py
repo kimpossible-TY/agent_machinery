@@ -1439,6 +1439,16 @@ def _downgrade_exec_candidates(ctx: dict) -> dict | None:
     return {"from_profile": last_id, "to_profile": target_cand["id"]}
 
 
+def _fallback_only_ids(ctx):
+    return {p["id"] for p in _load_catalog_dict(ctx).get("profiles", [])
+            if isinstance(p, dict) and p.get("fallback_only") and p.get("id")}
+
+
+def _timeout_order(ctx, remaining, executor):
+    fallback = _fallback_only_ids(ctx)
+    return sorted(remaining, key=lambda c: (c["id"] in fallback, c.get("executor") == executor))
+
+
 def _escalate_exec_candidates(ctx: dict) -> dict | None:
     """Move selector candidates stronger than the last exec profile to the front (weakest-stronger first).
 
@@ -1451,8 +1461,7 @@ def _escalate_exec_candidates(ctx: dict) -> dict | None:
     if not last_id or last_id not in strength:
         return None
     base = strength[last_id]
-    fallback_only = {p["id"] for p in _load_catalog_dict(ctx).get("profiles", [])
-                     if isinstance(p, dict) and p.get("fallback_only") and p.get("id")}
+    fallback_only = _fallback_only_ids(ctx)
     stronger = sorted(
         (c for c in candidates if c.get("id") in strength
          and c["id"] not in fallback_only and strength[c["id"]] > base),
@@ -1772,10 +1781,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if timeout_fallbacks < config.max_timeout_fallbacks:
             if zero_output:
                 remaining = list(ctx.get("candidates", [])[idx + 1 :])
-                diff_exec = [c for c in remaining if c.get("executor") != cand.get("executor")]
-                same_exec = [c for c in remaining if c.get("executor") == cand.get("executor")]
-                if diff_exec and same_exec:
-                    ctx["candidates"] = list(ctx["candidates"][: idx + 1]) + diff_exec + same_exec
+                ctx["candidates"] = ctx["candidates"][:idx + 1] + _timeout_order(ctx, remaining, cand["executor"])
             next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
             if next_idx is not None:
                 ctx["timeout_fallbacks"] = timeout_fallbacks + 1
@@ -1923,8 +1929,24 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         # Reuse the previous reviewer only within the freshly authorized pool.
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
-        if prior:
-            candidates = sorted(candidates, key=lambda c: c["id"] != prior)
+        if prior and any(c["id"] == prior and not c.get("fallback_only") for c in candidates):
+            profiles = {p["id"]: p for p in _load_catalog_dict(ctx).get("profiles", [])
+                        if isinstance(p, dict) and p.get("id")}
+            worker = profiles.get(ctx.get("last_exec_profile_id"), {})
+            previous = profiles.get(prior, {})
+            family = worker.get("family")
+            # Preserve continuity unless the fixer now belongs to the reviewer's
+            # family. In that case keep the tier and prefer independent primaries.
+            if step in ("default", "synth") and family and previous.get("family") == family:
+                tier = previous["capability_tier"]
+                candidates = sorted(candidates, key=lambda c: (
+                    bool(c.get("fallback_only")),
+                    c["capability_tier"] < tier,
+                    profiles.get(c["id"], {}).get("family") == family,
+                    c["id"] != prior,
+                ))
+            else:
+                candidates = sorted(candidates, key=lambda c: c["id"] != prior)
         for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
@@ -3205,13 +3227,21 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
-    for role, response in ctx.get("verifier_selections", {}).items():
-        pins = {}
-        for step in (None, *response.get("substeps", {})):
-            candidate = _pick_verifier_candidate(ctx, {"role": role, "selection": {}, "substep": step})
-            if candidate and not candidate.get("fallback_only"):
-                pins[step or "default"] = candidate["id"]
-        ctx.setdefault("previous_reviewers", {})[role] = pins
+    if ctx.get("verifier_selections"):
+        reviewers = {}
+        for attempt in reversed(store.list_step_attempts(conn, run["run_id"])):
+            parts = attempt["step_name"].split(":")
+            if parts[0] == "exec":
+                break
+            if parts[0] != "verify" or len(parts) < 2 or attempt["status"] != "ok":
+                continue
+            role = parts[1]
+            response = ctx["verifier_selections"].get(role, {})
+            step = parts[-1] if parts[-1] in response.get("substeps", {}) else "default"
+            if any(c["id"] == attempt["profile_id"] and not c.get("fallback_only")
+                   for c in response.get("candidates", [])):
+                reviewers.setdefault(role, {}).setdefault(step, attempt["profile_id"])
+        ctx["previous_reviewers"] = reviewers
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
     ctx.pop("work_item_verified_checkout", None)
