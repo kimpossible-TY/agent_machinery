@@ -219,12 +219,13 @@ def main(argv=None):
             result = {"candidates": current, "execution_authorized": False}
             if readiness and packet.get("include_quota_resets") and args.now is not None:
                 # Use the same validated snapshot as the eligibility check.
-                result["quota_resets"] = sorted({
-                    until for candidate in packet["candidates"]
-                    for section, key in (("profiles", "id"), ("quota_groups", "quota_group"))
-                    if (until := readiness[section].get(candidate[key], {}).get("blocked_until")) is not None
-                    and until > args.now
-                })
+                deadlines = set()
+                for candidate in packet["candidates"]:
+                    until = max(readiness[section].get(candidate[key], {}).get("blocked_until") or 0
+                                for section, key in (("profiles", "id"), ("quota_groups", "quota_group")))
+                    if until > args.now:
+                        deadlines.add(until)
+                result["quota_resets"] = sorted(deadlines)
             print(json.dumps(result))
             return 0
         if args.command == "recommend":

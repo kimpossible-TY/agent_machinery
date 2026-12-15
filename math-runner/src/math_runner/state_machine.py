@@ -89,7 +89,9 @@ def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
-    current, resets = selector.checked_math_candidates(config, run_dir, request, candidates, now)
+    current, resets = selector.checked_math_candidates(
+        config, run_dir, request, candidates, now, assignment=ctx.get("dispatch_assignment"),
+    )
     if resets:
         ctx["quota_resets"] = sorted(set(ctx.get("quota_resets") or []) | set(resets))
     eligible = {c["id"] for c in current}
@@ -600,6 +602,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     r_status = routing.get("status")
     if r_status == "assigned":
         ctx["routing_mode"] = routing["routing_mode"]
+        ctx["dispatch_assignment"] = routing.get("dispatch_assignment")
         ctx["candidates"] = routing["candidates"]
         ctx["active_candidate_idx"] = 0
         # Merge active cooldowns from readiness file so _pick_next_candidate skips cooling quota_groups

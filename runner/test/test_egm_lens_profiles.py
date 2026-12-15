@@ -262,6 +262,25 @@ class EgmLensProfilesTest(unittest.TestCase):
         spec = dict(self.raw_spec, selection={}, substep="codebase-details")
         self.assertEqual(state_machine._pick_verifier_candidate(self.ctx, spec), alternate)
 
+    def test_required_opencode_job_waits_for_quota_with_other_executors_available(self):
+        self.raw_spec.pop("profile")
+        self.raw_spec.update(lenses=["codebase-details"], lens_profiles={}, codebase_required_jobs=["Check"],
+                             selection={"allowed_tiers": [2, 3], "required_tools": ["shell"]})
+        primary = self.ctx["candidates"][0]
+        alternate = dict(primary, id="alternate", executor="opencode", quota_group="limited")
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": [primary, alternate]}}
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result("quota_429")) as launch:
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+            launch.assert_called_once()
+        self.assertGreater(min(self.ctx["quota_resets"]), 100)
+        self.assertNotIn("docs-auditor", self.ctx.get("verification_results", {}))
+        self.ctx["blocked_quota_groups"] = []
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            records, outcome, _ = self._run_egm()
+        self.assertEqual(outcome, "done")
+        self.assertEqual(records[0].profile_id, "alternate")
+
     def test_codebase_deadline_report_bypasses_retry_and_synthesis(self):
         for verdict, status, detail in (
             ("fail", "ok", EGM_DEADLINE_FAIL),

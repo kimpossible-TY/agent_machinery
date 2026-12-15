@@ -168,8 +168,10 @@ def _run_egm_docs(
 
     if uncompleted:
         candidates = {lens: lens_candidate(lens) for lens in uncompleted}
+        if any(cand is None for cand in candidates.values()):
+            return attempt_records, "no_candidate", None
         if ("codebase-details" in candidates and spec.get("codebase_required_jobs")
-                and (candidates["codebase-details"] or {}).get("executor") != "opencode"):
+                and candidates["codebase-details"].get("executor") != "opencode"):
             ctx.setdefault("verification_results", {})[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
                 "findings": ["Required codebase jobs need an eligible OpenCode verifier."],
@@ -177,8 +179,6 @@ def _run_egm_docs(
                 "next_action": "Check the OpenCode profile, tier and readiness.",
             }
             return [], "done", None
-        if any(cand is None for cand in candidates.values()):
-            return attempt_records, "no_candidate", None
 
         jobs = []
         target_list_str = "\n".join(f"- {p}" for p in target_paths)
