@@ -21,6 +21,11 @@ class MathRoutingTests(unittest.TestCase):
                 cli.main(["math-readiness", "--now", "1", option, "unused"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_packet_timers_require_nonnegative_integers(self):
+        for value in (1500.9, True, -5, "1500", None):
+            with self.assertRaises(core.InvalidInput):
+                cli._packet_cooldowns({"runtime_cooldowns": {"shared": value}})
+
     def test_default_clock_reports_candidate_reset(self):
         candidate = {"id": "worker", "quota_group": "shared"}
         packet = {"candidates": [candidate], "task": {}, "assessment": {},

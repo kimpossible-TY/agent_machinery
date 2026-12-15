@@ -245,7 +245,10 @@ exit 1""",
             run = store.commit_step(conn, "auth", next_state=st, reason="fixture", context=run["context"], now=1000)
         cfg = RunnerConfig(state_dir=self.root / "state")
         failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
-        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), patch.object(
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=[
+            (0, {"candidates": cands[:1]}, ""),
+            (0, {"candidates": cands[1:]}, ""),
+        ]), patch.object(
             state_machine, "run_cli", return_value=failed,
         ):
             after = state_machine._handle_executing(conn, cfg, run, lambda: 1100)

@@ -1584,27 +1584,32 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if isinstance(orig_tier, int)
             else fix_tier_override
         )
-    local = [c for c in ctx["candidates"] if c["environment"] == "local"
-             and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
-    packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
-                                       "assessment": dispatch_assessment, "include_quota_resets": True,
-                                       "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
-                                       "runtime_cooldowns": ctx.get("runtime_cooldowns", {})}), encoding="utf-8")
-    rc, current, _ = integrations.check_candidates(
-        config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)
-    if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
+    def recheck(at):
+        local = [c for c in ctx["candidates"] if c["environment"] == "local"
+                 and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
+        packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
+                                           "assessment": dispatch_assessment, "include_quota_resets": True,
+                                           "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
+                                           "runtime_cooldowns": ctx.get("runtime_cooldowns", {})}), encoding="utf-8")
+        rc, current, _ = integrations.check_candidates(
+            config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), at)
+        if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
+            return None, None
+        # These worker adapters launch local processes. Cloud jobs need a cloud executor.
+        eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
+        # A higher priority profile can recover between attempts.
+        positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
+        idx = next((positions[c["id"]] for c in current["candidates"]
+                    if c["id"] in positions and c["id"] in eligible_ids
+                    and c["id"] not in ctx.get("exhausted_workers", [])
+                    and c["id"] not in ctx.get("disabled_profiles", [])
+                    and c["quota_group"] not in ctx.get("blocked_quota_groups", [])), None)
+        return idx, current
+
+    idx, current = recheck(now)
+    if current is None:
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="candidate_recheck_failed",
                                  context=ctx, now=now)
-    # These worker adapters launch local processes. Cloud jobs need a cloud executor.
-    eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
-    # A higher priority profile can recover between attempts.
-    ctx["active_candidate_idx"] = 0
-    positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
-    idx = next((positions[c["id"]] for c in current["candidates"]
-                if c["id"] in positions and c["id"] in eligible_ids
-                and c["id"] not in ctx.get("exhausted_workers", [])
-                and c["id"] not in ctx.get("disabled_profiles", [])
-                and c["quota_group"] not in ctx.get("blocked_quota_groups", [])), None)
     cand = ctx["candidates"][idx] if idx is not None else None
     if idx is not None:
         ctx["active_candidate_idx"] = idx
@@ -1723,11 +1728,13 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         # from the start with the failed profile excluded, retaining later timers.
         ctx["active_candidate_idx"] = 0
         _expire_runtime_groups(ctx, finished_at)
-        next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
-        resets = _worker_resets(ctx, current, finished_at)
-        expired = any(t <= finished_at for t in current.get("quota_resets", []))
-        if next_idx is not None or expired:
-            ctx["active_candidate_idx"] = 0 if expired else next_idx
+        next_idx, refreshed = recheck(finished_at)
+        if refreshed is None:
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="candidate_recheck_failed",
+                                     context=ctx, attempt_record=attempt_rec, now=finished_at)
+        resets = _worker_resets(ctx, refreshed, finished_at)
+        if next_idx is not None:
+            ctx["active_candidate_idx"] = next_idx
             state, reason = "EXECUTING", f"{prefix}_{cand['id']}"
         elif resets:
             state = "PAUSED_QUOTA"
@@ -2450,7 +2457,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     catalog_path = ctx.get("catalog_path")
     if (ctx.get("readiness_path") or catalog_path) and any(
-            "selection" not in spec or spec.get("lens_profiles") for spec in pending):
+            spec.get("strategy") != "gui-external" and ("selection" not in spec or spec.get("lens_profiles"))
+            for spec in pending):
         if not catalog_path or not Path(catalog_path).is_file():
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
@@ -2484,7 +2492,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         }
 
     for spec in pending:
-        if "selection" in spec:
+        if "selection" in spec and spec.get("strategy") != "gui-external":
             rc, response, _ = integrations.verifier_candidates(config, ctx, spec, now=now)
             if rc or not response or not isinstance(response.get("candidates"), list):
                 return store.commit_step(conn, run_id, next_state="BLOCKED",

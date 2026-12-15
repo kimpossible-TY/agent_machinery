@@ -13,7 +13,7 @@ from .core import InvalidInput, eligible, route, strings, task_intent, validate,
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
-from .readiness import load_readiness, resolve_catalog, update_readiness, write_json_atomic
+from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -38,6 +38,16 @@ def load(path):
     if not isinstance(value, dict):
         raise InvalidInput("input must be a JSON object")
     return value
+
+
+def _packet_cooldowns(packet):
+    groups = packet.get("runtime_cooldowns", {})
+    if not isinstance(groups, dict):
+        raise InvalidInput("runtime_cooldowns must be an object")
+    for group, until in groups.items():
+        _require_nonempty_str(group, "quota_group")
+        _require_nonneg_int(until, "blocked_until")
+    return groups.items()
 
 
 def _with_cooldowns(readiness, groups, now):
@@ -357,7 +367,7 @@ def main(argv=None):
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
-            readiness = _with_cooldowns(readiness, packet.get("runtime_cooldowns", {}).items(), now)
+            readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []))

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import os
+import re
 from pathlib import Path
 
 from ..config import RunnerConfig
@@ -144,11 +145,15 @@ def completed_review_jobs(progress, transcript):
         if metadata.get("source") != "subagent" or not isinstance(child, str):
             continue
         # Outstanding descendants can leave the envelope running even after
-        # the immediate child has finished. Never inspect its free-form body.
+        # the immediate child has finished. Only the envelope can attest state.
         prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
         text = info.get("text")
-        if (metadata.get("state") == "completed" and isinstance(text, str)
-                and text.startswith((prefix + ">", prefix + " description="))):
+        envelope = re.fullmatch(
+            re.escape(prefix) + r'(?: description="[^"]*")?>(.*)</background-result>',
+            text.strip(), re.DOTALL,
+        ) if isinstance(text, str) and text.startswith(prefix) else None
+        body = envelope.group(1).strip() if envelope else ""
+        if metadata.get("state") == "completed" and body and body != "Subagent completed without a text response.":
             done.add(child)
         else:
             done.discard(child)
