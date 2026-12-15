@@ -25,6 +25,18 @@ class MathRoutingTests(unittest.TestCase):
     def route(self):
         return core.route(self.task, self.catalog, self.response)
 
+    def test_cooling_primary_precedes_temporary_paid_selection_in_dispatch_order(self):
+        self.task.update(routing_intent="math")
+        self.catalog["profiles"][2]["fallback_only"] = True
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"standard": {"blocked_until": 1500}}}
+        for now in (1000, 1500):
+            result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=now)
+            self.assertEqual(result["selection"]["id"], "deep")
+            self.assertEqual(result["candidate_order"], ["standard", "deep"])
+            key = "deferred_fallbacks" if now == 1000 else "fallbacks"
+            self.assertEqual(result[key][0]["id"], "standard")
+
     def test_explicit_tier_zero_math_keeps_assigned_fallback(self):
         self.task.update(requested_profile="fast", routing_intent="math")
         self.catalog["profiles"][0]["capability_tier"] = 0

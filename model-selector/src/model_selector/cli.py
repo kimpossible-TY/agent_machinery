@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .core import InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
+from .core import InvalidInput, eligible, route, sort_candidates, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
@@ -38,6 +38,15 @@ def load(path):
     if not isinstance(value, dict):
         raise InvalidInput("input must be a JSON object")
     return value
+
+
+def _with_cooldowns(readiness, groups, now):
+    for group, until in groups:
+        if readiness is None:
+            readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
+        entry = readiness["quota_groups"].setdefault(group, {})
+        entry["blocked_until"] = max(int(until), entry.get("blocked_until") or 0)
+    return readiness
 
 
 def _deadlines(readiness, candidates, now):
@@ -98,6 +107,15 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now):
             if deferred:
                 available.update(deferred_fallbacks=deferred, fallback_order=ids,
                                  quota_resets=sorted({cooling[p["id"]] for p in deferred}))
+    if ids:
+        # Authorize by stored identity, then rank the complete pool including
+        # the current selection. A temporarily selected paid route has no pin.
+        allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
+        ranked = [p for p in catalog["profiles"] if p["id"] in allowed]
+        sort_candidates(ranked, task, catalog)
+        if task.get("requested_profile"):
+            ranked.sort(key=lambda p: p["id"] != task["requested_profile"])
+        available["candidate_order"] = [p["id"] for p in ranked]
     return available
 
 
@@ -194,6 +212,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     rec = sub.add_parser("recommend", allow_abbrev=False)
+    rec.add_argument("--cooling-group", nargs=2, action="append", default=[])
     rec.add_argument("--task", required=True)
     rec.add_argument("--catalog", required=True)
     group = rec.add_mutually_exclusive_group()
@@ -303,11 +322,7 @@ def main(argv=None):
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             now = int(time.time()) if args.now is None else args.now
-            for group, until in args.cooling_group:
-                if readiness is None:
-                    readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
-                entry = readiness["quota_groups"].setdefault(group, {})
-                entry["blocked_until"] = max(int(until), entry.get("blocked_until") or 0)
+            readiness = _with_cooldowns(readiness, args.cooling_group, now)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
 
@@ -331,11 +346,7 @@ def main(argv=None):
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
-            for group, until in packet.get("runtime_cooldowns", {}).items():
-                if readiness is None:
-                    readiness = {"schema_version": 1, "updated_at": args.now, "profiles": {}, "quota_groups": {}}
-                entry = readiness["quota_groups"].setdefault(group, {})
-                entry["blocked_until"] = max(until, entry.get("blocked_until") or 0)
+            readiness = _with_cooldowns(readiness, packet.get("runtime_cooldowns", {}).items(), args.now)
             catalog = resolve_catalog(raw_cat, readiness, now=args.now, pricing=pricing)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []))
@@ -362,7 +373,7 @@ def main(argv=None):
                 Path(args.state),
                 args.live,
                 args.key_file,
-                readiness=readiness_data,
+                readiness=_with_cooldowns(readiness_data, args.cooling_group, args.now),
                 now=args.now,
                 pricing=pricing,
             )

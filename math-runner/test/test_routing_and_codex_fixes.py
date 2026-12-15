@@ -354,6 +354,20 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
                                          "quota_groups": {"chatgpt-primary": 1500}}))
         self.assertEqual(assign()["error"], "invalid_readiness_or_catalog")
+        sample["profiles"][0]["tools"] = tools
+        path.write_text(json.dumps(sample))
+        readiness.unlink()
+        readiness.symlink_to(self.case_dir / "missing-readiness")
+        self.assertEqual(assign()["error"], "invalid_readiness_or_catalog")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000), ([], []))
+        readiness.unlink()
+        for verified in (True, False):
+            sample["require_verified_math_profiles"] = verified
+            path.write_text(json.dumps(sample))
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000,
+                                                runtime_cooldowns=runtime, profile_id="codex-sol", **request)
+            self.assertEqual(result["resume_after"], 1200, result)
 
     def test_live_pinned_math_rechecks_only_assigned_fallbacks(self):
         from math_runner.state_machine import _pick_dispatch_candidate

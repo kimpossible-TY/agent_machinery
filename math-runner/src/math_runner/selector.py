@@ -81,9 +81,14 @@ def _run_json_tool(
     return proc.returncode, parsed, proc.stderr or proc.stdout
 
 
+def _has_readiness(path):
+    # A dangling link is an invalid input, not an absent optional file.
+    return bool(path and (Path(path).exists() or Path(path).is_symlink()))
+
+
 def _math_snapshot(config, readiness, catalog, output, now):
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness", "--now", str(now)]
-    if readiness and (Path(readiness).exists() or Path(readiness).is_symlink()):
+    if _has_readiness(readiness):
         argv.extend(["--readiness", str(readiness)])
     elif not catalog or not Path(catalog).is_file():
         return {}, set(), {}, catalog
@@ -107,6 +112,7 @@ def recommend_model(
     readiness_path: str | None = None,
     decision_file: str | None = None,
     live: bool = False,
+    runtime_cooldowns: dict[str, int] | None = None,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
     argv = [
@@ -124,8 +130,10 @@ def recommend_model(
     ]
     if readiness_path:
         argv.extend(["--readiness", readiness_path])
-        if now is not None:
-            argv.extend(["--now", str(now)])
+    for group, until in (runtime_cooldowns or {}).items():
+        argv.extend(["--cooling-group", group, str(until)])
+    if now is not None and (readiness_path or runtime_cooldowns):
+        argv.extend(["--now", str(now)])
     if decision_file:
         argv.extend(["--decision-file", decision_file])
     elif live:
@@ -371,7 +379,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
                 "--packet", str(packet), "--catalog", str(path), "--now", str(now),
                 "--no-opengateway-pricing"]
-        if readiness and Path(readiness).exists():
+        if _has_readiness(readiness):
             argv.extend(["--readiness", str(request["readiness_path"])])
         rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
         return (result["candidates"], result.get("quota_resets", [])) if not rc and result else ([], [])
@@ -520,6 +528,7 @@ def resolve_routing_candidates(
     decision_file: str | None = None,
     live_selector: bool = False,
     blocked_quota_groups: list[str] | None = None,
+    runtime_cooldowns: dict[str, int] | None = None,
     now: int,
 ) -> dict:
     """Resolve ordered CLI/model candidates via direct `--cli`, `model-selector`, or catalog+readiness.
@@ -583,6 +592,9 @@ def resolve_routing_candidates(
             config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         return {"status": "error", "error": "invalid_readiness_or_catalog"}
+    for group, until in (runtime_cooldowns or {}).items():
+        if until > now:
+            group_resets[group] = max(until, group_resets.get(group, 0))
     blocked_groups = set(blocked_quota_groups or [])
     resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None
 
@@ -613,7 +625,8 @@ def resolve_routing_candidates(
             task_path=str(sel_input_path),
             catalog_path=catalog_path,
             state_path=sel_state,
-            readiness_path=readiness_path if (readiness_path and Path(readiness_path).is_file()) else None,
+            readiness_path=readiness_path if _has_readiness(readiness_path) else None,
+            runtime_cooldowns=runtime_cooldowns,
             decision_file=decision_file,
             live=live_selector,
             now=now,
@@ -646,7 +659,7 @@ def resolve_routing_candidates(
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "dispatch_assignment": assignment,
                 "deferred_candidates": deferred,
-                "candidate_order": [candidates[0]["id"], *sel_out.get("fallback_order", [])],
+                "candidate_order": sel_out.get("candidate_order", [c["id"] for c in candidates + deferred]),
                 "candidates": candidates,
                 "explicit_effort": explicit_effort,
                 "quota_resets": deadlines,

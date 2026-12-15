@@ -98,9 +98,9 @@ def _resolve_selector_paths(
 ) -> tuple[str, str | None, str]:
     resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
     resolved_readiness = (
-        str(Path(readiness_path).resolve())
+        str(Path(readiness_path).absolute())
         if readiness_path
-        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+        else (str(config.default_readiness) if config.default_readiness.exists() or config.default_readiness.is_symlink() else None)
     )
     resolved_sel_state = (
         str(Path(selector_state_path).resolve())
@@ -1132,7 +1132,12 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
                 ),
                 now=now,
             )
-        candidates = [sel_out["selection"], *sel_out.get("fallbacks", [])]
+        candidates = [sel_out["selection"], *sel_out.get("fallbacks", []), *sel_out.get("deferred_fallbacks", [])]
+        if sel_input.get("routing_intent") == "math":
+            if sel_input.get("requested_profile"):
+                ctx["assigned_fallback_ids"] = [c["id"] for c in candidates[1:]]
+            order = {pid: i for i, pid in enumerate(sel_out.get("candidate_order", []))}
+            candidates.sort(key=lambda c: order.get(c["id"], len(order)))
         ctx["assessment"] = sel_out.get("assessment", {})
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
@@ -1556,6 +1561,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
              and c["id"] not in ctx.get("disabled_profiles", [])]
     packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
                                        "assessment": dispatch_assessment, "include_quota_resets": True,
+                                       "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
                                        "runtime_cooldowns": ctx.get("runtime_cooldowns", {})}), encoding="utf-8")
     rc, current, _ = integrations.check_candidates(
         config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)

@@ -143,7 +143,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
     )
-    if deferred:
+    if deferred or ctx.get("candidate_order"):
         rank = {pid: i for i, pid in enumerate(ctx.get("candidate_order", []))}
         candidates = [*candidates, *(c for c in deferred if c in current)]
         candidates.sort(key=lambda c: rank.get(c["id"], len(rank)))
@@ -479,9 +479,9 @@ def start_run(
 
     resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
     resolved_readiness = (
-        str(Path(readiness_path).resolve())
+        str(Path(readiness_path).absolute())
         if readiness_path
-        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+        else (str(config.default_readiness) if config.default_readiness.exists() or config.default_readiness.is_symlink() else None)
     )
     resolved_sel_state = (
         str(Path(selector_state_path).resolve())
@@ -657,7 +657,8 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
         selector_state_path=rreq.get("selector_state_path"),
         decision_file=rreq.get("decision_file"),
         live_selector=bool(rreq.get("live_selector")),
-        blocked_quota_groups=ctx.get("blocked_quota_groups"),
+        blocked_quota_groups=sorted(set(ctx.get("blocked_quota_groups", [])) - set(ctx.get("runtime_cooldowns", {}))),
+        runtime_cooldowns=ctx.get("runtime_cooldowns"),
         now=now,
     )
 
@@ -2567,14 +2568,13 @@ def resume_run(
         rreq["profile_id"] = profile_id
         rreq["cli"] = None
     if readiness_path is not None:
-        rreq["readiness_path"] = str(Path(readiness_path).resolve())
+        rreq["readiness_path"] = str(Path(readiness_path).absolute())
     if live_selector:
         rreq["live_selector"] = True
         rreq["cli"] = None
     ctx["routing_request"] = rreq
 
     # Refresh cooldown state on resume
-    ctx["blocked_quota_groups"] = []
     ctx["quota_resets"] = []
     ctx["runtime_cooldowns"] = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
     ctx["blocked_quota_groups"] = sorted(ctx["runtime_cooldowns"])
