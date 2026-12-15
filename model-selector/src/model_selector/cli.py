@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 from . import floors
-from .core import InvalidInput, eligible, route, task_intent, validate, verifier_candidates
+from .core import InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
@@ -39,9 +40,25 @@ def load(path):
     return value
 
 
-def current_candidates(task, catalog, candidates, assessment):
+def _deadlines(readiness, candidates, now):
+    """Use only cooldowns on the supplied profiles, from one validated snapshot."""
+    deadlines = {}
+    if readiness:
+        for c in candidates:
+            until = max(readiness[section].get(c[key], {}).get("blocked_until") or 0
+                        for section, key in (("profiles", "id"), ("quota_groups", "quota_group")))
+            if until > now:
+                deadlines[c["id"]] = until
+    return deadlines
+
+
+def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()):
     validate(task, catalog)
     minimum = assessment.get("minimum_tier", 0)
+    if fallback_ids:
+        strings(fallback_ids, "assigned_fallback_ids")
+        if task.get("routing_intent") != "math" or not task.get("requested_profile") or not minimum:
+            fallback_ids = ()
     if not task.get("requested_profile"):
         context = floors.assess(task)
         minimum = max(minimum, context["impact"], context["complexity"])
@@ -49,7 +66,8 @@ def current_candidates(task, catalog, candidates, assessment):
             # An older recommendation cannot silently skip the new review.
             return []
     profiles = {p["id"]: p for p in eligible(task, catalog)
-                if not task.get("requested_profile") or p["id"] == task["requested_profile"]}
+                if not task.get("requested_profile") or p["id"] == task["requested_profile"]
+                or (p["id"] in fallback_ids and not p.get("fallback_only"))}
     current = []
     for candidate in candidates:
         profile = profiles.get(candidate["id"])
@@ -90,7 +108,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 "spec_status": "not_evaluated" if result.get("reason_codes") == ["user_selected_profile"]
                                else "previous_policy"
             })
-            current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment)
+            fallback_ids = [p["id"] for p in result["fallbacks"]] if task.get("routing_intent") == "math" else []
+            current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
+                                         fallback_ids=fallback_ids)
             if selected not in current:
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
@@ -200,13 +220,24 @@ def main(argv=None):
         if args.command == "verifier-candidates":
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
-            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)) if args.readiness else None,
-                                      now=args.now, pricing=pricing)
+            readiness = load_readiness(Path(args.readiness)) if args.readiness else None
+            now = int(time.time()) if args.now is None else args.now
+            catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
-            result = verifier_candidates(catalog, args.role, args.tool, args.tier,
-                                         strategy=args.strategy, routing_intent=intent,
-                                         worker_profile=args.worker_profile,
-                                         blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
+
+            def select(resolved):
+                return verifier_candidates(resolved, args.role, args.tool, args.tier,
+                                           strategy=args.strategy, routing_intent=intent,
+                                           worker_profile=args.worker_profile,
+                                           blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
+
+            result = select(catalog)
+            cooling = _deadlines(readiness, catalog["profiles"], now)
+            if cooling:
+                # Re-evaluate all other restrictions with only the timers expired.
+                recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values())))
+                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]]}
+                                       for c in recovered["candidates"] if c["id"] in cooling]
             print(json.dumps(result))
             return 0
         if args.command == "check-candidates":
@@ -215,17 +246,11 @@ def main(argv=None):
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             catalog = resolve_catalog(raw_cat, readiness, now=args.now, pricing=pricing)
-            current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"])
+            current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
+                                         fallback_ids=packet.get("assigned_fallback_ids", []))
             result = {"candidates": current, "execution_authorized": False}
             if readiness and packet.get("include_quota_resets") and args.now is not None:
-                # Use the same validated snapshot as the eligibility check.
-                deadlines = set()
-                for candidate in packet["candidates"]:
-                    until = max(readiness[section].get(candidate[key], {}).get("blocked_until") or 0
-                                for section, key in (("profiles", "id"), ("quota_groups", "quota_group")))
-                    if until > args.now:
-                        deadlines.add(until)
-                result["quota_resets"] = sorted(deadlines)
+                result["quota_resets"] = sorted(set(_deadlines(readiness, packet["candidates"], args.now).values()))
             print(json.dumps(result))
             return 0
         if args.command == "recommend":

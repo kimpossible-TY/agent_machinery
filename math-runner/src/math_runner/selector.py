@@ -383,15 +383,19 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         return ([] if candidates[0]["id"] in disabled else candidates), []
     try:
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
-        profiles = catalog["profiles"]
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.
-        required = {"id", "executor", "model", "effort", "environment", "quota_group", "tools",
-                    "availability", "capability_tier", "usage_rank", "latency_rank", "priority"}
-        if assignment is None and not all(required.issubset(p) for p in profiles):
+        if assignment is None and not catalog.get("require_verified_math_profiles"):
             resets, disabled, by_profile = _read_readiness_cooldowns(readiness, now=now)
+            effective = path
+            if readiness and Path(readiness).is_file():
+                refreshed = run_dir / "dispatch-catalog.json"
+                rc, _, _ = resolve_catalog(config, catalog_path=path, readiness_path=readiness,
+                                           output_path=str(refreshed), now=now)
+                if rc == 0 and refreshed.is_file():
+                    effective = str(refreshed)
             fresh = _resolve_deterministic_catalog_candidates(
-                effective_catalog_path=path, catalog_path=path, profile_id=request.get("profile_id"),
+                effective_catalog_path=effective, catalog_path=path, profile_id=request.get("profile_id"),
                 readiness_disabled=disabled, blocked_groups=set(resets), group_resets=resets, profile_resets=by_profile,
                 resolved_catalog_sha=None,
             )
@@ -657,12 +661,19 @@ def resolve_routing_candidates(
         if s_status == "assigned":
             raw_cands = [sel_out["selection"], *sel_out.get("fallbacks", [])]
             candidates = [_normalize_profile_entry(c) for c in raw_cands]
+            assignment = {"task": sel_input, "assessment": dict(sel_out.get("assessment") or {})}
+            if profile_id:
+                # The Selector authorized these specific non-paid peers when the
+                # operator selected the primary. Preserve the original tier floor.
+                primary = next(p for p in raw_catalog["profiles"] if p["id"] == profile_id)
+                assignment["assessment"].setdefault("minimum_tier", primary["capability_tier"])
+                assignment["assigned_fallback_ids"] = [c["id"] for c in candidates[1:]]
             return {
                 "status": "assigned",
                 "routing_mode": "selector",
                 "selector_task_id": sel_input["task_id"],
                 "resolved_catalog_sha": resolved_catalog_sha,
-                "dispatch_assignment": {"task": sel_input, "assessment": sel_out.get("assessment", {})},
+                "dispatch_assignment": assignment,
                 "candidates": candidates,
                 "explicit_effort": explicit_effort,
                 "quota_resets": deadlines,

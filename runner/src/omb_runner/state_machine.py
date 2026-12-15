@@ -1013,7 +1013,10 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input = dict(ctx["selector_input"])
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    if ctx.get("review_only") and "verification_policy" in ctx and all(
+    delegated = bool(ctx.get("verification_specs")) and all(
+        spec.get("selection") for spec in ctx.get("verification_specs", [])
+    )
+    if ctx.get("review_only") and ("verification_policy" in ctx or delegated) and all(
         spec.get("profile") or spec.get("selection") or spec.get("strategy") == "gui-external"
         for spec in ctx.get("verification_specs", [])
     ):
@@ -2405,10 +2408,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     for spec in pending:
         if "selection" in spec:
-            rc, response, _ = integrations.verifier_candidates(config, ctx, spec)
+            rc, response, _ = integrations.verifier_candidates(config, ctx, spec, now=now)
             if rc or not response or not isinstance(response.get("candidates"), list):
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
+            needs_jobs = (spec.get("codebase_required_jobs") and "codebase-details" not in
+                          ctx.get("verifier_substeps", {}).get(spec["role"], {}).get("lenses", {}))
+            if not response["candidates"] or (needs_jobs and not any(
+                    c["executor"] == "opencode" for c in response["candidates"])):
+                resets = {row["until"] for row in response.get("cooldowns", [])
+                          if not needs_jobs or row["executor"] == "opencode"}
+                ctx["quota_resets"] = sorted(set(ctx.get("quota_resets", [])) | resets)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
 
     parallel_specs = [

@@ -218,6 +218,44 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
 
+    def test_live_pinned_math_rechecks_only_assigned_fallbacks(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        sample = _sample_catalog()
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness),
+                   "live_selector": True, "profile_id": "codex-sol",
+                   "selector_state_path": str(self.case_dir / "pinned.db")}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000, **request)
+        self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
+        ctx = {"routing_request": request, "candidates": result["candidates"],
+               "dispatch_assignment": result["dispatch_assignment"]}
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                                         "profiles": {"codex-sol": {"availability": "unavailable"}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
+        sample["profiles"][1]["capability_tier"] = 2
+        path.write_text(json.dumps(sample))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))
+
+    def test_standalone_unknown_primary_remains_eligible(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        sample["profiles"][0]["availability"] = "unknown"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False,
+                                            catalog_path=str(path), now=1000)
+        ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+
     def test_partial_legacy_profiles_are_rechecked_against_current_catalog(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 

@@ -201,11 +201,13 @@ def resolve_catalog(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def verifier_candidates(config, ctx, spec):
+def verifier_candidates(config, ctx, spec, *, now=None):
     selection = spec["selection"]
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "verifier-candidates",
             "--catalog", ctx["catalog_path"], "--role", spec["role"],
             "--strategy", spec.get("strategy", "standard")]
+    if now is not None:
+        argv.extend(["--now", str(now)])
     intent = (ctx.get("selector_input", {}).get("routing_intent")
               or (ctx.get("assessment") or {}).get("routing_intent"))
     goal = None

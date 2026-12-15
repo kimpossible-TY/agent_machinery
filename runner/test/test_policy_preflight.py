@@ -303,6 +303,52 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(out["routing_intent"], "math")
         self.assertEqual(out["candidates"][0]["model"], "gpt-6.2-sol")
 
+    def test_preexisting_verifier_quota_pauses_only_for_eligible_tiers(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({
+            "schema_version": 1, "updated_at": 1000, "profiles": {},
+            "quota_groups": {key: {"blocked_until": deadline} for key, deadline in [
+                ("meta-api", 1020), ("opengateway", 1030), ("google-primary", 1500),
+                ("chatgpt-primary", 1800), ("openai-api", 2000)]},
+        }))
+        readiness.chmod(0o600)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.object(verifiers, "run_cli") as launch:
+            code, result = self.review("--verify-deep-code", now_fn=lambda: 1000)
+        launch.assert_not_called()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1500)
+
+    def test_preexisting_egm_cooldown_uses_only_trackable_profiles(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        plugin = self.root / "egm"
+        (plugin / "agents").mkdir(parents=True)
+        (plugin / "resources/document_standards").mkdir(parents=True)
+        spec = self.root / "required.json"
+        spec.write_text(json.dumps([{
+            "role": "docs-auditor", "strategy": "egm-docs", "target_files": ["code.py"],
+            "lenses": ["codebase-details"], "codebase_required_jobs": ["Check API"],
+        }]))
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({
+            "schema_version": 1, "updated_at": 1000, "profiles": {},
+            "quota_groups": {key: {"blocked_until": deadline} for key, deadline in [
+                ("meta-api", 1400), ("opengateway", 1300), ("google-primary", 1500),
+                ("openai-api", 2000)]},
+        }))
+        readiness.chmod(0o600)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.dict(os.environ, {"OMB_EGM_PLUGIN_ROOT": str(plugin)}), patch.object(verifiers, "run_cli") as launch:
+            code, result = self.review("--verify-spec", str(spec), now_fn=lambda: 1000)
+        launch.assert_not_called()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1300)
+
     def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
         self.use_local_routes()
         self.set_policy(pr_commands=["true"])
