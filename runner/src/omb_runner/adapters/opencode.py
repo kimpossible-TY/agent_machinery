@@ -42,14 +42,15 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
     chunks: list[str] = []
+    message_size = job_size = 0
     message_id = None
     with path.open("rb") as stream:
         remaining = os.fstat(stream.fileno()).st_size
-        if remaining > EGM_EVENT_LIMIT:
-            # A truncated snapshot cannot prove which report is final.
-            return progress
+        # Bound individual records and retained evidence, not the whole log.
         while remaining > 0:
-            line = stream.readline(remaining)
+            line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            if len(line) > EGM_EVENT_LIMIT:
+                return OpenCodeReviewProgress()
             if not line.endswith(b"\n"):
                 if final:
                     return OpenCodeReviewProgress()
@@ -88,6 +89,10 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                     if isinstance(job, dict) and job.get("kind") == "subagent"
                     and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
                 } if isinstance(jobs, list) else {}
+                for child in progress.waiting_jobs.keys() - progress.pending_at_report:
+                    job_size += len(child) + 1
+                if job_size > EGM_EVENT_LIMIT:
+                    return OpenCodeReviewProgress()
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
@@ -104,12 +109,19 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 child = metadata.get("sessionID")
                 title = _object(state.get("input")).get("description")
                 if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
-                    progress.launched_jobs.setdefault(child, title)
+                    if child not in progress.launched_jobs:
+                        job_size += len(child) + len(title) + 1
+                        if job_size > EGM_EVENT_LIMIT:
+                            return OpenCodeReviewProgress()
+                        progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
                 if part.get("messageID") != message_id:
                     chunks.clear()
                     message_id = part.get("messageID")
+                message_size = (message_size if chunks else 0) + len(part["text"]) + 1
+                if message_size > EGM_EVENT_LIMIT:
+                    return OpenCodeReviewProgress()
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":

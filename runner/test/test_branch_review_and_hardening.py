@@ -219,7 +219,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertIn("중복", captured_prompts["verify:code-reviewer:finder2"])
             self.assertIn("OpenSpec", captured_prompts["verify:code-reviewer:finder2"])
 
-            report = (state_dir / "runs" / "rev-branch" / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+            report = next(Path(e) for e in vr["evidence"] if e.endswith("code-review-deep.md")).read_text(encoding="utf-8")
             self.assertIn(f"review_revision={main_sha}..{c3}", report)
             self.assertIn("changed_files_count=3", report)
 

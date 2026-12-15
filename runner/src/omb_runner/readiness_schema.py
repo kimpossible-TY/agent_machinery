@@ -160,6 +160,22 @@ def apply_readiness(resolved, readiness, current_now):
         profile["availability"] = eff
 
 
+def restore_verified_profiles(ctx, path, now):
+    """Lift only auth exclusions with newer, explicit verification evidence."""
+    failures = ctx.get("auth_failed_at", {})
+    if not path or not failures:
+        return
+    try:
+        profiles = load_readiness(Path(path))["profiles"]
+    except (OSError, ValueError):
+        return
+    for pid, failed in list(failures.items()):
+        row = profiles.get(pid, {})
+        if row.get("availability") == "available" and failed < row["verified_at"] <= now:
+            ctx["disabled_profiles"] = [p for p in ctx.get("disabled_profiles", []) if p != pid]
+            del failures[pid]
+
+
 def legacy_cooldowns(groups, resets, path):
     """Old snapshots sorted groups and deadlines independently."""
     if not groups or not resets:

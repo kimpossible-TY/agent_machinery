@@ -190,7 +190,7 @@ class EgmLensProfilesTest(unittest.TestCase):
                 for line in (1, 2)]
         for options, enabled in (({"live_selector": True}, False), ({"live_egm": True}, True),
                                  ({"live_egm": True, "dry_run": True}, False),
-                                 ({"live_egm": True, "merge_candidate": {"sha": "a"*40}}, False)):
+                                 ({"live_egm": True, "merge_candidate": {"candidate_sha": "a"*40}}, False)):
             with self.subTest(options=options):
                 self.ctx = {"task_snapshot": self.ctx["task_snapshot"], "candidates": self.ctx["candidates"],
                             **options}

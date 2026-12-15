@@ -7,6 +7,7 @@ import shlex
 import sys
 
 from ..config import RunnerConfig
+from .common import _matches_revision, report_directory
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
@@ -113,7 +114,7 @@ def _run_egm_docs(
     role = spec["role"]
     repo = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
-    egm_report_dir = run_dir / "reports" / "egm"
+    egm_report_dir = report_directory(run_dir, run, spec) / "egm"
     egm_report_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     comp_report_path = egm_report_dir / "comprehension_report.md"
     final_report_path = egm_report_dir / "goldfish_review_report.md"
@@ -161,10 +162,13 @@ def _run_egm_docs(
 
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {"lenses": {}, "lens_retries": {}, "not_run": []})
-    lenses_done = dict(sub.get("lenses") or {})
+    lenses_done = {name: report for name, report in (sub.get("lenses") or {}).items()
+                   if _matches_revision(report, run, ctx)}
+    sub["lenses"] = lenses_done
     lens_retries = dict(sub.get("lens_retries") or {})
     not_run = list(sub.get("not_run") or [])
-    partial_lenses = dict(sub.get("partial_lenses") or {})
+    partial_lenses = {name: report for name, report in (sub.get("partial_lenses") or {}).items()
+                      if report.get("checked_sha") == run["current_sha"]}
     deadline_failure = None
 
     uncompleted = [lens for lens in pending_egm_steps(spec, sub) if lens != "synth"]
@@ -317,7 +321,10 @@ def _run_egm_docs(
         needs_retry = False
         for lens, att, cand, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:egm:{lens}", att, cand, st, fn, res))
-            if res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY):
+            if ((res.status == "ok" or res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY))
+                    and not _matches_revision(res.structured_output, run, ctx)):
+                not_run.append(lens)
+            elif res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY):
                 deadline_failure = {
                     **res.structured_output,
                     "evidence": [*res.structured_output["evidence"], res.stdout_log_path, res.stderr_log_path],
@@ -430,8 +437,8 @@ def _run_egm_docs(
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})
-    if res.status != "ok":
-        err = res.error_detail or res.status
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
+        err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
         final_report_path.write_text(
             f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
             f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\nSynthesizer failed: {err}\n",

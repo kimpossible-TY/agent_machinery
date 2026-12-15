@@ -2665,6 +2665,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 for p in local_ctx.get("disabled_profiles") or []:
                     if p not in disabled_profiles:
                         disabled_profiles.append(p)
+                failures = ctx.setdefault("auth_failed_at", {})
+                for pid, failed in local_ctx.get("auth_failed_at", {}).items():
+                    failures[pid] = max(failures.get(pid, 0), failed)
                 timers = ctx.setdefault("runtime_cooldowns", {})
                 for group, until in local_ctx.get("runtime_cooldowns", {}).items():
                     timers[group] = max(timers.get(group, 0), until)
@@ -3490,6 +3493,8 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         task = ctx["task_snapshot"]
+        from .readiness_schema import restore_verified_profiles
+        restore_verified_profiles(ctx, ctx.get("readiness_path"), now)
         _restore_legacy_cooldowns(ctx)
         timers = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
         ctx["runtime_cooldowns"] = timers

@@ -10,6 +10,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .common import report_directory
 from .. import store
 
 def _pkg():
@@ -124,8 +125,8 @@ def _run_code_test_isolated(
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
-    reports_dir = run_dir / "reports"
-    logs_dir = run_dir / "logs"
+    reports_dir = report_directory(run_dir, run, spec)
+    logs_dir = reports_dir / "logs"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-test-report.md"

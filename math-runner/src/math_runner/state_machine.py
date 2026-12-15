@@ -1057,6 +1057,7 @@ def _execute_cli_with_boundary(
                 profile_id=cand["id"],
                 now=finished_at,
             )
+        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
@@ -1349,6 +1350,7 @@ def _execute_aci_repair_step(
                 profile_id=cand["id"],
                 now=finished_at,
             )
+        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
@@ -2593,6 +2595,8 @@ def resume_run(
         rreq["cli"] = None
     ctx["routing_request"] = rreq
 
+    from .readiness_schema import restore_verified_profiles
+    restore_verified_profiles(ctx, rreq.get("readiness_path"), now)
     # Refresh cooldown state on resume
     _restore_legacy_cooldowns(ctx)
     ctx["quota_resets"] = []

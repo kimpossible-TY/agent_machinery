@@ -9,7 +9,22 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from ..catalog_schema import write_bytes_atomic
 from .. import store
+
+def _matches_revision(report, run, ctx):
+    if not isinstance(report, dict):
+        return False
+    checked = report.get("checked_sha")
+    if ctx.get("merge_candidate"):
+        return checked == run["current_sha"] == ctx["merge_candidate"].get("candidate_sha")
+    return checked is None or checked == run["current_sha"]
+
+
+def report_directory(run_dir, run, spec):
+    identity = [spec, run.get("base_sha"), run["current_sha"], run.get("retry_count", 0)]
+    return run_dir / "reports" / "snapshots" / _pkg().integrations.canonical_digest(identity)
+
 
 def _pkg():
     return sys.modules[__package__]
@@ -211,12 +226,7 @@ def _capture_diff_bundle(
     patch_digest = hashlib.sha256(patch_bytes).hexdigest()
     scope = _pkg().integrations.canonical_digest([spec.get("role"), effective_base])
     diff_path = log_dir / f"code-review-diff-{scope}-{patch_digest}.patch"
-    try:
-        with diff_path.open("xb") as stream:
-            stream.write(patch_bytes)
-    except FileExistsError:
-        if diff_path.is_symlink() or not diff_path.is_file() or _pkg().integrations.sha256_file(diff_path) != patch_digest:
-            raise ValueError("review_patch_snapshot_mismatch")
+    write_bytes_atomic(diff_path, patch_bytes)
 
     inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]

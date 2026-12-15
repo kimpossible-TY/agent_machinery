@@ -105,14 +105,18 @@ def sort_profiles(candidates, preferred_order, preference):
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
+    encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    write_bytes_atomic(path, encoded)
+
+
+def write_bytes_atomic(path: Path, encoded: bytes) -> None:
     if path.is_symlink():
         raise InvalidInput("refusing_symlink_target")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        os.fchmod(tmp_fd, 0o600)
-        encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         with os.fdopen(tmp_fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())

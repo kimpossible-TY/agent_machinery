@@ -32,6 +32,22 @@ class CliRunnerTests(unittest.TestCase):
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 self.assertIsNone(read_review_progress(path).session_id)
 
+    def test_long_log_preserves_final_report_and_wait(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        report = {"verdict": "fail", "findings": ["Major regression"]}
+        events = [{"type": "step_start"}] + [{"type": "tool_use", "part": {"tool": "read"}}] * 100
+        events.extend([
+            {"type": "text", "part": {"messageID": "m", "text": json.dumps(report)}},
+            {"type": "step_finish", "part": {"messageID": "m", "reason": "stop"}},
+            {"type": "background_wait", "jobs": [{"kind": "subagent", "id": "child", "title": "review"}]},
+        ])
+        with tempfile.TemporaryDirectory() as tmp, patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 512):
+            path = Path(tmp) / "log"
+            path.write_text("".join(json.dumps(dict(e, sessionID="parent")) + "\n" for e in events))
+            progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.report, report)
+            self.assertEqual(progress.waiting_jobs, {"child": "review"})
+
     def test_egm_completion_requires_matching_header_before_report(self):
         from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
         progress = OpenCodeReviewProgress(session_id="parent", report_message_id="m", launched_jobs={"child": "check"})

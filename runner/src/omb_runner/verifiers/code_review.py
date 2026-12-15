@@ -5,20 +5,12 @@ from pathlib import Path
 import sys
 
 from ..config import RunnerConfig
+from .common import _matches_revision, report_directory
 from ..preflight import review_evidence_lines
 from .. import store
 
 def _pkg():
     return sys.modules[__package__]
-
-def _matches_revision(report, run, ctx):
-    if not isinstance(report, dict):
-        return False
-    checked = report.get("checked_sha")
-    if ctx.get("merge_candidate"):
-        return checked == run["current_sha"] == ctx["merge_candidate"]["candidate_sha"]
-    return checked is None or checked == run["current_sha"]
-
 
 def _run_code_review_deep(
     conn,
@@ -35,7 +27,7 @@ def _run_code_review_deep(
     role = spec["role"]
     task = ctx["task_snapshot"]
     run_dir = config.state_dir / "runs" / run_id
-    reports_dir = run_dir / "reports"
+    reports_dir = report_directory(run_dir, run, spec)
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
