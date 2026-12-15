@@ -25,6 +25,17 @@ class MathRoutingTests(unittest.TestCase):
     def route(self):
         return core.route(self.task, self.catalog, self.response)
 
+    def test_explicit_tier_zero_math_keeps_assigned_fallback(self):
+        self.task.update(requested_profile="fast", routing_intent="math")
+        self.catalog["profiles"][0]["capability_tier"] = 0
+        assignment = self.route()
+        self.catalog["profiles"][0]["availability"] = "unavailable"
+        peers = assignment["fallbacks"]
+        self.assertTrue(peers)
+        self.assertEqual(cli.current_candidates(
+            self.task, self.catalog, [assignment["selection"], *peers], assignment["assessment"],
+            fallback_ids=[p["id"] for p in peers]), peers)
+
     def test_default_decision_is_in_the_automatic_route(self):
         with patch.object(routing, "_decide", wraps=routing._decide) as decide:
             result = self.route()

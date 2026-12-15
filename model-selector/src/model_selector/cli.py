@@ -57,7 +57,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
         strings(fallback_ids, "assigned_fallback_ids")
-        if task.get("routing_intent") != "math" or not task.get("requested_profile") or not minimum:
+        if task.get("routing_intent") != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
             fallback_ids = ()
     if not task.get("requested_profile"):
         context = floors.assess(task)
@@ -82,6 +82,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
 
 
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
+    raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
@@ -131,6 +132,15 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
+        if result["status"] == "unavailable" and task.get("routing_intent") == "math" and readiness:
+            clock = int(time.time()) if now is None else now
+            cooling = _deadlines(readiness, catalog["profiles"], clock)
+            for deadline in sorted(set(cooling.values())):
+                recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
+                # Replay the same local decision, without another API call or assignment.
+                if route(task, recovered, response)["status"] in ("assigned", "needs_decision"):
+                    result["quota_resets"] = [deadline]
+                    break
         if result["status"] == "assigned":
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
@@ -250,7 +260,14 @@ def main(argv=None):
                                          fallback_ids=packet.get("assigned_fallback_ids", []))
             result = {"candidates": current, "execution_authorized": False}
             if readiness and packet.get("include_quota_resets") and args.now is not None:
-                result["quota_resets"] = sorted(set(_deadlines(readiness, packet["candidates"], args.now).values()))
+                cooling = _deadlines(readiness, packet["candidates"], args.now)
+                if cooling:
+                    recovered = resolve_catalog(raw_cat, readiness, now=max(cooling.values()))
+                    peers = current_candidates(packet["task"], recovered, packet["candidates"], packet["assessment"],
+                                               fallback_ids=packet.get("assigned_fallback_ids", []))
+                    result["quota_resets"] = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
+                else:
+                    result["quota_resets"] = []
             print(json.dumps(result))
             return 0
         if args.command == "recommend":

@@ -663,6 +663,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
 
     if req.result_kind == "verifier":
+        if req.egm_required_jobs:
+            progress = read_review_progress(stdout_path)
+            finished = {title for child, title in progress.launched_jobs.items()
+                        if child not in progress.pending_at_report}
+            if (not set(req.egm_required_jobs).issubset(finished)
+                    or not progress.report_is_current or _checked_egm_report(req, progress) != structured):
+                return CliResult(
+                    status="invalid_output", exit_code=exit_code, session_id=session_id,
+                    structured_output=structured, stdout_log_path=str(stdout_path),
+                    stderr_log_path=str(stderr_path), error_detail="egm_required_jobs_unverified",
+                    retry_after_sec=None,
+                )
         return CliResult(
             status="ok",
             exit_code=exit_code,

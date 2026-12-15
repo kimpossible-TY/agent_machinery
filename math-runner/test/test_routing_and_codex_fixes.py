@@ -218,6 +218,42 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
 
+    def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
+        sample = _sample_catalog()
+        sample["require_verified_math_profiles"] = True
+        sample["profiles"].append(dict(sample["profiles"][0], id="paid", fallback_only=True))
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            catalog_path=str(path), profile_id="codex-sol")
+        self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
+        self.assertEqual(result["dispatch_assignment"]["assessment"]["minimum_tier"], 3)
+
+    def test_ineligible_cooling_profile_cannot_trigger_quota_wait(self):
+        from math_runner.selector import checked_math_candidates
+        path = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        sample["require_verified_math_profiles"] = True
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness)}
+        def assign():
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=1000, **request)
+        candidates = assign()["candidates"]
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                                         "profiles": {"codex-sol": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(assign()["resume_after"], 1500)
+        sample["profiles"][0]["tools"] = ["repository"]
+        path.write_text(json.dumps(sample))
+        self.assertEqual(assign()["status"], "error")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000), ([], []))
+
     def test_live_pinned_math_rechecks_only_assigned_fallbacks(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 
@@ -312,6 +348,16 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual([c["id"] for c in result["candidates"]],
                          ["agy-neon-high", "codex-sol", "opencode-deepseek", "paid"])
+
+    def test_selector_error_does_not_reparse_invalid_catalog(self):
+        cat_path = self.case_dir / "catalog.json"
+        cat_path.write_text("{}")
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        with mock.patch("math_runner.selector.recommend_model", return_value=(2, {"status": "error"}, "")):
+            result = resolve_routing_candidates(
+                cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+                catalog_path=str(cat_path), now=1000, live_selector=True)
+        self.assertEqual(result["status"], "error")
 
     def test_live_selector_defense_in_depth_falls_back_to_catalog_chain_instead_of_stranding(self) -> None:
         cat_path = self.case_dir / "catalog.json"

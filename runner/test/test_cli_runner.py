@@ -111,6 +111,10 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(result.structured_output, report)
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
+            for events in ([start, *reply(report)], [start, launch, *reply(report), wait, event("metadata")]):
+                result, _ = run_case(root, events, ("check docs",), stop=False, early=True)
+                self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
+
             result, log = run_case(root, [start, launch, *reply(report), wait], finder=True)
             self.assertEqual(result.error_detail, "cli_timeout_expired")
             self.assertNotIn("egm_grace_granted", log)

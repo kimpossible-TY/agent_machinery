@@ -22,6 +22,7 @@ _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
 class OpenCodeReviewProgress:
     session_id: str | None = None
     waiting_jobs: dict[str, str] = field(default_factory=dict)
+    pending_at_report: set[str] = field(default_factory=set)
     launched_jobs: dict[str, str] = field(default_factory=dict)
     report: dict | None = None
     report_timestamp: int | None = None
@@ -62,6 +63,7 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                     if isinstance(job, dict) and job.get("kind") == "subagent"
                     and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
                 } if isinstance(jobs, list) else {}
+                progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
             part = event.get("part")
@@ -91,6 +93,7 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                     except ValueError:
                         report = None
                     if isinstance(report, dict):
+                        progress.pending_at_report.clear()
                         progress.report = report
                         progress.report_timestamp = event.get("timestamp")
                         progress.report_is_current = True
