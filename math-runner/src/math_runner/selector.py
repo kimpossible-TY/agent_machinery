@@ -384,7 +384,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.
-        if assignment is None and not catalog.get("require_verified_math_profiles"):
+        standalone_floor = (assignment or {}).get("standalone_minimum_tier")
+        if (assignment is None or standalone_floor is not None) and not catalog.get("require_verified_math_profiles"):
             resets, disabled, by_profile = _read_readiness_cooldowns(readiness, now=now)
             effective = path
             if readiness and Path(readiness).is_file():
@@ -396,7 +397,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             fresh = _resolve_deterministic_catalog_candidates(
                 effective_catalog_path=effective, catalog_path=path, profile_id=request.get("profile_id"),
                 readiness_disabled=disabled, blocked_groups=set(), group_resets={}, profile_resets={},
-                resolved_catalog_sha=None,
+                resolved_catalog_sha=None, minimum_tier=standalone_floor,
             )
             recovered = [c for c in candidates if c in fresh.get("candidates", [])]
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
@@ -429,6 +430,7 @@ def _resolve_deterministic_catalog_candidates(
     group_resets: dict[str, int],
     profile_resets: dict[str, int],
     resolved_catalog_sha: str | None,
+    minimum_tier: int | None = None,
 ) -> dict:
     profiles_by_id: dict[str, dict] = {}
     require_verified = False
@@ -466,13 +468,17 @@ def _resolve_deterministic_catalog_candidates(
     candidates: list[dict] = []
     cooling = []
     floor = profiles_by_id[profile_id].get("capability_tier", 0) if profile_id else 0
+    if minimum_tier is not None:
+        floor = minimum_tier
     for pid in ordered_ids:
         p = profiles_by_id.get(pid)
         if not p:
             continue
         if p.get("environment", "local") != "local":
             continue
-        if profile_id and pid != profile_id and (p.get("fallback_only") or p.get("capability_tier", 0) < floor):
+        if p.get("capability_tier", 0) < floor:
+            continue
+        if profile_id and pid != profile_id and p.get("fallback_only"):
             continue
         avail = p.get("availability")
         if (require_verified or p.get("fallback_only")) and avail != "available":
@@ -516,6 +522,8 @@ def _resolve_deterministic_catalog_candidates(
         "resolved_catalog_sha": resolved_catalog_sha,
         "candidates": candidates,
         "quota_resets": deadlines,
+        **({"dispatch_assignment": {"standalone_minimum_tier": floor,
+                                    "assessment": {"minimum_tier": floor}}} if profile_id else {}),
         "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
     }
 

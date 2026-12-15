@@ -16,7 +16,7 @@ import time
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
@@ -665,8 +665,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     if req.result_kind == "verifier":
         if req.egm_required_jobs:
             progress = read_review_progress(stdout_path)
-            finished = {title for child, title in progress.launched_jobs.items()
-                        if child not in progress.pending_at_report}
+            finished = completed_review_jobs(progress, config, cmd, env)
             if (not set(req.egm_required_jobs).issubset(finished)
                     or not progress.report_is_current or _checked_egm_report(req, progress) != structured):
                 return CliResult(

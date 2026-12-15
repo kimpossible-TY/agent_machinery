@@ -218,6 +218,42 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
 
+    def test_resume_refreshes_recovered_default_and_migrates_catalogless_sol(self):
+        from math_runner.state_machine import _refresh_default_candidates
+        from math_runner.selector import DIRECT_CLI_DEFAULTS
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        ctx = {"routing_request": {"catalog_path": str(path)}, "resume_sessions": {"codex-sol": "old"},
+               "candidates": [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol", model="gpt-6.1-sol")]}
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1000)
+        self.assertEqual(ctx["candidates"], [DIRECT_CLI_DEFAULTS["codex"]])
+        self.assertEqual(ctx["resume_sessions"], {})
+        path.write_text(json.dumps(_sample_catalog()))
+        readiness = self.case_dir / "readiness.json"
+        ctx["routing_request"]["readiness_path"] = str(readiness)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1000)
+        self.assertNotIn("codex-sol", [c["id"] for c in ctx["candidates"]])
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1500)
+        self.assertIn("codex-sol", [c["id"] for c in ctx["candidates"]])
+
+    def test_standalone_pin_retains_original_floor(self):
+        from math_runner.selector import checked_math_candidates
+        sample = _sample_catalog()
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "profile_id": "codex-sol"}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000, **request)
+        sample["profiles"][0].update(availability="unavailable", capability_tier=2)
+        sample["profiles"][1]["capability_tier"] = 2
+        path.write_text(json.dumps(sample))
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, result["candidates"], 1001,
+                                                assignment=result["dispatch_assignment"]), ([], []))
+
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()
         sample["require_verified_math_profiles"] = True
@@ -274,6 +310,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                          "profiles": {"codex-sol": {"availability": "unavailable"}}}))
         readiness.chmod(0o600)
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        cooling = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                             scope={}, has_authoring_prompt=False, now=1001, **request)
+        self.assertEqual(cooling["resume_after"], 1500)
         sample["profiles"][1]["capability_tier"] = 2
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))

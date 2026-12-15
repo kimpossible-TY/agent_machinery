@@ -51,8 +51,15 @@ class CliRunnerTests(unittest.TestCase):
             # not reset the absolute deadline.
             later_events = reply(report) if finish_after_grace else [wait]
             followup = "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in later_events)
+            transcript = {"info": {"id": "parent"}, "messages": [
+                {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child",
+                                                   "state": "completed" if finish_after_grace else "error"},
+                 "text": '<background-result state="completed">'},
+                {"id": "m", "type": "assistant"},
+            ]}
             bin_path = _write_exec(root / "mock-opencode", (
-                "import time\n"
+                "import time, sys\n"
+                f"if sys.argv[1] == 'session': print({json.dumps(transcript)!r}); sys.exit(0)\n"
                 + "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in events)
                 + "time.sleep(2)\n" + followup + ("time.sleep(60)\n" if stop else "")
             ))
@@ -111,7 +118,8 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(result.structured_output, report)
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
-            for events in ([start, *reply(report)], [start, launch, *reply(report), wait, event("metadata")]):
+            for events in ([start, *reply(report)], [start, launch, *reply(report)],
+                           [start, launch, *reply(report), wait, event("metadata")]):
                 result, _ = run_case(root, events, ("check docs",), stop=False, early=True)
                 self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
 

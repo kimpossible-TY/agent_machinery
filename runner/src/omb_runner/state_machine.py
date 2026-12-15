@@ -605,9 +605,9 @@ def start_review_run(
     )
     if not requested_profile:
         verification_specs = _with_verifier_defaults(verification_specs, resolved_cat)
+    if requested_profile and any(spec.get("selection") for spec in verification_specs):
+        raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
     if policy is not None and requested_profile:
-        if any(spec.get("selection") for spec in verification_specs):
-            raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
         verification_specs = [
             {**spec, "profile": spec.get("profile") or requested_profile}
             for spec in verification_specs

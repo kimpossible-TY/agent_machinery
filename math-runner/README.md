@@ -75,6 +75,7 @@ math-runner run <file.typ> \
 - **Without `--prompt` / `--prompt-file`**: starts directly at `GATING` on existing `<file.typ>` and routes repairs through `ARCHITECT_REWRITE` (`expand_structure`) or `SCOPED_FIX_LOOP` (`patch_local`) via `aci.py` if defects are found.
 - **Routing**:
   - Direct local CLI mode for interactive sessions: `--cli codex|agy|opencode [--model <id>]`
+  - Automatic catalog runs refresh their candidates on resume so recovered providers can rejoin. Older catalogless runs using the implicit Sol 6.1 default migrate to Sol 6.2 with a fresh session. Explicit CLI and profile choices retain their own routing rules.
   - The local catalog sets `require_verified_math_profiles` so only available routes enter the deterministic math queue. Use `codex-sol-62` or `codex-sol-62-deep` for Sol 6.2.
   - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or the catalog’s `routing_preferences.math` order (Sol 6.2 → Neon → DeepSeek Eco → Ember, with verified paid fallback profiles last), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
 

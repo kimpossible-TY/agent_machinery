@@ -86,14 +86,41 @@ def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any
     return None, None
 
 
+def _refresh_default_candidates(config, run_dir, ctx, now):
+    """Refresh automatic catalog choices without restarting an authoring or repair step."""
+    request = ctx["routing_request"]
+    path = request.get("catalog_path")
+    if not path or any(request.get(k) for k in ("cli", "profile_id", "live_selector", "decision_file")):
+        return
+    default = selector.DIRECT_CLI_DEFAULTS["codex"]
+    legacy = dict(default, id="codex-sol", model="gpt-6.1-sol")
+    if not Path(path).exists():
+        if ctx.get("candidates") == [legacy]:
+            ctx["candidates"] = [dict(default)]
+            ctx["routing_migration"] = "catalogless_codex_default_6_2"
+            ctx["resume_sessions"] = {}
+        return
+    fresh = selector.resolve_routing_candidates(
+        config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
+        catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
+    )
+    if fresh["status"] == "assigned":
+        old = ctx.get("candidates", [])
+        ctx["candidates"] = fresh["candidates"]
+        ctx["resume_sessions"] = {c["id"]: ctx["resume_sessions"][c["id"]] for c in fresh["candidates"]
+                                  if c in old and c["id"] in (ctx.get("resume_sessions") or {})}
+    ctx["deferred_resets"] = fresh.get("quota_resets", [])
+
+
 def _pick_dispatch_candidate(config, run_dir, ctx, now):
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, candidates, now, assignment=ctx.get("dispatch_assignment"),
     )
-    if resets:
-        ctx["quota_resets"] = sorted(set(ctx.get("quota_resets") or []) | set(resets))
+    # Keep runtime 429s separate from the latest readiness snapshot.
+    ctx["quota_resets"] = sorted(set(ctx.get("runtime_resets", [])) | set(resets)
+                                 | set(ctx.get("deferred_resets", [])))
     eligible = {c["id"] for c in current}
     excluded = {c["id"] for c in candidates} - eligible
     disabled = set(ctx.get("disabled_profiles") or []) | excluded
@@ -611,6 +638,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
             if g not in bg:
                 bg.append(g)
         ctx["blocked_quota_groups"] = bg
+        ctx["deferred_resets"] = routing.get("quota_resets", [])
         qr = list(ctx.get("quota_resets") or [])
         for ts in routing.get("quota_resets") or []:
             if ts not in qr:
@@ -940,6 +968,7 @@ def _execute_cli_with_boundary(
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
         resets = list(ctx.get("quota_resets") or [])
+        ctx.setdefault("runtime_resets", []).append(reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
         ctx["active_candidate_idx"] = idx + 1
@@ -1258,6 +1287,7 @@ def _execute_aci_repair_step(
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
         resets = list(ctx.get("quota_resets") or [])
+        ctx.setdefault("runtime_resets", []).append(reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
         ctx["active_candidate_idx"] = idx + 1
@@ -2501,7 +2531,7 @@ def resume_run(
 
     ctx = dict(run["context"])
     rreq = dict(ctx.get("routing_request") or {})
-    override_routing = bool(cli or model or profile_id or readiness_path or live_selector)
+    override_routing = bool(cli or model or profile_id or live_selector)
     if cli is not None:
         rreq["cli"] = cli
     if model is not None:
@@ -2519,7 +2549,11 @@ def resume_run(
     # Refresh cooldown state on resume
     ctx["blocked_quota_groups"] = []
     ctx["quota_resets"] = []
+    ctx["runtime_resets"] = []
     ctx["active_candidate_idx"] = 0
+
+    if not override_routing and ctx.get("routing_mode") == "catalog_default":
+        _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now)
 
     if override_routing or not ctx.get("candidates"):
         next_state = "SCOPE_VALIDATED"

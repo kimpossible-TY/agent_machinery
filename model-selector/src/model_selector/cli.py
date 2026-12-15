@@ -113,6 +113,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
+                if readiness and task.get("routing_intent") == "math":
+                    clock = int(time.time()) if now is None else now
+                    until = _deadlines(readiness, [selected], clock).get(selected["id"])
+                    if until and current_candidates(task, resolve_catalog(raw_catalog, readiness, now=until),
+                                                    [selected], assessment):
+                        return {"task_id": task["task_id"], "status": "unavailable",
+                                "reason_codes": ["stored_assignment_cooling"], "quota_resets": [until]}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
         result = route(task, catalog)

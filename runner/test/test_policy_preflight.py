@@ -293,6 +293,16 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["previous_reviewers"][role]["finder1"] = sol["id"]
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), sol)
 
+    def test_standalone_review_rejects_pin_with_delegated_selection(self):
+        spec = self.root / "verify.json"
+        spec.write_text(json.dumps([{"role": "code-reviewer", "strategy": "standard", "required": True,
+                                     "selection": {"required_tools": ["shell"], "allowed_tiers": [3]}}]))
+        with redirect_stdout(io.StringIO()) as stdout:
+            code = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                             "--base", "main", "--profile", "missing", "--verify-spec", str(spec)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot_mix_requested_profile_and_verifier_selection", stdout.getvalue())
+
     def test_verifier_clock_preserves_readiness_pricing_cache(self):
         ctx = {"catalog_path": str(self.catalog), "readiness_path": str(self.root / "ready.json")}
         spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2], "required_tools": ["shell"]}}

@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
 from ..config import RunnerConfig
@@ -25,6 +27,7 @@ class OpenCodeReviewProgress:
     pending_at_report: set[str] = field(default_factory=set)
     launched_jobs: dict[str, str] = field(default_factory=dict)
     report: dict | None = None
+    report_message_id: str | None = None
     report_timestamp: int | None = None
     report_is_current: bool = False
 
@@ -94,12 +97,52 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                         report = None
                     if isinstance(report, dict):
                         progress.pending_at_report.clear()
+                        progress.report_message_id = message_id
                         progress.report = report
                         progress.report_timestamp = event.get("timestamp")
                         progress.report_is_current = True
                 chunks.clear()
                 message_id = None
     return progress
+
+
+def completed_review_jobs(progress, config, cmd, env):
+    """Only parent-session completion notices before the final answer count."""
+    sid = progress.session_id
+    if not sid or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid) or not progress.report_message_id:
+        return set()
+    # OpenCode run --format json omits session.synthetic events. Read the
+    # standalone parent transcript in memory, never log the export.
+    try:
+        output = subprocess.run(
+            [config.opencode_bin, "session", "export", "--standalone", sid],
+            cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=15,
+        )
+        transcript = _object(json.loads(output.stdout))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return set()
+    messages = transcript.get("messages")
+    if _object(transcript.get("info")).get("id") != sid or not isinstance(messages, list):
+        return set()
+    done = set()
+    for entry in messages:
+        message = _object(entry)
+        info = _object(message.get("info")) or message
+        if info.get("id") == progress.report_message_id:
+            return {title for child, title in progress.launched_jobs.items()
+                    if child in done and child not in progress.pending_at_report}
+        if info.get("type") != "synthetic" and info.get("role") != "synthetic":
+            continue
+        metadata = _object(info.get("metadata"))
+        child = metadata.get("childID")
+        if metadata.get("source") != "subagent" or not isinstance(child, str):
+            continue
+        if metadata.get("state") == "completed" and 'state="completed"' in str(info.get("text", "")):
+            done.add(child)
+        else:
+            done.discard(child)
+    return set()
 
 
 def _read_json_dict(config_path: Path) -> dict | None:
