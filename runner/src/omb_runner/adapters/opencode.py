@@ -2,7 +2,6 @@
 from dataclasses import dataclass, field
 import json
 import os
-import re
 from pathlib import Path
 
 from ..config import RunnerConfig
@@ -148,11 +147,14 @@ def completed_review_jobs(progress, transcript):
         # the immediate child has finished. Only the envelope can attest state.
         prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
         text = info.get("text")
-        envelope = re.fullmatch(
-            re.escape(prefix) + r'(?: description="[^"]*")?>(.*)</background-result>',
-            text.strip(), re.DOTALL,
-        ) if isinstance(text, str) and text.startswith(prefix) else None
-        body = envelope.group(1).strip() if envelope else ""
+        title = progress.launched_jobs.get(child)
+        body = ""
+        closing = "</background-result>"
+        if isinstance(text, str) and text.rstrip().endswith(closing):
+            for header in (prefix + ">", f'{prefix} description="{title}">'):
+                if text.startswith(header):
+                    body = text.rstrip()[len(header):-len(closing)].strip()
+                    break
         if metadata.get("state") == "completed" and body and body != "Subagent completed without a text response.":
             done.add(child)
         else:

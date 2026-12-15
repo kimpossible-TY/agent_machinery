@@ -39,8 +39,12 @@ class CliRunnerTests(unittest.TestCase):
         transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m", "type": "assistant"}]}
         notice["text"] = '<background-result kind="subagent" sessionID="child" state="completed">Checked references.</background-result>'
         valid = notice["text"]
+        progress.launched_jobs["child"] = 'Check "routing"'
+        notice["text"] = valid.replace('>Checked', ' description="Check "routing"">Checked')
+        self.assertEqual(completed_review_jobs(progress, transcript), {'Check "routing"'})
+        progress.launched_jobs["child"] = "check"
         for body in ("", "  ", "Subagent completed without a text response."):
-            notice["text"] = valid.replace('>Checked references.<', f' description="Check references">\n{body}\n<')
+            notice["text"] = valid.replace('>Checked references.<', f' description="check">\n{body}\n<')
             self.assertFalse(completed_review_jobs(progress, transcript))
         notice["text"] = valid
         self.assertEqual(completed_review_jobs(progress, transcript), {"check"})

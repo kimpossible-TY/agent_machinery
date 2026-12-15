@@ -103,7 +103,9 @@ def _math_snapshot(config, readiness, catalog, output, now):
         return {}, set(), {}, catalog
     if catalog and Path(catalog).is_file():
         normalized = _selector_catalog(catalog, output.parent)
-        if not _has_readiness(readiness) and str(normalized) != str(catalog):
+        if not _has_readiness(readiness):
+            if str(normalized) == str(catalog):
+                validate_catalog(json.loads(Path(normalized).read_text()))
             return {}, set(), {}, normalized
         argv.extend(["--catalog", str(normalized), "--output", str(output)])
     rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
@@ -363,6 +365,14 @@ def _format_selector_question(sel_out: dict, status: str | None) -> str:
     return f"model-selector {status or 'paused'}"
 
 
+def _local_pin_pool(catalog, pin, floor, blocked):
+    return [_normalize_profile_entry(p) for p in catalog["profiles"]
+            if p["environment"] == "local" and p["availability"] == "available"
+            and p["capability_tier"] >= floor and p["quota_group"] not in blocked
+            and (p["id"] == pin or not p.get("fallback_only"))
+            and {"repository", "shell"}.issubset(p["tools"])]
+
+
 def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
@@ -391,6 +401,18 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.
+        if request.get("profile_id") and "standalone_minimum_tier" in (assignment or {}):
+            resets, _, by_profile, effective = _math_snapshot(
+                config, readiness, path, run_dir / "dispatch-catalog.json", now)
+            pin = request["profile_id"]
+            pool = _local_pin_pool(json.loads(Path(effective).read_text()), pin,
+                                   assignment["standalone_minimum_tier"], set())
+            authorized = {pin, *assignment["assigned_fallback_ids"]}
+            recovered = [c for c in candidates if c in pool and c["id"] in authorized]
+            for group, until in runtime.items():
+                resets[group] = max(until, resets.get(group, 0))
+            return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
+                    _reset_times(recovered, resets, by_profile))
         if request.get("profile_id"):
             path = _selector_catalog(path, run_dir)
             if not (assignment or {}).get("task", {}).get("requested_profile"):
@@ -620,6 +642,28 @@ def resolve_routing_candidates(
             group_resets[group] = max(until, group_resets.get(group, 0))
     blocked_groups = set(blocked_quota_groups or [])
     resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None
+
+    if (profile_id and not live_selector and not decision_file and not _has_readiness(readiness_path)
+            and effective_catalog_path and Path(effective_catalog_path).is_file()
+            and not (config.model_selector_root / "src" / "model_selector").is_dir()):
+        catalog = json.loads(Path(effective_catalog_path).read_text())
+        floor = next((p["capability_tier"] for p in catalog["profiles"] if p["id"] == profile_id), 0)
+        pool = _local_pin_pool(catalog, profile_id, floor, blocked_groups)
+        order = catalog.get("routing_preferences", {}).get("math", DEFAULT_MATH_PROFILE_ORDER)
+        ranks = {pid: i for i, pid in enumerate(order)}
+        pool.sort(key=lambda c: (c["id"] != profile_id, ranks.get(c["id"], len(order))))
+        if not pool or pool[0]["id"] != profile_id:
+            return {"status": "error", "error": f"profile_not_verified:{profile_id}"}
+        if pool[0]["quota_group"] in group_resets:
+            return {"status": "paused_quota", "routing_mode": "selector",
+                    "resume_after": group_resets[pool[0]["quota_group"]]}
+        return {"status": "assigned", "routing_mode": "selector", "selector_task_id": None,
+                "resolved_catalog_sha": resolved_catalog_sha, "explicit_effort": explicit_effort,
+                "dispatch_assignment": {"standalone_minimum_tier": floor, "assessment": {"minimum_tier": floor},
+                                        "assigned_fallback_ids": [c["id"] for c in pool[1:]]},
+                "candidates": [c for c in pool if c["quota_group"] not in group_resets],
+                "deferred_candidates": [c for c in pool if c["quota_group"] in group_resets],
+                "candidate_order": [c["id"] for c in pool], "quota_resets": _reset_times(pool, group_resets, {})}
 
     # 2. Live or decision-file `model-selector recommend`
     if live_selector or decision_file or profile_id:

@@ -162,6 +162,23 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(result["status"], "paused_approval")
             self.assertNotIn("candidates", result)
 
+    def test_legacy_sorted_groups_use_readiness(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        readiness = self.case_dir / "readiness.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500},
+                                                          "google-primary": {"blocked_until": 1200}}}))
+        readiness.chmod(0o600)
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness)}
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                         has_authoring_prompt=False, now=1500, **request)
+        ctx.update(routing_request=request, blocked_quota_groups=["chatgpt-primary", "google-primary"],
+                   quota_resets=[1200, 1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1201)[1]["id"], "agy-neon-high")
+
     def test_legacy_dispatch_rechecks_expired_group(self):
         from math_runner.state_machine import _pick_dispatch_candidate
         candidate = {"id": "local", "quota_group": "g"}
@@ -185,6 +202,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                               scope={}, has_authoring_prompt=False, catalog_path=source, now=1000)
         candidates = assign(str(path))["candidates"]
+        request = {"catalog_path": str(path), "profile_id": "codex-sol"}
+        pinned = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                             has_authoring_prompt=False, now=1000, **request)
+        active, _ = checked_math_candidates(cfg, self.run_dir, request, pinned["candidates"], 1000,
+                                            assignment=pinned["dispatch_assignment"])
+        self.assertEqual(active[0]["id"], "codex-sol")
         for source, expected in ((str(path), candidates), ("/dev/null", [])):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))

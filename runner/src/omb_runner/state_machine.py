@@ -1550,11 +1550,15 @@ def _restore_legacy_cooldowns(ctx):
     permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
     groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
-    # Old runs stored parallel lists. If deduplication lost the mapping,
-    # recheck current readiness at the earliest possible recovery.
-    if resets and len(groups) != len(resets):
-        resets = [min(resets)] * len(groups)
-    ctx["runtime_cooldowns"] = dict(zip(groups, resets))
+    # Legacy snapshots may have lost group/timestamp correspondence.
+    # Let current Selector readiness resolve the individual group timers.
+    if ctx.get("readiness_path") and resets:
+        ctx["runtime_cooldowns"] = {g: min(resets) for g in groups}
+    else:
+        # Sequential worker attempts appended one timestamp per group.
+        if resets and len(groups) != len(resets):
+            resets = [max(resets)] * len(groups)
+        ctx["runtime_cooldowns"] = dict(zip(groups, resets))
 
 
 def _expire_runtime_groups(ctx, now):
@@ -1798,8 +1802,11 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         timeout_fallbacks = int(ctx.get("timeout_fallbacks", 0))
         if timeout_fallbacks < config.max_timeout_fallbacks:
             if zero_output:
-                remaining = list(ctx.get("candidates", [])[idx + 1 :])
-                ctx["candidates"] = ctx["candidates"][:idx + 1] + _timeout_order(ctx, remaining, cand["executor"])
+                # Keep failed slots stable for history. Reorder every other
+                # route, including earlier candidates that recovered mid-call.
+                remaining = [c for c in ctx["candidates"] if c["id"] not in disabled]
+                ordered = iter(_timeout_order(ctx, remaining, cand["executor"]))
+                ctx["candidates"] = [c if c["id"] in disabled else next(ordered) for c in ctx["candidates"]]
             ctx["timeout_fallbacks"] = timeout_fallbacks + 1
             prefix = "cli_timeout_zero_output_fallback_from" if zero_output else "cli_timeout_fallback_from"
             return fallback(prefix, "cli_timeout_all_candidates_exhausted" if timeout_fallbacks else
@@ -1981,7 +1988,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                 return cand
         return _lookup_catalog_profile(ctx, explicit_id, blocked_groups, disabled_profiles)
     paid = _fallback_only_ids(ctx)
-    if paid and not ctx.get("selector_input", {}).get("requested_profile") and not ctx.get("verifier_profile_id"):
+    if paid and not ctx.get("selector_input", {}).get("requested_profile"):
         regular = _pick_automatic_reviewer(ctx, spec, blocked_groups, disabled_profiles | paid)
         if regular is not None:
             return regular
