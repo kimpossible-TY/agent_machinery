@@ -91,6 +91,13 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.assertEqual(empty["candidates"], [])
         self.assertTrue(all(order == [] for order in empty["substeps"].values()))
 
+    def test_custom_role_accepts_known_egm_lens(self):
+        self.catalog["routing_preferences"]["guide-review"] = self.catalog["routing_preferences"]["docs-auditor"]
+        self.catalog["verifier_routes"]["guide-review"] = {"egm-docs.comprehension": {"default": "docs-auditor"}}
+        result = verifier_candidates(resolve_catalog(self.catalog, None), "guide-review", ["shell"], [2, 3],
+                                     strategy="egm-docs")
+        self.assertIn("comprehension", result["substeps"])
+
     def test_unknown_substep_rejected(self):
         with self.assertRaisesRegex(ValueError, "unsupported verifier strategy"):
             verifier_candidates(self.catalog, "code-reviewer", ["shell"], [3], strategy="code-review-deeep")

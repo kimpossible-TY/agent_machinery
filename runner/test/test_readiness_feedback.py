@@ -212,6 +212,34 @@ print(json.dumps({{
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
 
+    def test_initial_planner_accepts_temporary_math_cooldown_without_running_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            ready = _seed_readiness(root, ["codex-sol-62"])
+            data = json.loads(ready.read_text())
+            data["quota_groups"]["chatgpt-primary"] = {"blocked_until": 1500}
+            ready.write_text(json.dumps(data))
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "schema_version": 1, "plan_id": "math-paused", "project_root": str(repo), "goal": "math",
+                "tasks": [{"task_id": "t", "title": "Math", "goal": "Check PDE proof", "depends_on": [],
+                           "acceptance": ["Proof checked"], "verification": ["true"], "write_paths": ["a.txt"],
+                           "read_paths": [], "resources": [], "required_tools": ["repository", "shell"],
+                           "environment": "local", "role": "worker", "routing_intent": "math",
+                           "requested_profile": "codex-sol-62"}],
+            }))
+            common = ["--state-dir", str(root / "state"), "--db", str(root / "runner.sqlite3")]
+            code, result = self._run_cli([*common, "start", "--plan", str(plan), "--repo", str(repo),
+                                          "--task-id", "t", "--readiness", str(ready),
+                                          "--selector-state", str(root / "selector.sqlite3"), "--run-id", "initial"])
+            self.assertEqual(code, 10, result)
+            self.assertEqual(result["resume_after"], 1500)
+            code, result = self._run_cli([*common, "resume", "--run-id", "initial"], now_val=1500)
+            self.assertEqual(code, 11, result)
+            self.assertEqual(result["state"], "PAUSED_APPROVAL")
+
     def test_exhausting_all_quotas_pauses_then_resume_due_completes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

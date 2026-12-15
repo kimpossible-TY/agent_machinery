@@ -461,6 +461,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                               catalog_path=str(path), now=1000)
         self.assertEqual(resolve({"profiles": [], "require_verified_math_profiles": True})["status"], "error")
         sample = _sample_catalog()["profiles"][0]
+        for tools in (None, {"repository": False, "shell": False}, ["shell", "repository", {}]):
+            self.assertEqual(resolve({"profiles": [dict(sample, tools=tools)]})["status"], "error")
         legacy = {"profiles": [dict(sample, id=pid) for pid in ("opencode-deepseek", "agy-hydrogen-high")]}
         self.assertEqual(resolve(legacy)["candidates"][0]["id"], "agy-hydrogen-high")
 

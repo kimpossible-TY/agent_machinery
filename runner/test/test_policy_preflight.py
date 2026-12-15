@@ -534,6 +534,24 @@ class PolicyPreflightTests(unittest.TestCase):
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
 
+    def test_egm_unverified_codebase_lens_does_not_restrict_remaining_roles(self):
+        spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"]}
+        ctx = {"verifier_selections": {"docs-auditor": {"cooldowns": [
+            {"until": 1500, "executor": "opencode"}, {"until": 1200, "executor": "codex"},
+        ]}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
+
+    def test_pinned_verifier_only_waits_for_its_own_group(self):
+        spec = {"role": "reviewer", "profile": "sol"}
+        ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"}],
+               "blocked_quota_groups": ["chatgpt", "meta"], "runtime_cooldowns": {"chatgpt": 1400, "meta": 1200},
+               "quota_resets": [1200, 1400]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1400])
+        ctx["disabled_profiles"] = ["sol"]
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
     def test_runtime_cooldowns_only_pause_authorized_verifiers(self):
         self.use_local_routes()
         ctx = {"catalog_path": str(self.catalog), "quota_resets": [1200, 1500],

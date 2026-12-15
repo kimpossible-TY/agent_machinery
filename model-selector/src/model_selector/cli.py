@@ -91,7 +91,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     return current
 
 
-def _available_assignment(result, task, catalog, raw_catalog, readiness, now):
+def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
     """Keep immutable authorization in SQLite and expose cooling math peers separately."""
     peers = result["fallbacks"]
     ids = [p["id"] for p in peers] if task.get("routing_intent") == "math" else []
@@ -113,6 +113,8 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now):
         # Older rows only recorded a selection followed by ordered peers.
         order = result.get("candidate_order", [result["selection"]["id"], *ids])
         available["candidate_order"] = [pid for pid in order if pid in allowed]
+    if "review_checksum" in available:
+        available["review_checksum"] = checksum(digest, available)
     return available
 
 
@@ -157,7 +159,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                                 "reason_codes": ["stored_assignment_cooling"], "quota_resets": [until]}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return _available_assignment({**result, "reused": True, "assessment": assessment},
-                                         task, catalog, raw_catalog, readiness, now)
+                                         task, catalog, raw_catalog, readiness, now, digest)
         result = route(task, catalog)
         if result["status"] == "needs_decision":
             if live:
@@ -201,7 +203,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
             if math and readiness:
-                return _available_assignment(result, task, catalog, raw_catalog, readiness, now)
+                return _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest)
         return result
 
 
@@ -266,6 +268,7 @@ def main(argv=None):
     res.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
     res.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     res.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
+    res.add_argument("--planning-output", help="Separate feasibility snapshot after temporary cooldowns expire")
     res.add_argument("--output", help="Optional file path to atomically write resolved catalog JSON")
 
     sync_og = sub.add_parser("sync-opengateway-pricing", help="Fetch/cache live OpenGateway pricing and print effective-cost ranking")
@@ -301,15 +304,7 @@ def main(argv=None):
             if args.catalog:
                 raw = load(args.catalog)
                 after = max([args.now, *timers["profiles"].values(), *timers["quota_groups"].values()])
-                if raw.get("require_verified_math_profiles"):
-                    recovered = resolve_catalog(raw, state, now=after)
-                else:
-                    # Minimal standalone catalogs may omit Selector ranking fields.
-                    recovered = raw
-                    for profile in recovered["profiles"]:
-                        override = state["profiles"].get(profile["id"], {}).get("availability")
-                        if override is not None:
-                            profile["availability"] = override
+                recovered = resolve_catalog(raw, state, now=after)
                 write_json_atomic(Path(args.output), recovered)
             timers["disabled"] = [pid for pid, row in state["profiles"].items()
                                   if row.get("availability") == "unavailable"]
@@ -380,7 +375,13 @@ def main(argv=None):
         if args.command == "resolve-catalog":
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
-            resolved = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)), now=args.now, pricing=pricing)
+            readiness = load_readiness(Path(args.readiness))
+            clock = int(time.time()) if args.now is None else args.now
+            resolved = resolve_catalog(raw_cat, readiness, now=clock, pricing=pricing)
+            if args.planning_output:
+                timers = _deadlines(readiness, resolved["profiles"], clock)
+                feasible = resolve_catalog(raw_cat, readiness, now=max(timers.values(), default=clock), pricing=pricing)
+                write_json_atomic(Path(args.planning_output), feasible)
             if args.output:
                 write_json_atomic(Path(args.output), resolved)
             print(json.dumps(resolved, ensure_ascii=False, indent=2))

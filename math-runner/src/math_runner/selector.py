@@ -92,10 +92,9 @@ def _math_snapshot(config, readiness, catalog, output, now):
         argv.extend(["--readiness", str(readiness)])
     elif not catalog or not Path(catalog).is_file():
         return {}, set(), {}, catalog
-    elif not json.loads(Path(catalog).read_text()).get("require_verified_math_profiles"):
-        return {}, set(), {}, catalog
     if catalog and Path(catalog).is_file():
-        argv.extend(["--catalog", str(catalog), "--output", str(output)])
+        normalized = _selector_catalog(catalog, output.parent)
+        argv.extend(["--catalog", str(normalized), "--output", str(output)])
     rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
     if rc or not result:
         raise ValueError("invalid_readiness_or_catalog")
@@ -317,14 +316,15 @@ def _normalize_profile_entry(entry: dict) -> dict:
     }
 
 
-def _pinned_catalog(path, run_dir):
+def _selector_catalog(path, run_dir):
     """Adapt minimal legacy fields only. Selector owns pin and fallback eligibility."""
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     if catalog.get("require_verified_math_profiles"):
         return path
     for index, entry in enumerate(catalog["profiles"]):
-        for key, value in _normalize_profile_entry(entry).items():
-            entry.setdefault(key, value)
+        entry.setdefault("environment", "local")
+        entry.setdefault("effort", "default")
+        entry.setdefault("quota_group", f"{entry['executor']}-default")
         entry.setdefault("tools", ["repository", "shell"])
         entry.setdefault("capability_tier", 0)
         entry.setdefault("priority", index)
@@ -377,7 +377,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.
         if request.get("profile_id"):
-            path = _pinned_catalog(path, run_dir)
+            path = _selector_catalog(path, run_dir)
             if not (assignment or {}).get("task", {}).get("requested_profile"):
                 return [], []
         elif (assignment is None or "standalone_minimum_tier" in assignment) and not catalog.get("require_verified_math_profiles"):
@@ -460,7 +460,7 @@ def _resolve_deterministic_catalog_candidates(
         avail = p.get("availability")
         if (require_verified or p.get("fallback_only")) and avail != "available":
             continue
-        if "tools" in p and not {"repository", "shell"}.issubset(p["tools"]):
+        if not {"repository", "shell"}.issubset(p["tools"]):
             continue
         # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
         # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
@@ -609,7 +609,7 @@ def resolve_routing_candidates(
         if not catalog_path or not Path(catalog_path).is_file():
             return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
         try:
-            selector_catalog = _pinned_catalog(catalog_path, run_dir) if profile_id else catalog_path
+            selector_catalog = _selector_catalog(catalog_path, run_dir) if profile_id else catalog_path
         except (ValueError, OSError, TypeError, KeyError, AttributeError):
             return {"status": "error", "error": "invalid_catalog"}
         sel_input = build_math_selector_input(

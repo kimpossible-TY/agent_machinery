@@ -43,13 +43,14 @@ def strings(value, name):
     return value
 
 
-VERIFIER_STEPS = {
-    "code-tester": {"standard", "code-test-isolated"},
-    "code-reviewer": {"standard", "code-review-deep", "code-review-deep.finder1",
-                      "code-review-deep.finder2", "code-review-deep.synth"},
-    "docs-auditor": {"standard", "egm-docs", "egm-docs.zoom-out", "egm-docs.comprehension",
-                     "egm-docs.design", "egm-docs.structural", "egm-docs.style",
-                     "egm-docs.implementation-readiness", "egm-docs.codebase-details", "egm-docs.synth"},
+VERIFIER_STRATEGIES = frozenset({
+    "standard", "code-review-deep", "code-test-isolated", "egm-docs",
+    "gui-external", "gui-background", "gui-live", "gui-design",
+})
+VERIFIER_STEPS = VERIFIER_STRATEGIES | {
+    "code-review-deep.finder1", "code-review-deep.finder2", "code-review-deep.synth",
+    "egm-docs.zoom-out", "egm-docs.comprehension", "egm-docs.design", "egm-docs.structural",
+    "egm-docs.style", "egm-docs.implementation-readiness", "egm-docs.codebase-details", "egm-docs.synth",
 }
 
 
@@ -103,7 +104,7 @@ def validate(task, catalog):
     for role, steps in routes.items():
         if role not in (routing_prefs or {}) or not isinstance(steps, dict):
             raise InvalidInput("verifier_routes requires an existing role pool")
-        if not steps.keys() <= VERIFIER_STEPS.get(role, set()):
+        if not steps.keys() <= VERIFIER_STEPS:
             raise InvalidInput("unknown verifier_routes strategy or substep")
         for step, choices in steps.items():
             if (not isinstance(step, str) or not step or not isinstance(choices, dict)
@@ -279,8 +280,7 @@ def sort_candidates(candidates, task, catalog):
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
                         strategy="standard", routing_intent=None, worker_profile=None):
     """Rank each verification step within the same authorized role, tools and tiers."""
-    if strategy not in {"standard", "code-review-deep", "code-test-isolated", "egm-docs",
-                        "gui-external", "gui-background", "gui-live", "gui-design"}:
+    if strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
     strings(required_tools, "required_tools")
     if not allowed_tiers or any(type(t) is not int or t < 0 for t in allowed_tiers):

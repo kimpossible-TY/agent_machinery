@@ -181,6 +181,7 @@ def resolve_catalog(
     catalog_path: str,
     readiness_path: str,
     output_path: str,
+    planning_output: str | None = None,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
     argv = [
@@ -196,6 +197,8 @@ def resolve_catalog(
         "--output",
         output_path,
     ]
+    if planning_output:
+        argv.extend(["--planning-output", planning_output])
     if now is not None:
         argv.extend(["--now", str(now)])
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))

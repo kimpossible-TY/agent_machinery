@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from model_selector import cli, core, routing
-from model_selector.review_queue import review_queue
+from model_selector.review_queue import review_queue, valid_assignment
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -32,6 +32,10 @@ class MathRoutingTests(unittest.TestCase):
                      "profiles": {"standard": {"blocked_until": 1500}}}
         for now in (1000, 1500):
             result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=now)
+            with closing(sqlite3.connect(self.state)) as db:
+                digest, row = db.execute("SELECT digest, result FROM assignments").fetchone()
+            self.assertTrue(valid_assignment(self.task["task_id"], digest, result))
+            self.assertTrue(valid_assignment(self.task["task_id"], digest, json.loads(row)))
             self.assertEqual(result["selection"]["id"], "deep")
             self.assertEqual(result["candidate_order"], ["standard", "deep"])
             key = "deferred_fallbacks" if now == 1000 else "fallbacks"

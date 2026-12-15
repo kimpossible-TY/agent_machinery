@@ -815,14 +815,19 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     effective_catalog_path = ctx["catalog_path"]
+    planning_path = None
     resolved_sha = None
     if ctx.get("readiness_path"):
         resolved_out_path = rdir / "resolved-catalog.json"
+        if not ctx.get("review_only") and ctx["selector_input"].get("routing_intent") == "math":
+            # Planner feasibility must not consume a transient quota denial.
+            # Selection and dispatch still use current readiness.
+            planning_path = str(rdir / "planning-catalog.json")
         rc_res, res_cat, err_res = integrations.resolve_catalog(
             config,
             catalog_path=ctx["catalog_path"],
             readiness_path=ctx["readiness_path"],
-            output_path=str(resolved_out_path),
+            output_path=str(resolved_out_path), planning_output=planning_path,
             now=now,
         )
         if rc_res != 0 or res_cat is None:
@@ -866,7 +871,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     rc_val, val_out, err_val = integrations.validate_plan(
         config,
         ctx["plan_path"],
-        catalog_path=effective_catalog_path,
+        catalog_path=planning_path or effective_catalog_path,
     )
     if rc_val != 0 or not val_out or val_out.get("status") != "valid":
         return store.commit_step(
@@ -2375,12 +2380,31 @@ def _verifier_resets(ctx, specs, now):
     disabled = set(ctx.get("disabled_profiles", []))
     timers = ctx.get("runtime_cooldowns", {})
     for spec in specs:
-        if "selection" not in spec:
-            resets.update(r for r in ctx.get("quota_resets", []) if type(r) is int and r > now)
-            continue
         role = spec["role"]
-        completed = ctx.get("verifier_substeps", {}).get(role, {}).get("lenses", {})
-        needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in completed
+        sub = ctx.get("verifier_substeps", {}).get(role, {})
+        settled = set(sub.get("lenses", {})) | set(sub.get("not_run", []))
+        needs_jobs = spec.get("codebase_required_jobs") and "codebase-details" not in settled
+        if "selection" not in spec:
+            # Re-run the same picker with one temporary group restored. A
+            # disabled pin or a permanent exclusion cannot justify waiting.
+            pins = spec.get("lens_profiles", {})
+            remaining = set(spec.get("lenses") or pins) - settled
+            checks = [{**spec, "profile": pins.get(lens, spec.get("profile")), "substep": lens}
+                      for lens in remaining] or [spec]
+            permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+            for group, until in timers.items():
+                if group in permanent:
+                    continue
+                restored = dict(ctx, blocked_quota_groups=list(set(ctx.get("blocked_quota_groups", [])) - {group}),
+                                active_candidate_idx=0)
+                for check in checks:
+                    candidate = _pick_verifier_candidate(restored, check)
+                    if candidate and candidate["quota_group"] == group and (
+                        not needs_jobs or check.get("substep") != "codebase-details"
+                        or candidate["executor"] == "opencode"
+                    ):
+                        resets.add(max(now, until))
+            continue
         response = ctx.get("verifier_selections", {}).get(role, {})
         for candidate in response.get("candidates", []):
             until = timers.get(candidate["quota_group"])
