@@ -204,6 +204,14 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                              (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
             self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
 
+    def test_catalogless_worker_observes_cooldowns_before_dry_run(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            catalog_path=str(self.case_dir / "absent.json"),
+                                            runtime_cooldowns={"chatgpt-primary": 1500})
+        self.assertEqual((result["status"], result["resume_after"]), ("paused_quota", 1500))
+
     def test_standalone_feedback_persists_between_calls(self):
         from math_runner.selector import update_readiness
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",

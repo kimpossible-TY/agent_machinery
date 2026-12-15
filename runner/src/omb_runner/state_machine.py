@@ -935,11 +935,6 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
-def _review_preference_key(profile: dict, preference: str) -> tuple:
-    return preference_key({"capability_tier": 0, "priority": 0, "latency_rank": 0, "usage_rank": 0, **profile},
-                          preference)
-
-
 def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dict], str | None]:
     """Select and deterministically sort eligible local verifier profiles for review_only runs."""
     catalog_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
@@ -949,34 +944,16 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
         catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [], f"review_catalog_load_failed:{exc}"
-    if not isinstance(catalog, dict) or not isinstance(catalog.get("profiles"), list):
+    catalog = _normalized_review_catalog(catalog)
+    if not catalog:
         return [], "review_catalog_invalid"
 
     required_tools = set(sel_input.get("required_tools") or [])
     blocked_groups = set(ctx.get("blocked_quota_groups") or []) | set(sel_input.get("blocked_quota_groups") or [])
     disabled_profiles = set(ctx.get("disabled_profiles") or [])
-
-    eligible: list[dict] = []
-    for p in catalog["profiles"]:
-        if not isinstance(p, dict):
-            continue
-        if p.get("availability") != "available":
-            continue
-        if p.get("environment") != "local":
-            continue
-        tools = p.get("tools")
-        if not isinstance(tools, list) or not required_tools.issubset(tools):
-            continue
-        if p.get("quota_group") in blocked_groups:
-            continue
-        if p.get("id") in disabled_profiles:
-            continue
-        if not all(
-            isinstance(p.get(k), str) and p.get(k)
-            for k in ("id", "executor", "model", "effort", "environment", "quota_group")
-        ):
-            continue
-        eligible.append(p)
+    eligible = [p for p in catalog["profiles"] if p["availability"] == "available"
+                and p["environment"] == "local" and required_tools.issubset(p["tools"])
+                and p["quota_group"] not in blocked_groups and p["id"] not in disabled_profiles]
 
     if not eligible:
         return [], None
@@ -1000,7 +977,7 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
             bool(p.get("fallback_only", False)),
             rank.get(p["id"], default_rank),
             int(p.get("capability_tier", 0)) < 2,
-            _review_preference_key(p, preference),
+            preference_key(p, preference),
         )
     )
 

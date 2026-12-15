@@ -410,7 +410,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     runtime = {g: t for g, t in (runtime or {}).items() if t > now}
     if not candidates:
         return [], []
-    if request.get("cli") or not path:
+    if request.get("cli") or (not path and candidates != [DIRECT_CLI_DEFAULTS["codex"]]):
         return [c for c in candidates if c["quota_group"] not in runtime], _reset_times(candidates, runtime, {})
     if assignment is None and any(request.get(k) for k in ("profile_id", "decision_file", "live_selector")):
         # Pre-upgrade runs did not persist the authorized tier or fallback set.
@@ -419,7 +419,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     readiness = request.get("readiness_path")
     try:
         _validate_catalog_path(path)
-        if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and not Path(path).exists():
+        if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and (not path or not Path(path).exists()):
             resets, disabled, by_profile, _, _ = _math_snapshot(config, readiness, None, None, now, runtime)
             if candidates[0]["id"] in disabled:
                 return [], []
@@ -527,6 +527,15 @@ def _resolve_deterministic_catalog_candidates(
             continue
         candidates.append(norm)
 
+    if not profiles_by_id and not (cat_source and Path(cat_source).is_file()):
+        implicit = dict(DIRECT_CLI_DEFAULTS["codex"])
+        if implicit["id"] not in readiness_disabled and implicit["quota_group"] not in blocked_groups:
+            ordered_ids = [implicit["id"]]
+            if _reset_times([implicit], group_resets, profile_resets):
+                cooling.append(implicit)
+            else:
+                candidates.append(implicit)
+
     deadlines = _reset_times(cooling, group_resets, profile_resets)
     if not candidates:
         if deadlines:
@@ -538,11 +547,7 @@ def _resolve_deterministic_catalog_candidates(
                 "resume_after": min(deadlines),
                 "deferred_candidates": cooling,
             }
-        if not profiles_by_id and not (cat_source and Path(cat_source).is_file()):
-            # Synthesize local fallback if catalog is absent
-            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"])]
-        else:
-            return {"status": "error", "error": "no_available_profiles"}
+        return {"status": "error", "error": "no_available_profiles"}
 
     return {
         "status": "assigned",

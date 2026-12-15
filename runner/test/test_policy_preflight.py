@@ -553,6 +553,13 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
 
+    def test_review_without_readiness_rejects_wrong_rank_type(self):
+        catalog = json.loads(self.catalog.read_text())
+        catalog["profiles"][0]["usage_rank"] = "1"
+        self.catalog.write_text(json.dumps(catalog))
+        self.assertEqual(state_machine._select_review_only_candidates({"catalog_path": str(self.catalog)}, {}),
+                         ([], "review_catalog_invalid"))
+
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
         self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
@@ -586,6 +593,19 @@ class PolicyPreflightTests(unittest.TestCase):
             "candidates": [{"id": "style", "quota_group": "a", "executor": "codex"}],
             "cooldowns": [{"id": "other", "executor": "opencode", "until": 1500}]}}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_recover_only_after_auth_failure_is_reverified(self):
+        from types import SimpleNamespace
+        from omb_runner.readiness_schema import restore_verified_profiles, update_readiness
+        ctx = {"disabled_profiles": ["unrelated"]}
+        verifiers._record_quota_or_auth(None, "test", ctx, {"id": "peer"},
+                                        SimpleNamespace(status="auth_error"), 1100)
+        path = self.root / "reverified.json"
+        for verified, expected in ((1000, ["unrelated", "peer"]), (1200, ["unrelated"])):
+            update_readiness(path, event="set-availability", profile_id="peer",
+                             availability="available", verified_by="operator", now=verified)
+            restore_verified_profiles(ctx, path, 1300)
+            self.assertEqual(ctx["disabled_profiles"], expected)
 
     def test_legacy_timers_keep_explicit_blocks(self):
         ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],

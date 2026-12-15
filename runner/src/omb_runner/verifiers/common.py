@@ -332,6 +332,7 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
                 profile_id=cand["id"],
                 now=finished_at,
             )
+        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
         disabled = list(ctx.get("disabled_profiles", []))
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
