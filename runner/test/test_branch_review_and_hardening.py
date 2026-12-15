@@ -200,7 +200,9 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertEqual(vr["review_base_sha"], main_sha)
             self.assertEqual(vr["changed_files_count"], 3)
 
-            expected_patch = str(state_dir / "runs" / "rev-branch" / "logs" / "code-review-diff.patch")
+            patches = list((state_dir / "runs" / "rev-branch" / "logs").glob("code-review-diff-*.patch"))
+            self.assertEqual(len(patches), 1)
+            expected_patch = str(patches[0])
             for step in ("verify:code-reviewer:finder1", "verify:code-reviewer:finder2", "verify:code-reviewer:synth"):
                 prompt = captured_prompts[step]
                 self.assertIn(f"{main_sha}..{c3}", prompt)

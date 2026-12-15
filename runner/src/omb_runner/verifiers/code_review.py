@@ -96,7 +96,7 @@ def _run_code_review_deep(
         }
         return [], "done", None
     identity = [effective_base_sha, run["current_sha"], fingerprint,
-                diff_bundle["diff_sha256"], diff_bundle["changed_files"]]
+                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
     if sub.get("review_identity") != identity:
         finders_done = {}
         sub = {"review_identity": identity, "finders": finders_done}

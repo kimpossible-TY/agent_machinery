@@ -154,7 +154,7 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return [], "done", None
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]

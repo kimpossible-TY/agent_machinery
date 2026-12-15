@@ -53,6 +53,36 @@ class MathRoutingTests(unittest.TestCase):
     def route(self):
         return core.route(self.task, self.catalog, self.response)
 
+    def test_gui_assignment_keeps_recovering_gui_peer(self):
+        self.task.update(routing_intent="math")
+        self.answers["needs_visual"]["noul"] = 0.5
+        _, standard, deep = self.catalog["profiles"][:3]
+        standard["tools"].append("gui")
+        self.catalog["profiles"].append(dict(standard, id="peer"))
+        self.catalog["profiles"] = [standard, self.catalog["profiles"][-1], deep]
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"peer": {"blocked_until": 1200}, "deep": {"blocked_until": 1300}}}
+        result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=1000)
+        self.assertEqual(result["quota_resets"], [1200])
+        self.assertEqual([c["id"] for c in result["deferred_fallbacks"]], ["peer"])
+
+    def test_assignment_retains_inferred_domain_after_catalog_change(self):
+        self.task.update(goal="Prove convergence for this PDE", requested_profile="fast")
+        self.catalog["infer_intent"] = True
+        first = cli.recommend(self.task, self.catalog, None, self.state)
+        self.catalog["infer_intent"] = False
+        second = cli.recommend(self.task, self.catalog, None, self.state)
+        self.assertTrue(first["fallbacks"])
+        self.assertEqual(second["fallbacks"], first["fallbacks"])
+
+    def test_job_requirement_filters_only_the_codebase_lens(self):
+        self.catalog["profiles"][1]["executor"] = "opencode"
+        self.catalog["routing_preferences"] = {"docs-auditor": ["fast", "standard"]}
+        result = core.verifier_candidates(self.catalog, "docs-auditor", ["shell"], [1, 2],
+                                          strategy="egm-docs", required_jobs=True)
+        self.assertEqual(result["substeps"]["codebase-details"], ["standard"])
+        self.assertEqual(len(result["candidates"]), 2)
+
     def test_cooling_primary_precedes_temporary_paid_selection_in_dispatch_order(self):
         self.task.update(goal="Prove convergence for this PDE")
         self.catalog["infer_intent"] = True

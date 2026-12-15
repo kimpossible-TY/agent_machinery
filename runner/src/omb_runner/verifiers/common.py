@@ -128,7 +128,6 @@ def _capture_diff_bundle(
     effective_base = diff_base_sha or run["base_sha"]
     log_dir = run_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    diff_path = log_dir / "code-review-diff.patch"
     git_env = _pkg().repo_profile.clean_git_env()
 
     stat_proc = subprocess.run(
@@ -208,7 +207,16 @@ def _capture_diff_bundle(
     written_text = diff_text[:_pkg().MAX_FULL_DIFF_BYTES]
     if file_truncated:
         written_text += f"\n\n... [DIFF FILE TRUNCATED AT {_pkg().MAX_FULL_DIFF_BYTES} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
-    diff_path.write_text(written_text, encoding="utf-8")
+    patch_bytes = written_text.encode("utf-8")
+    patch_digest = hashlib.sha256(patch_bytes).hexdigest()
+    scope = _pkg().integrations.canonical_digest([spec.get("role"), effective_base])
+    diff_path = log_dir / f"code-review-diff-{scope}-{patch_digest}.patch"
+    try:
+        with diff_path.open("xb") as stream:
+            stream.write(patch_bytes)
+    except FileExistsError:
+        if diff_path.is_symlink() or not diff_path.is_file() or _pkg().integrations.sha256_file(diff_path) != patch_digest:
+            raise ValueError("review_patch_snapshot_mismatch")
 
     inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]
@@ -247,6 +255,7 @@ def _capture_diff_bundle(
 
     return {
         "diff_base_sha": effective_base,
+        "patch_sha256": patch_digest,
         "diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
         "diff_path": diff_path,
         "diff_stat": diff_stat or "(no git diff --stat)",

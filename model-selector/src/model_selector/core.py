@@ -3,7 +3,7 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
+from .catalog_schema import supports_step, preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 
 POLICY_VERSION = "4"
@@ -198,7 +198,7 @@ def sort_candidates(candidates, task, catalog):
 
 
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
-                        strategy="standard", routing_intent=None, worker_profile=None):
+                        strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False):
     """Rank each verification step within the same authorized role, tools and tiers."""
     if strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
@@ -228,8 +228,13 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
             ))
         return ranked
 
-    substeps = {step.split(".", 1)[1]: [p["id"] for p in ordered(step)]
-                for step in routes if step.startswith(strategy + ".")}
+    steps = [step for step in routes if step.startswith(strategy + ".")]
+    if strategy == "egm-docs" and required_jobs and "egm-docs.codebase-details" not in steps:
+        steps.append("egm-docs.codebase-details")
+    substeps = {}
+    for step in steps:
+        name = step.split(".", 1)[1]
+        substeps[name] = [p["id"] for p in ordered(step) if supports_step(p, name, required_jobs)]
     candidates = ordered(strategy)
     fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
     return {"candidates": [{**{k: p[k] for k in fields},
@@ -241,6 +246,10 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
             "catalog_version": catalog.get("version"),
             "reason_codes": ["eligible_role_tools_tier" if candidates else "no_eligible_verifier"],
             "execution_authorized": False}
+
+
+def public_profile(profile):
+    return {key: profile[key] for key in ("id", "executor", "model", "effort", "environment", "quota_group")}
 
 
 def route(task, catalog, response=None):
@@ -383,8 +392,6 @@ def route(task, catalog, response=None):
     if catalog.get("infer_intent"):
         assessment["routing_intent"] = task_intent(task, catalog)
 
-    def public(p):
-        return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-    return {**result, "assessment": assessment, "status": "assigned", "selection": public(candidates[0]),
-            "fallbacks": [public(p) for p in candidates[1:]], "reason_codes": [reason],
+    return {**result, "assessment": assessment, "status": "assigned", "selection": public_profile(candidates[0]),
+            "fallbacks": [public_profile(p) for p in candidates[1:]], "reason_codes": [reason],
             "execution_authorized": False}

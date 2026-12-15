@@ -368,6 +368,17 @@ def create_run(
     return load_run(conn, run_id)
 
 
+def record_worker_selection(conn: sqlite3.Connection, run_id: str, index: int) -> None:
+    """Publish the rechecked worker before entering the blocking CLI call."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=json_set(context_json, '$.active_candidate_idx', ?) "
+            "WHERE run_id=? AND state='EXECUTING'", (index, run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("worker no longer executing")
+
+
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
     row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     if row is None:

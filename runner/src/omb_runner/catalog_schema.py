@@ -30,6 +30,10 @@ VERIFIER_STEPS = VERIFIER_STRATEGIES | {
 }
 
 
+def supports_step(profile, substep, required_jobs):
+    return not (required_jobs and substep == "codebase-details") or profile.get("executor") == "opencode"
+
+
 def validate_catalog(catalog):
     if not isinstance(catalog.get("profiles"), list):
         raise InvalidInput("profiles must be a list")

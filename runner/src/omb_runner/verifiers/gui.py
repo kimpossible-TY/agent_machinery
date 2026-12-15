@@ -634,7 +634,7 @@ def _run_gui_verify(
         else:
             target_case_ids = all_case_ids
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
+    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"role": role, "use_jscpd": False}, run_dir)
     changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 

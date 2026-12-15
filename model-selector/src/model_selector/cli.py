@@ -10,7 +10,7 @@ import time
 
 from . import floors
 from .readiness_schema import with_cooldowns as _with_cooldowns
-from .core import InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
+from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
@@ -63,12 +63,16 @@ def _deadlines(readiness, candidates, now):
     return deadlines
 
 
+def assignment_intent(task, catalog, assessment):
+    return assessment.get("routing_intent") or task_intent(task, catalog)
+
+
 def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()):
     validate(task, catalog)
     minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
         strings(fallback_ids, "assigned_fallback_ids")
-        if task_intent(task, catalog) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
+        if assignment_intent(task, catalog, assessment) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
             fallback_ids = ()
     if not task.get("requested_profile"):
         context = floors.assess(task)
@@ -95,9 +99,9 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
 
 def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
     """Keep immutable authorization in SQLite and expose cooling math peers separately."""
-    peers = result["fallbacks"]
-    ids = [p["id"] for p in peers] if task_intent(task, catalog) == "math" else []
     assessment = result["assessment"]
+    peers = result["fallbacks"]
+    ids = [p["id"] for p in peers] if assignment_intent(task, catalog, assessment) == "math" else []
     active = current_candidates(task, catalog, peers, assessment, fallback_ids=ids)
     available = {**result, "fallbacks": active}
     if ids and readiness:
@@ -156,11 +160,11 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 "spec_status": "not_evaluated" if result.get("reason_codes") == ["user_selected_profile"]
                                else "previous_policy"
             })
-            fallback_ids = [p["id"] for p in result["fallbacks"]] if task_intent(task, catalog) == "math" else []
+            fallback_ids = [p["id"] for p in result["fallbacks"]] if assignment_intent(task, catalog, assessment) == "math" else []
             current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
-                if readiness and (task.get("requested_profile") or task_intent(task, catalog) == "math"):
+                if readiness and (task.get("requested_profile") or assignment_intent(task, catalog, assessment) == "math"):
                     pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
                     if selected["id"] in cooling:
@@ -216,12 +220,14 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 cooling = _deadlines(readiness, catalog["profiles"], now)
                 if cooling:
                     recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
-                    # Apply the identical rubric and pin without making another model call.
-                    full = route(task, recovered, response)
-                    if full["status"] == "assigned":
-                        ranked = [full["selection"], *full["fallbacks"]]
-                        result["candidate_order"] = [p["id"] for p in ranked]
-                        result["fallbacks"] = [p for p in ranked if p["id"] != result["selection"]["id"]]
+                    # Rank recovered candidates under the already approved assessment.
+                    pool = eligible(task, recovered)
+                    sort_candidates(pool, task, recovered)
+                    fallback_ids = [p["id"] for p in pool if not p.get("fallback_only")]
+                    ranked = current_candidates(task, recovered, [public_profile(p) for p in pool],
+                                                result["assessment"], fallback_ids=fallback_ids)
+                    result["candidate_order"] = [p["id"] for p in ranked]
+                    result["fallbacks"] = [p for p in ranked if p["id"] != result["selection"]["id"]]
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
@@ -262,6 +268,7 @@ def main(argv=None):
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
+    verify.add_argument("--codebase-required-jobs", action="store_true")
     verify.add_argument("--strategy", default="standard")
     domain = verify.add_mutually_exclusive_group()
     domain.add_argument("--routing-intent", help="Original work domain, e.g. math or analysis")
@@ -347,7 +354,7 @@ def main(argv=None):
             def select(resolved):
                 return verifier_candidates(resolved, args.role, args.tool, args.tier,
                                            strategy=args.strategy, routing_intent=intent,
-                                           worker_profile=args.worker_profile,
+                                           worker_profile=args.worker_profile, required_jobs=args.codebase_required_jobs,
                                            blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
 
             result = select(catalog)

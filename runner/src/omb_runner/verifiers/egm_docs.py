@@ -10,6 +10,7 @@ from ..config import RunnerConfig
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
+from ..catalog_schema import supports_step
 
 def _pkg():
     return sys.modules[__package__]
@@ -177,8 +178,8 @@ def _run_egm_docs(
         candidates = {lens: lens_candidate(lens) for lens in uncompleted}
         if any(cand is None for cand in candidates.values()):
             return attempt_records, "no_candidate", None
-        if ("codebase-details" in candidates and spec.get("codebase_required_jobs")
-                and candidates["codebase-details"].get("executor") != "opencode"):
+        if ("codebase-details" in candidates and not supports_step(
+                candidates["codebase-details"], "codebase-details", spec.get("codebase_required_jobs"))):
             ctx.setdefault("verification_results", {})[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
                 "findings": ["Required codebase jobs need an eligible OpenCode verifier."],

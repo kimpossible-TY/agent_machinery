@@ -243,6 +243,8 @@ def verifier_candidates(config, ctx, spec, *, now=None):
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "verifier-candidates",
             "--catalog", ctx["catalog_path"], "--role", spec["role"],
             "--strategy", spec.get("strategy", "standard")]
+    if spec.get("codebase_required_jobs"):
+        argv.append("--codebase-required-jobs")
     if now is not None:
         argv.extend(["--now", str(now)])
     intent = (ctx.get("selector_input", {}).get("routing_intent")

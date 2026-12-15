@@ -46,7 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import preference_key, validate_catalog, write_json_atomic
+from .catalog_schema import supports_step, preference_key, validate_catalog, write_json_atomic
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -1149,7 +1149,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             candidates.sort(key=lambda c: order.get(c["id"], len(order)))
         ctx["assessment"] = sel_out.get("assessment", {})
         ctx["candidates"] = candidates
-        ctx["active_candidate_idx"] = 0
+        ctx["active_candidate_idx"] = candidates.index(sel_out["selection"])
         return store.commit_step(
             conn,
             run_id,
@@ -1673,6 +1673,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ),
         fresh_session_retry=resume_sid is None,
     )
+    if idx != run["context"].get("active_candidate_idx"):
+        store.record_worker_selection(conn, run_id, idx)
     started_at = now
     res = run_cli(
         CliRequest(
@@ -1942,8 +1944,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
             # Substeps may only reorder profiles within the selector's eligible pool.
             by_id = {cand["id"]: cand for cand in candidates}
             candidates = [by_id[pid] for pid in order if pid in by_id]
-        if spec.get("substep") == "codebase-details" and spec.get("codebase_required_jobs"):
-            candidates = [c for c in candidates if c["executor"] == "opencode"]
+        candidates = [c for c in candidates if supports_step(c, spec.get("substep"), spec.get("codebase_required_jobs"))]
         # Reuse the previous reviewer only within the freshly authorized pool.
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
@@ -1977,7 +1978,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
                    active_candidate_idx=0)
     if spec.get("substep") == "codebase-details" and spec.get("codebase_required_jobs") and not spec.get("profile"):
         pool = [*ctx.get("candidates", []), *_load_catalog_dict(ctx).get("profiles", [])]
-        disabled_profiles.update(c["id"] for c in pool if c.get("executor") != "opencode")
+        disabled_profiles.update(c["id"] for c in pool if not supports_step(c, spec.get("substep"), spec.get("codebase_required_jobs")))
     ctx = dict(ctx, disabled_profiles=list(disabled_profiles))
     explicit_id = spec.get("profile")
     if explicit_id:
@@ -2333,14 +2334,13 @@ def _pending_verifier_steps(ctx, spec):
 
 def _step_resets(ctx, step, now):
     timers = ctx.get("runtime_cooldowns", {})
-    needs_jobs = step.get("codebase_required_jobs") and step.get("substep") == "codebase-details"
     if "selection" in step and not step.get("profile"):
         response = ctx.get("verifier_selections", {}).get(step["role"], {})
         disabled = set(ctx.get("disabled_profiles", []))
         disabled.update(ctx.get("verifier_exclusions", {}).get(step["role"], []))
         resets = set()
         for row in [*response.get("candidates", []), *response.get("cooldowns", [])]:
-            if row.get("id") in disabled or (needs_jobs and row["executor"] != "opencode"):
+            if row.get("id") in disabled or not supports_step(row, step.get("substep"), step.get("codebase_required_jobs")):
                 continue
             until = max(row.get("until", 0), timers.get(row.get("quota_group"), 0))
             if until:
@@ -2355,7 +2355,7 @@ def _step_resets(ctx, step, now):
                         blocked_quota_groups=[g for g in ctx.get("blocked_quota_groups", [])
                                               if g in permanent or timers.get(g, until + 1) > until])
         candidate = _pick_verifier_candidate(restored, step)
-        if candidate and (not needs_jobs or candidate["executor"] == "opencode"):
+        if candidate and supports_step(candidate, step.get("substep"), step.get("codebase_required_jobs")):
             return {max(now, until)}
     return set()
 
