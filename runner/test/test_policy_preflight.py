@@ -264,6 +264,7 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertIsNone(state_machine._escalate_exec_candidates(pinned))
         self.assertEqual(pinned["candidates"], [eco, neon, paid])
         for retry in (1, 2):
+            ctx["timeout_fallbacks"] = 1
             history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok",
                         **{k: sol[k] for k in ("model", "executor", "quota_group")}}]
             with patch.object(store, "list_step_attempts", return_value=history), patch.object(
@@ -272,6 +273,7 @@ class PolicyPreflightTests(unittest.TestCase):
                 ctx = state_machine._handle_fix_loop(None, None, {
                     "run_id": "fixture", "retry_count": retry, "context": ctx,
                 }, lambda: 1000)["context"]
+            self.assertEqual(ctx.get("timeout_fallbacks", 0), 0)
             self.assertEqual(ctx["candidates"], [neon, eco, paid])
             response["candidates"] = [eco, sol]
             self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
@@ -546,6 +548,12 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
         ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
+
+    def test_fixed_review_rejects_invalid_catalog_rows(self):
+        rows = json.loads(self.catalog.read_text())["profiles"]
+        self.assertTrue(state_machine._valid_review_catalog({"profiles": rows}))
+        for bad in (None, [], [None], [{}], rows * 2, [dict(rows[0], tools=[{}])]):
+            self.assertFalse(state_machine._valid_review_catalog({"profiles": bad}))
 
     def test_gui_preference_cannot_promote_paid_fallback(self):
         with tempfile.TemporaryDirectory() as root:

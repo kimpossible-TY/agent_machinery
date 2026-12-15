@@ -162,6 +162,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(result["status"], "paused_approval")
             self.assertNotIn("candidates", result)
 
+    def test_standalone_catalog_schema_matches_selector(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
+        for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+            self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
+
     def test_standalone_catalog_without_selector_rejects_devices(self):
         from math_runner.selector import checked_math_candidates
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
@@ -176,6 +182,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))
         self.assertEqual(assign("/dev/null")["status"], "error")
+        path.write_text(json.dumps(dict(_sample_catalog(), routing_preferences={"math": "bad"})))
+        self.assertEqual(assign(str(path))["status"], "error")
         for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
             sample = _sample_catalog()
             sample["profiles"][0][key] = -1

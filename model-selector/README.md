@@ -78,13 +78,13 @@ Fresh rubric assignments report `assessment.spec_status = "sufficient"`, `minimu
 
 ### Resume
 
-The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. Losing eligibility produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks retain their original order and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
+The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. For automatic math requests, an eligible assigned peer can temporarily take over while the original selection cools. The response lists cooling alternatives in `deferred_fallbacks`. If all eligible routes are cooling, or the explicit pin is cooling, wait for the earliest `quota_resets` in the `unavailable / stored_assignment_cooling` response. Losing eligibility permanently produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks preserve order within each current payment class and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
 
 Immediately before each worker attempt the runner calls `check-candidates` with the current catalog, configured readiness and saved requirements. It also applies its run-local quota blocks and disabled profiles. Its local worker adapters accept local profiles. Cloud work needs a cloud executor.
 
 ## Integration and next steps
 
-PM invokes the CLI and consumes `selection`, `fallbacks`, and `reason_codes`. It preserves
+PM invokes the CLI and consumes `selection`, `fallbacks`, `candidate_order`, `deferred_fallbacks`, `quota_resets`, and `reason_codes`. It preserves
 the Planner DAG and checks shared file/window conflicts. `agent-desktop` parallel capability
 is not artificially serialized by this selector. MCP adapter, catalog discovery, per-task
 OpenMausBot model application, outcome recording, and failure reclassification remain

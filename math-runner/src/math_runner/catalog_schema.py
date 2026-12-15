@@ -1,0 +1,72 @@
+"""Catalog validation shared with standalone runners.
+
+Edit model-selector/src/model_selector/catalog_schema.py and copy it unchanged
+to the standalone packages. A repository test checks these vendored copies.
+"""
+class InvalidInput(ValueError):
+    pass
+
+
+def strings(value, name):
+    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+        raise InvalidInput(f"{name} must be a list of nonempty strings")
+    return value
+
+
+VERIFIER_STRATEGIES = frozenset({
+    "standard", "code-review-deep", "code-test-isolated", "egm-docs",
+    "gui-external", "gui-background", "gui-live", "gui-design",
+})
+VERIFIER_STEPS = VERIFIER_STRATEGIES | {
+    "code-review-deep.finder1", "code-review-deep.finder2", "code-review-deep.synth",
+    "egm-docs.zoom-out", "egm-docs.comprehension", "egm-docs.design", "egm-docs.structural",
+    "egm-docs.style", "egm-docs.implementation-readiness", "egm-docs.codebase-details", "egm-docs.synth",
+}
+
+
+def validate_catalog(catalog):
+    if not isinstance(catalog.get("profiles"), list):
+        raise InvalidInput("profiles must be a list")
+    seen = set()
+    for p in catalog["profiles"]:
+        if not isinstance(p, dict):
+            raise InvalidInput("profile must be a JSON object")
+        for key in ("id", "executor", "model", "effort", "environment", "quota_group"):
+            if not isinstance(p.get(key), str) or not p[key].strip():
+                raise InvalidInput(f"profile {key} is required")
+        if p["id"] in seen:
+            raise InvalidInput("duplicate profile id")
+        seen.add(p["id"])
+        if "tools" not in p:
+            raise InvalidInput("profile tools is required")
+        strings(p["tools"], "tools")
+        if p.get("availability") not in ("available", "unavailable", "unknown"):
+            raise InvalidInput("invalid availability")
+        for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
+            if type(p.get(key)) is not int or p[key] < 0:
+                raise InvalidInput(f"{key} must be a nonnegative integer")
+        if "fallback_only" in p and not isinstance(p["fallback_only"], bool):
+            raise InvalidInput("fallback_only must be a boolean")
+    routing_prefs = catalog.get("routing_preferences")
+    if routing_prefs is not None:
+        if not isinstance(routing_prefs, dict):
+            raise InvalidInput("routing_preferences must be a mapping")
+        for intent_name, profile_ids in routing_prefs.items():
+            if not isinstance(intent_name, str) or not intent_name.strip():
+                raise InvalidInput("routing_preferences keys must be nonempty strings")
+            strings(profile_ids, f"routing_preferences.{intent_name}")
+    if type(catalog.get("infer_intent", False)) is not bool:
+        raise InvalidInput("infer_intent must be a boolean")
+    routes = catalog.get("verifier_routes", {})
+    if not isinstance(routes, dict):
+        raise InvalidInput("verifier_routes must be a mapping")
+    for role, steps in routes.items():
+        if role not in (routing_prefs or {}) or not isinstance(steps, dict):
+            raise InvalidInput("verifier_routes requires an existing role pool")
+        if not steps.keys() <= VERIFIER_STEPS:
+            raise InvalidInput("unknown verifier_routes strategy or substep")
+        for step, choices in steps.items():
+            if (not isinstance(step, str) or not step or not isinstance(choices, dict)
+                    or "default" not in choices or any(not isinstance(v, str) or v not in routing_prefs
+                                                      for v in choices.values())):
+                raise InvalidInput("verifier_routes must reference existing routing preferences")

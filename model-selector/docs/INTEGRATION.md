@@ -41,9 +41,10 @@ Selector `status` values remain strictly `{"assigned", "needs_review",
 
 | Exit | Status | `reason_codes` | PM action |
 | --- | --- | --- | --- |
-| 0 | `assigned` | `user_selected_profile`, `eligible_profile_meets_rubric` | Read `selection`/`fallbacks` (`policy_version: "4"` on new assignments, original version on cache hits). Verify DAG readiness and dispatch eligibility separately. |
+| 0 | `assigned` | `user_selected_profile`, `eligible_profile_meets_rubric` | Read `selection`, `fallbacks`, `deferred_fallbacks`, and `candidate_order` (`policy_version: "4"` on new assignments, original version on cache hits). Verify DAG readiness and dispatch eligibility separately. |
 | 2 | `needs_clarification` | `missing_acceptance_criteria`, `spec_not_sufficiently_clear` | Forward the returned `clarification_question` to the requirement owner. A changed task needs a new `task_id`. |
 | 2 | `needs_review` | `spec_sufficiency_uncertain`, `low_confidence_binary`, `visual_uncertain`, `score_distribution_missing`, `score_distribution_uncertain`, `uncertain_decision`, `stored_assignment_no_longer_available` | Inspect uncertain binary/score classification, missing distribution, or unavailable cached assignment. Do not silently pick a model. |
+| 2 | `unavailable` | `stored_assignment_cooling` | Wait for the earliest `quota_resets` timestamp and recheck the saved assignment. |
 | 2 | `unavailable` | `requested_profile_not_eligible`, `no_available_eligible_profile`, `no_profile_meets_decision_requirements` | Resolve capability tier, `gui`/tool, environment, or quota constraints. |
 | 2 | `needs_decision` | `decision_required` | Run an authorized `--live` evaluation or explicitly select an eligible `requested_profile`. |
 | 1 | `error` | `invalid_input_state_or_provider_failure` | Inspect input/configuration/state/provider connectivity. Do not dispatch. |

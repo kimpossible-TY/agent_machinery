@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from .catalog_schema import validate_catalog
 from .config import MathRunnerConfig
 from .workspace_guard import sha256_file
 
@@ -331,11 +332,7 @@ def _selector_catalog(path, run_dir):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     if catalog.get("require_verified_math_profiles"):
         return path
-    seen = set()
     for index, entry in enumerate(catalog["profiles"]):
-        if entry["id"] in seen:
-            raise ValueError("duplicate profile")
-        seen.add(entry["id"])
         entry.setdefault("environment", "local")
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
@@ -345,17 +342,9 @@ def _selector_catalog(path, run_dir):
         entry.setdefault("usage_rank", 0)
         entry.setdefault("latency_rank", 0)
         entry.setdefault("availability", "unknown" if entry.get("fallback_only") else "available")
-        if (not all(isinstance(entry[key], str) and entry[key].strip()
-                    for key in ("id", "model", "executor", "quota_group", "environment", "effort"))
-                or not isinstance(entry["tools"], list)
-                or not all(isinstance(tool, str) and tool.strip() for tool in entry["tools"])
-                or any(type(entry[key]) is not int or entry[key] < 0
-                       for key in ("capability_tier", "usage_rank", "latency_rank", "priority"))
-                or type(entry.get("fallback_only", False)) is not bool
-                or entry["availability"] not in ("available", "unavailable", "blocked", "disabled", "unknown")):
-            raise ValueError("invalid math profile")
         if entry["availability"] in ("blocked", "disabled"):
             entry["availability"] = "unavailable"
+    validate_catalog(catalog)
     output = run_dir / "normalized-math-catalog.json"
     output.write_text(json.dumps(catalog), encoding="utf-8")
     return str(output)
