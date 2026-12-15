@@ -10,9 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 import time
 
+from .catalog_schema import write_json_atomic
 from .core import InvalidInput, validate as validate_core
 from .opengateway import apply_opengateway_pricing
 
@@ -58,27 +58,6 @@ def resolve_catalog(
     if pricing is not None:
         resolved = apply_opengateway_pricing(resolved, pricing)
     return resolved
-
-
-def write_json_atomic(path: Path, payload: dict) -> None:
-    if path.is_symlink():
-        raise InvalidInput("refusing_symlink_target")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
-    try:
-        os.fchmod(tmp_fd, 0o600)
-        encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        with os.fdopen(tmp_fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def update_readiness(

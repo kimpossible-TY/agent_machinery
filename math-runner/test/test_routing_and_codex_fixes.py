@@ -222,6 +222,14 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
                                                      candidates, 1000), (expected, []))
         self.assertEqual(assign("/dev/null")["status"], "error")
+        snapshot = self.run_dir / "normalized-math-catalog.json"
+        snapshot.unlink(missing_ok=True)
+        path.write_text(json.dumps(_sample_catalog()))
+        original = path.read_bytes()
+        snapshot.symlink_to(path)
+        self.assertEqual(assign(str(path))["status"], "error")
+        self.assertEqual(path.read_bytes(), original)
+        snapshot.unlink()
         ranked = _sample_catalog()
         ranked["profiles"][0].pop("tools")
         path.write_text(json.dumps(ranked))

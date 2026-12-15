@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import sort_profiles, validate_catalog
+from .catalog_schema import sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .readiness_schema import load_readiness
 from .workspace_guard import sha256_file
@@ -105,7 +105,7 @@ def _math_snapshot(config, readiness, catalog, output, now):
                 availability = state["profiles"].get(profile["id"], {}).get("availability")
                 if availability is not None:
                     profile["availability"] = availability
-            output.write_text(json.dumps(data), encoding="utf-8")
+            write_json_atomic(output, data)
             catalog = str(output)
     if not state:
         return {}, set(), {}, catalog
@@ -355,7 +355,7 @@ def _selector_catalog(path, run_dir):
             entry["availability"] = "unavailable"
     validate_catalog(catalog)
     output = run_dir / "normalized-math-catalog.json"
-    output.write_text(json.dumps(catalog), encoding="utf-8")
+    write_json_atomic(output, catalog)
     return str(output)
 
 
@@ -435,12 +435,12 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             if not assignment.get("task", {}).get("requested_profile"):
                 return [], []
         packet = run_dir / "math-check-candidates.json"
-        packet.write_text(json.dumps({
+        write_json_atomic(packet, {
             "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
             "assessment": {}, **(assignment or {}),
             "candidates": candidates, "include_quota_resets": True, "runtime_cooldowns": runtime,
-        }), encoding="utf-8")
+        })
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
                 "--packet", str(packet), "--catalog", str(path), "--now", str(now),
                 "--no-opengateway-pricing"]
@@ -678,7 +678,10 @@ def resolve_routing_candidates(
             blocked_quota_groups=sorted(blocked_quota_groups or []),
         )
         sel_input_path = run_dir / "selector-input.json"
-        sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
+        try:
+            write_json_atomic(sel_input_path, sel_input)
+        except (ValueError, OSError):
+            return {"status": "error", "error": "selector_input_write_failed"}
         sel_state = selector_state_path or str(config.default_selector_state)
         if profile_id and not (live_selector or decision_file):
             sel_state = str(run_dir / "pinned-selector.sqlite3")

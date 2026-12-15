@@ -46,7 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import preference_key, validate_catalog
+from .catalog_schema import preference_key, validate_catalog, write_json_atomic
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -832,6 +832,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         resolved_out_path = rdir / "resolved-catalog.json"
         if not ctx.get("review_only") and (
             ctx["selector_input"].get("routing_intent") == "math" or ctx["selector_input"].get("requested_profile")
+            or _load_catalog_dict({"catalog_path": effective_catalog_path}).get("infer_intent")
         ):
             # Planner feasibility must not consume a transient quota denial.
             # Selection and dispatch still use current readiness.
@@ -1021,7 +1022,11 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
 
     sel_input_path = rdir / "selector-input.json"
     sel_input = dict(ctx["selector_input"])
-    sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        write_json_atomic(sel_input_path, sel_input)
+    except (ValueError, OSError):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="selector_input_write_failed",
+                                 context=ctx, now=now)
 
     if _roles_already_assigned(ctx):
         return store.commit_step(
@@ -1137,7 +1142,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
                 now=now,
             )
         candidates = [sel_out["selection"], *sel_out.get("fallbacks", []), *sel_out.get("deferred_fallbacks", [])]
-        if sel_input.get("routing_intent") == "math":
+        if (sel_input.get("routing_intent") or sel_out.get("assessment", {}).get("routing_intent")) == "math":
             if sel_input.get("requested_profile"):
                 ctx["assigned_fallback_ids"] = [c["id"] for c in candidates[1:]]
             order = {pid: i for i, pid in enumerate(sel_out.get("candidate_order", []))}
@@ -1602,10 +1607,14 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     def recheck(at):
         local = [c for c in ctx["candidates"] if c["environment"] == "local"
                  and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
-        packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
-                                           "assessment": dispatch_assessment, "include_quota_resets": True,
-                                           "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
-                                           "runtime_cooldowns": ctx.get("runtime_cooldowns", {})}), encoding="utf-8")
+        try:
+            write_json_atomic(packet_path, {
+                "task": dispatch_task, "candidates": local, "assessment": dispatch_assessment,
+                "include_quota_resets": True, "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
+                "runtime_cooldowns": ctx.get("runtime_cooldowns", {}),
+            })
+        except (ValueError, OSError):
+            return None, None
         rc, current, _ = integrations.check_candidates(
             config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), at)
         if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
@@ -2475,7 +2484,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
         output = _run_dir(config, run_id) / "fixed-review-input.json"
-        output.write_text(json.dumps(catalog), encoding="utf-8")
+        try:
+            write_json_atomic(output, catalog)
+        except (ValueError, OSError):
+            return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                     reason="verifier_selector_failed", context=ctx, now=now)
         snapshot = {"profiles": {}, "quota_groups": {}}
         if ctx.get("readiness_path"):
             normalized = dict(ctx, catalog_path=str(output))
@@ -2492,9 +2505,19 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             p["id"] for p in profiles if not isinstance(p.get("tools"), list) or not required.issubset(p["tools"])
         ]
         ctx["fixed_review_catalog"] = str(output)
-        ctx["fixed_review_profiles"] = {
+        routes = {
             p["id"]: {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-            for p in profiles if p["availability"] == "available" and p["environment"] == "local"
+            for p in profiles
+        }
+        identities = ctx.setdefault("fixed_review_identities", {})
+        for spec in pending:
+            for pid in (spec.get("profile"), *spec.get("lens_profiles", {}).values()):
+                if pid in routes:
+                    identities.setdefault(pid, routes[pid])
+        ctx["fixed_review_ineligible"].extend(pid for pid, route in identities.items() if routes.get(pid) != route)
+        ctx["fixed_review_profiles"] = {
+            p["id"]: routes[p["id"]] for p in profiles
+            if p["availability"] == "available" and p["environment"] == "local"
         }
         ctx["fixed_review_timers"] = {
             p["id"]: until for p in profiles if p["id"] in ctx["fixed_review_profiles"]

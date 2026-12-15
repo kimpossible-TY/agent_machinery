@@ -81,7 +81,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
         strings(fallback_ids, "assigned_fallback_ids")
-        if task.get("routing_intent") != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
+        if task_intent(task, catalog) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
             fallback_ids = ()
     if not task.get("requested_profile"):
         context = floors.assess(task)
@@ -109,7 +109,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
 def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
     """Keep immutable authorization in SQLite and expose cooling math peers separately."""
     peers = result["fallbacks"]
-    ids = [p["id"] for p in peers] if task.get("routing_intent") == "math" else []
+    ids = [p["id"] for p in peers] if task_intent(task, catalog) == "math" else []
     assessment = result["assessment"]
     active = current_candidates(task, catalog, peers, assessment, fallback_ids=ids)
     available = {**result, "fallbacks": active}
@@ -169,11 +169,11 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 "spec_status": "not_evaluated" if result.get("reason_codes") == ["user_selected_profile"]
                                else "previous_policy"
             })
-            fallback_ids = [p["id"] for p in result["fallbacks"]] if task.get("routing_intent") == "math" else []
+            fallback_ids = [p["id"] for p in result["fallbacks"]] if task_intent(task, catalog) == "math" else []
             current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
-                if readiness and (task.get("requested_profile") or task.get("routing_intent") == "math"):
+                if readiness and (task.get("requested_profile") or task_intent(task, catalog) == "math"):
                     pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
                     if selected["id"] in cooling:
@@ -215,7 +215,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
-        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task.get("routing_intent") == "math"):
+        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog) == "math"):
             cooling = _deadlines(readiness, catalog["profiles"], now)
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
@@ -224,7 +224,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     result["quota_resets"] = [deadline]
                     break
         if result["status"] == "assigned":
-            math = task.get("routing_intent") == "math"
+            math = task_intent(task, catalog) == "math"
             if math and readiness:
                 cooling = _deadlines(readiness, catalog["profiles"], now)
                 if cooling:

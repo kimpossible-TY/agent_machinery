@@ -133,7 +133,7 @@ class GeminiPolicyTests(unittest.TestCase):
         task = dict(self.base_task, goal="수학 계산", requested_profile="opencode-deepseek-eco")
         result = route(task, self.activated_catalog())
         self.assertEqual(result["selection"]["id"], "opencode-deepseek-eco")
-        self.assertEqual(result["assessment"], {"spec_status": "not_evaluated", "routing_intent": "math"})
+        self.assertEqual(result["assessment"], {"spec_status": "not_evaluated", "routing_intent": "math", "minimum_tier": 2})
 
     def test_synthetic_fallback_only_ordering_and_requested_profile_priority(self):
         synthetic_catalog = {

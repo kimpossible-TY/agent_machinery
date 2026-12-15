@@ -270,7 +270,7 @@ def route(task, catalog, response=None):
         sort_candidates(fallbacks, task, catalog)
         candidates = [chosen, *fallbacks]
         assessment = {"spec_status": "not_evaluated"}
-        if task.get("routing_intent") == "math":
+        if task_intent(task, catalog) == "math":
             assessment["minimum_tier"] = chosen["capability_tier"]
         reason = "user_selected_profile"
     else:

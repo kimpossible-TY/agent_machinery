@@ -54,7 +54,8 @@ class MathRoutingTests(unittest.TestCase):
         return core.route(self.task, self.catalog, self.response)
 
     def test_cooling_primary_precedes_temporary_paid_selection_in_dispatch_order(self):
-        self.task.update(routing_intent="math")
+        self.task.update(goal="Prove convergence for this PDE")
+        self.catalog["infer_intent"] = True
         self.catalog["profiles"][2]["fallback_only"] = True
         readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
                      "profiles": {"standard": {"blocked_until": 1500}}}
