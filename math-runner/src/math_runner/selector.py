@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import validate_catalog
+from .catalog_schema import sort_profiles, validate_catalog
 from .config import MathRunnerConfig
 from .workspace_guard import sha256_file
 
@@ -366,11 +366,14 @@ def _format_selector_question(sel_out: dict, status: str | None) -> str:
 
 
 def _local_pin_pool(catalog, pin, floor, blocked):
-    return [_normalize_profile_entry(p) for p in catalog["profiles"]
+    profiles = [p for p in catalog["profiles"]
             if p["environment"] == "local" and p["availability"] == "available"
             and p["capability_tier"] >= floor and p["quota_group"] not in blocked
             and (p["id"] == pin or not p.get("fallback_only"))
             and {"repository", "shell"}.issubset(p["tools"])]
+    sort_profiles(profiles, (catalog.get("routing_preferences") or {}).get("math", []), "quality")
+    profiles.sort(key=lambda p: p["id"] != pin)
+    return [_normalize_profile_entry(p) for p in profiles]
 
 
 def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None):
@@ -641,9 +644,6 @@ def resolve_routing_candidates(
         catalog = json.loads(Path(effective_catalog_path).read_text())
         floor = next((p["capability_tier"] for p in catalog["profiles"] if p["id"] == profile_id), 0)
         pool = _local_pin_pool(catalog, profile_id, floor, blocked_groups)
-        order = (catalog.get("routing_preferences") or {}).get("math", DEFAULT_MATH_PROFILE_ORDER)
-        ranks = {pid: i for i, pid in enumerate(order)}
-        pool.sort(key=lambda c: (c["id"] != profile_id, ranks.get(c["id"], len(order))))
         if not pool or pool[0]["id"] != profile_id:
             return {"status": "error", "error": f"profile_not_verified:{profile_id}"}
         if pool[0]["quota_group"] in group_resets:

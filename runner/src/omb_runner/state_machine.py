@@ -46,7 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import validate_catalog
+from .catalog_schema import preference_key, validate_catalog
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -779,6 +779,14 @@ def start_review_run(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
+def _roles_already_assigned(ctx):
+    specs = ctx.get("verification_specs", [])
+    return (ctx.get("review_only")
+            and ("verification_policy" in ctx or (specs and not ctx["selector_input"].get("requested_profile")))
+            and all(s.get("profile") or s.get("selection") or s.get("strategy") == "gui-external"
+                    for s in specs))
+
+
 def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -820,7 +828,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     effective_catalog_path = ctx["catalog_path"]
     planning_path = None
     resolved_sha = None
-    if ctx.get("readiness_path"):
+    if ctx.get("readiness_path") and not _roles_already_assigned(ctx):
         resolved_out_path = rdir / "resolved-catalog.json"
         if not ctx.get("review_only") and (
             ctx["selector_input"].get("routing_intent") == "math" or ctx["selector_input"].get("requested_profile")
@@ -927,16 +935,8 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
 
 def _review_preference_key(profile: dict, preference: str) -> tuple:
-    cap = int(profile.get("capability_tier", 0))
-    prio = int(profile.get("priority", 0))
-    lat = int(profile.get("latency_rank", 0))
-    usage = int(profile.get("usage_rank", 0))
-    pid = str(profile.get("id", ""))
-    if preference == "quality":
-        return (-cap, prio, lat, pid)
-    if preference == "economy":
-        return (usage, prio, lat, pid)
-    return (usage + lat, prio, pid)
+    return preference_key({"capability_tier": 0, "priority": 0, "latency_rank": 0, "usage_rank": 0, **profile},
+                          preference)
 
 
 def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dict], str | None]:
@@ -1023,13 +1023,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input = dict(ctx["selector_input"])
     sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    delegated = any(
-        spec.get("selection") for spec in ctx.get("verification_specs", [])
-    )
-    if ctx.get("review_only") and ("verification_policy" in ctx or delegated) and all(
-        spec.get("profile") or spec.get("selection") or spec.get("strategy") == "gui-external"
-        for spec in ctx.get("verification_specs", [])
-    ):
+    if _roles_already_assigned(ctx):
         return store.commit_step(
             conn, run_id, next_state="MODEL_SELECTED",
             reason="review_policy_profiles_fixed", context=ctx, now=now,
@@ -2356,10 +2350,6 @@ def _pending_verifier_steps(ctx, spec):
             for step in pending_egm_steps(spec, sub)]
 
 
-def _can_retry_verifier(ctx, spec):
-    return all(_pick_verifier_candidate(ctx, step) is not None for step in _pending_verifier_steps(ctx, spec))
-
-
 def _step_resets(ctx, step, now):
     timers = ctx.get("runtime_cooldowns", {})
     needs_jobs = step.get("codebase_required_jobs") and step.get("substep") == "codebase-details"
@@ -2402,15 +2392,15 @@ def _verifier_resets(ctx, specs, now):
     return sorted(resets)
 
 
-def _valid_review_catalog(catalog):
+def _normalized_review_catalog(catalog):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
         profiles = [{**{"priority": 0, "usage_rank": 0, "latency_rank": 0, "capability_tier": 0}, **p}
                     for p in catalog["profiles"]]
         validate_catalog({**catalog, "profiles": profiles})
-        return bool(profiles)
+        return {**catalog, "profiles": profiles} if profiles else None
     except (ValueError, KeyError, TypeError):
-        return False
+        return None
 
 
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -2480,18 +2470,21 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not catalog_path or not Path(catalog_path).is_file():
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
-        output = Path(catalog_path)
-        snapshot = {"profiles": {}, "quota_groups": {}}
-        if ctx.get("readiness_path"):
-            output = _run_dir(config, run_id) / "fixed-review-catalog.json"
-            rc, snapshot, _ = integrations.fixed_review_snapshot(config, ctx, now, output)
-            if rc or not snapshot:
-                return store.commit_step(conn, run_id, next_state="BLOCKED",
-                                         reason="verifier_selector_failed", context=ctx, now=now)
-        catalog = _load_catalog_dict({"catalog_path": str(output)})
-        if not _valid_review_catalog(catalog):
+        catalog = _normalized_review_catalog(_load_catalog_dict({"catalog_path": catalog_path}))
+        if not catalog:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
+        output = _run_dir(config, run_id) / "fixed-review-input.json"
+        output.write_text(json.dumps(catalog), encoding="utf-8")
+        snapshot = {"profiles": {}, "quota_groups": {}}
+        if ctx.get("readiness_path"):
+            normalized = dict(ctx, catalog_path=str(output))
+            output = output.with_name("fixed-review-catalog.json")
+            rc, snapshot, _ = integrations.fixed_review_snapshot(config, normalized, now, output)
+            catalog = _normalized_review_catalog(_load_catalog_dict({"catalog_path": str(output)}))
+            if rc or not snapshot or not catalog:
+                return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                         reason="verifier_selector_failed", context=ctx, now=now)
         profiles = catalog["profiles"]
         # Fixed reviews use the same baseline as the catalog's review defaults.
         required = {"repository", "shell"}
@@ -2668,7 +2661,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
             end_now = int(now_fn())
             if retry_specs or no_cand_specs:
-                if retry_specs and not no_cand_specs and all(_can_retry_verifier(ctx, s) for s in retry_specs):
+                if retry_specs or attempt_records:
                     return store.commit_step(
                         conn,
                         run_id,
@@ -2781,7 +2774,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
 
         if outcome_kind in ("retry", "no_candidate"):
-            if outcome_kind == "retry" and _can_retry_verifier(ctx, spec):
+            if outcome_kind == "retry" or attempt_records:
                 return store.commit_step(
                     conn,
                     run_id,

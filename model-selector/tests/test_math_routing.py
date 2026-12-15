@@ -125,8 +125,11 @@ class MathRoutingTests(unittest.TestCase):
         self.task.update(requested_profile="fast", routing_intent="math")
         self.catalog["profiles"][0]["capability_tier"] = 0
         assignment = self.route()
-        self.catalog["profiles"][0]["availability"] = "unavailable"
         peers = assignment["fallbacks"]
+        self.assertEqual(cli.current_candidates(
+            self.task, self.catalog, [*peers, assignment["selection"]], assignment["assessment"],
+            fallback_ids=[p["id"] for p in peers])[0], assignment["selection"])
+        self.catalog["profiles"][0]["availability"] = "unavailable"
         self.assertTrue(peers)
         self.assertEqual(cli.current_candidates(
             self.task, self.catalog, [assignment["selection"], *peers], assignment["assessment"],

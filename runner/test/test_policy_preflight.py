@@ -552,9 +552,9 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
-        self.assertTrue(state_machine._valid_review_catalog({"profiles": rows}))
+        self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
         for bad in (None, [], [None], [{}], rows * 2, [dict(rows[0], tools=[{}])]):
-            self.assertFalse(state_machine._valid_review_catalog({"profiles": bad}))
+            self.assertFalse(state_machine._normalized_review_catalog({"profiles": bad}))
 
     def test_gui_preference_cannot_promote_paid_fallback(self):
         with tempfile.TemporaryDirectory() as root:
@@ -632,7 +632,7 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["verifier_substeps"] = {"docs": {"lenses": {"comprehension": {}}}}
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
         ctx["blocked_quota_groups"] = ["b"]
-        self.assertFalse(state_machine._can_retry_verifier(ctx, spec))
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
 
     def test_pinned_verifier_only_waits_for_its_own_group(self):
         spec = {"role": "reviewer", "profile": "sol"}

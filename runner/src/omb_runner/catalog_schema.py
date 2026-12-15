@@ -72,3 +72,23 @@ def validate_catalog(catalog):
                     or "default" not in choices or any(not isinstance(v, str) or v not in routing_prefs
                                                       for v in choices.values())):
                 raise InvalidInput("verifier_routes must reference existing routing preferences")
+
+
+def preference_key(profile, preference):
+    if preference == "quality":
+        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
+    if preference == "economy":
+        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
+    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
+
+
+def sort_profiles(candidates, preferred_order, preference):
+    rank = {}
+    for idx, pid in enumerate(preferred_order):
+        rank.setdefault(pid, idx)
+    default_rank = len(preferred_order)
+    candidates.sort(key=lambda p: (
+        bool(p.get("fallback_only", False)),
+        rank.get(p["id"], default_rank),
+        preference_key(p, preference),
+    ))

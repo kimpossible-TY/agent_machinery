@@ -3,7 +3,7 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
+from .catalog_schema import preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 
 POLICY_VERSION = "4"
@@ -164,14 +164,6 @@ def score_min_confidence(metrics):
     return SCORE_MIN_CONFIDENCE
 
 
-def preference_key(profile, preference):
-    if preference == "quality":
-        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
-    if preference == "economy":
-        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
-    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
-
-
 # Only infer an ordering when the operator enabled it and the planner supplied
 # no intent. Never infer permissions, tools, placement or a lower risk tier.
 _INTENT_HINTS = (
@@ -202,15 +194,7 @@ def sort_candidates(candidates, task, catalog):
     preference = task.get("preference", "balanced")
     intent = task_intent(task, catalog)
     preferred_order = (catalog.get("routing_preferences") or {}).get(intent, []) if intent else []
-    rank = {}
-    for idx, pid in enumerate(preferred_order):
-        rank.setdefault(pid, idx)
-    default_rank = len(preferred_order)
-    candidates.sort(key=lambda p: (
-        bool(p.get("fallback_only", False)),
-        rank.get(p["id"], default_rank),
-        preference_key(p, preference),
-    ))
+    sort_profiles(candidates, preferred_order, preference)
 
 
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),

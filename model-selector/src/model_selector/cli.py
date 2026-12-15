@@ -103,7 +103,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
                ("id", "executor", "model", "effort", "environment", "quota_group")):
             current.append(candidate)
     pin = task.get("requested_profile")
-    return sorted(current, key=lambda c: c["id"] != pin and bool(profiles[c["id"]].get("fallback_only")))
+    return sorted(current, key=lambda c: (c["id"] != pin, bool(profiles[c["id"]].get("fallback_only"))))
 
 
 def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
