@@ -1516,6 +1516,23 @@ def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[in
     return None, None
 
 
+def _expire_runtime_groups(ctx, now):
+    expired = {g for g, until in ctx.get("runtime_cooldowns", {}).items() if until <= now}
+    if expired:
+        permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
+        ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) - (expired - permanent))
+        ctx["runtime_cooldowns"] = {g: t for g, t in ctx["runtime_cooldowns"].items() if t > now}
+        ctx["active_candidate_idx"] = 0
+
+
+def _worker_resets(ctx, checked, now):
+    timers = ctx.get("runtime_cooldowns", {})
+    disabled = ctx.get("disabled_profiles", [])
+    deadlines = {timers[c["quota_group"]] for c in checked["candidates"]
+                 if c["environment"] == "local" and c["id"] not in disabled and c["quota_group"] in timers}
+    return sorted(t for t in deadlines.union(checked.get("quota_resets", [])) if t > now)
+
+
 def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -1523,6 +1540,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
 
+    _expire_runtime_groups(ctx, now)
     packet_path = rdir / "dispatch-candidates.json"
     dispatch_task = {**ctx["selector_input"], "verification": task["verification"]}
     dispatch_assessment = dict(ctx.get("assessment", {}))
@@ -1534,8 +1552,11 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if isinstance(orig_tier, int)
             else fix_tier_override
         )
-    packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": ctx["candidates"],
-                                       "assessment": dispatch_assessment}), encoding="utf-8")
+    local = [c for c in ctx["candidates"] if c["environment"] == "local"
+             and c["id"] not in ctx.get("disabled_profiles", [])]
+    packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": local,
+                                       "assessment": dispatch_assessment, "include_quota_resets": True,
+                                       "runtime_cooldowns": ctx.get("runtime_cooldowns", {})}), encoding="utf-8")
     rc, current, _ = integrations.check_candidates(
         config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)
     if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
@@ -1545,7 +1566,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
     idx, cand = _pick_next_candidate(ctx, eligible_ids)
     if cand is None:
-        resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
+        resets = _worker_resets(ctx, current, now)
         if resets:
             return store.commit_step(
                 conn,
@@ -1676,32 +1697,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         timers[cand["quota_group"]] = max(timers.get(cand["quota_group"], 0), reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
-        ctx["active_candidate_idx"] = idx + 1
-
-        next_idx, _ = _pick_next_candidate(ctx)
-        if next_idx is not None:
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="EXECUTING",
-                reason=f"quota_429_fallback_from_{cand['id']}",
-                context=ctx,
-                attempt_record=attempt_rec,
-                now=finished_at,
-            )
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="PAUSED_QUOTA",
-            reason="quota_429_all_candidates_exhausted",
-            context=ctx,
-            pause_reason="quota_exhausted",
-            resume_after=min(resets),
-            attempt_record=attempt_rec,
-            now=finished_at,
-        )
-
-    if res.status == "auth_error":
+    elif res.status == "auth_error":
         if ctx.get("readiness_path"):
             integrations.update_readiness(
                 config,
@@ -1714,27 +1710,28 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
         ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = idx + 1
 
-        next_idx, _ = _pick_next_candidate(ctx)
-        if next_idx is not None:
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="EXECUTING",
-                reason=f"auth_error_fallback_from_{cand['id']}",
-                context=ctx,
-                attempt_record=attempt_rec,
-                now=finished_at,
-            )
+    if res.status in ("quota_429", "auth_error"):
+        # Another group's cooldown can expire while this CLI runs. Recheck
+        # from the start with the failed profile excluded, retaining later timers.
+        ctx["active_candidate_idx"] = 0
+        _expire_runtime_groups(ctx, finished_at)
+        next_idx, _ = _pick_next_candidate(ctx, eligible_ids)
+        resets = _worker_resets(ctx, current, finished_at)
+        refresh = next_idx is not None or any(t <= finished_at for t in current.get("quota_resets", []))
+        if refresh:
+            state, reason = "EXECUTING", f"{res.status}_fallback_from_{cand['id']}"
+        elif resets:
+            state = "PAUSED_QUOTA"
+            reason = "quota_exhausted_after_auth_error" if res.status == "auth_error" else "quota_429_all_candidates_exhausted"
+            ctx["paused_from_state"] = "EXECUTING"
+        else:
+            state, reason = "BLOCKED", "all_candidates_auth_error"
         return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="all_candidates_auth_error",
-            context=ctx,
-            attempt_record=attempt_rec,
-            now=finished_at,
+            conn, run_id, next_state=state, reason=reason, context=ctx,
+            pause_reason="quota_exhausted" if state == "PAUSED_QUOTA" else None,
+            resume_after=min(resets) if state == "PAUSED_QUOTA" else None,
+            attempt_record=attempt_rec, now=finished_at,
         )
 
     if res.status == "transient_error":
@@ -2380,11 +2377,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
-    expired = {g for g, until in ctx.get("runtime_cooldowns", {}).items() if until <= now}
-    if expired:
-        permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
-        ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) - (expired - permanent))
-        ctx["runtime_cooldowns"] = {g: t for g, t in ctx["runtime_cooldowns"].items() if t > now}
+    _expire_runtime_groups(ctx, now)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:

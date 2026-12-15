@@ -322,11 +322,14 @@ def _format_selector_question(sel_out: dict, status: str | None) -> str:
     return f"model-selector {status or 'paused'}"
 
 
-def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None):
+def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
+    runtime = {g: t for g, t in (runtime or {}).items() if t > now}
+    if not candidates:
+        return [], []
     if request.get("cli") or not path:
-        return candidates, []
+        return [c for c in candidates if c["quota_group"] not in runtime], _reset_times(candidates, runtime, {})
     if assignment is None and any(request.get(k) for k in ("profile_id", "decision_file", "live_selector")):
         # Pre-upgrade runs did not persist the authorized tier or fallback set.
         # Never infer permission to downgrade from today's catalog.
@@ -337,6 +340,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             resets, disabled, by_profile, _ = _math_snapshot(config, readiness, None, None, now)
             if candidates[0]["id"] in disabled:
                 return [], []
+            for group, until in runtime.items():
+                resets[group] = max(until, resets.get(group, 0))
             deadlines = _reset_times(candidates, resets, by_profile)
             return ([] if deadlines else candidates), deadlines
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -352,6 +357,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 resolved_catalog_sha=None, minimum_tier=standalone_floor,
             )
             recovered = [c for c in candidates if c in fresh.get("candidates", [])]
+            for group, until in runtime.items():
+                resets[group] = max(until, resets.get(group, 0))
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
                     _reset_times(recovered, resets, by_profile))
         packet = run_dir / "math-check-candidates.json"
@@ -359,7 +366,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
             "assessment": {}, **(assignment or {}),
-            "candidates": candidates, "include_quota_resets": True,
+            "candidates": candidates, "include_quota_resets": True, "runtime_cooldowns": runtime,
         }), encoding="utf-8")
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
                 "--packet", str(packet), "--catalog", str(path), "--now", str(now),
@@ -444,10 +451,10 @@ def _resolve_deterministic_catalog_candidates(
         if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:
             continue
         norm = _normalize_profile_entry(p)
+        if norm["quota_group"] in blocked_groups:
+            continue
         if norm["quota_group"] in group_resets or pid in profile_resets:
             cooling.append(norm)
-            continue
-        if norm["quota_group"] in blocked_groups:
             continue
         candidates.append(norm)
 

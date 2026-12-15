@@ -340,6 +340,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                          "profiles": {"codex-sol": {"blocked_until": 1500}}}))
         readiness.chmod(0o600)
         self.assertEqual(assign()["resume_after"], 1500)
+        runtime = {"chatgpt-primary": 1200}
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000,
+                                                runtime=runtime), ([], [1500]))
+        blocked = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                              has_authoring_prompt=False, now=1000,
+                                              blocked_quota_groups=list(runtime), **request)
+        self.assertEqual(blocked["status"], "error")
         sample["profiles"][0]["tools"] = ["repository"]
         path.write_text(json.dumps(sample))
         self.assertEqual(assign()["status"], "error")
@@ -377,6 +384,10 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                          "quota_groups": {"google-primary": {"blocked_until": 1500}}}))
         reused = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                             scope={}, has_authoring_prompt=False, now=1001, **request)
+        fresh = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="different.typ",
+                                           scope={}, has_authoring_prompt=False, now=1001, **request)
+        self.assertEqual(fresh["deferred_candidates"], reused["deferred_candidates"])
+        self.assertEqual(fresh["quota_resets"], [1500])
         reused.update(routing_request=request, disabled_profiles=["codex-sol"])
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, reused, 1001), (None, None))
         self.assertEqual(reused["quota_resets"], [1500])

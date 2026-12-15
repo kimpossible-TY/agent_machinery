@@ -143,6 +143,10 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(result.structured_output, report)
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
+            with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
+                result, _ = run_case(root, [start, event("text", part={"text": "429 rate limit"})],
+                                     ("check docs",), stop=False, early=True)
+                self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
             with patch("omb_runner.cli_runner.EGM_EXPORT_LIMIT", 32):
                 result, _ = run_case(root, [start, launch, wait], ("check docs",), stop=False, finish_after_grace=True)
                 self.assertEqual(result.error_detail, "egm_required_jobs_unverified")

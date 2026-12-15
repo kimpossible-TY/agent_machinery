@@ -1028,6 +1028,8 @@ def reduce_repair_outcome(
                 repair_tier=current_tier,
                 target_subsection=step_subsection,
             )
+        if resume_after is None:
+            return TransitionDecision(next_state="BLOCKED", reason="no_eligible_candidate", reset_recheck_window=True)
         return TransitionDecision(
             next_state="PAUSED_QUOTA",
             reason="quota_429_all_candidates_exhausted" if cli_status == "quota_429" else "quota_exhausted_after_auth_error",

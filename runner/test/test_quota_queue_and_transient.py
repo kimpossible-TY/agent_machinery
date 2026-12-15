@@ -208,6 +208,27 @@ exit 1""",
             with self.assertRaises(ValueError):
                 RunnerConfig.from_env(state_dir=self.root / "state")
 
+    def test_auth_failure_waits_for_later_worker_group(self):
+        conn = store.connect(self.root / "auth.sqlite3")
+        self.addCleanup(conn.close)
+        cands = [dict(id=g, executor="agy", model="test", effort="high", environment="local", quota_group=g)
+                 for g in ("a", "b")]
+        run = store.create_run(conn, run_id="auth", plan_id="p", task_id="t", repo_root=str(self.root),
+                               base_sha="b" * 40, max_retries=2, now=1000, context={
+            "task_snapshot": {"goal": "g", "write_paths": [], "acceptance": ["ok"], "verification": []},
+            "selector_input": {"goal": "g"}, "catalog_path": "catalog.json", "candidates": cands,
+            "runtime_cooldowns": {"a": 1100, "b": 1200}, "blocked_quota_groups": ["a", "b"],
+        })
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            run = store.commit_step(conn, "auth", next_state=st, reason="fixture", context=run["context"], now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
+        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), patch.object(
+            state_machine, "run_cli", return_value=failed,
+        ):
+            after = state_machine._handle_executing(conn, cfg, run, lambda: 1100)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1200))
+
     def test_executing_timeout_falls_back_prefers_diff_executor_on_zero_output_and_caps(self):
         conn = store.connect(self.root / "runner-timeout.sqlite3")
         self.addCleanup(conn.close)

@@ -81,6 +81,26 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     return current
 
 
+def _available_assignment(result, task, catalog, raw_catalog, readiness, now):
+    """Keep immutable authorization in SQLite and expose cooling math peers separately."""
+    peers = result["fallbacks"]
+    ids = [p["id"] for p in peers] if task.get("routing_intent") == "math" else []
+    assessment = result["assessment"]
+    active = current_candidates(task, catalog, peers, assessment, fallback_ids=ids)
+    available = {**result, "fallbacks": active}
+    if ids and readiness:
+        clock = int(time.time()) if now is None else now
+        cooling = _deadlines(readiness, peers, clock)
+        if cooling:
+            recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()))
+            eligible_peers = current_candidates(task, recovered, peers, assessment, fallback_ids=ids)
+            deferred = [p for p in eligible_peers if p["id"] in cooling]
+            if deferred:
+                available.update(deferred_fallbacks=deferred, fallback_order=ids,
+                                 quota_resets=sorted({cooling[p["id"]] for p in deferred}))
+    return available
+
+
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
     raw_catalog = catalog
     if readiness is not None or pricing is not None:
@@ -121,16 +141,8 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                         return {"task_id": task["task_id"], "status": "unavailable",
                                 "reason_codes": ["stored_assignment_cooling"], "quota_resets": [until]}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
-            reused = {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
-            if task.get("routing_intent") == "math" and readiness:
-                clock = int(time.time()) if now is None else now
-                cooling = _deadlines(readiness, result["fallbacks"], clock)
-                if cooling:
-                    peers = current_candidates(task, resolve_catalog(raw_catalog, readiness, now=max(cooling.values())),
-                                               result["fallbacks"], assessment, fallback_ids=fallback_ids)
-                    reused["deferred_fallbacks"] = [p for p in peers if p["id"] in cooling]
-                    reused["fallback_order"] = fallback_ids
-            return reused
+            return _available_assignment({**result, "reused": True, "assessment": assessment},
+                                         task, catalog, raw_catalog, readiness, now)
         result = route(task, catalog)
         if result["status"] == "needs_decision":
             if live:
@@ -158,9 +170,22 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     result["quota_resets"] = [deadline]
                     break
         if result["status"] == "assigned":
+            math = task.get("routing_intent") == "math"
+            if math and readiness:
+                clock = int(time.time()) if now is None else now
+                cooling = _deadlines(readiness, catalog["profiles"], clock)
+                if cooling:
+                    recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
+                    # Apply the identical rubric and pin without making another model call.
+                    full = route(task, recovered, response)
+                    if full["status"] == "assigned":
+                        result["fallbacks"] = [p for p in [full["selection"], *full["fallbacks"]]
+                                               if p["id"] != result["selection"]["id"]]
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
+            if math and readiness:
+                return _available_assignment(result, task, catalog, raw_catalog, readiness, now)
         return result
 
 
@@ -306,6 +331,11 @@ def main(argv=None):
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
+            for group, until in packet.get("runtime_cooldowns", {}).items():
+                if readiness is None:
+                    readiness = {"schema_version": 1, "updated_at": args.now, "profiles": {}, "quota_groups": {}}
+                entry = readiness["quota_groups"].setdefault(group, {})
+                entry["blocked_until"] = max(until, entry.get("blocked_until") or 0)
             catalog = resolve_catalog(raw_cat, readiness, now=args.now, pricing=pricing)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []))

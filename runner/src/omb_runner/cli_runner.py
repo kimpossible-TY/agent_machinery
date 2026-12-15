@@ -642,6 +642,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         else validate_worker_result(structured)
     )
 
+    if progress is not None and schema_err is not None:
+        # Successful process exit with incomplete EGM evidence is not a
+        # provider failure, even if the reviewed content quotes an API error.
+        return CliResult(
+            status="invalid_output", exit_code=exit_code, session_id=session_id,
+            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
+            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
+        )
+
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):
         if QUOTA_429_RE.search(combined_tail):
