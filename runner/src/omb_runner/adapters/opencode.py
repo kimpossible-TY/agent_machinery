@@ -28,6 +28,7 @@ class OpenCodeReviewProgress:
     report_message_id: str | None = None
     report_timestamp: int | None = None
     report_is_current: bool = False
+    provider_error: str | None = None
 
 
 def _object(value) -> dict:
@@ -67,6 +68,12 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 progress.session_id = sid
             if not progress.session_id or sid != progress.session_id:
                 continue
+            if kind == "error":
+                error = event.get("error", event.get("message"))
+                if isinstance(error, (dict, str)):
+                    progress.provider_error = json.dumps(error, ensure_ascii=False)
+            elif kind == "step_start":
+                progress.provider_error = None
             if kind == "background_wait":
                 jobs = event.get("jobs")
                 progress.waiting_jobs = {

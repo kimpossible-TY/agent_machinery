@@ -123,14 +123,8 @@ def _restore_legacy_cooldowns(ctx):
     permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
     groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
-    # Old Math Runner sorted groups and timestamps independently. Use the
-    # earliest wake-up to recheck the validated group snapshot at dispatch.
-    # Without a snapshot, wait until every ambiguous timer has elapsed.
-    request = ctx.get("routing_request", {})
-    recheck = (not request.get("cli") and request.get("catalog_path")
-               and selector._has_readiness(request.get("readiness_path")))
-    until = (min(resets) if recheck else max(resets)) if resets else None
-    ctx["runtime_cooldowns"] = {g: until for g in groups if until is not None}
+    from .readiness_schema import legacy_cooldowns
+    ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, (ctx.get("routing_request") or {}).get("readiness_path"))
 
 
 def _record_math_cooldown(ctx, group, until):

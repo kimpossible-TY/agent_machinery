@@ -643,13 +643,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     )
 
     if progress is not None and schema_err is not None:
-        # Successful process exit with incomplete EGM evidence is not a
-        # provider failure, even if the reviewed content quotes an API error.
-        return CliResult(
-            status="invalid_output", exit_code=exit_code, session_id=session_id,
-            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
-            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
-        )
+        # Classify only parent provider events. A finding may quote an API error.
+        combined_tail = progress.provider_error or ""
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):
@@ -688,6 +683,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 error_detail="transient_transport_error",
                 retry_after_sec=None,
             )
+
+    if progress is not None and schema_err is not None:
+        # Successful process exit with incomplete EGM evidence is not a
+        # provider failure, even if the reviewed content quotes an API error.
+        return CliResult(
+            status="invalid_output", exit_code=exit_code, session_id=session_id,
+            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
+            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
+        )
 
     if exit_code != 0:
         return CliResult(

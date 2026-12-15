@@ -176,7 +176,14 @@ def update_readiness(
     if not readiness_path:
         return 0, None, ""
     if not (config.model_selector_root / "src" / "model_selector").is_dir():
-        return 0, None, "model_selector_unavailable"
+        from .readiness_schema import update_readiness as persist
+        try:
+            data = persist(Path(readiness_path), event=event, profile_id=profile_id,
+                           quota_group=quota_group, blocked_until=blocked_until,
+                           source_run_id=source_run_id, reason=reason, now=now)
+        except (ValueError, OSError) as exc:
+            return 1, None, str(exc)
+        return 0, data, ""
     argv = [
         config.python_bin,
         "-B",

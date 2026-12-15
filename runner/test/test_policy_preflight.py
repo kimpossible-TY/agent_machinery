@@ -586,7 +586,12 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_legacy_timers_keep_explicit_blocks(self):
         ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],
                "task_snapshot": {"blocked_quota_groups": ["never"]}}
-        state_machine._expire_runtime_groups(ctx, 1201)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            from omb_runner.readiness_schema import update_readiness
+            update_readiness(path, event="quota_429", quota_group="a", blocked_until=1200, now=1000)
+            ctx["readiness_path"] = str(path)
+            state_machine._expire_runtime_groups(ctx, 1201)
         self.assertEqual(ctx["runtime_cooldowns"], {"b": 1500})
         self.assertEqual(ctx["blocked_quota_groups"], ["b", "never"])
 

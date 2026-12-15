@@ -1551,15 +1551,8 @@ def _restore_legacy_cooldowns(ctx):
     permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
     groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
-    # Legacy snapshots may have lost group/timestamp correspondence.
-    # Let current Selector readiness resolve the individual group timers.
-    if ctx.get("readiness_path") and resets:
-        ctx["runtime_cooldowns"] = {g: min(resets) for g in groups}
-    else:
-        # Sequential worker attempts appended one timestamp per group.
-        if resets and len(groups) != len(resets):
-            resets = [max(resets)] * len(groups)
-        ctx["runtime_cooldowns"] = dict(zip(groups, resets))
+    from .readiness_schema import legacy_cooldowns
+    ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, ctx.get("readiness_path"))
 
 
 def _expire_runtime_groups(ctx, now):
@@ -2133,7 +2126,9 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
                 "unverified_items": [role], "next_action": "inspect verifier logs",
             }
-            if prev_fallbacks < config.max_timeout_fallbacks:
+            budget_used = (_is_standard_pr_review(ctx, spec) and config.pr_review_budget_sec
+                           and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec)
+            if not budget_used and prev_fallbacks < config.max_timeout_fallbacks:
                 verifier_timeout_fallbacks[role] = prev_fallbacks + 1
                 ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
                 ctx.setdefault("verifier_exclusions", {}).setdefault(role, []).append(cand["id"])
@@ -2545,6 +2540,30 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="verifier_timeout_exhausted", context=ctx, now=now)
 
+    missing = [spec for spec in pending if spec.get("strategy", "standard") == "standard"
+               and _pick_verifier_candidate(ctx, spec) is None]
+    optional = [spec for spec in missing if not spec.get("required", True)]
+    if optional:
+        for spec in optional:
+            role = spec["role"]
+            ctx.setdefault("verification_results", {})[role] = timeouts.pop(role, {
+                "role": role, "verdict": "blocked", "findings": ["no eligible verifier"],
+                "checked_sha": run["current_sha"], "evidence": [],
+                "unverified_items": [role], "next_action": "check verifier availability",
+            })
+        bind_work_item_evidence()
+        return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                 reason="optional_verifiers_unavailable", context=ctx, now=now)
+    if missing:
+        resets = _verifier_resets(ctx, missing, now)
+        if resets:
+            ctx["paused_from_state"] = "VERIFYING"
+            return store.commit_step(conn, run_id, next_state="PAUSED_QUOTA",
+                                     reason="verifying_quota_exhausted", context=ctx,
+                                     pause_reason="quota_exhausted", resume_after=min(resets), now=now)
+        return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                 reason="verifying_no_unblocked_candidates", context=ctx, now=now)
+
     parallel_specs = [
         s for s in pending
         if s.get("strategy", "standard") == "standard" and s["read_only"] and not s["resources"]
@@ -2559,28 +2578,6 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         assignments: list[tuple[dict, dict, int]] = []
         for spec in parallel_specs:
             cand = _pick_verifier_candidate(ctx, spec)
-            if cand is None:
-                resets = _verifier_resets(ctx, [spec], now)
-                if resets:
-                    ctx["paused_from_state"] = "VERIFYING"
-                    return store.commit_step(
-                        conn,
-                        run_id,
-                        next_state="PAUSED_QUOTA",
-                        reason="verifying_quota_exhausted",
-                        context=ctx,
-                        pause_reason="quota_exhausted",
-                        resume_after=min(resets),
-                        now=now,
-                    )
-                return store.commit_step(
-                    conn,
-                    run_id,
-                    next_state="BLOCKED",
-                    reason="verifying_no_unblocked_candidates",
-                    context=ctx,
-                    now=now,
-                )
             attempt_num = store.next_attempt_number(conn, run_id, f"verify:{spec['role']}")
             assignments.append((spec, cand, attempt_num))
 

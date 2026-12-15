@@ -198,11 +198,25 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
 
     def test_standalone_catalog_schema_matches_selector(self):
         root = Path(__file__).resolve().parents[2]
-        self.assertEqual((root / "model-selector/src/model_selector/readiness_schema.py").read_bytes(),
-                         (root / "math-runner/src/math_runner/readiness_schema.py").read_bytes())
         source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
         for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+            self.assertEqual((root / package / "readiness_schema.py").read_bytes(),
+                             (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
             self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
+
+    def test_standalone_feedback_persists_between_calls(self):
+        from math_runner.selector import update_readiness
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
+                               model_selector_root=self.case_dir / "absent")
+        path = self.case_dir / "feedback.json"
+        for event in ("quota_429", "auth_error"):
+            rc, _, error = update_readiness(cfg, readiness_path=str(path), event=event,
+                                            profile_id="peer", quota_group="shared",
+                                            blocked_until=1500, now=1000)
+            self.assertEqual(rc, 0, error)
+        data = json.loads(path.read_text())
+        self.assertEqual(data["quota_groups"]["shared"]["blocked_until"], 1500)
+        self.assertEqual(data["profiles"]["peer"]["availability"], "unavailable")
 
     def test_standalone_catalog_without_selector_rejects_devices(self):
         from math_runner.selector import checked_math_candidates
