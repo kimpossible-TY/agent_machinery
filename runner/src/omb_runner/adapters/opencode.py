@@ -114,7 +114,13 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
                     try:
-                        report = json.loads("".join(chunks))
+                        text = "".join(chunks).strip()
+                        if text.startswith("```"):
+                            lines = text.splitlines()
+                            if (len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json")
+                                    and lines[-1].strip() == "```"):
+                                text = "\n".join(lines[1:-1])
+                        report = json.loads(text)
                     except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):

@@ -151,6 +151,11 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
                     self.assertNotIn("egm_grace_granted", log)
 
+            fenced = reply(report)
+            fenced[0]["part"]["text"] = "```json\n" + json.dumps(report) + "\n```"
+            result, _ = run_case(root, [start, launch, *fenced, wait], ("check docs",))
+            self.assertEqual(result.structured_output, report)
+
             result, log = run_case(root, [start, launch, *reply(report), wait], ("check docs",))
             self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
             self.assertEqual(result.structured_output, report)

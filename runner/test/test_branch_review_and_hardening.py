@@ -537,7 +537,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                         "role": "code-reviewer",
                         "verdict": "pass",
                         "findings": [],
-                        "checked_sha": c2,
+                        "checked_sha": _git(repo, "rev-parse", "HEAD").stdout.strip(),
                         "evidence": ["full branch ok"],
                         "unverified_items": [],
                         "next_action": None,

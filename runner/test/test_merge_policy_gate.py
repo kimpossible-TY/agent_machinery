@@ -192,6 +192,14 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(second["merge_candidate"]["base_sha"], newer_base)
         self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "xx")
 
+    def test_merge_finders_must_identify_the_candidate(self):
+        from omb_runner.verifiers.code_review import _matches_revision
+        run = {"current_sha": "candidate"}
+        ctx = {"merge_candidate": {"candidate_sha": "candidate"}}
+        for report in ({}, {"checked_sha": None}, {"checked_sha": "base"}):
+            self.assertFalse(_matches_revision(report, run, ctx))
+        self.assertTrue(_matches_revision({"checked_sha": "candidate"}, run, ctx))
+
     def test_passing_code_candidate_runs_one_deep_review_set(self):
         candidate = self.commit("src/changed.py", "value = 1")
         catalog = self.state.parent / "catalog.json"

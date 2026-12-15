@@ -11,6 +11,15 @@ from .. import store
 def _pkg():
     return sys.modules[__package__]
 
+def _matches_revision(report, run, ctx):
+    if not isinstance(report, dict):
+        return False
+    checked = report.get("checked_sha")
+    if ctx.get("merge_candidate"):
+        return checked == run["current_sha"] == ctx["merge_candidate"]["candidate_sha"]
+    return checked is None or checked == run["current_sha"]
+
+
 def _run_code_review_deep(
     conn,
     config: RunnerConfig,
@@ -32,7 +41,8 @@ def _run_code_review_deep(
 
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {"finders": {}})
-    finders_done = dict(sub.get("finders") or {})
+    finders_done = {key: report for key, report in (sub.get("finders") or {}).items()
+                    if _matches_revision(report, run, ctx)}
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -77,7 +87,16 @@ def _run_code_review_deep(
 
     ctx["review_base_sha"] = effective_base_sha
     diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
-    identity = [effective_base_sha, run["current_sha"], diff_bundle["diff_sha256"], diff_bundle["changed_files"]]
+    fingerprint = _pkg().integrations.policy_snapshot(run["repo_root"], run["current_sha"])
+    if fingerprint is None:
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["review snapshot unavailable"], "evidence": [],
+            "unverified_items": [role], "next_action": "verify checkout and retry",
+        }
+        return [], "done", None
+    identity = [effective_base_sha, run["current_sha"], fingerprint,
+                diff_bundle["diff_sha256"], diff_bundle["changed_files"]]
     if sub.get("review_identity") != identity:
         finders_done = {}
         sub = {"review_identity": identity, "finders": finders_done}
@@ -191,7 +210,10 @@ def _run_code_review_deep(
             cand = candidates[fkey]
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
-                finders_done[fkey] = res.structured_output
+                if _matches_revision(res.structured_output, run, ctx):
+                    finders_done[fkey] = res.structured_output
+                else:
+                    failed_finder = (fkey, "checked_sha_mismatch")
             elif res.status in ("quota_429", "auth_error"):
                 _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
                 needs_retry = True
@@ -319,8 +341,8 @@ def _run_code_review_deep(
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})
-    if res.status != "ok":
-        err = res.error_detail or res.status
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
+        err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
         report_path.write_text(
             f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
             f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n",

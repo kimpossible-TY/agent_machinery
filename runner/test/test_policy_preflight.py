@@ -315,9 +315,12 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_verifier_clock_preserves_readiness_pricing_cache(self):
         ctx = {"catalog_path": str(self.catalog), "readiness_path": str(self.root / "ready.json")}
         spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2], "required_tools": ["shell"]}}
+        ctx["verifier_exclusions"] = {"code-reviewer": ["timed-out"], "other": ["eligible"]}
         with patch.object(state_machine.integrations, "_run_json_tool") as tool:
             state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
         args = tool.call_args.args[0]
+        self.assertEqual(args[args.index("--disabled-profile") + 1], "timed-out")
+        self.assertNotIn("eligible", args)
         self.assertEqual(args[args.index("--pricing-cache") + 1], str(self.root / "opengateway_pricing.local.json"))
 
     def test_cached_assignment_without_intent_uses_original_planner_goal(self):
