@@ -419,7 +419,10 @@ exit 1""",
         )
         self.assertTrue(needs_retry1)
         self.assertEqual(ctx["verifier_timeout_fallbacks"], {"code-reviewer": 1})
-        self.assertIn("opencode-ergo", ctx["disabled_profiles"])
+        self.assertIn("opencode-ergo", ctx["verifier_exclusions"]["code-reviewer"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), cands[1])
+        other = dict(spec, role="docs-auditor", profile=cands[0]["id"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, other), cands[0])
         self.assertNotIn("code-reviewer", ctx["verification_results"])
 
         # 2nd timeout -> fallback cap reached -> records blocked verifier result instead of looping.

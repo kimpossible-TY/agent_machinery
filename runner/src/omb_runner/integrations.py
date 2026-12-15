@@ -245,7 +245,7 @@ def verifier_candidates(config, ctx, spec, *, now=None):
             argv.extend(["--pricing-cache", str(Path(ctx["readiness_path"]).with_name("opengateway_pricing.local.json"))])
     try:
         return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config), input_text=goal)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return 1, None, str(exc)
 
 

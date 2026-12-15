@@ -51,7 +51,7 @@ def validate(task, catalog):
     if explicit is not None and (not isinstance(explicit, str) or not explicit):
         raise InvalidInput("requested_profile must be a nonempty profile id")
     intent = task.get("routing_intent")
-    if intent is not None and (not isinstance(intent, str) or not intent.strip()):
+    if intent is not None and (not isinstance(intent, str) or not intent.strip() or "\x00" in intent):
         raise InvalidInput("routing_intent must be a nonempty string")
 
 

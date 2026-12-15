@@ -1930,6 +1930,7 @@ def _pick_review_preference_candidate(ctx: dict, blocked_groups: set, disabled_p
 def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
+    disabled_profiles.update(ctx.get("verifier_exclusions", {}).get(spec.get("role"), []))
     if "selection" in spec and spec.get("substep") not in spec.get("lens_profiles", {}):
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
         candidates = response.get("candidates", [])
@@ -2109,15 +2110,13 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 transient_retries[key] = prev_retries + 1
                 ctx["verifier_transient_retries"] = transient_retries
             else:
-                disabled_profiles = ctx.setdefault("disabled_profiles", [])
+                disabled_profiles = ctx.setdefault("verifier_exclusions", {}).setdefault(role, [])
                 if cand["id"] not in disabled_profiles:
                     disabled_profiles.append(cand["id"])
             needs_retry = True
         elif res.status == "timed_out":
             verifier_timeout_fallbacks = dict(ctx.get("verifier_timeout_fallbacks", {}))
             prev_fallbacks = int(verifier_timeout_fallbacks.get(role, 0))
-            disabled_profiles = ctx.get("disabled_profiles", [])
-            probe_disabled = disabled_profiles + ([cand["id"]] if cand["id"] not in disabled_profiles else [])
             timeout_result = {
                 "role": role, "verdict": "blocked", "findings": [res.error_detail or res.status],
                 "checked_sha": run["current_sha"],
@@ -2127,7 +2126,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             if prev_fallbacks < config.max_timeout_fallbacks:
                 verifier_timeout_fallbacks[role] = prev_fallbacks + 1
                 ctx["verifier_timeout_fallbacks"] = verifier_timeout_fallbacks
-                ctx["disabled_profiles"] = probe_disabled
+                ctx.setdefault("verifier_exclusions", {}).setdefault(role, []).append(cand["id"])
                 ctx.setdefault("pending_verifier_timeouts", {})[role] = timeout_result
                 needs_retry = True
             else:
@@ -2356,6 +2355,7 @@ def _step_resets(ctx, step, now):
     if "selection" in step and not step.get("profile"):
         response = ctx.get("verifier_selections", {}).get(step["role"], {})
         disabled = set(ctx.get("disabled_profiles", []))
+        disabled.update(ctx.get("verifier_exclusions", {}).get(step["role"], []))
         resets = set()
         for row in [*response.get("candidates", []), *response.get("cooldowns", [])]:
             if row.get("id") in disabled or (needs_jobs and row["executor"] != "opencode"):
@@ -3282,6 +3282,10 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
     ctx.pop("timeout_fallbacks", None)
+    ctx.pop("verifier_exclusions", None)
+    ctx.pop("verifier_timeout_fallbacks", None)
+    ctx.pop("verifier_transient_retries", None)
+    ctx.pop("pending_verifier_timeouts", None)
     ctx.pop("exhausted_workers", None)
     ctx.pop("transient_retries", None)
     if ctx.get("verifier_selections"):

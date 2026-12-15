@@ -188,6 +188,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
 
     def test_standalone_catalog_schema_matches_selector(self):
         root = Path(__file__).resolve().parents[2]
+        self.assertEqual((root / "model-selector/src/model_selector/readiness_schema.py").read_bytes(),
+                         (root / "math-runner/src/math_runner/readiness_schema.py").read_bytes())
         source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
         for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
             self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
@@ -196,6 +198,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         from math_runner.selector import checked_math_candidates
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
                                model_selector_root=self.case_dir / "absent")
+        readiness = self.case_dir / "standalone.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {}, "quota_groups": {}}))
+        readiness.chmod(0o600)
+        default = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                             has_authoring_prompt=False, readiness_path=str(readiness), now=1000)
+        self.assertEqual(default["status"], "assigned")
         path = self.case_dir / "catalog.json"
         path.write_text(json.dumps(_sample_catalog()))
         def assign(source):

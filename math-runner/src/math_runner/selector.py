@@ -9,6 +9,7 @@ import subprocess
 
 from .catalog_schema import sort_profiles, validate_catalog
 from .config import MathRunnerConfig
+from .readiness_schema import load_readiness
 from .workspace_guard import sha256_file
 
 # Compatibility order for standalone catalogs without routing_preferences.math.
@@ -94,25 +95,27 @@ def _validate_catalog_path(catalog):
 
 def _math_snapshot(config, readiness, catalog, output, now):
     _validate_catalog_path(catalog)
-    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness", "--now", str(now)]
-    if _has_readiness(readiness):
-        if not Path(readiness).is_file():
-            raise ValueError("invalid_readiness_path")
-        argv.extend(["--readiness", str(readiness)])
-    elif not catalog or not Path(catalog).is_file():
-        return {}, set(), {}, catalog
+    state = load_readiness(Path(readiness)) if _has_readiness(readiness) else None
     if catalog and Path(catalog).is_file():
-        normalized = _selector_catalog(catalog, output.parent)
-        if not _has_readiness(readiness):
-            if str(normalized) == str(catalog):
-                validate_catalog(json.loads(Path(normalized).read_text()))
-            return {}, set(), {}, normalized
-        argv.extend(["--catalog", str(normalized), "--output", str(output)])
-    rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
-    if rc or not result:
-        raise ValueError("invalid_readiness_or_catalog")
-    return (result["quota_groups"], set(result["disabled"]), result["profiles"],
-            str(output) if "--catalog" in argv else catalog)
+        catalog = _selector_catalog(catalog, output.parent)
+        data = json.loads(Path(catalog).read_text(encoding="utf-8"))
+        validate_catalog(data)
+        if state:
+            for profile in data["profiles"]:
+                availability = state["profiles"].get(profile["id"], {}).get("availability")
+                if availability is not None:
+                    profile["availability"] = availability
+            output.write_text(json.dumps(data), encoding="utf-8")
+            catalog = str(output)
+    if not state:
+        return {}, set(), {}, catalog
+
+    def deadlines(section):
+        return {key: row["blocked_until"] for key, row in state[section].items()
+                if (row.get("blocked_until") or 0) > now}
+
+    disabled = {pid for pid, row in state["profiles"].items() if row.get("availability") == "unavailable"}
+    return deadlines("quota_groups"), disabled, deadlines("profiles"), catalog
 
 
 def recommend_model(
@@ -467,6 +470,8 @@ def _resolve_deterministic_catalog_candidates(
         try:
             cat_data = json.loads(Path(cat_source).read_text(encoding="utf-8"))
             require_verified = cat_data.get("require_verified_math_profiles", False)
+            if require_verified:
+                math_order = ()
             preferences = cat_data.get("routing_preferences")
             if isinstance(preferences, dict) and isinstance(preferences.get("math"), list):
                 math_order = tuple(pid for pid in preferences["math"] if isinstance(pid, str))
@@ -476,16 +481,9 @@ def _resolve_deterministic_catalog_candidates(
         except (OSError, ValueError):
             pass
 
-    ordered_ids: list[str] = []
-    for is_fallback in (False, True):
-        for pid in dict.fromkeys((*math_order, *profiles_by_id)):
-            p = profiles_by_id.get(pid)
-            if (
-                p and pid not in ordered_ids
-                and p.get("environment", "local") == "local"
-                and bool(p.get("fallback_only", False)) is is_fallback
-            ):
-                ordered_ids.append(pid)
+    local = [p for p in profiles_by_id.values() if p["environment"] == "local"]
+    sort_profiles(local, math_order, "quality")
+    ordered_ids = [p["id"] for p in local]
 
     candidates: list[dict] = []
     cooling = []
@@ -642,7 +640,7 @@ def resolve_routing_candidates(
     blocked_groups = set(blocked_quota_groups or [])
     resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None
 
-    if (profile_id and not live_selector and not decision_file and not _has_readiness(readiness_path)
+    if (profile_id and not live_selector and not decision_file
             and effective_catalog_path and Path(effective_catalog_path).is_file()
             and not (config.model_selector_root / "src" / "model_selector").is_dir()):
         catalog = json.loads(Path(effective_catalog_path).read_text())
@@ -650,19 +648,22 @@ def resolve_routing_candidates(
         pool = _local_pin_pool(catalog, profile_id, floor, blocked_groups)
         if not pool or pool[0]["id"] != profile_id:
             return {"status": "error", "error": f"profile_not_verified:{profile_id}"}
-        if pool[0]["quota_group"] in group_resets:
+        pin_resets = _reset_times(pool[:1], group_resets, profile_resets)
+        if pin_resets:
             return {"status": "paused_quota", "routing_mode": "selector",
-                    "resume_after": group_resets[pool[0]["quota_group"]]}
+                    "resume_after": pin_resets[0]}
         return {"status": "assigned", "routing_mode": "selector", "selector_task_id": None,
                 "resolved_catalog_sha": resolved_catalog_sha, "explicit_effort": explicit_effort,
                 "dispatch_assignment": {"standalone_minimum_tier": floor, "assessment": {"minimum_tier": floor},
                                         "assigned_fallback_ids": [c["id"] for c in pool[1:]]},
-                "candidates": [c for c in pool if c["quota_group"] not in group_resets],
-                "deferred_candidates": [c for c in pool if c["quota_group"] in group_resets],
-                "candidate_order": [c["id"] for c in pool], "quota_resets": _reset_times(pool, group_resets, {})}
+                "candidates": [c for c in pool if not _reset_times([c], group_resets, profile_resets)],
+                "deferred_candidates": [c for c in pool if _reset_times([c], group_resets, profile_resets)],
+                "candidate_order": [c["id"] for c in pool], "quota_resets": _reset_times(pool, group_resets, profile_resets)}
 
     # 2. Live or decision-file `model-selector recommend`
     if live_selector or decision_file or profile_id:
+        if not (config.model_selector_root / "src" / "model_selector").is_dir():
+            return {"status": "error", "error": "selector_unavailable"}
         if not catalog_path or not Path(catalog_path).is_file():
             return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
         try:
