@@ -26,6 +26,9 @@ class CliRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "log"
             path.write_text(json.dumps({"type": "step_start", "sessionID": "parent"}) + "\n")
+            with path.open("a") as stream:
+                stream.write('{"type":')
+            self.assertIsNone(read_review_progress(path, final=True).session_id)
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 self.assertIsNone(read_review_progress(path).session_id)
 
@@ -33,7 +36,12 @@ class CliRunnerTests(unittest.TestCase):
         from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
         progress = OpenCodeReviewProgress(session_id="parent", report_message_id="m", launched_jobs={"child": "check"})
         notice = {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child", "state": "completed"}}
-        transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m"}]}
+        transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m", "type": "assistant"}]}
+        notice["text"] = '<background-result kind="subagent" sessionID="child" state="completed">'
+        self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
+        transcript["messages"].append({"id": "later", "type": "assistant"})
+        self.assertFalse(completed_review_jobs(progress, transcript))
+        transcript["messages"].pop()
         for child, state in (("other", "completed"), ("child", "running")):
             notice["text"] = f'<background-result kind="subagent" sessionID="{child}" state="{state}">state="completed"'
             self.assertFalse(completed_review_jobs(progress, transcript))

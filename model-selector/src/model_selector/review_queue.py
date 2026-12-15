@@ -14,6 +14,8 @@ def checksum(digest, result):
     fields = (digest, result["task_id"], result["policy_version"], result["catalog_version"],
               result["decision_source"], result.get("simulation"), result["assessment"],
               result["selection"], result["fallbacks"], result.get("floor_policy"), result["decision_engine"])
+    if "candidate_order" in result:
+        fields += (result["candidate_order"],)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 

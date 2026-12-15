@@ -37,6 +37,18 @@ class MathRoutingTests(unittest.TestCase):
             key = "deferred_fallbacks" if now == 1000 else "fallbacks"
             self.assertEqual(result[key][0]["id"], "standard")
 
+    def test_cached_math_order_survives_priority_change(self):
+        self.task.update(routing_intent="math")
+        self.catalog["routing_preferences"] = {"math": ["standard", "deep"]}
+        first = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.catalog["routing_preferences"]["math"].reverse()
+        cached = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertTrue(cached["reused"])
+        self.assertEqual(cached["candidate_order"][0], first["selection"]["id"])
+        with patch.object(cli.time, "time", return_value=1234):
+            state = cli._with_cooldowns(None, [("g", "1500")], None)
+        self.assertEqual(state["updated_at"], 1234)
+
     def test_explicit_tier_zero_math_keeps_assigned_fallback(self):
         self.task.update(requested_profile="fast", routing_intent="math")
         self.catalog["profiles"][0]["capability_tier"] = 0

@@ -602,7 +602,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     if (req.egm_required_jobs and req.executor == "opencode" and exit_code == 0
             and not timed_out and not review_deadline_detail):
         # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path)
+        progress = read_review_progress(stdout_path, final=True)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
     else:
         session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)

@@ -260,6 +260,9 @@ class PolicyPreflightTests(unittest.TestCase):
         response = {"candidates": [sol, eco]}
         ctx = {"catalog_path": str(self.catalog), "candidates": [eco, neon, paid],
                "last_exec_profile_id": eco["id"], "verifier_selections": {"code-reviewer": response}}
+        pinned = dict(ctx, selector_input={"requested_profile": eco["id"]})
+        self.assertIsNone(state_machine._escalate_exec_candidates(pinned))
+        self.assertEqual(pinned["candidates"], [eco, neon, paid])
         for retry in (1, 2):
             history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok"}]
             with patch.object(store, "list_step_attempts", return_value=history), patch.object(

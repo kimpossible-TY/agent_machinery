@@ -37,7 +37,7 @@ def _object(value) -> dict:
 EGM_EVENT_LIMIT = 8 * 1024 * 1024
 
 
-def read_review_progress(path: Path) -> OpenCodeReviewProgress:
+def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
     chunks: list[str] = []
@@ -50,11 +50,15 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
         while remaining > 0:
             line = stream.readline(remaining)
             if not line.endswith(b"\n"):
+                if final:
+                    return OpenCodeReviewProgress()
                 break
             remaining -= len(line)
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError, RecursionError):
+                if final:
+                    return OpenCodeReviewProgress()
                 continue
             if not isinstance(event, dict):
                 continue
@@ -120,12 +124,17 @@ def completed_review_jobs(progress, transcript):
     if _object(transcript.get("info")).get("id") != sid or not isinstance(messages, list):
         return set()
     done = set()
+    found = False
     for entry in messages:
         message = _object(entry)
         info = _object(message.get("info")) or message
         if info.get("id") == progress.report_message_id:
-            return {title for child, title in progress.launched_jobs.items()
-                    if child in done and child not in progress.pending_at_report}
+            if found or (info.get("type") or info.get("role")) != "assistant":
+                return set()
+            found = True
+            continue
+        if found and (info.get("type") or info.get("role")) in ("assistant", "synthetic"):
+            return set()
         if info.get("type") != "synthetic" and info.get("role") != "synthetic":
             continue
         metadata = _object(info.get("metadata"))
@@ -141,7 +150,8 @@ def completed_review_jobs(progress, transcript):
             done.add(child)
         else:
             done.discard(child)
-    return set()
+    return {title for child, title in progress.launched_jobs.items()
+            if found and child in done and child not in progress.pending_at_report}
 
 
 def _read_json_dict(config_path: Path) -> dict | None:

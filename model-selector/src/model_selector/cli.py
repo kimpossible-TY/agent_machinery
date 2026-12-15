@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .core import InvalidInput, eligible, route, sort_candidates, strings, task_intent, validate, verifier_candidates
+from .core import InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
 from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
@@ -41,6 +41,7 @@ def load(path):
 
 
 def _with_cooldowns(readiness, groups, now):
+    now = int(time.time()) if now is None else now
     for group, until in groups:
         if readiness is None:
             readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
@@ -108,14 +109,10 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now):
                 available.update(deferred_fallbacks=deferred, fallback_order=ids,
                                  quota_resets=sorted({cooling[p["id"]] for p in deferred}))
     if ids:
-        # Authorize by stored identity, then rank the complete pool including
-        # the current selection. A temporarily selected paid route has no pin.
         allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
-        ranked = [p for p in catalog["profiles"] if p["id"] in allowed]
-        sort_candidates(ranked, task, catalog)
-        if task.get("requested_profile"):
-            ranked.sort(key=lambda p: p["id"] != task["requested_profile"])
-        available["candidate_order"] = [p["id"] for p in ranked]
+        # Older rows only recorded a selection followed by ordered peers.
+        order = result.get("candidate_order", [result["selection"]["id"], *ids])
+        available["candidate_order"] = [pid for pid in order if pid in allowed]
     return available
 
 
@@ -197,8 +194,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     # Apply the identical rubric and pin without making another model call.
                     full = route(task, recovered, response)
                     if full["status"] == "assigned":
-                        result["fallbacks"] = [p for p in [full["selection"], *full["fallbacks"]]
-                                               if p["id"] != result["selection"]["id"]]
+                        ranked = [full["selection"], *full["fallbacks"]]
+                        result["candidate_order"] = [p["id"] for p in ranked]
+                        result["fallbacks"] = [p for p in ranked if p["id"] != result["selection"]["id"]]
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))

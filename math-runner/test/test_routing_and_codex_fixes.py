@@ -316,6 +316,14 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                             catalog_path=str(path), profile_id="codex-sol")
         self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
         self.assertEqual(result["dispatch_assignment"]["assessment"]["minimum_tier"], 3)
+        for strict in (False, True):
+            sample["require_verified_math_profiles"] = strict
+            path.write_text(json.dumps(sample))
+            paused = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000,
+                                                catalog_path=str(path), profile_id="codex-sol",
+                                                runtime_cooldowns={"chatgpt-primary": 1500})
+            self.assertEqual(paused["resume_after"], 1500, paused)
 
     def test_ineligible_cooling_profile_cannot_trigger_quota_wait(self):
         from math_runner.selector import checked_math_candidates

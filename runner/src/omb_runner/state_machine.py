@@ -1159,6 +1159,20 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             now=now,
         )
 
+    if sel_status == "unavailable":
+        deadlines = [t for t in sel_out.get("quota_resets", []) if type(t) is int and t > now]
+        if deadlines:
+            ctx["paused_from_state"] = "PLAN_VALIDATED"
+            return store.commit_step(
+                conn, run_id, next_state="PAUSED_QUOTA", reason="selector_candidates_cooling",
+                context=ctx, selector_task_id=sel_input["task_id"], pause_reason="quota_exhausted",
+                resume_after=min(deadlines), now=now,
+                attempt_record=store.AttemptRecord(
+                    step_name="model_select", attempt=attempt, executor="model-selector", status="quota_429",
+                    exit_code=rc, started_at=now, finished_at=now, result_json=sel_out,
+                ),
+            )
+
     if sel_status in ("needs_review", "needs_clarification", "needs_decision"):
         ctx["pending_approval_step"] = "PLAN_VALIDATED"
         ctx["question"] = sel_out.get("clarification_question")
@@ -1460,9 +1474,10 @@ def _timeout_order(ctx, remaining, executor):
 def _escalate_exec_candidates(ctx: dict) -> dict | None:
     """Move selector candidates stronger than the last exec profile to the front (weakest-stronger first).
 
-    Only reorders the Selector's eligible list, so tools/environment/GUI eligibility and an explicit
-    requested_profile (single candidate) are preserved. Weaker candidates stay as quota fallbacks.
+    A pin can have authorized quota fallbacks. A review finding alone never activates one.
     """
+    if (ctx.get("selector_input") or {}).get("requested_profile"):
+        return None
     last_id = ctx.get("last_exec_profile_id")
     candidates = list(ctx.get("candidates") or [])
     strength = _profile_strength_map(ctx)
@@ -3473,6 +3488,11 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         ctx["active_candidate_idx"] = 0
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None
+        if target_state == "PLAN_VALIDATED":
+            # Re-enter selection before authorization and lease acquisition.
+            store.commit_step(conn, run_id, next_state=target_state, reason="selector_cooldown_elapsed",
+                              context=ctx, pause_reason=None, resume_after=None, now=now)
+            return drive(conn, config, run_id, now_fn=now_fn)
 
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
         ok, conflicts = store.acquire_leases(

@@ -208,6 +208,24 @@ exit 1""",
             with self.assertRaises(ValueError):
                 RunnerConfig.from_env(state_dir=self.root / "state")
 
+    def test_initial_selector_quota_resume_reenters_plan_before_execution(self):
+        conn = store.connect(self.root / "initial.sqlite3")
+        self.addCleanup(conn.close)
+        ctx = {"task_snapshot": {}, "selector_input": {"task_id": "t", "goal": "math"},
+               "catalog_path": "catalog.json", "selector_state_path": "sel.db"}
+        store.create_run(conn, run_id="initial", plan_id="p", task_id="t", repo_root=str(self.root),
+                         base_sha="b" * 40, max_retries=2, now=1000, context=ctx)
+        run = store.commit_step(conn, "initial", next_state="PLAN_VALIDATED", reason="fixture", context=ctx, now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        with patch.object(state_machine.integrations, "recommend_model", return_value=(
+            2, {"status": "unavailable", "quota_resets": [1500]}, "",
+        )):
+            after = state_machine._handle_plan_validated(conn, cfg, run, lambda: 1000)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1500))
+        with patch.object(state_machine, "drive"):
+            state_machine.resume_run(conn, cfg, "initial", now_fn=lambda: 1500)
+        self.assertEqual(store.load_run(conn, "initial")["state"], "PLAN_VALIDATED")
+
     def test_auth_failure_waits_for_later_worker_group(self):
         conn = store.connect(self.root / "auth.sqlite3")
         self.addCleanup(conn.close)

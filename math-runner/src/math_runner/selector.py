@@ -317,6 +317,27 @@ def _normalize_profile_entry(entry: dict) -> dict:
     }
 
 
+def _pinned_catalog(path, run_dir):
+    """Adapt minimal legacy fields only. Selector owns pin and fallback eligibility."""
+    catalog = json.loads(Path(path).read_text(encoding="utf-8"))
+    if catalog.get("require_verified_math_profiles"):
+        return path
+    for index, entry in enumerate(catalog["profiles"]):
+        for key, value in _normalize_profile_entry(entry).items():
+            entry.setdefault(key, value)
+        entry.setdefault("tools", ["repository", "shell"])
+        entry.setdefault("capability_tier", 0)
+        entry.setdefault("priority", index)
+        entry.setdefault("usage_rank", 0)
+        entry.setdefault("latency_rank", 0)
+        entry.setdefault("availability", "unknown" if entry.get("fallback_only") else "available")
+        if entry["availability"] in ("blocked", "disabled"):
+            entry["availability"] = "unavailable"
+    output = run_dir / "normalized-math-catalog.json"
+    output.write_text(json.dumps(catalog), encoding="utf-8")
+    return str(output)
+
+
 def _format_selector_question(sel_out: dict, status: str | None) -> str:
     for key in ("question", "clarification_question"):
         raw_q = sel_out.get(key)
@@ -355,14 +376,17 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         catalog = json.loads(Path(path).read_text(encoding="utf-8"))
         # Standalone catalogs may have only some Selector fields. Apply the same
         # normalization and eligibility checks used at assignment to the current file.
-        standalone_floor = (assignment or {}).get("standalone_minimum_tier")
-        if (assignment is None or standalone_floor is not None) and not catalog.get("require_verified_math_profiles"):
+        if request.get("profile_id"):
+            path = _pinned_catalog(path, run_dir)
+            if not (assignment or {}).get("task", {}).get("requested_profile"):
+                return [], []
+        elif (assignment is None or "standalone_minimum_tier" in assignment) and not catalog.get("require_verified_math_profiles"):
             resets, disabled, by_profile, effective = _math_snapshot(
                 config, readiness, path, run_dir / "dispatch-catalog.json", now)
             fresh = _resolve_deterministic_catalog_candidates(
-                effective_catalog_path=effective, catalog_path=path, profile_id=request.get("profile_id"),
+                effective_catalog_path=effective, catalog_path=path,
                 readiness_disabled=disabled, blocked_groups=set(), group_resets={}, profile_resets={},
-                resolved_catalog_sha=None, minimum_tier=standalone_floor,
+                resolved_catalog_sha=None,
             )
             recovered = [c for c in candidates if c in fresh.get("candidates", [])]
             for group, until in runtime.items():
@@ -391,13 +415,11 @@ def _resolve_deterministic_catalog_candidates(
     *,
     effective_catalog_path: str | None,
     catalog_path: str | None,
-    profile_id: str | None,
     readiness_disabled: set[str],
     blocked_groups: set[str],
     group_resets: dict[str, int],
     profile_resets: dict[str, int],
     resolved_catalog_sha: str | None,
-    minimum_tier: int | None = None,
 ) -> dict:
     profiles_by_id: dict[str, dict] = {}
     require_verified = False
@@ -416,12 +438,7 @@ def _resolve_deterministic_catalog_candidates(
         except (OSError, ValueError):
             pass
 
-    if profile_id and profile_id not in profiles_by_id:
-        return {"status": "error", "error": f"unknown_profile:{profile_id}"}
-
     ordered_ids: list[str] = []
-    if profile_id:
-        ordered_ids.append(profile_id)
     for is_fallback in (False, True):
         for pid in dict.fromkeys((*math_order, *profiles_by_id)):
             p = profiles_by_id.get(pid)
@@ -434,23 +451,14 @@ def _resolve_deterministic_catalog_candidates(
 
     candidates: list[dict] = []
     cooling = []
-    floor = profiles_by_id[profile_id].get("capability_tier", 0) if profile_id else 0
-    if minimum_tier is not None:
-        floor = minimum_tier
     for pid in ordered_ids:
         p = profiles_by_id.get(pid)
         if not p:
             continue
         if p.get("environment", "local") != "local":
             continue
-        if p.get("capability_tier", 0) < floor:
-            continue
-        if profile_id and pid != profile_id and p.get("fallback_only"):
-            continue
         avail = p.get("availability")
         if (require_verified or p.get("fallback_only")) and avail != "available":
-            if pid == profile_id and avail == "unknown":
-                return {"status": "error", "error": f"profile_not_verified:{pid}"}
             continue
         if "tools" in p and not {"repository", "shell"}.issubset(p["tools"]):
             continue
@@ -471,7 +479,7 @@ def _resolve_deterministic_catalog_candidates(
         if deadlines:
             return {
                 "status": "paused_quota",
-                "routing_mode": "profile" if profile_id else "catalog_default",
+                "routing_mode": "catalog_default",
                 "selector_task_id": None,
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "resume_after": min(deadlines),
@@ -485,15 +493,13 @@ def _resolve_deterministic_catalog_candidates(
 
     return {
         "status": "assigned",
-        "routing_mode": "profile" if profile_id else "catalog_default",
+        "routing_mode": "catalog_default",
         "selector_task_id": None,
         "resolved_catalog_sha": resolved_catalog_sha,
         "candidates": candidates,
         "quota_resets": deadlines,
         "deferred_candidates": cooling,
         "candidate_order": ordered_ids,
-        **({"dispatch_assignment": {"standalone_minimum_tier": floor,
-                                    "assessment": {"minimum_tier": floor}}} if profile_id else {}),
         "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
     }
 
@@ -599,15 +605,13 @@ def resolve_routing_candidates(
     resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None
 
     # 2. Live or decision-file `model-selector recommend`
-    pinned = False
-    if profile_id and catalog_path and Path(catalog_path).is_file():
-        try:
-            pinned = bool(json.loads(Path(catalog_path).read_text()).get("require_verified_math_profiles"))
-        except (ValueError, OSError, AttributeError):
-            return {"status": "error", "error": "invalid_catalog"}
-    if live_selector or decision_file or pinned:
+    if live_selector or decision_file or profile_id:
         if not catalog_path or not Path(catalog_path).is_file():
             return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
+        try:
+            selector_catalog = _pinned_catalog(catalog_path, run_dir) if profile_id else catalog_path
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            return {"status": "error", "error": "invalid_catalog"}
         sel_input = build_math_selector_input(
             target_file=target_file,
             scope=scope,
@@ -618,12 +622,12 @@ def resolve_routing_candidates(
         sel_input_path = run_dir / "selector-input.json"
         sel_input_path.write_text(json.dumps(sel_input, indent=2, ensure_ascii=False), encoding="utf-8")
         sel_state = selector_state_path or str(config.default_selector_state)
-        if pinned and not (live_selector or decision_file):
+        if profile_id and not (live_selector or decision_file):
             sel_state = str(run_dir / "pinned-selector.sqlite3")
         rc, sel_out, err = recommend_model(
             config,
             task_path=str(sel_input_path),
-            catalog_path=catalog_path,
+            catalog_path=selector_catalog,
             state_path=sel_state,
             readiness_path=readiness_path if _has_readiness(readiness_path) else None,
             runtime_cooldowns=runtime_cooldowns,
@@ -675,7 +679,6 @@ def resolve_routing_candidates(
                 fallback = _resolve_deterministic_catalog_candidates(
                     effective_catalog_path=effective_catalog_path,
                     catalog_path=catalog_path,
-                    profile_id=profile_id,
                     readiness_disabled=readiness_disabled,
                     blocked_groups=blocked_groups,
                     group_resets=group_resets, profile_resets=profile_resets,
@@ -711,6 +714,8 @@ def resolve_routing_candidates(
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "selector_raw": sel_out,
             }
+        if profile_id and s_status == "unavailable" and not deadlines:
+            return {"status": "error", "error": f"profile_not_verified:{profile_id}", "selector_raw": sel_out}
         if deadlines:
             return {
                 "status": "paused_quota",
@@ -730,7 +735,6 @@ def resolve_routing_candidates(
     det = _resolve_deterministic_catalog_candidates(
         effective_catalog_path=effective_catalog_path,
         catalog_path=catalog_path,
-        profile_id=profile_id,
         readiness_disabled=readiness_disabled,
         blocked_groups=blocked_groups,
         group_resets=group_resets, profile_resets=profile_resets,
