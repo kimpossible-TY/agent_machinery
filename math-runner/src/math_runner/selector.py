@@ -82,10 +82,13 @@ def _run_json_tool(
 
 
 def _math_snapshot(config, readiness, catalog, output, now):
-    if not readiness or not Path(readiness).exists():
+    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness", "--now", str(now)]
+    if readiness and (Path(readiness).exists() or Path(readiness).is_symlink()):
+        argv.extend(["--readiness", str(readiness)])
+    elif not catalog or not Path(catalog).is_file():
         return {}, set(), {}, catalog
-    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness",
-            "--readiness", str(readiness), "--now", str(now)]
+    elif not json.loads(Path(catalog).read_text()).get("require_verified_math_profiles"):
+        return {}, set(), {}, catalog
     if catalog and Path(catalog).is_file():
         argv.extend(["--catalog", str(catalog), "--output", str(output)])
     rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
@@ -365,7 +368,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             argv.extend(["--readiness", str(request["readiness_path"])])
         rc, result, _ = _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
         return (result["candidates"], result.get("quota_resets", [])) if not rc and result else ([], [])
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         return [], []
 
 
@@ -473,6 +476,7 @@ def _resolve_deterministic_catalog_candidates(
         "candidates": candidates,
         "quota_resets": deadlines,
         "deferred_candidates": cooling,
+        "candidate_order": ordered_ids,
         **({"dispatch_assignment": {"standalone_minimum_tier": floor,
                                     "assessment": {"minimum_tier": floor}}} if profile_id else {}),
         "blocked_quota_groups_from_readiness": sorted(group_resets.keys()),
@@ -570,7 +574,7 @@ def resolve_routing_candidates(
     try:
         group_resets, readiness_disabled, profile_resets, effective_catalog_path = _math_snapshot(
             config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now)
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
         return {"status": "error", "error": "invalid_readiness_or_catalog"}
     blocked_groups = set(blocked_quota_groups or [])
     resolved_catalog_sha = sha256_file(Path(effective_catalog_path)) if effective_catalog_path != catalog_path else None

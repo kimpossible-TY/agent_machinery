@@ -265,6 +265,32 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, result["candidates"], 1001,
                                                 assignment=result["dispatch_assignment"]), ([], []))
 
+    def test_recovered_default_precedes_paid_and_auth_failure_waits(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        from math_runner.reducer import reduce_repair_outcome
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        primary = sample["profiles"][0]
+        sample["profiles"] = [primary, dict(primary, id="paid", quota_group="api", fallback_only=True)]
+        path.write_text(json.dumps(sample))
+        ready = self.case_dir / "readiness.json"
+        ready.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                     "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        ready.chmod(0o600)
+        request = {"catalog_path": str(path), "readiness_path": str(ready)}
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                         scope={}, has_authoring_prompt=False, now=1000, **request)
+        ctx["routing_request"] = request
+        self.assertEqual(ctx["candidates"][0]["id"], "paid")
+        ctx["disabled_profiles"] = ["paid"]
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        decision = reduce_repair_outcome(current_state="SCOPED_FIX_LOOP", cli_status="auth_error",
+                                         resume_after=min(ctx["quota_resets"]))
+        self.assertEqual((decision.next_state, decision.resume_after), ("PAUSED_QUOTA", 1500))
+        ctx["disabled_profiles"] = []
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
+
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()
         sample["require_verified_math_profiles"] = True
@@ -292,6 +318,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                               scope={}, has_authoring_prompt=False, now=1000, **request)
         candidates = assign()["candidates"]
+        tools = sample["profiles"][0].pop("tools")
+        path.write_text(json.dumps(sample))
+        self.assertEqual(assign()["status"], "error")
+        sample["profiles"][0]["tools"] = tools
+        path.write_text(json.dumps(sample))
         readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
                                          "profiles": {"codex-sol": {"blocked_until": 1500}}}))
         readiness.chmod(0o600)

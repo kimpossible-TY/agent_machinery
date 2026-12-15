@@ -104,6 +104,7 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
     )
+    ctx["candidate_order"] = fresh.get("candidate_order", [])
     if fresh["status"] == "paused_quota":
         ctx["candidates"] = fresh["deferred_candidates"]
         ctx["deferred_candidates"] = []
@@ -134,10 +135,14 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
         config, run_dir, request, [*candidates, *deferred], now, assignment=ctx.get("dispatch_assignment"),
     )
     if deferred:
-        ctx["candidates"] = candidates = [*candidates, *(c for c in deferred if c in current)]
+        rank = {pid: i for i, pid in enumerate(ctx.get("candidate_order", []))}
+        candidates = [*candidates, *(c for c in deferred if c in current)]
+        candidates.sort(key=lambda c: rank.get(c["id"], len(rank)))
+        ctx["candidates"] = candidates
+        ctx["active_candidate_idx"] = 0
         ctx["deferred_candidates"] = [c for c in deferred if c not in current]
     # Keep runtime 429s separate from the latest readiness snapshot.
-    ctx["quota_resets"] = sorted(set(ctx.get("runtime_resets", [])) | set(resets))
+    ctx["quota_resets"] = sorted({r for r in ctx.get("runtime_resets", []) if r > now} | set(resets))
     eligible = {c["id"] for c in current}
     excluded = {c["id"] for c in candidates} - eligible
     disabled = set(ctx.get("disabled_profiles") or []) | excluded
@@ -651,6 +656,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
         ctx["active_candidate_idx"] = 0
         # Active runtime 429s stay separate from transient readiness snapshots.
         ctx["deferred_candidates"] = routing.get("deferred_candidates", [])
+        ctx["candidate_order"] = routing.get("candidate_order", [])
         if routing["routing_mode"] == "selector_fallback":
             ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assessment": {}}
         qr = list(ctx.get("quota_resets") or [])
@@ -985,9 +991,9 @@ def _execute_cli_with_boundary(
         ctx.setdefault("runtime_resets", []).append(reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
-        ctx["active_candidate_idx"] = idx + 1
+        ctx["active_candidate_idx"] = 0
 
-        next_idx, _ = _pick_next_candidate(ctx)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
         if next_idx is not None:
             committed = store.commit_step(
                 conn,
@@ -1008,7 +1014,7 @@ def _execute_cli_with_boundary(
             reason="quota_429_all_candidates_exhausted",
             context=ctx,
             pause_reason="quota_exhausted",
-            resume_after=min(resets),
+            resume_after=min(ctx["quota_resets"]),
             attempt_record=attempt_rec,
             now=finished_at,
         )
@@ -1027,9 +1033,9 @@ def _execute_cli_with_boundary(
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
         ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = idx + 1
+        ctx["active_candidate_idx"] = 0
 
-        next_idx, _ = _pick_next_candidate(ctx)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
         if next_idx is not None:
             committed = store.commit_step(
                 conn,
@@ -1042,11 +1048,16 @@ def _execute_cli_with_boundary(
             )
             return "committed", committed
 
+        resume_after = min(ctx["quota_resets"], default=None)
+        if resume_after is not None:
+            ctx["paused_from_state"] = state_name
         committed = store.commit_step(
             conn,
             run_id,
-            next_state="BLOCKED",
-            reason="all_candidates_auth_error",
+            next_state="PAUSED_QUOTA" if resume_after is not None else "BLOCKED",
+            reason="quota_exhausted_after_auth_error" if resume_after is not None else "all_candidates_auth_error",
+            pause_reason="quota_exhausted" if resume_after is not None else None,
+            resume_after=resume_after,
             context=ctx,
             attempt_record=attempt_rec,
             now=finished_at,
@@ -1304,10 +1315,10 @@ def _execute_aci_repair_step(
         ctx.setdefault("runtime_resets", []).append(reset_ts)
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
-        ctx["active_candidate_idx"] = idx + 1
-        next_idx, _ = _pick_next_candidate(ctx)
+        ctx["active_candidate_idx"] = 0
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
         has_fallback = next_idx is not None
-        reset_ts = min(resets)
+        reset_ts = min(ctx["quota_resets"])
     elif boundary.ok and res.status == "auth_error":
         if readiness_path:
             selector.update_readiness(
@@ -1321,9 +1332,10 @@ def _execute_aci_repair_step(
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
         ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = idx + 1
-        next_idx, _ = _pick_next_candidate(ctx)
+        ctx["active_candidate_idx"] = 0
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
         has_fallback = next_idx is not None
+        reset_ts = min(ctx["quota_resets"], default=None)
 
     structured = res.structured_output or {}
     is_legacy_noop = (

@@ -179,7 +179,7 @@ def main(argv=None):
     queue.add_argument("--fixtures", action="store_true", help="Show only simulated assignments")
 
     snapshot = sub.add_parser("math-readiness", help="Resolve math timers and availability from one validated snapshot")
-    snapshot.add_argument("--readiness", required=True)
+    snapshot.add_argument("--readiness")
     snapshot.add_argument("--now", required=True, type=int)
     snapshot.add_argument("--catalog")
     snapshot.add_argument("--output")
@@ -241,7 +241,8 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
         if args.command == "math-readiness":
-            state = load_readiness(Path(args.readiness))
+            state = (load_readiness(Path(args.readiness)) if args.readiness else
+                     {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
             timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
                                 if (row.get("blocked_until") or 0) > args.now}
                       for section in ("profiles", "quota_groups")}

@@ -21,6 +21,15 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def test_egm_completion_requires_matching_header_before_report(self):
+        from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
+        progress = OpenCodeReviewProgress(session_id="parent", report_message_id="m", launched_jobs={"child": "check"})
+        notice = {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child", "state": "completed"}}
+        transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m"}]}
+        for child, state in (("other", "completed"), ("child", "running")):
+            notice["text"] = f'<background-result kind="subagent" sessionID="{child}" state="{state}">state="completed"'
+            self.assertFalse(completed_review_jobs(progress, transcript))
+
     def test_egm_deadline_requires_a_current_wait_and_bounds_grace(self):
         def event(kind, **data):
             return {"type": kind, "sessionID": "parent", **data}
@@ -49,12 +58,20 @@ class CliRunnerTests(unittest.TestCase):
         def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None):
             # The child emits a new wait event inside the grace period. It must
             # not reset the absolute deadline.
-            later_events = reply(report) if finish_after_grace else [wait]
+            later_events = [wait]
+            if finish_after_grace:
+                final = json.dumps(report)
+                later_events = [
+                    event("text", part={"messageID": "draft", "text": json.dumps({**report, "findings": []})}),
+                    event("text", part={"messageID": "m", "text": final[:30]}),
+                    event("text", part={"messageID": "m", "text": final[30:]}),
+                    event("step_finish", part={"messageID": "m", "reason": "stop"}),
+                ]
             followup = "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in later_events)
             transcript = {"info": {"id": "parent"}, "messages": [
                 {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child",
                                                    "state": "completed" if finish_after_grace else "error"},
-                 "text": '<background-result state="completed">'},
+                 "text": '<background-result kind="subagent" sessionID="child" state="completed">'},
                 {"id": "m", "type": "assistant"},
             ]}
             bin_path = _write_exec(root / "mock-opencode", (

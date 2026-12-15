@@ -126,7 +126,12 @@ def completed_review_jobs(progress, transcript):
         child = metadata.get("childID")
         if metadata.get("source") != "subagent" or not isinstance(child, str):
             continue
-        if metadata.get("state") == "completed" and 'state="completed"' in str(info.get("text", "")):
+        # Outstanding descendants can leave the envelope running even after
+        # the immediate child has finished. Never inspect its free-form body.
+        prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
+        text = info.get("text")
+        if (metadata.get("state") == "completed" and isinstance(text, str)
+                and text.startswith((prefix + ">", prefix + " description="))):
             done.add(child)
         else:
             done.discard(child)

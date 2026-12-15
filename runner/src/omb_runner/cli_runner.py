@@ -598,7 +598,13 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    progress = None
+    if req.egm_required_jobs and req.executor == "opencode":
+        # Bind the output and child evidence to the same complete parent message.
+        progress = read_review_progress(stdout_path)
+        session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
+    else:
+        session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(
@@ -699,10 +705,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
     if req.result_kind == "verifier":
         if req.egm_required_jobs:
-            progress = read_review_progress(stdout_path)
-            finished = _export_completed_jobs(progress, config, cmd, env)
-            if (not set(req.egm_required_jobs).issubset(finished)
-                    or not progress.report_is_current or _checked_egm_report(req, progress) != structured):
+            finished = _export_completed_jobs(progress, config, cmd, env) if progress else set()
+            if not set(req.egm_required_jobs).issubset(finished) or structured["checked_sha"] != req.egm_checked_sha:
                 return CliResult(
                     status="invalid_output", exit_code=exit_code, session_id=session_id,
                     structured_output=structured, stdout_log_path=str(stdout_path),
