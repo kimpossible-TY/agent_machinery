@@ -94,6 +94,21 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             verifiers._mirror_dirty_working_tree(repo, mirror)
             self.assertEqual((mirror / "src").read_text(), "replacement")
 
+    def test_ignored_tree_does_not_follow_nested_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            (repo / "tools").mkdir(parents=True)
+            mirror.mkdir()
+            link = repo / "tools/link"
+            link.symlink_to("helper")
+            verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
+            self.assertEqual((mirror / "tools/link").readlink(), Path("helper"))
+            link.unlink()
+            link.symlink_to("../../external")
+            with self.assertRaises(ValueError):
+                verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
+
     def test_mirror_staged_delete_and_rename_with_replacements(self):
         for rename in (False, True):
             with self.subTest(rename=rename), tempfile.TemporaryDirectory() as directory:
@@ -152,6 +167,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             mirror.mkdir()
             (repo / "link").symlink_to("a.txt")
             (mirror / "link").symlink_to("old")
+            (repo / "dirlink").symlink_to("src")
+            self.assertEqual(verifiers._snapshot_worktree_files(repo)["dirlink"], "symlink:src")
             verifiers._mirror_dirty_working_tree(repo, mirror)
             self.assertEqual((mirror / "link").readlink(), Path("a.txt"))
             (repo / "link").unlink()

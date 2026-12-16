@@ -499,35 +499,43 @@ def _copy_isolated_entry(src, dst, repo_resolved, wt_resolved):
         raise ValueError("unsupported_worktree_entry")
 
 
+def _ignored_entries(repo_root, ignored_paths):
+    ignore = shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS)
+    root = repo_root.resolve()
+
+    def entries(src):
+        src.parent.resolve().relative_to(root)
+        src.resolve().relative_to(root)
+        yield src.relative_to(repo_root)
+        if src.is_symlink() or not src.is_dir():
+            return
+        names = sorted(os.listdir(src))
+        excluded = ignore(str(src), names)
+        for name in names:
+            if name not in excluded and name != ".git":
+                yield from entries(src / name)
+
+    for rel in ignored_paths:
+        path = PurePosixPath(rel)
+        if not path.parts or path.is_absolute() or ".." in path.parts or ".git" in path.parts:
+            continue
+        if os.path.lexists(repo_root / path):
+            yield from entries(repo_root / path)
+
+
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
-    if not ignored_paths:
-        return
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()
-    for rel in ignored_paths:
-        rel_posix = PurePosixPath(rel)
-        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+    for rel in _ignored_entries(repo_root, ignored_paths):
+        src, dst = repo_root / rel, worktree_dir / rel
+        if src.is_symlink() or not src.is_dir():
+            _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
             continue
-        src = repo_root / rel_posix
-        dst = worktree_dir / rel_posix
-        if not src.exists() or src.is_symlink():
-            continue
-        try:
-            src.resolve().relative_to(repo_resolved)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.parent.resolve().relative_to(wt_resolved)
-        except ValueError:
-            continue
-        if src.is_file():
-            shutil.copy2(src, dst)
-        elif src.is_dir():
-            shutil.copytree(
-                src,
-                dst,
-                symlinks=False,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS),
-            )
+        dst.parent.resolve().relative_to(wt_resolved)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        dst.mkdir(parents=True, exist_ok=True)
+
 
 def _create_isolated_worktree(
     repo_root: Path,
