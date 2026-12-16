@@ -191,20 +191,22 @@ class Plan:
         data = None
         if decision_file is not None and payloads:
             # Validate input size and the requested preview before opening a replay file.
-            versions = {model: request_hash}
+            versions = {model: (payloads, request_hash)}
             for version in OFFLINE_MODELS:
                 if version != model:
-                    versions[version] = build_packets(version)[1]
-            if expect_request_sha256 is not None and expect_request_sha256 not in versions.values():
+                    versions[version] = build_packets(version)
+            by_hash = {h: version for version, (_, h) in versions.items()}
+            if expect_request_sha256 is not None and expect_request_sha256 not in by_hash:
                 raise ReviewError("Input no longer matches the reviewed preview")
             data = load_json(read_bytes(decision_file))
             if isinstance(data, dict):
-                model = data.get("model", next((v for v, h in versions.items()
-                                               if h == data.get("request_sha256")), DEFAULT_DECISION_MODEL))
+                saved_hash = data.get("request_sha256")
+                if not isinstance(saved_hash, str):
+                    raise ReviewError("Fixture does not match this review")
+                model = data.get("model", by_hash.get(saved_hash, DEFAULT_DECISION_MODEL))
                 if model not in OFFLINE_MODELS:
                     raise ReviewError("Unsupported offline review model")
-                if model != DEFAULT_DECISION_MODEL:
-                    payloads, request_hash = build_packets(model)
+                payloads, request_hash = versions[model]
         source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
         if live and resource is not None:
             source = "injected"

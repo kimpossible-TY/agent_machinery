@@ -87,7 +87,7 @@ def test_archived_preview_shows_original_packets(passages, capsys):
     assert all(packet["model"] == "gemini-decision-1" for packet in report["requests"])
 
 
-def test_blind_comparison_preview_and_replay(tmp_path, passages):
+def test_blind_comparison_preview_and_replay(tmp_path, passages, monkeypatch):
     opts = dict(before_lines="2:2", seed=35)
     p = compare(*passages, **opts, show_input=True, cache_dir=tmp_path / "cache")
     assert p["status"] == "preview" and p["request_count"] == 3 and p["call_count"] == 0
@@ -107,9 +107,18 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages):
     saved = fixture(tmp_path, legacy, votes)
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
+    versions = []
+    original = Plan.payloads
+
+    def count_build(plan, model):
+        versions.append(model)
+        return original(plan, model)
+
+    monkeypatch.setattr(Plan, "payloads", count_build)
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     with pytest.raises(ReviewError):
         compare(*passages, **opts, live=True, preview_model=legacy["model"], resource=Fake())
+    assert versions.count(legacy["model"]) == 1
     f = fixture(tmp_path, p, votes)
     r = compare(*passages, **opts, decision_file=f)
     assert r["style"]["choice"] == "revised" and r["strategy"]["choice"] == "different"
