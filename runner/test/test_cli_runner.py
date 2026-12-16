@@ -68,6 +68,9 @@ class CliRunnerTests(unittest.TestCase):
             progress = read_review_progress(path, final=True)
             self.assertEqual(progress.report, report)
             self.assertEqual(progress.waiting_jobs, {"child": "review"})
+            events[-3]["part"]["text"] = "Review follows\n" + json.dumps(report) + "\nEnd"
+            path.write_text("".join(json.dumps(dict(e, sessionID="parent")) + "\n" for e in events))
+            self.assertEqual(read_review_progress(path, final=True).report, report)
             with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", len(events) - 1):
                 self.assertIsNone(read_review_progress(path, final=True).report)
             with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", path.stat().st_size - 1):
@@ -216,6 +219,9 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertEqual(result.status, status)
                     if status == "quota_429":
                         self.assertEqual(result.retry_after_sec, 30)
+            result, _ = run_case(root, [start], ("check docs",), exit_code=0, early=True, stop=False,
+                                 startup_error="429 Retry-After: 30")
+            self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))
             result, _ = run_case(root, [start, event("retry", message="429 Retry-After: 30")],
                                  ("check docs",), exit_code=1)
             self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))

@@ -143,11 +143,17 @@ class MathRoutingTests(unittest.TestCase):
             self.assertEqual(result[key][0]["id"], "standard" if now == 1000 else "deep")
 
         readiness["profiles"]["deep"] = {"availability": "unavailable", "last_error_code": "auth_error"}
+        waiting = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1200)
+        self.assertEqual(waiting["quota_resets"], [1500])
         result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1600)
         self.assertEqual(result["selection"]["id"], "standard")
         self.assertTrue(valid_assignment(self.task["task_id"], digest, result))
         with closing(sqlite3.connect(self.state)) as db:
             self.assertEqual(db.execute("SELECT result FROM assignments").fetchone()[0], row)
+
+        self.catalog["profiles"][2]["model"] = "renamed"
+        changed = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1600)
+        self.assertEqual(changed["status"], "needs_review")
 
     def test_dispatch_demotes_newly_paid_route(self):
         self.task.update(routing_intent="math")

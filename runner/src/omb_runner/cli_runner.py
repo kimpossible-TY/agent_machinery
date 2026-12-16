@@ -666,7 +666,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         # Exclude stdout report text. Providers may emit only stderr on failure,
         # even after the parent session has started.
         combined_tail = progress.provider_error or ""
-        if exit_code != 0 and not any(pattern.search(combined_tail)
+        if (exit_code != 0 or schema_err is not None) and not any(pattern.search(combined_tail)
                                       for pattern in (QUOTA_429_RE, AUTH_ERR_RE, TRANSIENT_ERR_RE)):
             combined_tail = stderr_tail
 

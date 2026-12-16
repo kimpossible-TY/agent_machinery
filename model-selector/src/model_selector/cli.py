@@ -71,6 +71,11 @@ def assignment_intent(task, catalog, assessment):
     return assessment.get("routing_intent") or task_intent(task, catalog)
 
 
+def _same_route(profile, candidate):
+    return all(profile[key] == candidate.get(key) for key in
+               ("id", "executor", "model", "effort", "environment", "quota_group"))
+
+
 def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=(), preferred=None):
     validate(task, catalog)
     minimum = assessment.get("minimum_tier", 0)
@@ -94,8 +99,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
             continue
         if assessment.get("requires_gui") and "gui" not in profile["tools"]:
             continue
-        if all(profile[key] == candidate.get(key) for key in
-               ("id", "executor", "model", "effort", "environment", "quota_group")):
+        if _same_route(profile, candidate):
             current.append(candidate)
     pin = task.get("requested_profile")
     return dispatch_order(current, profiles.values(), pin, preferred)
@@ -162,6 +166,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                         "reason_codes": ["stored_assignment_metadata_mismatch"], "execution_authorized": False}
             # Preserve assignment identity, but never silently run a now unavailable profile.
             selected = result["selection"]
+            if not any(_same_route(p, selected) for p in catalog["profiles"]):
+                return {"task_id": task["task_id"], "status": "needs_review",
+                        "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             assessment = result.get("assessment", {
                 "spec_status": "not_evaluated" if result.get("reason_codes") == ["user_selected_profile"]
                                else "previous_policy"
@@ -182,18 +189,15 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 if readiness and (task.get("requested_profile") or assignment_intent(task, catalog, assessment) == "math"):
                     pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
-                    if selected["id"] in cooling:
-                        recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()))
+                    if cooling:
+                        recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
                         peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
-                        if selected in peers:
-                            if task.get("requested_profile"):
-                                # Explicit pins must be available at assignment, even on cache hits.
-                                return {"task_id": task["task_id"], "status": "unavailable",
-                                        "reason_codes": ["stored_assignment_cooling"],
-                                        "quota_resets": [cooling[selected["id"]]]}
+                        if task.get("requested_profile"):
+                            peers = [c for c in peers if c == selected]
+                        resets = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
+                        if resets:
                             return {"task_id": task["task_id"], "status": "unavailable",
-                                    "reason_codes": ["stored_assignment_cooling"],
-                                    "quota_resets": sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})}
+                                    "reason_codes": ["stored_assignment_cooling"], "quota_resets": resets}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return _available_assignment({**result, "reused": True, "assessment": assessment},
                                          task, catalog, raw_catalog, readiness, now, digest)
