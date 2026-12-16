@@ -157,20 +157,30 @@ def _run_egm_docs(
         }
         return records, "done", None
 
+    lens_profiles = spec.get("lens_profiles", {})
+
+    def lens_candidate(lens):
+        return pick_candidate_fn(ctx, {**spec, "substep": lens, "profile": lens_profiles.get(lens, spec.get("profile"))})
+
+    substeps = dict(ctx.get("verifier_substeps") or {})
+    sub = dict(substeps.get(role) or {})
+    sub["lenses"] = {name: report for name, report in (sub.get("lenses") or {}).items()
+                     if _matches_revision(report, run, ctx)}
+    substeps[role] = sub
+    ctx["verifier_substeps"] = substeps
+    # Do not hash the checkout just to wait for quota.
+    if any(lens_candidate(step) is None for step in pending_egm_steps(spec, sub)):
+        return [], "no_candidate", None
+
     digest, target_paths, goldfish_ctx_paths, templates = read_inputs()
     if digest is None:
         return invalid_inputs([])
-    substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {})
     if sub.get("input_digest") != digest:
         sub = {"input_digest": digest}
         comp_report_path.unlink(missing_ok=True)
         (egm_report_dir / "document_references.json").unlink(missing_ok=True)
-    lenses_done = {name: report for name, report in (sub.get("lenses") or {}).items()
-                   if _matches_revision(report, run, ctx)}
-    sub["lenses"] = lenses_done
+    lenses_done = sub.setdefault("lenses", {})
     substeps[role] = sub
-    ctx["verifier_substeps"] = substeps
     lens_retries = dict(sub.get("lens_retries") or {})
     not_run = list(sub.get("not_run") or [])
     partial_lenses = {name: report for name, report in (sub.get("partial_lenses") or {}).items()
@@ -179,11 +189,6 @@ def _run_egm_docs(
 
     uncompleted = [lens for lens in pending_egm_steps(spec, sub) if lens != "synth"]
     attempt_records: list[_pkg().store.AttemptRecord] = []
-    lens_profiles = spec.get("lens_profiles", {})
-
-    def lens_candidate(lens):
-        return pick_candidate_fn(ctx, {**spec, "substep": lens, "profile": lens_profiles.get(lens, spec.get("profile"))})
-
     if uncompleted:
         candidates = {lens: lens_candidate(lens) for lens in uncompleted}
         if (candidates.get("codebase-details") and not supports_step(

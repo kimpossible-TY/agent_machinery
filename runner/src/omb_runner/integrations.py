@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import tempfile
 
 from .config import RunnerConfig
 from . import repo_profile
@@ -36,7 +37,18 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     try:
         if git("rev-parse", "HEAD").strip().decode("ascii") != head:
             return None
-        digest = hashlib.sha256(git("diff", "--full-index", "--no-ext-diff", "--no-textconv", head, "--"))
+        # Preserve the original preflight byte stream across upgrades. Only
+        # transient review fingerprints can use the compact binary summary.
+        digest = hashlib.sha256()
+        with tempfile.TemporaryFile() as stream:
+            subprocess.run(
+                ["git", "--no-optional-locks", "-C", repo, "diff",
+                 "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
+                env=repo_profile.clean_git_env(), stdout=stream, check=True, timeout=30,
+            )
+            stream.seek(0)
+            while chunk := stream.read(65536):
+                digest.update(chunk)
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue

@@ -98,7 +98,7 @@ class CliRunnerTests(unittest.TestCase):
                 event("step_finish", part={"messageID": "m", "reason": "stop"}),
             ]
 
-        def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None):
+        def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None, exit_code=0):
             # The child emits a new wait event inside the grace period. It must
             # not reset the absolute deadline.
             later_events = [wait]
@@ -121,6 +121,7 @@ class CliRunnerTests(unittest.TestCase):
                 "import time, sys\n"
                 f"if sys.argv[1] == 'session': print({json.dumps(transcript)!r}); sys.exit(0)\n"
                 + "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in events)
+                + (f"sys.exit({exit_code})\n" if exit_code else "")
                 + "time.sleep(2)\n" + followup + ("time.sleep(60)\n" if stop else "")
             ))
             cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path, block_on_critical_memory_pressure=False)
@@ -183,6 +184,12 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(result.structured_output, report)
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
+            quoted = dict(report, findings=["Unauthorized 429"])
+            result, _ = run_case(root, [start, *reply(quoted)], ("check docs",), exit_code=1)
+            self.assertEqual(result.status, "nonzero_exit")
+            result, _ = run_case(root, [start, event("error", error="Unauthorized")],
+                                 ("check docs",), exit_code=1)
+            self.assertEqual(result.status, "auth_error")
             for message, expected, retry in (("429 Retry-After: 30", "quota_429", 30),
                                               ("unauthorized", "auth_error", None)):
                 for prefix in ([], [start]):

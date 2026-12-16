@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import replace
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -453,6 +454,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     log_dir = Path(req.log_dir) if req.log_dir else (config.state_dir / "runs" / req.run_id / "logs")
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
+    if req.result_kind == "verifier":
+        safe_step = f"{safe_step[:110]}-{hashlib.sha256(req.step_name.encode()).hexdigest()}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
@@ -599,7 +602,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None
-    if (req.egm_required_jobs and req.executor == "opencode" and exit_code == 0
+    if (req.egm_required_jobs and req.executor == "opencode"
             and not timed_out and not review_deadline_detail):
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True)
@@ -642,7 +645,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         else validate_worker_result(structured)
     )
 
-    if progress is not None and schema_err is not None:
+    if progress is not None:
         # Classify only parent provider events. A finding may quote an API error.
         combined_tail = progress.provider_error or ""
 
@@ -684,7 +687,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 retry_after_sec=None,
             )
 
-    if progress is not None and schema_err is not None:
+    if progress is not None and exit_code == 0 and schema_err is not None:
         # Successful process exit with incomplete EGM evidence is not a
         # provider failure, even if the reviewed content quotes an API error.
         return CliResult(

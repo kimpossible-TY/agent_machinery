@@ -226,7 +226,9 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.assertEqual(list(self.ctx["verifier_substeps"]["docs-auditor"]["lenses"]), ["codebase-details"])
 
         with patch.object(verifiers, "_run_fresh_verifier_cli") as launch:
-            self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+            with patch("omb_runner.verifiers.egm_docs.review_fingerprint") as fingerprint:
+                self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+                fingerprint.assert_not_called()
         launch.assert_not_called()
 
         self.ctx["blocked_quota_groups"] = []
@@ -302,7 +304,9 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": [primary, alternate]}}
         with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result("quota_429")) as launch:
             self.assertEqual(self._run_egm()[1], "retry")
-            self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+            with patch("omb_runner.verifiers.egm_docs.review_fingerprint") as fingerprint:
+                self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+                fingerprint.assert_not_called()
             launch.assert_called_once()
         self.assertGreater(min(self.ctx["quota_resets"]), 100)
         self.assertNotIn("docs-auditor", self.ctx.get("verification_results", {}))
