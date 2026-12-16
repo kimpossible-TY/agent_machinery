@@ -2,10 +2,6 @@
 import math
 
 
-# Selector and Runner advisory choices have a consumer-specific rounding allowance.
-_CHOICE_SUM_TOLERANCE = 0.02
-
-
 def parse_choice(answer, criteria):
     if not isinstance(answer, dict) or answer.get("type") != "choice":
         raise ValueError("invalid choice answer")
@@ -18,8 +14,7 @@ def parse_choice(answer, criteria):
     for p in [confidence, *probabilities.values()]:
         if type(p) not in (float, int) or not 0 <= p <= 1 or not math.isfinite(p):
             raise ValueError("invalid choice probability")
-    if (not (1 - _CHOICE_SUM_TOLERANCE <= sum(probabilities.values())
-                    <= 1 + _CHOICE_SUM_TOLERANCE)
+    if (abs(sum(probabilities.values()) - 1) > 0.02
             or probabilities[choice] != max(probabilities.values())
             or abs(confidence - probabilities[choice]) > 0.001):
         raise ValueError("inconsistent choice distribution")
