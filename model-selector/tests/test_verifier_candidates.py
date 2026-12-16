@@ -55,6 +55,13 @@ class SpecialtyRoutesTests(unittest.TestCase):
             with self.subTest(role=role, strategy=strategy, intent=intent):
                 self.assertEqual(self.select(role, strategy, intent)["candidates"][0]["id"], expected)
 
+    def test_model_alias_without_family_is_not_independent(self):
+        sol = next(p for p in self.catalog["profiles"] if p["id"] == "codex-sol-62")
+        sol.pop("family")
+        result = self.select("code-reviewer", intent="math", worker_profile="codex-sol-62-deep")
+        self.assertIn(sol["id"], result["same_worker_family"])
+        self.assertNotEqual(result["candidates"][0]["id"], sol["id"])
+
     def test_egm_domains_and_worker_independence(self):
         def first(intent, worker=None):
             result = self.select("docs-auditor", "egm-docs", intent, worker_profile=worker)

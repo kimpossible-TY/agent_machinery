@@ -135,12 +135,14 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
     return available
 
 
-def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
+def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
     now = int(time.time()) if now is None else now
     raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
+    if resolved_output:
+        write_json_atomic(Path(resolved_output), catalog)
     digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
@@ -258,6 +260,7 @@ def main(argv=None):
     group.add_argument("--decision-file", help="Offline fixture; output is marked simulation")
     group.add_argument("--live", action="store_true", help="Send goal, acceptance and required_tools to Gemini")
     rec.add_argument("--key-file", help="Private key file for --live; GEMINI_API_KEY takes precedence")
+    rec.add_argument("--resolved-output", help="Write the effective catalog used for this recommendation")
     rec.add_argument("--state", default=".state/assignments.sqlite3")
     rec.add_argument("--readiness", help="Optional dynamic readiness overlay JSON")
     rec.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
@@ -415,7 +418,7 @@ def main(argv=None):
                 args.key_file,
                 readiness=_with_cooldowns(readiness_data, args.cooling_group, args.now),
                 now=args.now,
-                pricing=pricing,
+                pricing=pricing, resolved_output=args.resolved_output,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2

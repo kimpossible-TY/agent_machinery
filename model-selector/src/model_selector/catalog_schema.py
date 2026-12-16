@@ -148,3 +148,17 @@ def dispatch_order(candidates, profiles, pin, preferred):
     """Rank eligible workers by explicit pin, billing class and session continuity."""
     paid = {p["id"] for p in profiles if p.get("fallback_only")}
     return sorted(candidates, key=lambda c: (c["id"] != pin, c["id"] in paid, c["id"] != preferred))
+
+
+def reviewer_order(candidates, same_family, prior=None):
+    """Keep billing and the selected tier floor ahead of continuity."""
+    if not candidates:
+        return []
+    reuse = prior in candidates and not prior.get("fallback_only") if isinstance(prior, dict) else False
+    floor = candidates[0]["capability_tier"]
+    if reuse:
+        floor = max(floor, prior["capability_tier"])
+    return sorted(candidates, key=lambda p: (
+        bool(p.get("fallback_only")), p["capability_tier"] < floor,
+        p["id"] in same_family, reuse and p != prior,
+    ))

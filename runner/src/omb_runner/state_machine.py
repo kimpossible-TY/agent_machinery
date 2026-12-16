@@ -47,7 +47,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import normalize_legacy_ranks, supports_step, preference_key, validate_catalog, write_json_atomic
+from .catalog_schema import reviewer_order, normalize_legacy_ranks, supports_step, preference_key, validate_catalog, write_json_atomic
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -627,6 +627,8 @@ def start_review_run(
         verification_plan = _verification_plan(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
+        if requested_profile and any(spec.get("selection") for spec in verification_plan["verification_specs"]):
+            raise RunnerError("cannot_mix_requested_profile_and_verifier_selection")
         if preview_policy:
             return {
                 "status": "preview", "verification_plan": verification_plan,
@@ -1938,16 +1940,8 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
         same_family = set(response.get("same_worker_family", []))
-        if isinstance(prior, dict) and prior in candidates and not prior.get("fallback_only"):
-            if step in ("default", "synth") and prior["id"] in same_family:
-                candidates = sorted(candidates, key=lambda c: (
-                    bool(c.get("fallback_only")),
-                    c["capability_tier"] < prior["capability_tier"],
-                    c["id"] in same_family,
-                    c != prior,
-                ))
-            else:
-                candidates = sorted(candidates, key=lambda c: c != prior)
+        if prior in candidates and isinstance(prior, dict):
+            candidates = reviewer_order(candidates, same_family if step in ("default", "synth") else set(), prior)
         for cand in candidates:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand

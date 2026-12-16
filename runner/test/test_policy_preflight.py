@@ -312,6 +312,17 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("cannot_mix_requested_profile_and_verifier_selection", stdout.getvalue())
 
+    def test_policy_selection_conflicts_with_review_pin(self):
+        self.set_policy(pr_commands=["true"])
+        path = self.state / "repo-profiles/repo.json"
+        profile = json.loads(path.read_text())
+        profile["verification_policy"]["stages"]["pr"]["verifiers"] = [
+            {"role": "code-reviewer", "selection": {"required_tools": ["shell"], "allowed_tiers": [3]}}]
+        path.write_text(json.dumps(profile))
+        code, result = self.review("--profile", "codex-sol-62", "--preview-policy")
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot_mix_requested_profile_and_verifier_selection", str(result))
+
     def test_verifier_passes_readiness_clock_and_role_exclusions(self):
         ctx = {"catalog_path": str(self.catalog), "readiness_path": str(self.root / "ready.json")}
         spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2], "required_tools": ["shell"]}}

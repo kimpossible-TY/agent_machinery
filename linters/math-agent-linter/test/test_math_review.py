@@ -56,6 +56,14 @@ def passages(tmp_path):
             write(tmp_path / "after.typ", "Revised proof"))
 
 
+def test_archived_preview_shows_original_packets(passages, capsys):
+    assert cli.main(["review", "compare", *map(str, passages), "--preview-model", "gemini-decision-1",
+                     "--show-input"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["call_count"] == 0 and report["requests"]
+    assert all(packet["model"] == "gemini-decision-1" for packet in report["requests"])
+
+
 def test_blind_comparison_preview_and_replay(tmp_path, passages):
     opts = dict(before_lines="2:2", seed=35)
     p = compare(*passages, **opts, show_input=True, cache_dir=tmp_path / "cache")
@@ -74,6 +82,7 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages):
     legacy = compare(*passages, **opts, preview_model="gemini-decision-1")
     assert legacy["request_sha256"] != p["request_sha256"]
     saved = fixture(tmp_path, legacy, votes)
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     with pytest.raises(ReviewError):
