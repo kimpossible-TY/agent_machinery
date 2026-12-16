@@ -2378,10 +2378,14 @@ def _verifier_resets(ctx, specs, now):
     return sorted(resets)
 
 
-def _normalized_review_catalog(catalog):
+def _normalized_review_catalog(catalog, *, legacy_merge_pin=None):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
         normalized = normalize_legacy_ranks(catalog)
+        if legacy_merge_pin and normalized is not catalog:
+            for profile in normalized["profiles"]:
+                if profile.get("id") == legacy_merge_pin:
+                    profile.setdefault("tools", ["repository", "shell"])
         validate_catalog(normalized)
         return normalized if normalized["profiles"] else None
     except (ValueError, KeyError, TypeError):
@@ -2455,7 +2459,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not catalog_path or not Path(catalog_path).is_file():
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
-        catalog = _normalized_review_catalog(_load_catalog_dict({"catalog_path": catalog_path}))
+        legacy_pin = next((s.get("profile") for s in pending if s.get("strategy") == "code-review-deep"), None)
+        catalog = _normalized_review_catalog(_load_catalog_dict({"catalog_path": catalog_path}),
+                                             legacy_merge_pin=legacy_pin if ctx.get("merge_candidate") else None)
         if not catalog:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
@@ -2477,7 +2483,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         profiles = catalog["profiles"]
         ctx["fixed_lens_eligible"] = {
             spec["role"]: [p["id"] for p in profiles
-                           if p["capability_tier"] in spec["selection"]["allowed_tiers"]
+                           if p["id"] in (catalog.get("routing_preferences") or {}).get(spec["role"], [])
+                           and p["capability_tier"] in spec["selection"]["allowed_tiers"]
                            and set(spec["selection"]["required_tools"]).issubset(p.get("tools") or [])]
             for spec in pending if spec.get("selection") and spec.get("lens_profiles")
         }

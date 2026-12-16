@@ -161,13 +161,6 @@ def _run_code_test_isolated(
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]
-    if any((repo_root / rel).is_symlink() for rel in changed_files):
-        ctx.setdefault("verification_results", {})[role] = {
-            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
-            "findings": ["isolated_checkout_unsupported_link"], "evidence": [],
-            "unverified_items": [role], "next_action": "verify changed links in a matching checkout",
-        }
-        return [], "done", None
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
@@ -178,12 +171,20 @@ def _run_code_test_isolated(
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     try:
-        _pkg()._create_isolated_worktree(
-            repo_root,
-            worktree_dir,
-            run["current_sha"],
-            copy_ignored_paths=spec.get("copy_ignored_paths") or [],
-        )
+        try:
+            _pkg()._create_isolated_worktree(
+                repo_root,
+                worktree_dir,
+                run["current_sha"],
+                copy_ignored_paths=spec.get("copy_ignored_paths") or [],
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [f"isolated_checkout_failed: {exc}"], "evidence": [],
+                "unverified_items": [role], "next_action": "check worktree inputs and retry",
+            }
+            return [], "done", None
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}
