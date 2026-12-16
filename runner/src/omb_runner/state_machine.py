@@ -19,6 +19,7 @@ import time
 from . import __version__, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
+from .verifiers.common import _matches_revision
 from .config import RunnerConfig
 from . import integrations
 from .preflight import review_evidence_lines
@@ -46,7 +47,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import supports_step, preference_key, validate_catalog, write_json_atomic
+from .catalog_schema import normalize_legacy_ranks, supports_step, preference_key, validate_catalog, write_json_atomic
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -2078,7 +2079,15 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             )
         )
         if res.status == "ok":
-            results_map[role] = res.structured_output
+            if _matches_revision(res.structured_output, run, ctx):
+                results_map[role] = res.structured_output
+            else:
+                results_map[role] = {
+                    "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                    "findings": ["checked_sha_mismatch"], "unverified_items": [role],
+                    "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
+                    "next_action": "review the current revision",
+                }
         elif res.status in ("quota_429", "auth_error"):
             verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
             needs_retry = True
@@ -2354,13 +2363,9 @@ def _verifier_resets(ctx, specs, now):
 def _normalized_review_catalog(catalog):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
-        profiles = catalog["profiles"]
-        ranks = {"priority": 0, "usage_rank": 0, "latency_rank": 0, "capability_tier": 0}
-        if (not catalog.get("require_verified_math_profiles") and not catalog.get("routing_preferences")
-                and all(not ranks.keys() & p.keys() for p in profiles if isinstance(p, dict))):
-            profiles = [{**ranks, **p} for p in profiles]
-        validate_catalog({**catalog, "profiles": profiles})
-        return {**catalog, "profiles": profiles} if profiles else None
+        normalized = normalize_legacy_ranks(catalog)
+        validate_catalog(normalized)
+        return normalized if normalized["profiles"] else None
     except (ValueError, KeyError, TypeError):
         return None
 

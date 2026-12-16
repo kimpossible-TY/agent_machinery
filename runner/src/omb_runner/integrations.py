@@ -16,7 +16,15 @@ class IntegrationError(RuntimeError):
     pass
 
 
-def policy_snapshot(repo: str, head: str) -> str | None:
+def generated_review_path(path, run_dir, db_path):
+    absolute = path.absolute()
+    database = db_path.absolute()
+    return (absolute.is_relative_to(run_dir.absolute()) or
+            (absolute.parent == database.parent and
+             absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
+
+
+def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     """Bind preflight evidence to tracked changes and untracked input bytes."""
     def git(*args):
         return subprocess.check_output(
@@ -32,6 +40,8 @@ def policy_snapshot(repo: str, head: str) -> str | None:
             if not raw_path:
                 continue
             path = Path(repo) / os.fsdecode(raw_path)
+            if generated and generated_review_path(path, *generated):
+                continue
             if path.is_symlink():
                 content = os.fsencode(os.readlink(path))
             elif path.is_file():

@@ -19,6 +19,7 @@ from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification
 
 class EgmLensProfilesTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("omb_runner.verifiers.egm_docs.review_fingerprint", return_value="tree"))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -256,6 +257,16 @@ class EgmLensProfilesTest(unittest.TestCase):
         spec, = normalize_verification_specs(raw_specs=[self.raw_spec])
         self.assertEqual(spec["lens_profiles"]["synth"], "synthesis")
         self.assertEqual(spec["selection"], self.raw_spec["selection"])
+
+    def test_deleted_context_preserves_lens_attempts(self):
+        self.raw_spec.update(lenses=["comprehension"], lens_profiles={})
+        def remove_context(*args, **kwargs):
+            (Path(self.run_row["repo_root"]) / "background.md").unlink()
+            return self._result()
+        with patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=remove_context):
+            records, outcome, _ = self._run_egm()
+        self.assertEqual((len(records), outcome), (1, "done"))
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
 
     def test_recheck_lenses_after_uncommitted_document_change(self):
         self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")

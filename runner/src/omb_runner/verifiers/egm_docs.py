@@ -7,7 +7,7 @@ import shlex
 import sys
 
 from ..config import RunnerConfig
-from .common import _matches_revision, report_directory
+from .common import _matches_revision, report_directory, review_fingerprint
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
@@ -134,40 +134,36 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return [], "done", None
 
-    target_paths: list[Path] = []
-    for rel in spec["target_files"]:
-        resolved = _pkg()._resolve_repo_relative_file(repo, rel)
-        if resolved is None:
-            results = dict(ctx.get("verification_results") or {})
-            results[role] = {
-                "role": role,
-                "verdict": "unverified",
-                "findings": [f"invalid or missing EGM target file: {rel}"],
-                "checked_sha": run["current_sha"],
-                "evidence": [],
-                "unverified_items": [f"egm_target_missing:{rel}"],
-                "next_action": "fix target_files path",
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
-        target_paths.append(resolved)
+    def read_inputs():
+        # Only the declared documents and discovered context are EGM inputs.
+        # Runner logs may live inside the checkout.
+        targets = [_pkg()._resolve_repo_relative_file(repo, rel) for rel in spec["target_files"]]
+        if None in targets:
+            return None, [], []
+        try:
+            context = _pkg()._discover_egm_context(
+                repo, targets, spec.get("goldfish_context", []), ctx["task_snapshot"].get("read_paths", []))
+            files = [(str(path), _pkg().integrations.sha256_file(path)) for path in [*targets, *context]]
+            tree = review_fingerprint(run, run_dir, config)
+            if tree is None:
+                return None, [], []
+            return _pkg().integrations.canonical_digest([run["current_sha"], spec, files, tree]), targets, context
+        except (OSError, UnicodeError):
+            return None, [], []
 
+    def invalid_inputs(records):
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["EGM input changed, missing or unreadable"],
+            "evidence": [], "unverified_items": list(spec["target_files"]),
+            "next_action": "check target files and re-run EGM review",
+        }
+        return records, "done", None
+
+    digest, target_paths, goldfish_ctx_paths = read_inputs()
+    if digest is None:
+        return invalid_inputs([])
     lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
-    goldfish_ctx_paths = _pkg()._discover_egm_context(
-        repo,
-        target_paths,
-        spec.get("goldfish_context", []),
-        ctx["task_snapshot"].get("read_paths", []),
-    )
-
-    def input_digest():
-        files = [(str(path), _pkg().integrations.sha256_file(path))
-                 for path in [*target_paths, *goldfish_ctx_paths]]
-        tree = (_pkg().integrations.policy_snapshot(str(repo), run["current_sha"])
-                if (repo / ".git").exists() else None)
-        return _pkg().integrations.canonical_digest([run["current_sha"], spec, files, tree])
-
-    digest = input_digest()
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {})
     if sub.get("input_digest") != digest:
@@ -424,8 +420,8 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
-    if input_digest() != digest:
-        return attempt_records, "retry", None
+    if read_inputs()[0] != digest:
+        return invalid_inputs(attempt_records)
 
     # Persist completed work and refresh live routes before synthesis.
     if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
@@ -473,8 +469,8 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
-    if input_digest() != digest:
-        return attempt_records, "retry", None
+    if read_inputs()[0] != digest:
+        return invalid_inputs(attempt_records)
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     final_report_path.write_text(

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
 from .workspace_guard import sha256_file
@@ -367,13 +367,10 @@ def _selector_catalog(path, run_dir):
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
         entry["tools"] = ["repository", "shell"]
-        entry.setdefault("capability_tier", 0)
-        entry.setdefault("priority", index)
-        entry.setdefault("usage_rank", 0)
-        entry.setdefault("latency_rank", 0)
         entry.setdefault("availability", "unknown" if entry.get("fallback_only") else "available")
         if entry["availability"] in ("blocked", "disabled"):
             entry["availability"] = "unavailable"
+    catalog = normalize_legacy_ranks(catalog)
     validate_catalog(catalog)
     output = run_dir / "normalized-math-catalog.json"
     write_json_atomic(output, catalog)

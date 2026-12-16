@@ -13,6 +13,11 @@ from ..config import RunnerConfig
 from ..catalog_schema import write_bytes_atomic
 from .. import store
 
+def review_fingerprint(run, run_dir, config):
+    return _pkg().integrations.policy_snapshot(
+        run["repo_root"], run["current_sha"], generated=(run_dir, config.db_path))
+
+
 def _matches_revision(report, run, ctx):
     if not isinstance(report, dict):
         return False
@@ -189,6 +194,8 @@ def _capture_diff_bundle(
         if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
             continue
         fp = repo / rel_posix
+        if _pkg().integrations.generated_review_path(fp, run_dir, config.db_path):
+            continue
         if fp.is_symlink() or not fp.is_file():
             continue
         try:

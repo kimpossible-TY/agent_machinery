@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from ..config import RunnerConfig
-from .common import _matches_revision, report_directory
+from .common import _matches_revision, report_directory, review_fingerprint
 from ..preflight import review_evidence_lines
 from .. import store
 
@@ -78,15 +78,18 @@ def _run_code_review_deep(
         return [], "done", None
 
     ctx["review_base_sha"] = effective_base_sha
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
-    fingerprint = _pkg().integrations.policy_snapshot(run["repo_root"], run["current_sha"])
-    if fingerprint is None:
+    def changed_checkout(records):
         ctx.setdefault("verification_results", {})[role] = {
             "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
-            "findings": ["review snapshot unavailable"], "evidence": [],
+            "findings": ["review snapshot changed or unavailable"], "evidence": [],
             "unverified_items": [role], "next_action": "verify checkout and retry",
         }
-        return [], "done", None
+        return records, "done", None
+
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None:
+        return changed_checkout([])
+    diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
     identity = [effective_base_sha, run["current_sha"], fingerprint,
                 diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
     if sub.get("review_identity") != identity:
@@ -255,6 +258,8 @@ def _run_code_review_deep(
         and not (f2.get("unverified_items") or [])
     )
     if unanimous_clean_pass:
+        if review_fingerprint(run, run_dir, config) != fingerprint:
+            return changed_checkout(attempt_records)
         merged_ev: list[str] = []
         for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), str(report_path)]:
             if isinstance(item, str) and item and item not in merged_ev:
@@ -352,6 +357,8 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    if review_fingerprint(run, run_dir, config) != fingerprint:
+        return changed_checkout(attempt_records)
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     report_path.write_text(

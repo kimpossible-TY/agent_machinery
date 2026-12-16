@@ -563,6 +563,9 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
         self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
+        legacy = dict(rows[0], capability_tier=3)
+        normalized = state_machine._normalized_review_catalog({"profiles": [legacy]})
+        self.assertEqual(normalized["profiles"][0]["capability_tier"], 3)
         partial = dict(rows[0], usage_rank=0, latency_rank=0, priority=0)
         for bad in (None, [], [None], [{}], [partial], rows * 2, [dict(rows[0], tools=[{}])]):
             self.assertFalse(state_machine._normalized_review_catalog({"profiles": bad}))
