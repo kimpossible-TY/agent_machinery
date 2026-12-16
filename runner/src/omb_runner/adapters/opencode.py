@@ -22,38 +22,67 @@ _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
 class OpenCodeReviewProgress:
     session_id: str | None = None
     waiting_jobs: dict[str, str] = field(default_factory=dict)
+    pending_at_report: set[str] = field(default_factory=set)
     launched_jobs: dict[str, str] = field(default_factory=dict)
     report: dict | None = None
+    report_message_id: str | None = None
     report_timestamp: int | None = None
     report_is_current: bool = False
+    provider_error: str | None = None
 
 
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def read_review_progress(path: Path) -> OpenCodeReviewProgress:
+EGM_EVENT_LIMIT = 8 * 1024 * 1024
+EGM_LOG_LIMIT = 64 * 1024 * 1024
+EGM_RECORD_LIMIT = 100_000
+
+
+def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
     chunks: list[str] = []
+    message_size = job_size = 0
     message_id = None
     with path.open("rb") as stream:
         remaining = os.fstat(stream.fileno()).st_size
+        if remaining > EGM_LOG_LIMIT:
+            return progress
+        records = 0
         while remaining > 0:
-            line = stream.readline(remaining)
+            records += 1
+            if records > EGM_RECORD_LIMIT:
+                return OpenCodeReviewProgress()
+            line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            if len(line) > EGM_EVENT_LIMIT:
+                return OpenCodeReviewProgress()
             if not line.endswith(b"\n"):
+                if final:
+                    return OpenCodeReviewProgress()
                 break
             remaining -= len(line)
             try:
                 event = json.loads(line)
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
+                if final:
+                    return OpenCodeReviewProgress()
                 continue
             if not isinstance(event, dict):
                 continue
             kind, sid = event.get("type"), event.get("sessionID")
             if not progress.session_id and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
-            if not progress.session_id or sid != progress.session_id:
+            if progress.session_id and sid != progress.session_id:
+                continue
+            if kind in ("error", "retry"):
+                # Provider failures may precede step_start. Do not use them
+                # to establish the parent session or authorize a report.
+                progress.provider_error = json.dumps(event, ensure_ascii=False)
+            elif kind == "step_start":
+                progress.provider_error = None
+            if not progress.session_id:
                 continue
             if kind == "background_wait":
                 jobs = event.get("jobs")
@@ -62,6 +91,11 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                     if isinstance(job, dict) and job.get("kind") == "subagent"
                     and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
                 } if isinstance(jobs, list) else {}
+                for child in progress.waiting_jobs.keys() - progress.pending_at_report:
+                    job_size += len(child) + 1
+                if job_size > EGM_EVENT_LIMIT:
+                    return OpenCodeReviewProgress()
+                progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
             part = event.get("part")
@@ -77,26 +111,90 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                 child = metadata.get("sessionID")
                 title = _object(state.get("input")).get("description")
                 if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
-                    progress.launched_jobs.setdefault(child, title)
+                    if child not in progress.launched_jobs:
+                        job_size += len(child) + len(title) + 1
+                        if job_size > EGM_EVENT_LIMIT:
+                            return OpenCodeReviewProgress()
+                        progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
                 if part.get("messageID") != message_id:
                     chunks.clear()
                     message_id = part.get("messageID")
+                message_size = (message_size if chunks else 0) + len(part["text"]) + 1
+                if message_size > EGM_EVENT_LIMIT:
+                    return OpenCodeReviewProgress()
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
                     try:
-                        report = json.loads("".join(chunks))
-                    except ValueError:
+                        text = "".join(chunks).strip()
+                        if text.startswith("```"):
+                            lines = text.splitlines()
+                            if (len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json")
+                                    and lines[-1].strip() == "```"):
+                                text = "\n".join(lines[1:-1])
+                        report = json.loads(text)
+                    except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):
+                        progress.pending_at_report.clear()
+                        progress.report_message_id = message_id
                         progress.report = report
                         progress.report_timestamp = event.get("timestamp")
                         progress.report_is_current = True
                 chunks.clear()
                 message_id = None
     return progress
+
+
+def completed_review_jobs(progress, transcript):
+    """Only parent-session completion notices before the final answer count."""
+    sid = progress.session_id
+    if not sid or not progress.report_message_id:
+        return set()
+    transcript = _object(transcript)
+    messages = transcript.get("messages")
+    if _object(transcript.get("info")).get("id") != sid or not isinstance(messages, list):
+        return set()
+    done = set()
+    found = False
+    for entry in messages:
+        message = _object(entry)
+        info = _object(message.get("info")) or message
+        if info.get("id") == progress.report_message_id:
+            if found or (info.get("type") or info.get("role")) != "assistant":
+                return set()
+            found = True
+            continue
+        if found:
+            if (info.get("type") or info.get("role")) == "assistant":
+                return set()
+            continue
+        if info.get("type") != "synthetic" and info.get("role") != "synthetic":
+            continue
+        metadata = _object(info.get("metadata"))
+        child = metadata.get("childID")
+        if metadata.get("source") != "subagent" or not isinstance(child, str):
+            continue
+        # Outstanding descendants can leave the envelope running even after
+        # the immediate child has finished. Only the envelope can attest state.
+        prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
+        text = info.get("text")
+        title = progress.launched_jobs.get(child)
+        body = ""
+        closing = "</background-result>"
+        if isinstance(text, str) and text.rstrip().endswith(closing):
+            for header in (prefix + ">", f'{prefix} description="{title}">'):
+                if text.startswith(header):
+                    body = text.rstrip()[len(header):-len(closing)].strip()
+                    break
+        if metadata.get("state") == "completed" and body and body != "Subagent completed without a text response.":
+            done.add(child)
+        else:
+            done.discard(child)
+    return {title for child, title in progress.launched_jobs.items()
+            if found and child in done and child not in progress.pending_at_report}
 
 
 def _read_json_dict(config_path: Path) -> dict | None:

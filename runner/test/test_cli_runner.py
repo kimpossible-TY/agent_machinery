@@ -21,6 +21,62 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def test_oversize_review_snapshot_is_not_parsed(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            path.write_text(json.dumps({"type": "step_start", "sessionID": "parent"}) + "\n")
+            with path.open("a") as stream:
+                stream.write('{"type":')
+            self.assertIsNone(read_review_progress(path, final=True).session_id)
+            with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
+                self.assertIsNone(read_review_progress(path).session_id)
+
+    def test_long_log_preserves_final_report_and_wait(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        report = {"verdict": "fail", "findings": ["Major regression"]}
+        events = [{"type": "step_start"}] + [{"type": "tool_use", "part": {"tool": "read"}}] * 100
+        events.extend([
+            {"type": "text", "part": {"messageID": "m", "text": json.dumps(report)}},
+            {"type": "step_finish", "part": {"messageID": "m", "reason": "stop"}},
+            {"type": "background_wait", "jobs": [{"kind": "subagent", "id": "child", "title": "review"}]},
+        ])
+        with tempfile.TemporaryDirectory() as tmp, patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 512):
+            path = Path(tmp) / "log"
+            path.write_text("".join(json.dumps(dict(e, sessionID="parent")) + "\n" for e in events))
+            progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.report, report)
+            self.assertEqual(progress.waiting_jobs, {"child": "review"})
+            with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", len(events) - 1):
+                self.assertIsNone(read_review_progress(path, final=True).report)
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", path.stat().st_size - 1):
+                self.assertIsNone(read_review_progress(path, final=True).report)
+
+    def test_egm_completion_requires_matching_header_before_report(self):
+        from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
+        progress = OpenCodeReviewProgress(session_id="parent", report_message_id="m", launched_jobs={"child": "check"})
+        notice = {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child", "state": "completed"}}
+        transcript = {"info": {"id": "parent"}, "messages": [notice, {"id": "m", "type": "assistant"}]}
+        notice["text"] = '<background-result kind="subagent" sessionID="child" state="completed">Checked references.</background-result>'
+        valid = notice["text"]
+        progress.launched_jobs["child"] = 'Check "routing"'
+        notice["text"] = valid.replace('>Checked', ' description="Check "routing"">Checked')
+        self.assertEqual(completed_review_jobs(progress, transcript), {'Check "routing"'})
+        progress.launched_jobs["child"] = "check"
+        for body in ("", "  ", "Subagent completed without a text response."):
+            notice["text"] = valid.replace('>Checked references.<', f' description="check">\n{body}\n<')
+            self.assertFalse(completed_review_jobs(progress, transcript))
+        notice["text"] = valid
+        self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
+        transcript["messages"].append(dict(notice))
+        self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
+        transcript["messages"].append({"id": "later", "type": "assistant"})
+        self.assertFalse(completed_review_jobs(progress, transcript))
+        transcript["messages"].pop()
+        for child, state in (("other", "completed"), ("child", "running")):
+            notice["text"] = f'<background-result kind="subagent" sessionID="{child}" state="{state}">state="completed"'
+            self.assertFalse(completed_review_jobs(progress, transcript))
+
     def test_egm_deadline_requires_a_current_wait_and_bounds_grace(self):
         def event(kind, **data):
             return {"type": kind, "sessionID": "parent", **data}
@@ -46,14 +102,31 @@ class CliRunnerTests(unittest.TestCase):
                 event("step_finish", part={"messageID": "m", "reason": "stop"}),
             ]
 
-        def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None):
+        def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None, exit_code=0, startup_error=""):
             # The child emits a new wait event inside the grace period. It must
             # not reset the absolute deadline.
-            later_events = reply(report) if finish_after_grace else [wait]
+            later_events = [wait]
+            if finish_after_grace:
+                final = json.dumps(report)
+                later_events = [
+                    event("text", part={"messageID": "draft", "text": json.dumps({**report, "findings": []})}),
+                    event("text", part={"messageID": "m", "text": final[:30]}),
+                    event("text", part={"messageID": "m", "text": final[30:]}),
+                    event("step_finish", part={"messageID": "m", "reason": "stop"}),
+                ]
             followup = "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in later_events)
+            transcript = {"info": {"id": "parent"}, "messages": [
+                {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child",
+                                                   "state": "completed" if finish_after_grace else "error"},
+                 "text": '<background-result kind="subagent" sessionID="child" state="completed">Checked references.</background-result>'},
+                {"id": "m", "type": "assistant"},
+            ]}
             bin_path = _write_exec(root / "mock-opencode", (
-                "import time\n"
+                "import time, sys\n"
+                f"if sys.argv[1] == 'session': print({json.dumps(transcript)!r}); sys.exit(0)\n"
                 + "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in events)
+                + f"print({startup_error!r}, file=sys.stderr)\n"
+                + (f"sys.exit({exit_code})\n" if exit_code else "")
                 + "time.sleep(2)\n" + followup + ("time.sleep(60)\n" if stop else "")
             ))
             cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path, block_on_critical_memory_pressure=False)
@@ -100,6 +173,11 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
                     self.assertNotIn("egm_grace_granted", log)
 
+            fenced = reply(report)
+            fenced[0]["part"]["text"] = "```json\n" + json.dumps(report) + "\n```"
+            result, _ = run_case(root, [start, launch, *fenced, wait], ("check docs",))
+            self.assertEqual(result.structured_output, report)
+
             result, log = run_case(root, [start, launch, *reply(report), wait], ("check docs",))
             self.assertEqual((result.status, result.error_detail), ("timed_out", EGM_DEADLINE_UNVERIFIED))
             self.assertEqual(result.structured_output, report)
@@ -110,6 +188,47 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0)
             self.assertEqual(result.structured_output, report)
             self.assertEqual(log.count("egm_grace_granted"), 1)
+
+            for error, status in (("429 Retry-After: 30", "quota_429"), ("authentication failed", "auth_error")):
+                for events in ([], [start], [start, event("retry", message="retrying")]):
+                    result, _ = run_case(root, events, ("check docs",), exit_code=1, startup_error=error)
+                    self.assertEqual(result.status, status)
+                    if status == "quota_429":
+                        self.assertEqual(result.retry_after_sec, 30)
+            result, _ = run_case(root, [start, event("retry", message="429 Retry-After: 30")],
+                                 ("check docs",), exit_code=1)
+            self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))
+            result, _ = run_case(root, [start, *reply({"bad": True})], (), stop=False, early=True)
+            self.assertEqual(result.status, "invalid_output")
+            self.assertNotEqual(result.error_detail, "egm_required_jobs_unverified")
+            long_report = dict(report, evidence=["large evidence " * 5000])
+            result, _ = run_case(root, [start, *reply(long_report)], stop=False, early=True)
+            self.assertEqual(result.structured_output, long_report)
+            quoted = dict(report, findings=["Unauthorized 429"])
+            result, _ = run_case(root, [start, *reply(quoted)], ("check docs",), exit_code=1)
+            self.assertEqual(result.status, "nonzero_exit")
+            result, _ = run_case(root, [start, event("error", error="Unauthorized")],
+                                 ("check docs",), exit_code=1)
+            self.assertEqual(result.status, "auth_error")
+            for message, expected, retry in (("429 Retry-After: 30", "quota_429", 30),
+                                              ("unauthorized", "auth_error", None)):
+                for prefix in ([], [start]):
+                    result, _ = run_case(root, prefix + [event("error", error={"message": message})],
+                                         ("check docs",), stop=False, early=True)
+                    self.assertEqual((result.status, result.retry_after_sec), (expected, retry))
+
+            with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
+                result, _ = run_case(root, [start, event("text", part={"text": "429 rate limit"})],
+                                     ("check docs",), stop=False, early=True)
+                self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
+            with patch("omb_runner.cli_runner.EGM_EXPORT_LIMIT", 32):
+                result, _ = run_case(root, [start, launch, wait], ("check docs",), stop=False, finish_after_grace=True)
+                self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
+
+            for events in ([start, *reply(report)], [start, launch, *reply(report)],
+                           [start, launch, *reply(report), wait, event("metadata")]):
+                result, _ = run_case(root, events, ("check docs",), stop=False, early=True)
+                self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
 
             result, log = run_case(root, [start, launch, *reply(report), wait], finder=True)
             self.assertEqual(result.error_detail, "cli_timeout_expired")

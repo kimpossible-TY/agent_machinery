@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import replace
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,11 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
@@ -289,6 +291,40 @@ def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
     stream.flush()
 
 
+EGM_EXPORT_LIMIT = 8 * 1024 * 1024
+
+
+def _export_completed_jobs(progress, config, cmd, env):
+    # OpenCode run omits synthetic completion events. Keep the standalone
+    # session export private and bound both the process and the JSON input.
+    sid = progress.session_id
+    if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
+        return set()
+    try:
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(
+                [config.opencode_bin, "session", "export", "--standalone", sid],
+                cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            ) as proc:
+                code, reason, _ = _wait_with_memory_guard(
+                    proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
+                    report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
+                )
+                if reason:
+                    _terminate_process_group(proc)
+                    return set()
+                if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
+                    return set()
+            output.seek(0)
+            data = output.read(EGM_EXPORT_LIMIT + 1)
+            if len(data) <= EGM_EXPORT_LIMIT:
+                return completed_review_jobs(progress, json.loads(data))
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        pass
+    return set()
+
+
 def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> dict | None:
     report = progress.report
     if validate_verifier_result(report) or report["checked_sha"] != req.egm_checked_sha:
@@ -418,6 +454,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     log_dir = Path(req.log_dir) if req.log_dir else (config.state_dir / "runs" / req.run_id / "logs")
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
+    if req.result_kind == "verifier":
+        safe_step = f"{safe_step[:110]}-{hashlib.sha256(req.step_name.encode()).hexdigest()}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
@@ -504,8 +542,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 and req.executor == "opencode" and req.read_only and not req.resume_session_id
             )
 
+            last_snapshot = None
+
             def capture_egm_failure() -> bool:
-                nonlocal review_deadline_report
+                nonlocal review_deadline_report, last_snapshot
+                try:
+                    info = stdout_path.stat()
+                except OSError:
+                    return False
+                stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+                if stamp == last_snapshot:
+                    return False
+                last_snapshot = stamp
                 review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                 return review_deadline_report is not None
 
@@ -563,7 +611,13 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    progress = None
+    if watch_egm and not timed_out and not review_deadline_detail:
+        # Bind the output and child evidence to the same complete parent message.
+        progress = read_review_progress(stdout_path, final=True)
+        session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
+    else:
+        session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(
@@ -599,6 +653,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         if req.result_kind == "verifier"
         else validate_worker_result(structured)
     )
+
+    if progress is not None:
+        # Exclude stdout report text. Providers may emit only stderr on failure,
+        # even after the parent session has started.
+        combined_tail = progress.provider_error or ""
+        if exit_code != 0 and not any(pattern.search(combined_tail)
+                                      for pattern in (QUOTA_429_RE, AUTH_ERR_RE, TRANSIENT_ERR_RE)):
+            combined_tail = stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):
@@ -638,6 +700,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 retry_after_sec=None,
             )
 
+    if progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None:
+        # Successful process exit with incomplete EGM evidence is not a
+        # provider failure, even if the reviewed content quotes an API error.
+        return CliResult(
+            status="invalid_output", exit_code=exit_code, session_id=session_id,
+            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
+            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
+        )
+
     if exit_code != 0:
         return CliResult(
             status="nonzero_exit",
@@ -663,6 +734,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
 
     if req.result_kind == "verifier":
+        if req.egm_required_jobs:
+            finished = _export_completed_jobs(progress, config, cmd, env) if progress else set()
+            if not set(req.egm_required_jobs).issubset(finished) or structured["checked_sha"] != req.egm_checked_sha:
+                return CliResult(
+                    status="invalid_output", exit_code=exit_code, session_id=session_id,
+                    structured_output=structured, stdout_log_path=str(stdout_path),
+                    stderr_log_path=str(stderr_path), error_detail="egm_required_jobs_unverified",
+                    retry_after_sec=None,
+                )
         return CliResult(
             status="ok",
             exit_code=exit_code,
