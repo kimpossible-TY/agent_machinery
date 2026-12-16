@@ -203,7 +203,9 @@ class Plan:
                 saved_hash = data.get("request_sha256")
                 if not isinstance(saved_hash, str):
                     raise ReviewError("Fixture does not match this review")
-                model = data.get("model", by_hash.get(saved_hash, DEFAULT_DECISION_MODEL))
+                model = data.get("model")
+                if model is None:
+                    model = by_hash.get(saved_hash, DEFAULT_DECISION_MODEL)
                 if model not in OFFLINE_MODELS:
                     raise ReviewError("Unsupported offline review model")
                 payloads, request_hash = versions[model]

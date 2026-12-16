@@ -106,6 +106,8 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages, monkeypatch):
     assert legacy["request_sha256"] != p["request_sha256"]
     saved = fixture(tmp_path, legacy, votes)
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
+    write(saved, dict(json.loads(saved.read_text()), model=None))
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
     versions = []
     original = Plan.payloads
