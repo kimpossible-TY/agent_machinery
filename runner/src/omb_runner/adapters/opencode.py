@@ -161,12 +161,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 if part.get("reason") == "stop":
                     try:
                         text = "".join(chunks).strip()
-                        if text.startswith("```"):
-                            lines = text.splitlines()
-                            if (len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json")
-                                    and lines[-1].strip() == "```"):
-                                text = "\n".join(lines[1:-1])
-                        report = json.loads(text)
+                        report = try_decode_json_dict(text, single_object=True)
                     except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):

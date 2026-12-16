@@ -1244,7 +1244,6 @@ def _execute_aci_repair_step(
     step_sub = ctx.get("active_repair_subsection") or "scope"
     step_name = f"{step_prefix}:{step_sub}"
     ctx.pop("question_worker", None)
-    ctx["last_dispatched_candidate"] = dict(cand)
     attempt = store.next_attempt_number(conn, run_id, step_name)
 
     old_text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
@@ -1399,6 +1398,7 @@ def _execute_aci_repair_step(
     )
 
     eff_used = getattr(outcome, "effective_effort", None) or effective_effort
+    ctx["last_dispatched_candidate"] = dict(cand, effort=eff_used)
     aci_meta = dict(outcome.to_dict())
     aci_meta["effective_effort"] = eff_used
     ctx["last_aci_outcome"] = aci_meta

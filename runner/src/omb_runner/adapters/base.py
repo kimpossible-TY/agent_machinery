@@ -81,7 +81,7 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
     return looks_like_worker_result(obj)
 
 
-def try_decode_json_dict(value) -> dict | None:
+def try_decode_json_dict(value, *, single_object=False) -> dict | None:
     if isinstance(value, dict):
         return value
     if not isinstance(value, str):
@@ -99,6 +99,16 @@ def try_decode_json_dict(value) -> dict | None:
             return parsed
     except ValueError:
         pass
+    if single_object:
+        # Allow surrounding prose without accepting a nested example from
+        # malformed JSON, multiple reports or repeated decoder scans.
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end < start or "[" in text[:start] or "]" in text[end + 1:]:
+            return None
+        try:
+            return json.loads(text[start:end + 1])
+        except ValueError:
+            return None
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(text):
         if ch != "{":
