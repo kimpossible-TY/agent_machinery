@@ -249,28 +249,29 @@ def _capture_diff_bundle(
     jscpd_summary = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
         try:
-            jscpd_out = Path(tempfile.mkdtemp(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir))
-            candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
-            targets = []
-            for rel in candidate_rels:
-                path = repo / rel
-                if (not path.is_symlink() and path.resolve().is_relative_to(repo_resolved)
-                        and path.is_file()):
-                    targets.append(str(path))
-            if targets:
-                subprocess.run(
-                    [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
-                )
-            rep = jscpd_out / "jscpd-report.json"
-            if rep.is_file():
-                try:
-                    data = json.loads(rep.read_text(encoding="utf-8"))
-                    stats = data.get("statistics", {}).get("total", {})
-                    dups = data.get("duplicates", [])[:10]
-                    jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
-                except ValueError:
-                    jscpd_summary = None
+            with tempfile.TemporaryDirectory(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir) as directory:
+                jscpd_out = Path(directory)
+                candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
+                targets = []
+                for rel in candidate_rels:
+                    path = repo / rel
+                    if (not path.is_symlink() and path.resolve().is_relative_to(repo_resolved)
+                            and path.is_file()):
+                        targets.append(str(path))
+                if targets:
+                    subprocess.run(
+                        [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+                    )
+                rep = jscpd_out / "jscpd-report.json"
+                if rep.is_file():
+                    try:
+                        data = json.loads(rep.read_text(encoding="utf-8"))
+                        stats = data.get("statistics", {}).get("total", {})
+                        dups = data.get("duplicates", [])[:10]
+                        jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
+                    except ValueError:
+                        jscpd_summary = None
         except (OSError, subprocess.SubprocessError, AttributeError, TypeError):
             # Advisory analysis must not invalidate an already captured patch.
             jscpd_summary = None

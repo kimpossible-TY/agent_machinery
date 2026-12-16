@@ -95,7 +95,8 @@ def _run_code_review_deep(
     fingerprint = review_fingerprint(run, run_dir, config)
     if fingerprint is None:
         return changed_checkout([])
-    diff_bundle = capture_review_diff(config, run, ctx, spec, run_dir, diff_base_sha=effective_base_sha)
+    capture_spec = spec if candidates else dict(spec, use_jscpd=False)
+    diff_bundle = capture_review_diff(config, run, ctx, capture_spec, run_dir, diff_base_sha=effective_base_sha)
     if diff_bundle is None:
         return [], "done", None
     diff_path = diff_bundle["diff_path"]

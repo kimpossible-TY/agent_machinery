@@ -40,6 +40,38 @@ EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
 
 
+def _overflow_progress(stream, size, parent, final):
+    """Recover only provider diagnostics from bounded complete JSONL records."""
+    result = OpenCodeReviewProgress()
+    if not final:
+        return result
+    window = 256 * 1024
+    stream.seek(0)
+    if not parent:
+        for line in stream.read(min(size, window)).split(b"\n")[:-1]:
+            try:
+                event = _object(json.loads(line))
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if event.get("type") == "step_start" and isinstance(event.get("sessionID"), str):
+                parent = event["sessionID"]
+                break
+    start = max(0, size - window)
+    stream.seek(start)
+    for line in stream.read(size - start).split(b"\n")[int(bool(start)):-1]:
+        try:
+            event = _object(json.loads(line))
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if parent and event.get("sessionID") != parent:
+            continue
+        if event.get("type") in ("error", "retry"):
+            result.provider_error = json.dumps(event, ensure_ascii=False)
+        elif event.get("type") == "step_start":
+            result.provider_error = None
+    return result
+
+
 def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
@@ -47,17 +79,17 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     message_size = job_size = 0
     message_id = None
     with path.open("rb") as stream:
-        remaining = os.fstat(stream.fileno()).st_size
+        remaining = size = os.fstat(stream.fileno()).st_size
         if remaining > EGM_LOG_LIMIT:
-            return progress
+            return _overflow_progress(stream, size, None, final)
         records = 0
         while remaining > 0:
             records += 1
             if records > EGM_RECORD_LIMIT:
-                return OpenCodeReviewProgress()
+                return _overflow_progress(stream, size, progress.session_id, final)
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
             if len(line) > EGM_EVENT_LIMIT:
-                return OpenCodeReviewProgress()
+                return _overflow_progress(stream, size, progress.session_id, final)
             if not line.endswith(b"\n"):
                 if final:
                     return OpenCodeReviewProgress()
