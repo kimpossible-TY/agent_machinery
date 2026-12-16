@@ -1014,7 +1014,10 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
     def test_snapshot_worktree_files_ignores_ephemeral_caches_and_tracks_product_files(self):
         with tempfile.TemporaryDirectory() as directory:
             wt = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
             tracked_files = [
+                ".cache/product/data.json",
+                ".coverage.product",
                 "src/app.py",
                 "package.json",
                 "package-lock.json",
@@ -1022,7 +1025,6 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                 "src/coverage_helper.py",
             ]
             ignored_files = [
-                ".git/HEAD",
                 "__pycache__/app.cpython-312.pyc",
                 "src/app.pyc",
                 ".DS_Store",
@@ -1042,6 +1044,7 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text(f"content:{rel}\n", encoding="utf-8")
 
+            subprocess.run(["git", "add", "-f", "--", *tracked_files], cwd=wt, check=True)
             snap = _snapshot_worktree_files(wt)
             self.assertEqual(sorted(snap.keys()), sorted(tracked_files))
 

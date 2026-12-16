@@ -77,12 +77,14 @@ def _export_unified_test_patch(before_entries, worktree_dir, touched_test_paths,
         diff = subprocess.run(
             ["git", "diff", "--no-index", "--no-color", "--no-prefix", "--no-ext-diff", "--no-textconv",
              "--binary", "--no-renames", "--", "a", "b"], cwd=root, capture_output=True,
+            env=_pkg().repo_profile.clean_git_env(), timeout=30,
         )
         if diff.returncode == 0:
             return False
         if diff.returncode != 1 or not diff.stdout:
             raise RuntimeError("test_patch_export_failed")
         subprocess.run(["git", "apply", "--check", "-"], cwd=root / "a", input=diff.stdout,
+                       env=_pkg().repo_profile.clean_git_env(), timeout=30,
                        capture_output=True, check=True)
         patch_path.write_bytes(diff.stdout)
         return True
@@ -414,33 +416,12 @@ def _run_code_test_isolated(
         cmd_results: list[dict] = []
         det_failures: list[str] = []
         det_unverified: list[str] = []
-        cmd_env = dict(os.environ)
-        cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
-            try:
-                cproc = subprocess.run(
-                    cmd,
-                    shell=True,
-                    cwd=str(worktree_dir),
-                    env=cmd_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=config.default_gate_timeout_sec,
-                    check=False,
-                )
-                c_code = cproc.returncode
-                c_out = (cproc.stdout or "") + ("\n" + cproc.stderr if cproc.stderr else "")
-                timed_out = False
-            except subprocess.TimeoutExpired as exc:
-                c_code = 124
-                out_b = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                err_b = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                c_out = out_b + "\n" + err_b
-                timed_out = True
-            cmd_log_path.write_text(c_out, encoding="utf-8")
-
+            c_code, timed_out = _pkg().integrations.run_verification_command(
+                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, login=False,
+                timeout_sec=config.default_gate_timeout_sec, env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
+            )
             rec: dict = {
                 "command": cmd,
                 "exit_code": c_code,
@@ -449,6 +430,9 @@ def _run_code_test_isolated(
                 "test_log": None,
             }
             if c_code != 0 or timed_out:
+                with cmd_log_path.open("rb") as stream:
+                    stream.seek(max(0, cmd_log_path.stat().st_size - 4096))
+                    c_out = stream.read(4096).decode("utf-8", "replace")
                 tail_excerpt = c_out.strip()[-400:] if c_out.strip() else f"exit_code={c_code}"
                 det_failures.append(f"deterministic_test_failed ({cmd}, exit={c_code}): {tail_excerpt}")
             else:
