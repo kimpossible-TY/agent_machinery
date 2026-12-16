@@ -75,13 +75,15 @@ def _export_unified_test_patch(before_entries, worktree_dir, touched_test_paths,
                     dest.write_bytes(data)
                     dest.chmod(0o755 if kind == "executable" else 0o644)
         diff = subprocess.run(
-            ["git", "diff", "--no-index", "--no-prefix", "--no-ext-diff", "--no-textconv",
+            ["git", "diff", "--no-index", "--no-color", "--no-prefix", "--no-ext-diff", "--no-textconv",
              "--binary", "--no-renames", "--", "a", "b"], cwd=root, capture_output=True,
         )
         if diff.returncode == 0:
             return False
         if diff.returncode != 1 or not diff.stdout:
             raise RuntimeError("test_patch_export_failed")
+        subprocess.run(["git", "apply", "--check", "-"], cwd=root / "a", input=diff.stdout,
+                       capture_output=True, check=True)
         patch_path.write_bytes(diff.stdout)
         return True
 
@@ -372,7 +374,18 @@ def _run_code_test_isolated(
 
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
-            patch_written = _pkg()._export_unified_test_patch(before_entries, worktree_dir, tester_test_changes, patch_path)
+            try:
+                patch_written = _pkg()._export_unified_test_patch(before_entries, worktree_dir, tester_test_changes, patch_path)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                patch_path.unlink(missing_ok=True)
+                report_path.write_text("test_patch_export_failed\n", encoding="utf-8")
+                results[role] = {
+                    "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                    "findings": ["test_patch_export_failed"], "evidence": [str(report_path)],
+                    "unverified_items": [f"{role}:test_patch"], "next_action": "inspect test diff and retry",
+                }
+                ctx["verification_results"] = results
+                return attempt_records, "done", None
         if not patch_written:
             patch_path.unlink(missing_ok=True)
 

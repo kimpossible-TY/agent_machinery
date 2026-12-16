@@ -122,7 +122,10 @@ class CodeTestIsolatedTests(unittest.TestCase):
             link.symlink_to("new")
             (root / "added").symlink_to("missing")
             patch_file = root / "changes.patch"
-            self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "color.ui",
+                                         "GIT_CONFIG_VALUE_0": "always"}):
+                self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            self.assertNotIn(b"\x1b", patch_file.read_bytes())
             link.unlink()
             link.symlink_to("old")
             (root / "added").unlink()
