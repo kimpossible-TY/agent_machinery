@@ -684,7 +684,7 @@ def test_decision_cache_batch_chunking_and_default_path(tmp_path: Path, monkeypa
                 probabilities={"0": 0.0, "1": 0.2, "2": 0.8},
                 confidence=0.93,
             )
-            entries.append((ckey, "P_voice_clarity", "gemini-decision-1", ans))
+            entries.append((ckey, "P_voice_clarity", "gemini-decision-2", ans))
             # Lookup under a renumbered question key to verify key rebinding!
             lookup[f"P{i + 10:04d}__P_voice_clarity"] = ckey
 

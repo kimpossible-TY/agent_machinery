@@ -59,13 +59,13 @@ class AcceptanceTests(SemanticTests):
         choices = dict.fromkeys(questions, "yes")
         preview, _ = semantic.assess(self.config, {}, questions, binding={})
         saved = self.save("ordered.json", fixture(preview, choices))
-        response = {"simulation": False, "model": "gemini-decision-1", "execution_authorized": False,
+        response = {"simulation": False, "model": "gemini-decision-2", "execution_authorized": False,
                     "answers": {k: {"choice": v, "confidence": .95} for k, v in choices.items()}}
         for changed in (dict(reversed(list(questions.items()))),
                         {**questions, "a": semantic.question("a", {"no": "No", "yes": "Yes"})}):
             with self.assertRaisesRegex(ValueError, "request_sha256 mismatch"):
                 semantic.assess(self.config, {}, changed, binding={}, decision_file=saved)
-            cache = {}
+            cache = {"request_sha256": preview["request_sha256"], "response": None}
             with patch.object(semantic, "_invoke", return_value=response) as invoke:
                 for packet, reused in ((questions, False), (questions, True), (changed, False)):
                     meta, _ = semantic.assess(self.config, {}, packet, binding={}, live=True, live_cache=cache)
@@ -282,7 +282,7 @@ class EGMSemanticTests(SemanticTests):
         cache = {}
         def check():
             return prioritize(self.search, [hit], self.config, live=True, live_cache=cache)
-        answer = {"model": "gemini-decision-1", "simulation": False, "execution_authorized": False,
+        answer = {"model": "gemini-decision-2", "simulation": False, "execution_authorized": False,
                   "answers": {"egm_0": {"choice": "contradicted", "confidence": .96, "raw": "private"}},
                   "decision_usage": {"total_input_tokens": 521}, "raw": "private"}
         with patch.object(semantic, "_invoke", side_effect=[answer, OSError("private"), answer]) as send:

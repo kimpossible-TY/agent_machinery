@@ -155,22 +155,39 @@ class Plan:
         self.batches.append((packet, specs))
         return [q.key for q in specs]
 
-    def payloads(self):
-        client = DecisionClient(no_cache=True)
+    def payloads(self, model=DEFAULT_DECISION_MODEL):
+        client = DecisionClient(no_cache=True, model=model)
         return [request for doc, specs in self.batches
                 for request in client.build_request_payloads(doc, specs)]
 
     def evaluate(self, *, live=False, decision_file=None, max_calls=MAX_CALLS, expect_request_sha256=None,
-                 cache_dir=None, no_cache=False, show_input=False, resource=None):
+                 cache_dir=None, no_cache=False, show_input=False, resource=None, preview_model=None):
         if not 1 <= max_calls <= MAX_CALLS:
             raise ReviewError("Choose a call cap from 1 to 20")
         if sum((live, decision_file is not None, show_input)) > 1:
             raise ReviewError("Preview, live evaluation and fixture replay are separate operations")
-        payloads = self.payloads()
-        if any(len(json.dumps(p, ensure_ascii=False).encode()) > MAX_INPUT_BYTES for p in payloads):
-            raise ReviewError("Review packet too large. Narrow the line range")
-        binding = {"kind": self.kind, "sources": self.binding, "version": 2,
-                   "requests": [review_packet_digest(packet) for packet in payloads]}
+        if preview_model is not None and (live or decision_file is not None):
+            raise ReviewError("Model overrides are only available for offline previews")
+        data = load_json(read_bytes(decision_file)) if self.batches and decision_file is not None else None
+        model = (data.get("model", DEFAULT_DECISION_MODEL) if isinstance(data, dict)
+                 else preview_model or DEFAULT_DECISION_MODEL)
+        if model not in ("gemini-decision-1", DEFAULT_DECISION_MODEL):
+            raise ReviewError("Unsupported offline review model")
+
+        def build_packets(version):
+            packets = self.payloads(version)
+            if any(len(json.dumps(p, ensure_ascii=False).encode()) > MAX_INPUT_BYTES for p in packets):
+                raise ReviewError("Review packet too large. Narrow the line range")
+            return packets, digest({"kind": self.kind, "sources": self.binding, "version": 2,
+                                    "requests": [review_packet_digest(packet) for packet in packets]})
+
+        payloads, request_hash = build_packets(model)
+        # Early offline fixtures stored only a digest and answers. Match the
+        # exact original request before accepting the legacy model identity.
+        if isinstance(data, dict) and "model" not in data and data.get("request_sha256") != request_hash:
+            legacy, legacy_hash = build_packets("gemini-decision-1")
+            if data.get("request_sha256") == legacy_hash:
+                payloads, request_hash, model = legacy, legacy_hash, "gemini-decision-1"
         source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
         if live and resource is not None:
             source = "injected"
@@ -181,8 +198,8 @@ class Plan:
             else:
                 cache_dir = Path(cache_dir) / "review-testing"
         stats = {
-            "schema_version": 1, "review": self.kind, "request_sha256": digest(binding),
-            "model": DEFAULT_DECISION_MODEL, "advisory_only": True, "execution_authorized": False,
+            "schema_version": 1, "review": self.kind, "request_sha256": request_hash,
+            "model": model, "advisory_only": True, "execution_authorized": False,
             "proof_verified": False, "gate_changed": False, "simulation": source != "gemini_api",
             "decision_source": source, "call_count": 0, "max_calls": max_calls,
             "request_count": len(payloads), "question_count": len(self.options),
@@ -200,7 +217,6 @@ class Plan:
         if source == "preview":
             return {**stats, "status": "preview"}, {}
         if source == "fixture":
-            data = load_json(read_bytes(decision_file))
             if not isinstance(data, dict) or data.get("request_sha256") != stats["request_sha256"]:
                 raise ReviewError("Fixture does not match this review")
             results = data.get("answers")

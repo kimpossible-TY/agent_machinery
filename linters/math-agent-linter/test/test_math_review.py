@@ -56,6 +56,14 @@ def passages(tmp_path):
             write(tmp_path / "after.typ", "Revised proof"))
 
 
+def test_archived_preview_shows_original_packets(passages, capsys):
+    assert cli.main(["review", "compare", *map(str, passages), "--preview-model", "gemini-decision-1",
+                     "--show-input"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["call_count"] == 0 and report["requests"]
+    assert all(packet["model"] == "gemini-decision-1" for packet in report["requests"])
+
+
 def test_blind_comparison_preview_and_replay(tmp_path, passages):
     opts = dict(before_lines="2:2", seed=35)
     p = compare(*passages, **opts, show_input=True, cache_dir=tmp_path / "cache")
@@ -70,6 +78,15 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages):
     for x in (a, b):
         votes += ["a" if x["A"] == "Revised proof" else "b", "different"]
     votes += ["lost", "preserved", "changed", "not_applicable"]
+    assert p["model"] == "gemini-decision-2"
+    legacy = compare(*passages, **opts, preview_model="gemini-decision-1")
+    assert legacy["request_sha256"] != p["request_sha256"]
+    saved = fixture(tmp_path, legacy, votes)
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
+    write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
+    with pytest.raises(ReviewError):
+        compare(*passages, **opts, live=True, preview_model=legacy["model"], resource=Fake())
     f = fixture(tmp_path, p, votes)
     r = compare(*passages, **opts, decision_file=f)
     assert r["style"]["choice"] == "revised" and r["strategy"]["choice"] == "different"
@@ -481,8 +498,9 @@ def test_bad_fixtures_never_fall_back_to_a_model(tmp_path, passages):
             compare(*passages, checks=["style"], decision_file=f)
 
 
-def test_oversize_packet_and_empty_plan():
+def test_oversize_packet_and_empty_plan(tmp_path):
     empty = Plan("test")
+    assert empty.evaluate(decision_file=tmp_path / "missing.json")[0]["status"] == "no_candidates"
     assert empty.evaluate(live=True, resource=Fake())[0]["status"] == "no_candidates"
     empty.add({"huge": "c" * 100000}, [("style", "Which?", pairs.STYLE)])
     fake = Fake()

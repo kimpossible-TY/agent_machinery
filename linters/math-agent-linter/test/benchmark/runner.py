@@ -529,7 +529,7 @@ def _evaluate_live(
     *,
     media_blocks: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, DecisionAnswer]:
-    """Call real gemini-decision-1 via math_agent_linter.engine.decision_client."""
+    """Call real gemini-decision-2 via math_agent_linter.engine.decision_client."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError(
@@ -1300,7 +1300,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--live",
         action="store_true",
-        help="Run real gemini-decision-1 API calls (requires GEMINI_API_KEY).",
+        help="Run real gemini-decision-2 API calls (requires GEMINI_API_KEY).",
     )
     parser.add_argument(
         "--output",
