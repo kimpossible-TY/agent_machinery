@@ -75,6 +75,7 @@ def _overflow_progress(stream, size, parent, final):
 def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
+    invalid_stream = False
     chunks: list[str] = []
     message_size = job_size = 0
     message_id = None
@@ -98,10 +99,10 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError, RecursionError):
-                if final:
-                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
+                invalid_stream = True
                 continue
             if not isinstance(event, dict):
+                invalid_stream = True
                 continue
             kind, sid = event.get("type"), event.get("sessionID")
             if not progress.session_id and kind == "step_start" and isinstance(sid, str):
@@ -114,7 +115,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 progress.provider_error = json.dumps(event, ensure_ascii=False)
             elif kind == "step_start":
                 progress.provider_error = None
-            if not progress.session_id:
+            if invalid_stream or not progress.session_id:
                 continue
             if kind == "background_wait":
                 jobs = event.get("jobs")
@@ -172,6 +173,8 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                         progress.report_is_current = True
                 chunks.clear()
                 message_id = None
+    if invalid_stream:
+        return OpenCodeReviewProgress(provider_error=progress.provider_error)
     return progress
 
 

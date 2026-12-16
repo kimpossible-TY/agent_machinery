@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import dispatch_order, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import dispatch_order, math_retry_pool, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .selector_transport import _run_json_tool, _selector_env
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
@@ -364,7 +364,7 @@ def _local_pin_pool(catalog, pin, floor, blocked):
     return [_normalize_profile_entry(p) for p in profiles]
 
 
-def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None):
+def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None, disabled_profiles=()):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
     runtime = {g: t for g, t in (runtime or {}).items() if t > now}
@@ -403,6 +403,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                     resolved_catalog_sha=None,
                 )
                 recovered = [c for c in candidates if c in fresh.get("candidates", [])]
+            outages = set(disabled_profiles) | (disabled & {c["id"] for c in candidates})
+            recovered = math_retry_pool(recovered, catalog["profiles"], outages, pin)
             recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
                     _reset_times(recovered, resets, by_profile))
@@ -416,6 +418,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
             "assessment": {}, **(assignment or {}), "preferred_worker": preferred,
             "candidates": candidates, "include_quota_resets": True, "runtime_cooldowns": runtime,
+            "disabled_profiles": list(disabled_profiles),
         })
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
                 "--packet", str(packet), "--catalog", str(path), "--now", str(now),
