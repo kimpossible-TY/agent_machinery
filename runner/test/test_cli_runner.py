@@ -105,7 +105,7 @@ class CliRunnerTests(unittest.TestCase):
         def run_case(root, events, required=(), *, stop=True, finder=False, finish_after_grace=False, early=False, midpoint=None, exit_code=0, startup_error=""):
             # The child emits a new wait event inside the grace period. It must
             # not reset the absolute deadline.
-            later_events = [wait]
+            later_events = [] if len(events) == 1 and "structured_output" in events[0] else [wait]
             if finish_after_grace:
                 final = json.dumps(report)
                 later_events = [
@@ -201,6 +201,10 @@ class CliRunnerTests(unittest.TestCase):
             result, _ = run_case(root, [start, *reply({"bad": True})], (), stop=False, early=True)
             self.assertEqual(result.status, "invalid_output")
             self.assertNotEqual(result.error_detail, "egm_required_jobs_unverified")
+            result, _ = run_case(root, [{"structured_output": report}], (), stop=False, early=True)
+            self.assertEqual(result.structured_output, report)
+            result, _ = run_case(root, [{"structured_output": report}], ("check docs",), stop=False, early=True)
+            self.assertEqual(result.status, "invalid_output")
             long_report = dict(report, evidence=["large evidence " * 5000])
             result, _ = run_case(root, [start, *reply(long_report)], stop=False, early=True)
             self.assertEqual(result.structured_output, long_report)

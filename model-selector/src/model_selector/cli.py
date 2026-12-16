@@ -286,6 +286,8 @@ def main(argv=None):
     domain = verify.add_mutually_exclusive_group()
     domain.add_argument("--routing-intent", help="Original work domain, e.g. math or analysis")
     domain.add_argument("--goal-stdin", action="store_true", help="Infer the domain locally from a goal on stdin")
+    verify.add_argument("--worker-model")
+    verify.add_argument("--worker-family")
     verify.add_argument("--worker-profile", help="Prefer an independent family for the verdict")
     verify.add_argument("--tool", action="append", default=[])
     verify.add_argument("--tier", type=int, action="append", required=True)
@@ -367,6 +369,7 @@ def main(argv=None):
             def select(resolved):
                 return verifier_candidates(resolved, args.role, args.tool, args.tier,
                                            strategy=args.strategy, routing_intent=intent,
+                                           worker_model=args.worker_model, worker_family=args.worker_family,
                                            worker_profile=args.worker_profile, required_jobs=args.codebase_required_jobs,
                                            blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
 
@@ -391,7 +394,10 @@ def main(argv=None):
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []),
                                          preferred=packet.get("preferred_worker"))
-            result = {"candidates": current, "execution_authorized": False}
+            active_ids = {c["id"] for c in current}
+            families = {p["id"]: p["family"] for p in catalog["profiles"]
+                        if p["id"] in active_ids and isinstance(p.get("family"), str)}
+            result = {"candidates": current, "execution_authorized": False, "candidate_families": families}
             if packet.get("include_quota_resets"):
                 cooling = _deadlines(readiness, packet["candidates"], now)
                 if cooling:

@@ -1711,6 +1711,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if res.status == "ok":
         ctx["last_worker_result"] = res.structured_output
         ctx["last_exec_profile_id"] = cand["id"]
+        ctx["last_exec_model"] = cand["model"]
+        ctx["last_exec_family"] = current.get("candidate_families", {}).get(cand["id"])
         ctx["fix_feedback"] = None
         ctx["human_note"] = None
         rc_st, st_out, _ = integrations.repo_status(config, run["repo_root"])
@@ -1963,6 +1965,8 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         allowed = ctx["fixed_review_profiles"]
         disabled_profiles.update(ctx.get("fixed_review_timers", {}))
         disabled_profiles.update(ctx.get("fixed_review_ineligible", []))
+        if not (pin and "selection" in spec):
+            disabled_profiles.update(ctx.get("fixed_review_missing_defaults", []))
         # A reused ID cannot authorize a different model or quota group.
         for saved in ctx.get("candidates", []):
             route = allowed.get(saved["id"])
@@ -2479,7 +2483,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         }
         # Fixed reviews use the same baseline as the catalog's review defaults.
         required = {"repository", "shell"}
-        ctx["fixed_review_ineligible"] = [
+        ctx["fixed_review_missing_defaults"] = [
             p["id"] for p in profiles if not isinstance(p.get("tools"), list) or not required.issubset(p["tools"])
         ]
         ctx["fixed_review_catalog"] = str(output)
@@ -2492,7 +2496,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for pid in (spec.get("profile"), *spec.get("lens_profiles", {}).values()):
                 if pid in routes:
                     identities.setdefault(pid, routes[pid])
-        ctx["fixed_review_ineligible"].extend(pid for pid, route in identities.items() if routes.get(pid) != route)
+        ctx["fixed_review_ineligible"] = [pid for pid, route in identities.items() if routes.get(pid) != route]
         ctx["fixed_review_profiles"] = {
             p["id"]: routes[p["id"]] for p in profiles
             if p["availability"] == "available" and p["environment"] == "local"

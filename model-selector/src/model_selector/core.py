@@ -198,7 +198,7 @@ def sort_candidates(candidates, task, catalog):
 
 
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
-                        strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False):
+                        strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False, worker_model=None, worker_family=None):
     """Rank each verification step within the same authorized role, tools and tiers."""
     if strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
@@ -211,12 +211,21 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     authorized = [p for p in eligible(task, catalog)
                   if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
     routes = catalog.get("verifier_routes", {}).get(role, {})
-    worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
+    if not worker_model:
+        worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
+        if worker:
+            worker_model, worker_family = worker["model"], worker.get("family")
     same_family = set()
-    if worker:
+    if worker_model:
+        def model_name(model):
+            return model.split("/")[-1].removeprefix("antigravity-")
+        aliases = {p.get("family") for p in catalog["profiles"]
+                   if model_name(p["model"]) == model_name(worker_model) and isinstance(p.get("family"), str)}
+        if not worker_family and len(aliases) == 1:
+            worker_family = next(iter(aliases))
         same_family = {p["id"] for p in authorized if not p.get("family")
-                       or p.get("family") == worker.get("family")
-                       or p["model"].split("/")[-1] == worker["model"].split("/")[-1]}
+                       or p.get("family") == worker_family
+                       or model_name(p["model"]) == model_name(worker_model)}
 
     def ordered(step):
         choices = routes.get(step, {})

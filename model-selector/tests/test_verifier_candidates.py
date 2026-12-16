@@ -62,6 +62,15 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.assertIn(sol["id"], result["same_worker_family"])
         self.assertNotEqual(result["candidates"][0]["id"], sol["id"])
 
+    def test_worker_model_survives_id_reuse_and_missing_family(self):
+        neon = next(p for p in self.catalog["profiles"] if p["id"] == "agy-neon-high")
+        neon.pop("family")
+        result = self.select("code-reviewer", intent="analysis", worker_profile=neon["id"])
+        self.assertIn("opencode-neon-high", result["same_worker_family"])
+        result = self.select("code-reviewer", intent="analysis", worker_profile=neon["id"],
+                             worker_model="gpt-6.2-sol", worker_family="sol")
+        self.assertIn("codex-sol-62", result["same_worker_family"])
+
     def test_egm_domains_and_worker_independence(self):
         def first(intent, worker=None):
             result = self.select("docs-auditor", "egm-docs", intent, worker_profile=worker)
