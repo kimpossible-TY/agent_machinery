@@ -84,8 +84,6 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     # Canonicalize metadata only. Both question and choice order reach the provider.
     wire_request = json.dumps(request, ensure_ascii=False, allow_nan=False)
     digest = canonical_digest({"schema_version": 2, "binding": binding, "request": wire_request})
-    if live:
-        digest = canonical_digest({"request": digest, "model": DECISION_MODEL})
     source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
     meta = {
         "advisory_only": True, "execution_authorized": False, "product_verified": False,
@@ -111,7 +109,8 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     # A verifier may be retried after a timeout or quota pause. Keep only the
     # validated labels and counters in its checkpoint, never the input text.
     cache = live_cache if live else None
-    reused = cache is not None and cache.get("request_sha256") == digest
+    checkpoint_key = canonical_digest({"request": digest, "model": DECISION_MODEL}) if live else None
+    reused = cache is not None and cache.get("checkpoint_sha256") == checkpoint_key
     if cache is not None:
         meta["reused"] = reused
     try:
@@ -138,7 +137,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             }
         if cache is not None and not reused:
             cache.clear()
-            cache.update(request_sha256=digest, response={
+            cache.update(checkpoint_sha256=checkpoint_key, response={
                 "simulation": False, "execution_authorized": False, "model": result["model"],
                 "answers": {k: {"choice": v["choice"], "confidence": v["confidence"]}
                             for k, v in result["answers"].items()},
@@ -148,10 +147,10 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     except AdvisoryVersionError:
         if cache is not None and not reused:
             cache.clear()
-            cache.update(request_sha256=digest, response=None, reason="incompatible_selector")
+            cache.update(checkpoint_sha256=checkpoint_key, response=None, reason="incompatible_selector")
         return {**meta, "status": "unavailable", "reason": "incompatible_selector"}, {}
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.TimeoutExpired):
         if cache is not None and not reused:
             cache.clear()
-            cache.update(request_sha256=digest, response=None)
+            cache.update(checkpoint_sha256=checkpoint_key, response=None)
         return {**meta, "status": "unavailable"}, {}

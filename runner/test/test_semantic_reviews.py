@@ -76,6 +76,23 @@ class AcceptanceTests(SemanticTests):
             self.assertEqual(meta["status"], "unavailable")
             self.assertFalse(answers)
 
+    def test_live_report_hash_replays_without_reusing_legacy_checkpoint(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        cache = {"request_sha256": preview["request_sha256"], "response": None}
+        reply = {"model": semantic.DECISION_MODEL, "simulation": False, "execution_authorized": False,
+                 "answers": {"plan_0": {"choice": "yes", "confidence": .95}}}
+        with patch.object(semantic, "_invoke", return_value=reply) as send:
+            live, _ = semantic.assess(self.config, {}, questions, binding={}, live=True, live_cache=cache)
+            send.assert_called_once()
+        self.assertEqual(live["request_sha256"], preview["request_sha256"])
+        self.assertNotEqual(cache["checkpoint_sha256"], live["request_sha256"])
+        saved = self.save("live.json", dict(fixture(preview, {"plan_0": "yes"}), model=live["model"],
+                                            request_sha256=live["request_sha256"]))
+        replay, _ = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
+        self.assertEqual(replay["request_sha256"], live["request_sha256"])
+        self.assertEqual(replay["status"], "evaluated")
+
     def test_fixture_model_comes_only_from_saved_metadata(self):
         questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
         preview, _ = semantic.assess(self.config, {}, questions, binding={})
