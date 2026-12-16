@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import tempfile
+import selectors
+import time
 
 from .config import RunnerConfig
 from . import repo_profile
@@ -26,6 +27,29 @@ def generated_review_path(path, run_dir, db_path):
              absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
 
 
+def stream_git_diff(command, consume, timeout=30):
+    """Stream a git diff through a bounded pipe under one wall-clock deadline."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, env=repo_profile.clean_git_env(), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
+        try:
+            with selectors.DefaultSelector() as events:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not events.select(remaining):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    data = os.read(proc.stdout.fileno(), 65536)
+                    if not data:
+                        break
+                    consume(data)
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, command)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     """Bind preflight evidence to tracked changes and untracked input bytes."""
     def git(*args):
@@ -40,15 +64,11 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
         # Preserve the original preflight byte stream across upgrades. Only
         # transient review fingerprints can use the compact binary summary.
         digest = hashlib.sha256()
-        with tempfile.TemporaryFile() as stream:
-            subprocess.run(
-                ["git", "--no-optional-locks", "-C", repo, "diff",
-                 "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
-                env=repo_profile.clean_git_env(), stdout=stream, check=True, timeout=30,
-            )
-            stream.seek(0)
-            while chunk := stream.read(65536):
-                digest.update(chunk)
+        stream_git_diff(
+            ["git", "--no-optional-locks", "-C", repo, "diff",
+             "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
+            digest.update,
+        )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue
@@ -395,16 +415,16 @@ def update_readiness(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def _resolve_shell_command(command: str) -> list[str]:
+def _resolve_shell_command(command: str, *, login=True) -> list[str]:
     for shell in ("/bin/zsh", "/bin/bash"):
         if os.path.isfile(shell) and os.access(shell, os.X_OK):
-            return [shell, "-lc", command]
+            return [shell, "-lc" if login else "-c", command]
     return ["/bin/sh", "-c", command]
 
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None, login: bool = True,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -412,7 +432,7 @@ def run_verification_command(
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1", **(env_overrides or {})}
     with log_path.open("wb") as out_f:
         proc = subprocess.Popen(
-            _resolve_shell_command(command),
+            _resolve_shell_command(command, login=login),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,

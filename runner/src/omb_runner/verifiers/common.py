@@ -1,4 +1,5 @@
 """Shared constants, diff capture, worktree mirroring, and CLI/report helpers."""
+import codecs
 import hashlib
 import json
 import os
@@ -167,11 +168,9 @@ def _capture_diff_bundle(
         total_chars += len(text)
         prefix.extend(raw[:capacity - len(prefix)])
 
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as patch:
-        subprocess.run(diff_command("--full-index"), env=git_env, timeout=30, stdout=patch, stderr=subprocess.PIPE, check=True)
-        patch.seek(0)
-        while chunk := patch.read(65536):
-            append(chunk)
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    _pkg().integrations.stream_git_diff(diff_command("--full-index"), lambda data: append(decoder.decode(data)))
+    append(decoder.decode(b"", final=True))
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
     source_truncated = False

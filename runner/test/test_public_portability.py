@@ -106,6 +106,7 @@ class PublicPortabilityTests(unittest.TestCase):
             mock.patch("omb_runner.integrations.os.access", return_value=True),
         ):
             self.assertEqual(_resolve_shell_command("echo hi"), ["/bin/zsh", "-lc", "echo hi"])
+            self.assertEqual(_resolve_shell_command("echo hi", login=False), ["/bin/zsh", "-c", "echo hi"])
 
         with (
             mock.patch("omb_runner.integrations.os.path.isfile", side_effect=lambda p: p == "/bin/bash"),

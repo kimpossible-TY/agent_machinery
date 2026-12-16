@@ -3366,6 +3366,9 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "profile": ctx.get("last_exec_profile_id"),
             },
         ]
+    routing = ctx["fix_routing"][-1]
+    if routing["action"] == "keep_session":
+        ctx["retry_worker"] = routing["profile"]
     return store.commit_step(
         conn,
         run["run_id"],

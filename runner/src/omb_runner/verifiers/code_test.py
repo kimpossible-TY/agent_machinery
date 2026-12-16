@@ -9,7 +9,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import _matches_revision, capture_review_diff, report_directory
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint
 from .. import store
 
 def _pkg():
@@ -154,6 +154,19 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return [], "done", None
 
+    def changed_checkout(records):
+        patch_path.unlink(missing_ok=True)
+        report_path.write_text("test_status=incomplete: checkout changed or unavailable\n", encoding="utf-8")
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["checkout_changed_or_unavailable"], "evidence": [str(report_path)],
+            "unverified_items": [role], "next_action": "verify checkout and retry",
+        }
+        return records, "done", None
+
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None:
+        return changed_checkout([])
     diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
     if diff_bundle is None:
         return [], "done", None
@@ -184,6 +197,8 @@ def _run_code_test_isolated(
                 "unverified_items": [role], "next_action": "check worktree inputs and retry",
             }
             return [], "done", None
+        if review_fingerprint(run, run_dir, config) != fingerprint:
+            return changed_checkout(attempt_records)
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}
@@ -338,7 +353,7 @@ def _run_code_test_isolated(
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
             c_code, timed_out = _pkg().integrations.run_verification_command(
-                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path,
+                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, login=False,
                 timeout_sec=config.default_gate_timeout_sec, env_overrides={"PYTHONDONTWRITEBYTECODE": "1"},
             )
             rec: dict = {
@@ -370,6 +385,8 @@ def _run_code_test_isolated(
         if not commands_to_run:
             det_unverified.append(f"{role}:no_test_commands")
 
+        if review_fingerprint(run, run_dir, config) != fingerprint:
+            return changed_checkout(attempt_records)
         out = dict(res.structured_output)
         llm_verdict = out.get("verdict", "unverified")
         findings = list(out.get("findings") or [])
