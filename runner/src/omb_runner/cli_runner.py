@@ -657,7 +657,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     if progress is not None:
         # Exclude stdout report text. Providers may emit only stderr on failure,
         # even after the parent session has started.
-        combined_tail = progress.provider_error or (stderr_tail if exit_code != 0 else "")
+        combined_tail = progress.provider_error or ""
+        if exit_code != 0 and not any(pattern.search(combined_tail)
+                                      for pattern in (QUOTA_429_RE, AUTH_ERR_RE, TRANSIENT_ERR_RE)):
+            combined_tail = stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):
@@ -697,7 +700,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 retry_after_sec=None,
             )
 
-    if progress is not None and exit_code == 0 and schema_err is not None:
+    if progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None:
         # Successful process exit with incomplete EGM evidence is not a
         # provider failure, even if the reviewed content quotes an API error.
         return CliResult(

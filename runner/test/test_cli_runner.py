@@ -190,7 +190,7 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
             for error, status in (("429 Retry-After: 30", "quota_429"), ("authentication failed", "auth_error")):
-                for events in ([], [start]):
+                for events in ([], [start], [start, event("retry", message="retrying")]):
                     result, _ = run_case(root, events, ("check docs",), exit_code=1, startup_error=error)
                     self.assertEqual(result.status, status)
                     if status == "quota_429":
@@ -198,6 +198,9 @@ class CliRunnerTests(unittest.TestCase):
             result, _ = run_case(root, [start, event("retry", message="429 Retry-After: 30")],
                                  ("check docs",), exit_code=1)
             self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))
+            result, _ = run_case(root, [start, *reply({"bad": True})], (), stop=False, early=True)
+            self.assertEqual(result.status, "invalid_output")
+            self.assertNotEqual(result.error_detail, "egm_required_jobs_unverified")
             long_report = dict(report, evidence=["large evidence " * 5000])
             result, _ = run_case(root, [start, *reply(long_report)], stop=False, early=True)
             self.assertEqual(result.structured_output, long_report)

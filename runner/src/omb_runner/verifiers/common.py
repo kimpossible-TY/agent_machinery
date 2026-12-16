@@ -475,24 +475,30 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
                        for parent in dst.parents if parent.is_relative_to(worktree_dir)):
                 dst.unlink(missing_ok=True)
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.is_symlink():
-            dst.unlink()
-        elif dst.is_dir():
-            # Only the disposable checkout is modified here.
-            shutil.rmtree(dst)
-        if src.is_symlink():
-            target = os.readlink(src)
-            if Path(target).is_absolute():
-                raise ValueError("absolute_link_not_isolated")
-            src.resolve().relative_to(repo_resolved)
-            (dst.parent / target).resolve().relative_to(wt_resolved)
-            dst.unlink(missing_ok=True)
-            dst.symlink_to(target)
-        elif src.is_file():
-            shutil.copy2(src, dst)
-        elif not src.is_dir():
-            raise ValueError("unsupported_worktree_entry")
+        _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
+
+
+def _copy_isolated_entry(src, dst, repo_resolved, wt_resolved):
+    src.parent.resolve().relative_to(repo_resolved)
+    dst.parent.resolve().relative_to(wt_resolved)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        dst.unlink()
+    elif dst.is_dir():
+        # Only the disposable checkout is modified here.
+        shutil.rmtree(dst)
+    if src.is_symlink():
+        target = os.readlink(src)
+        if Path(target).is_absolute():
+            raise ValueError("absolute_link_not_isolated")
+        src.resolve().relative_to(repo_resolved)
+        (dst.parent / target).resolve().relative_to(wt_resolved)
+        dst.unlink(missing_ok=True)
+        dst.symlink_to(target)
+    elif src.is_file():
+        shutil.copy2(src, dst)
+    elif not src.is_dir():
+        raise ValueError("unsupported_worktree_entry")
 
 
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
@@ -500,30 +506,30 @@ def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: li
         return
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()
+    ignore = shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS)
+
+    def copy_entry(src, dst):
+        if src.is_symlink() or not src.is_dir():
+            _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
+            return
+        src.resolve().relative_to(repo_resolved)
+        dst.parent.resolve().relative_to(wt_resolved)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        dst.mkdir(parents=True, exist_ok=True)
+        names = os.listdir(src)
+        excluded = ignore(str(src), names)
+        for name in names:
+            if name not in excluded and name != ".git":
+                copy_entry(src / name, dst / name)
+
     for rel in ignored_paths:
-        rel_posix = PurePosixPath(rel)
-        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+        path = PurePosixPath(rel)
+        if not path.parts or path.is_absolute() or ".." in path.parts or ".git" in path.parts:
             continue
-        src = repo_root / rel_posix
-        dst = worktree_dir / rel_posix
-        if not src.exists() or src.is_symlink():
-            continue
-        try:
-            src.resolve().relative_to(repo_resolved)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.parent.resolve().relative_to(wt_resolved)
-        except ValueError:
-            continue
-        if src.is_file():
-            shutil.copy2(src, dst)
-        elif src.is_dir():
-            shutil.copytree(
-                src,
-                dst,
-                symlinks=False,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS),
-            )
+        if os.path.lexists(repo_root / path):
+            copy_entry(repo_root / path, worktree_dir / path)
+
 
 def _create_isolated_worktree(
     repo_root: Path,
