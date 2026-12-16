@@ -56,6 +56,29 @@ def passages(tmp_path):
             write(tmp_path / "after.typ", "Revised proof"))
 
 
+@pytest.mark.parametrize("args", [["--live"], ["--decision-file", "missing.json"]])
+def test_conflicting_preview_options_precede_source_access(args, capsys):
+    assert cli.main(["review", "compare", "missing.typ", "gone.typ", "--preview-model",
+                     "gemini-decision-1", *args, "--json"]) == 2
+    assert "offline previews" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_python_review_validates_options_before_sources(tmp_path):
+    missing = tmp_path / "missing"
+    for fn, paths in ((compare, (missing, missing)), (impact, (missing,)),
+                      (read_passages, (missing,)), (calibrate_style, (missing,))):
+        with pytest.raises(ReviewError, match="offline previews"):
+            fn(*paths, preview_model="gemini-decision-1", live=True)
+
+
+def test_packet_limit_precedes_fixture_access(monkeypatch, passages, tmp_path):
+    with pytest.raises(ReviewError, match="no longer matches"):
+        compare(*passages, decision_file=tmp_path / "missing.json", expect_request_sha256="bad")
+    monkeypatch.setattr("math_agent_linter.review.engine.MAX_INPUT_BYTES", 1)
+    with pytest.raises(ReviewError, match="packet too large"):
+        compare(*passages, decision_file=tmp_path / "missing.json")
+
+
 def test_archived_preview_shows_original_packets(passages, capsys):
     assert cli.main(["review", "compare", *map(str, passages), "--preview-model", "gemini-decision-1",
                      "--show-input"]) == 0
@@ -64,7 +87,7 @@ def test_archived_preview_shows_original_packets(passages, capsys):
     assert all(packet["model"] == "gemini-decision-1" for packet in report["requests"])
 
 
-def test_blind_comparison_preview_and_replay(tmp_path, passages):
+def test_blind_comparison_preview_and_replay(tmp_path, passages, monkeypatch):
     opts = dict(before_lines="2:2", seed=35)
     p = compare(*passages, **opts, show_input=True, cache_dir=tmp_path / "cache")
     assert p["status"] == "preview" and p["request_count"] == 3 and p["call_count"] == 0
@@ -83,10 +106,21 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages):
     assert legacy["request_sha256"] != p["request_sha256"]
     saved = fixture(tmp_path, legacy, votes)
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
+    write(saved, dict(json.loads(saved.read_text()), model=None))
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
+    versions = []
+    original = Plan.payloads
+
+    def count_build(plan, model):
+        versions.append(model)
+        return original(plan, model)
+
+    monkeypatch.setattr(Plan, "payloads", count_build)
     assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
     with pytest.raises(ReviewError):
         compare(*passages, **opts, live=True, preview_model=legacy["model"], resource=Fake())
+    assert versions.count(legacy["model"]) == 1
     f = fixture(tmp_path, p, votes)
     r = compare(*passages, **opts, decision_file=f)
     assert r["style"]["choice"] == "revised" and r["strategy"]["choice"] == "different"

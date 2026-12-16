@@ -57,13 +57,16 @@ def main(argv=None):
     source.add_argument("--fixture", action="store_true")
     parser.add_argument("--expected-model", help="Reject a mismatched client before reading credentials")
     args = parser.parse_args(argv)
-    if args.expected_model is not None and args.expected_model != MODEL:
+    if (args.live or args.expected_model is not None) and args.expected_model != MODEL:
         return 2
     try:
         raw = sys.stdin.buffer.read(MAX_PACKET + 1)
         if len(raw) > MAX_PACKET:
             raise ValueError("advisory packet too large")
         result = evaluate(json.loads(raw), live=args.live)
+        if args.fixture and args.expected_model is None:
+            # Legacy fixture clients check this wire identifier even for simulations.
+            result["model"] = "gemini-decision-1"
     except (ValueError, TypeError, OSError, KeyError, OverflowError, RecursionError):
         print(json.dumps({"status": "unavailable", "execution_authorized": False}))
         return 1

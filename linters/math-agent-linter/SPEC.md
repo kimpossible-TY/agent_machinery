@@ -253,6 +253,6 @@ when checking a specific line window.
 - `impact --repo-root BOOK`은 현재 정리문과 옛 위키의 차이를 찾아 직접 인용을 검수한다. 간접 인용은 후속 검토용이다.
 - `calibrate-style --cases FILE`은 2026년 12월 12일의 편집 25건 중 사전 확인한 원문과 수정문 9쌍만 사용한다. 해당 장에 근거한 문체 기준을 제외하고 두 방향에서 평가한다.
 
-기본 동작은 미리보기다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
+기본 동작은 미리보기다. 오프라인 미리보기에서만 `--preview-model`로 과거 모델의 요청을 재구성할 수 있다. `--decision-file`에 모델이 없으면 현재 모델부터 과거 모델까지 요청 해시가 일치하는 버전을 찾는다. 일치하는 버전이 없으면 재생을 거부한다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
 
 [실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)

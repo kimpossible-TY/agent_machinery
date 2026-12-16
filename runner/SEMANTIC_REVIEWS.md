@@ -99,6 +99,13 @@ runner/bin/omb-runner egm-search --repo "$repo" --revision "$rev" \
   `simulation=true`입니다. 모의 응답은 [예제](examples/semantic/fixture.json)처럼
   미리보기의 `request_sha256`과 각 질문의 모든 선택지에 대한 확률을 넣습니다.
   입력이나 질문, EGM의 커밋·후보가 바뀌면 다시 만듭니다.
+* `--live`와 `--live-egm`은 Runner와 Selector가 모두 `gemini-decision-2`를
+  지원해야 합니다. 모델 버전이 맞지 않으면 전송 전에 중단합니다. 새 Runner가
+  `incompatible_selector`를 반환하면 `OMB_MODEL_SELECTOR_ROOT`가 가리키는
+  Selector 버전을 확인하세요. 같은 요청의 실패도 체크포인트에 저장되므로
+  버전을 맞춘 뒤 새 실행으로 다시 확인하세요. 오프라인 재생은 기존 모델의
+  기록도 요청 해시와 응답 형식이 일치하면 허용합니다. 재생 결과의 `model`은
+  저장된 기록의 출처 문자열입니다. 수동 기록의 `manual`도 허용하며 출처가 없으면 `null`입니다.
 * 실제 호출은 [Selector의 키 설정](../model-selector/README.md)을 사용합니다.
   Gemini Decisions에 한 묶음으로 보내며 비용이 발생할 수 있습니다.
   민감한 텍스트나 코드가 포함된 경우 외부 전송 권한과 발췌 범위를 먼저 검토하세요.
@@ -113,3 +120,19 @@ runner/bin/omb-runner egm-search --repo "$repo" --revision "$rev" \
   구분됐습니다. 별도 임시 저장소에서는 문서와 구현이 반대인 함수가 첫 번째,
   테스트 없는 함수가 두 번째로 제시됐습니다. 이 관찰만으로 전체 저장소 탐지율이나
   검수 시간 단축을 추정할 수 없습니다.
+
+## Decision 2 전환 시 오프라인 검증
+
+2026-12-17에 커밋 `5eab23fedcd93af26888238a45355081ecdec817`에서
+아래 두 검사를 실행했다. 외부 API 호출은 없었다.
+
+* 위의 `acceptance-coverage` 예제에서 Runner와 Selector 모두 이 커밋을 사용했다.
+  임시 검수표를 쓸 수 있는 환경에서 전체 CLI가 종료 코드 0을 반환했다.
+  질문 4개에 대해 `evaluated`, `covered=1`, `missing=1`, `model=null`을 확인했다.
+  요청 SHA-256은 `16dd86784fca172576b7858bef982d452aaf113dd1558ee8f7c371902ed28a4c`다.
+* 이 커밋의 수학 린터를 사용해 저장소 루트에서
+  `python3 math-runner/validation/2026-12-13-math-review/verify.py`를 실행했다.
+  별도 보관한 `2026-12-12-editorial-feedback/cases.json`을 로컬에서 연결했을 때
+  미리보기 9개가 일치하고 저장 응답 2개가 재생됐다. 보정 요청의 SHA-256은
+  `091a90b9cc39136e2e05265745a61f6021a49bf54513d1204dd8463a8997d49f`다.
+  이 파일이 없는 체크아웃에서는 결과의 `unavailable_inputs`에 `calibration`이 표시된다.

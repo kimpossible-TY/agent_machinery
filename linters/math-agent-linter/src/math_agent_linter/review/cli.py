@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from .engine import MAX_CALLS, ReviewError
+from .engine import MAX_CALLS, OFFLINE_MODELS, ReviewError
 from .impact import impact
 from .pairs import calibrate_style, compare
 from .reading import read_passages
@@ -21,7 +21,7 @@ def add_review_parser(subparsers):
         parser = commands.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
         parser.set_defaults(review_function=fn)
         mode = parser.add_mutually_exclusive_group()
-        parser.add_argument("--preview-model", choices=["gemini-decision-1", "gemini-decision-2"],
+        parser.add_argument("--preview-model", choices=OFFLINE_MODELS,
                           help="Reconstruct an archived request offline without calling the model.")
         mode.add_argument("--live", action="store_true", help="Send the selected excerpts to Gemini. May incur costs.")
         mode.add_argument("--decision-file", type=Path, help="Replay answers bound to the preview digest offline.")
