@@ -109,6 +109,29 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
 
+    def test_mirror_staged_delete_and_rename_with_replacements(self):
+        for rename in (False, True):
+            with self.subTest(rename=rename), tempfile.TemporaryDirectory() as directory:
+                repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+                _init_git_repo(repo)
+                _init_git_repo(mirror)
+                path = repo / "src/app.py"
+                if rename:
+                    _git(repo, "mv", "src/app.py", "moved.py")
+                    path.parent.mkdir(exist_ok=True)
+                    path.mkdir()
+                    (path / "child").write_text("new")
+                else:
+                    _git(repo, "rm", "src/app.py")
+                    path.parent.mkdir(exist_ok=True)
+                    (repo / ".gitignore").write_text("src/app.py\n")
+                    path.write_text("local")
+                verifiers._mirror_dirty_working_tree(repo, mirror)
+                if rename:
+                    self.assertEqual((mirror / "src/app.py/child").read_text(), "new")
+                else:
+                    self.assertFalse((mirror / "src/app.py").exists())
+
     def test_mirror_relative_link_without_following_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

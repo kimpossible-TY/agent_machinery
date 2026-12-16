@@ -742,6 +742,19 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                 self.assertEqual(r1["state"], "DONE")
                 self.assertEqual(r1["verification_results"]["code-tester"]["verdict"], "pass")
 
+                for index, target in enumerate(("src/app.py", str(bin_path))):
+                    rc, result = self._run_cli([
+                        "--db", str(db_path), "--state-dir", str(sdir),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--copy-ignored-path", "prebuilt/helper-bin",
+                        "--test-cmd", f"echo changed >> '{target}'",
+                        "--authorize", "--max-retries", "0", "--run-id", f"run-ct-change-{index}",
+                    ])
+                    self.assertEqual(rc, 1, result)
+                    self.assertEqual(result["verification_results"]["code-tester"]["verdict"], "unverified")
+                bin_path.write_text("#!/bin/sh\necho PREBUILT_OK\n", encoding="utf-8")
+
                 # 2. Tampering with mirrored ignored binary is caught by SHA-256 immutability gate!
                 tamper_flag.write_text("1", encoding="utf-8")
                 c2, r2 = self._run_cli([

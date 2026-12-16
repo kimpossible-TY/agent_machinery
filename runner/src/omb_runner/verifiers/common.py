@@ -454,8 +454,8 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
             if not orig_posix.is_absolute() and ".." not in orig_posix.parts:
                 orig_dst = worktree_dir / orig_posix
                 orig_dst.parent.resolve().relative_to(wt_resolved)
-                if not os.path.lexists(repo_root / orig_posix):
-                    orig_dst.unlink(missing_ok=True)
+                if orig_dst.is_symlink() or orig_dst.is_file():
+                    orig_dst.unlink()
 
         rel_posix = PurePosixPath(rel)
         if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
@@ -464,6 +464,11 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         dst = worktree_dir / rel_posix
         src.parent.resolve().relative_to(repo_resolved)
         dst.parent.resolve().relative_to(wt_resolved)
+        if "D" in xy:
+            # A replacement reported separately as ?? will be copied in its own entry.
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            continue
         if src.is_dir() and not src.is_symlink():
             if dst.is_symlink() or dst.is_file():
                 dst.unlink()
@@ -500,34 +505,57 @@ def _copy_isolated_entry(src, dst, repo_resolved, wt_resolved):
         raise ValueError("unsupported_worktree_entry")
 
 
-def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
-    if not ignored_paths:
-        return
-    repo_resolved = repo_root.resolve()
-    wt_resolved = worktree_dir.resolve()
+def _ignored_entries(repo_root, ignored_paths):
     ignore = shutil.ignore_patterns(*WORKTREE_IGNORED_COPY_PATTERNS)
+    root = repo_root.resolve()
 
-    def copy_entry(src, dst):
+    def entries(src):
+        src.parent.resolve().relative_to(root)
+        src.resolve().relative_to(root)
+        yield src.relative_to(repo_root)
         if src.is_symlink() or not src.is_dir():
-            _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
             return
-        src.resolve().relative_to(repo_resolved)
-        dst.parent.resolve().relative_to(wt_resolved)
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
-        dst.mkdir(parents=True, exist_ok=True)
-        names = os.listdir(src)
+        names = sorted(os.listdir(src))
         excluded = ignore(str(src), names)
         for name in names:
             if name not in excluded and name != ".git":
-                copy_entry(src / name, dst / name)
+                yield from entries(src / name)
 
     for rel in ignored_paths:
         path = PurePosixPath(rel)
         if not path.parts or path.is_absolute() or ".." in path.parts or ".git" in path.parts:
             continue
         if os.path.lexists(repo_root / path):
-            copy_entry(repo_root / path, worktree_dir / path)
+            yield from entries(repo_root / path)
+
+
+def ignored_snapshot(root, paths):
+    result = {}
+    for rel in _ignored_entries(root, paths):
+        src = root / rel
+        if src.is_symlink():
+            result[rel] = ("link", os.readlink(src))
+        elif src.is_dir():
+            result[rel] = ("directory",)
+        elif src.is_file():
+            result[rel] = ("file", src.stat().st_mode, _pkg().integrations.sha256_file(src))
+        else:
+            raise ValueError("unsupported_ignored_input")
+    return result
+
+
+def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
+    repo_resolved = repo_root.resolve()
+    wt_resolved = worktree_dir.resolve()
+    for rel in _ignored_entries(repo_root, ignored_paths):
+        src, dst = repo_root / rel, worktree_dir / rel
+        if src.is_symlink() or not src.is_dir():
+            _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
+            continue
+        dst.parent.resolve().relative_to(wt_resolved)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        dst.mkdir(parents=True, exist_ok=True)
 
 
 def _create_isolated_worktree(
