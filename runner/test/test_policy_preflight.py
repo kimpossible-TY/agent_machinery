@@ -597,6 +597,12 @@ class PolicyPreflightTests(unittest.TestCase):
         legacy = dict(rows[0], capability_tier=3)
         normalized = state_machine._normalized_review_catalog({"profiles": [legacy]})
         self.assertEqual(normalized["profiles"][0]["capability_tier"], 3)
+        legacy.pop("tools", None)
+        for pin in ({"profile": legacy["id"]}, {"lens_profiles": {"style": legacy["id"]}}):
+            fixed = state_machine._normalized_review_catalog({"profiles": [legacy]}, fixed_specs=[pin])
+            self.assertEqual(fixed["profiles"][0]["tools"], [])
+            self.assertFalse(state_machine._normalized_review_catalog(
+                {"profiles": [legacy]}, fixed_specs=[dict(pin, selection={})]))
         partial = dict(rows[0], usage_rank=0, latency_rank=0, priority=0)
         for bad in (None, [], [None], [{}], [partial], rows * 2, [dict(rows[0], tools=[{}])]):
             self.assertFalse(state_machine._normalized_review_catalog({"profiles": bad}))

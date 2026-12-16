@@ -536,6 +536,21 @@ def _ignored_entries(repo_root, ignored_paths):
             yield from entries(repo_root / path)
 
 
+def ignored_snapshot(root, paths):
+    result = {}
+    for rel in _ignored_entries(root, paths):
+        src = root / rel
+        if src.is_symlink():
+            result[rel] = ("link", os.readlink(src))
+        elif src.is_dir():
+            result[rel] = ("directory",)
+        elif src.is_file():
+            result[rel] = ("file", src.stat().st_mode, _pkg().integrations.sha256_file(src))
+        else:
+            raise ValueError("unsupported_ignored_input")
+    return result
+
+
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()

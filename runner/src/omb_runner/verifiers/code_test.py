@@ -1,7 +1,7 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
 import tempfile
-import json
 import os
+import json
 from pathlib import Path, PurePosixPath
 import re
 import shlex
@@ -10,7 +10,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import _matches_revision, capture_review_diff, report_directory
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import store
 
 def _pkg():
@@ -18,6 +18,27 @@ def _pkg():
 
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return _pkg().repo_profile.match_posix_glob(rel_posix, patterns)
+
+def _unsafe_test_links(root, repo, paths, snapshot):
+    unsafe = []
+    for rel in paths:
+        if not snapshot.get(rel, "").startswith("symlink:"):
+            continue
+        try:
+            target = Path(os.readlink(root / rel))
+            if target.is_absolute():
+                raise ValueError("absolute_test_link")
+            for base in (root, repo):
+                path = (base / rel).parent / target
+                try:
+                    resolved = path.resolve(strict=True)
+                except FileNotFoundError:
+                    resolved = path.resolve()
+                resolved.relative_to(base.resolve())
+        except (OSError, ValueError, RuntimeError):
+            unsafe.append(rel)
+    return unsafe
+
 
 def _test_entry(path: Path):
     if path.is_symlink():
@@ -169,6 +190,28 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return [], "done", None
 
+    def changed_checkout(records):
+        patch_path.unlink(missing_ok=True)
+        report_path.write_text("test_status=incomplete: checkout changed or unavailable\n", encoding="utf-8")
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["checkout_changed_or_unavailable"], "evidence": [str(report_path)],
+            "unverified_items": [role], "next_action": "verify checkout and retry",
+        }
+        return records, "done", None
+
+    ignored = spec.get("copy_ignored_paths") or []
+
+    def inputs(root):
+        try:
+            return ignored_snapshot(root, ignored)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    expected = inputs(repo_root)
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None or expected is None:
+        return changed_checkout([])
     diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
     if diff_bundle is None:
         return [], "done", None
@@ -199,6 +242,9 @@ def _run_code_test_isolated(
                 "unverified_items": [role], "next_action": "check worktree inputs and retry",
             }
             return [], "done", None
+        if (review_fingerprint(run, run_dir, config) != fingerprint
+                or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
+            return changed_checkout(attempt_records)
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_entries = {rel: _test_entry(worktree_dir / rel) for rel in before_snap
@@ -237,17 +283,36 @@ def _run_code_test_isolated(
             _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
             return attempt_records, "retry", None
 
+        observed = inputs(worktree_dir)
+        if observed is None:
+            return changed_checkout(attempt_records)
         after_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
         deleted = {p for p in before_snap if p not in after_snap}
         all_touched = sorted(changed_or_added | deleted)
         illegal_product_changes = [p for p in all_touched if not _pkg()._is_allowed_test_path(p, test_paths)]
+        illegal_product_changes = sorted(set(illegal_product_changes) | {
+            str(path) for path in expected.keys() | observed.keys() if expected.get(path) != observed.get(path)
+        })
         tester_test_changes = [p for p in all_touched if _pkg()._is_allowed_test_path(p, test_paths)]
 
         results = dict(ctx.get("verification_results") or {})
 
+        unsafe_links = _unsafe_test_links(worktree_dir, repo_root, tester_test_changes, after_snap)
+        if unsafe_links:
+            patch_path.unlink(missing_ok=True)
+            reason = f"unsafe_test_links: {unsafe_links}"
+            report_path.write_text(reason + "\n", encoding="utf-8")
+            results[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [reason], "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:test_patch"], "next_action": "use repository-local relative links",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
+
         # Physical product-source immutability gate
-        if illegal_product_changes:
+        def reject_product_changes(illegal_product_changes):
             patch_path.unlink(missing_ok=True)
             report_path.write_text(
                 "\n".join([
@@ -274,6 +339,9 @@ def _run_code_test_isolated(
             }
             ctx["verification_results"] = results
             return attempt_records, "done", None
+
+        if illegal_product_changes:
+            return reject_product_changes(illegal_product_changes)
 
         if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
             patch_path.unlink(missing_ok=True)
@@ -386,6 +454,9 @@ def _run_code_test_isolated(
         if not commands_to_run:
             det_unverified.append(f"{role}:no_test_commands")
 
+        if (review_fingerprint(run, run_dir, config) != fingerprint
+                or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
+            return changed_checkout(attempt_records)
         out = dict(res.structured_output)
         llm_verdict = out.get("verdict", "unverified")
         findings = list(out.get("findings") or [])

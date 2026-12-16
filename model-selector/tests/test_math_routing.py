@@ -176,6 +176,17 @@ class MathRoutingTests(unittest.TestCase):
             else:
                 self.assertEqual(result["selection"]["id"], "standard")
 
+    def test_outage_of_peer_keeps_cooling_primary_ahead_of_paid_fallback(self):
+        self.task.update(routing_intent="math")
+        self.catalog["profiles"].append(dict(self.catalog["profiles"][2], id="paid", fallback_only=True))
+        first = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertIn("paid", [p["id"] for p in first["fallbacks"]])
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"standard": {"blocked_until": 1500},
+                                  "deep": {"availability": "unavailable", "last_error_code": "auth_error"}}}
+        held = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1200)
+        self.assertEqual(held["quota_resets"], [1500])
+
     def test_auth_outage_does_not_promote_paid_math_peer(self):
         self.task.update(routing_intent="math")
         self.catalog["profiles"][2]["fallback_only"] = True
