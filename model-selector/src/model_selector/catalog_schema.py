@@ -142,3 +142,9 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def dispatch_order(candidates, profiles, pin, preferred):
+    """Rank eligible workers by explicit pin, billing class and session continuity."""
+    paid = {p["id"] for p in profiles if p.get("fallback_only")}
+    return sorted(candidates, key=lambda c: (c["id"] != pin, c["id"] in paid, c["id"] != preferred))

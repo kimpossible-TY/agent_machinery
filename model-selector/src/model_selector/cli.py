@@ -9,6 +9,7 @@ import sys
 import time
 
 from . import floors
+from .catalog_schema import dispatch_order
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -70,7 +71,7 @@ def assignment_intent(task, catalog, assessment):
     return assessment.get("routing_intent") or task_intent(task, catalog)
 
 
-def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()):
+def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=(), preferred=None):
     validate(task, catalog)
     minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
@@ -97,7 +98,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
                ("id", "executor", "model", "effort", "environment", "quota_group")):
             current.append(candidate)
     pin = task.get("requested_profile")
-    return sorted(current, key=lambda c: (c["id"] != pin, bool(profiles[c["id"]].get("fallback_only"))))
+    return dispatch_order(current, profiles.values(), pin, preferred)
 
 
 def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
@@ -385,7 +386,8 @@ def main(argv=None):
             readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
             catalog = resolve_catalog(raw_cat, readiness, now=now)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
-                                         fallback_ids=packet.get("assigned_fallback_ids", []))
+                                         fallback_ids=packet.get("assigned_fallback_ids", []),
+                                         preferred=packet.get("preferred_worker"))
             result = {"candidates": current, "execution_authorized": False}
             if packet.get("include_quota_resets"):
                 cooling = _deadlines(readiness, packet["candidates"], now)

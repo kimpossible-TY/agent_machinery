@@ -53,7 +53,7 @@ def verify():
         if name == "calibration" and not CASES.is_file():
             skipped.append(name)
             continue
-        preview = command(name, *args)
+        preview = command(name, *args, "--preview-model", report["model"])
         check(preview["status"] == "preview" and all(
             preview[k] == report[k] for k in ("request_sha256", "request_count", "question_count", "model")),
             f"Review inputs changed for {name}")

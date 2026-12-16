@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import dispatch_order, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
 from .workspace_guard import sha256_file
@@ -401,7 +401,7 @@ def _local_pin_pool(catalog, pin, floor, blocked):
     return [_normalize_profile_entry(p) for p in profiles]
 
 
-def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None):
+def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
     runtime = {g: t for g, t in (runtime or {}).items() if t > now}
@@ -440,8 +440,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                     resolved_catalog_sha=None,
                 )
                 recovered = [c for c in candidates if c in fresh.get("candidates", [])]
-                paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
-                recovered.sort(key=lambda c: c["id"] in paid)
+            recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
                     _reset_times(recovered, resets, by_profile))
         if request.get("profile_id"):
@@ -452,7 +451,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         write_json_atomic(packet, {
             "task": {"task_id": "math-dispatch", "goal": "Math", "environment": "local",
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
-            "assessment": {}, **(assignment or {}),
+            "assessment": {}, **(assignment or {}), "preferred_worker": preferred,
             "candidates": candidates, "include_quota_resets": True, "runtime_cooldowns": runtime,
         })
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
