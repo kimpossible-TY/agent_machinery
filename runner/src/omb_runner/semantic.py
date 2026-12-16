@@ -72,6 +72,7 @@ def _invoke(config, packet, live):
 
 
 DECISION_MODEL = "gemini-decision-2"
+FIXTURE_MODELS = (DECISION_MODEL, "gemini-decision-1")
 
 
 def assess(config, data, questions, *, binding, live=False, decision_file=None, live_cache=None):
@@ -102,6 +103,10 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
         fixture = load_json(read_file(decision_file, limit=256 * 1024))
         if not isinstance(fixture, dict) or fixture.get("request_sha256") != digest:
             raise ValueError("fixture request_sha256 mismatch")
+        # The offline adapter model is a wire version, not the source of saved answers.
+        fixture_model = fixture.get("model")
+        if fixture_model is not None and fixture_model not in FIXTURE_MODELS:
+            raise ValueError("unsupported fixture model")
         packet["fixture"] = {"answers": fixture.get("answers")}
     # A verifier may be retried after a timeout or quota pause. Keep only the
     # validated labels and counters in its checkpoint, never the input text.
@@ -114,7 +119,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             raise AdvisoryVersionError("incompatible selector")
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
-                or result.get("model") not in ((DECISION_MODEL,) if live else (DECISION_MODEL, "gemini-decision-1"))
+                or result.get("model") not in ((DECISION_MODEL,) if live else FIXTURE_MODELS)
                 or result.get("execution_authorized") is not False
                 or not isinstance(result.get("answers"), dict) or result["answers"].keys() != questions.keys()):
             raise ValueError("invalid advisory response")
@@ -139,7 +144,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
                             for k, v in result["answers"].items()},
                 "decision_usage": meta.get("decision_usage", {}),
             })
-        return {**meta, "status": "evaluated", "model": result["model"]}, answers
+        return {**meta, "status": "evaluated", "model": result["model"] if live else fixture_model}, answers
     except AdvisoryVersionError:
         if cache is not None and not reused:
             cache.clear()

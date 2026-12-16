@@ -68,12 +68,26 @@ class AcceptanceTests(SemanticTests):
             ]
             meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
             self.assertTrue(meta["simulation"])
+            self.assertIsNone(meta["model"])
             self.assertEqual(answers["plan_0"]["choice"], "yes")
             self.assertNotIn("--expected-model", invoke.call_args.args[0])
             meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True)
             self.assertIn("--expected-model", invoke.call_args.args[0])
             self.assertEqual(meta["status"], "unavailable")
             self.assertFalse(answers)
+
+    def test_fixture_model_comes_only_from_saved_metadata(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        saved = fixture(preview, {"plan_0": "yes"})
+        for model in (None, "gemini-decision-1", "gemini-decision-2"):
+            if model:
+                saved["model"] = model
+            path = self.save("replay.json", saved)
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=path)
+            self.assertEqual(meta["status"], "evaluated")
+            self.assertEqual(meta["model"], model)
+            self.assertEqual(answers["plan_0"]["choice"], "yes")
 
     def test_incompatible_live_selector_is_cached_per_request(self):
         questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
