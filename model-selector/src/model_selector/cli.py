@@ -178,7 +178,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             outages = []
             if readiness and not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
                 outages = [c["id"] for c in pool
-                           if readiness["profiles"].get(c["id"], {}).get("availability") == "unavailable"]
+                           if readiness["profiles"].get(c["id"], {}).get("availability") in ("unavailable", "unknown")]
                 if outages:
                     pool = math_retry_pool(pool, catalog["profiles"], outages)
                     ids = {c["id"] for c in pool}
@@ -412,7 +412,7 @@ def main(argv=None):
             assigned = set(packet.get("assigned_worker_ids", [])) | {c["id"] for c in packet["candidates"]}
             disabled = set(packet.get("disabled_profiles", [])) & assigned
             disabled.update(c["id"] for c in packet["candidates"]
-                            if (readiness or {}).get("profiles", {}).get(c["id"], {}).get("availability") == "unavailable")
+                            if (readiness or {}).get("profiles", {}).get(c["id"], {}).get("availability") in ("unavailable", "unknown"))
             if disabled and assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
                 packet["candidates"] = math_retry_pool(
                     [c for c in packet["candidates"] if c["id"] not in disabled],
