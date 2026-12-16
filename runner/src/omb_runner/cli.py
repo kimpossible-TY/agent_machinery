@@ -99,6 +99,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_review.add_argument("--plan", help="Read the work item from a Planner task (with --task-id)")
     p_review.add_argument("--task-id")
     p_review.add_argument("--goal", help="Optional review goal summary")
+    p_review.add_argument("--routing-intent", help="Original task domain for standalone review (e.g. math)")
     p_review.add_argument("--profile", dest="requested_profile", help="Optional explicit model-selector profile id")
     p_review.add_argument("--run-id")
     p_review.add_argument("--work-item-id", help="Link this run to an existing PM work item")
@@ -421,6 +422,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     base_ref=args.base,
                     candidate_sha=args.candidate_sha,
                     goal=args.goal,
+                    routing_intent=args.routing_intent,
                     requested_profile=args.requested_profile,
                     catalog_path=args.catalog,
                     readiness_path=args.readiness,

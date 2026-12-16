@@ -1,5 +1,7 @@
 """Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-background`, `gui-live`, `gui-external`, `gui-design`)."""
 from ..adapters import CliRequest
+from ..catalog_schema import write_bytes_atomic
+from .common import report_directory
 from ..cli_runner import run_cli
 from ..config import RunnerConfig
 from .. import gui_backends
@@ -85,27 +87,28 @@ def run_specialized_verifier(
     now_fn,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     strategy = spec.get("strategy", "standard")
-    if strategy == "code-review-deep":
-        return _run_code_review_deep(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
-    if strategy == "code-test-isolated":
-        return _run_code_test_isolated(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
-    if strategy == "egm-docs":
-        return _run_egm_docs(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
+    report_strategies = {
+        "code-review-deep": (_run_code_review_deep, "code-reviewer", ["code-review-deep.md"]),
+        "code-test-isolated": (_run_code_test_isolated, "code-tester", ["code-test-report.md", "code-tester-tests.patch"]),
+        "egm-docs": (_run_egm_docs, "docs-auditor", ["egm/goldfish_review_report.md",
+                                                    "egm/comprehension_report.md", "egm/document_references.json"]),
+    }
+    if strategy in report_strategies:
+        verify, default_role, files = report_strategies[strategy]
+        outcome = verify(conn, config, run, ctx, spec, pick_candidate_fn=pick_candidate_fn,
+                         next_attempt_fn=next_attempt_fn, now_fn=now_fn)
+        # Keep legacy dashboard paths for default roles. Evidence always points
+        # to the role-specific snapshot, never to the latest display copy.
+        if outcome[1] == "done" and spec["role"] == default_role:
+            root = config.state_dir / "runs" / run["run_id"]
+            snapshot = report_directory(root, run, spec)
+            for name in files:
+                source, latest = snapshot / name, root / "reports" / name
+                if source.is_file():
+                    write_bytes_atomic(latest, source.read_bytes())
+                else:
+                    latest.unlink(missing_ok=True)
+        return outcome
     if strategy == "gui-external":
         return _run_gui_external(config, run, ctx, spec)
     if strategy in ("gui-background", "gui-live"):

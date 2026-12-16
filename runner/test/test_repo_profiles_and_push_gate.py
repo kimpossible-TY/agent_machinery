@@ -433,7 +433,7 @@ class RepoProfilesAndPushGateTests(unittest.TestCase):
 
             self.assertEqual(outcome, "done")
             self.assertEqual(ctx["verification_results"]["code-tester"]["verdict"], "pass")
-            report_text = (state_dir / "runs" / "ct-nested" / "reports" / "code-test-report.md").read_text(encoding="utf-8")
+            report_text = next(Path(e) for e in ctx["verification_results"]["code-tester"]["evidence"] if e.endswith("code-test-report.md")).read_text(encoding="utf-8")
             self.assertIn("-s 'packages/pkg a/tests'", report_text)
             self.assertIn("test_log=passed", report_text)
 

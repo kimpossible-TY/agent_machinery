@@ -7,12 +7,84 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import selectors
+import time
 
 from .config import RunnerConfig
+from . import repo_profile
 
 
 class IntegrationError(RuntimeError):
     pass
+
+
+def generated_review_path(path, run_dir, db_path):
+    # Resolve parent aliases, preserving the identity of leaf symlinks.
+    absolute = path.parent.resolve() / path.name
+    database = db_path.parent.resolve() / db_path.name
+    return (absolute.is_relative_to(run_dir.resolve()) or
+            (absolute.parent == database.parent and
+             absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
+
+
+def stream_git_diff(command, consume, timeout=30):
+    """Stream a git diff through a bounded pipe under one wall-clock deadline."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, env=repo_profile.clean_git_env(), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
+        try:
+            with selectors.DefaultSelector() as events:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not events.select(remaining):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    data = os.read(proc.stdout.fileno(), 65536)
+                    if not data:
+                        break
+                    consume(data)
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, command)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
+    """Bind preflight evidence to tracked changes and untracked input bytes."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30,
+        )
+
+    try:
+        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
+            return None
+        # Preserve the original preflight byte stream across upgrades. Only
+        # transient review fingerprints can use the compact binary summary.
+        digest = hashlib.sha256()
+        stream_git_diff(
+            ["git", "--no-optional-locks", "-C", repo, "diff",
+             "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
+            digest.update,
+        )
+        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if not raw_path:
+                continue
+            path = Path(repo) / os.fsdecode(raw_path)
+            if generated and generated_review_path(path, *generated):
+                continue
+            if path.is_symlink():
+                content = os.fsencode(os.readlink(path))
+            elif path.is_file():
+                content = sha256_file(path).encode("ascii")
+            else:
+                return None
+            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def canonical_digest(value) -> str:
@@ -54,19 +126,26 @@ def build_selector_input(plan: dict, task: dict) -> dict:
     return result
 
 
-def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None = None, timeout: int = 60) -> tuple[int, dict | None, str]:
+def _run_json_tool(argv: list[str], *, cwd: Path | None = None, env: dict | None = None,
+                   timeout: int = 60, input_text: str | None = None) -> tuple[int, dict | None, str]:
     merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd) if cwd else None,
-        env=merged_env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, None, "json_tool_timeout"
+    except (OSError, ValueError):
+        return 1, None, "json_tool_execution_failed"
     parsed = None
     raw = (proc.stdout or "").strip()
     if raw:
@@ -179,6 +258,7 @@ def resolve_catalog(
     catalog_path: str,
     readiness_path: str,
     output_path: str,
+    planning_output: str | None = None,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
     argv = [
@@ -194,29 +274,64 @@ def resolve_catalog(
         "--output",
         output_path,
     ]
+    if planning_output:
+        argv.extend(["--planning-output", planning_output])
     if now is not None:
         argv.extend(["--now", str(now)])
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def verifier_candidates(config, ctx, spec):
+def verifier_candidates(config, ctx, spec, *, now=None):
     selection = spec["selection"]
     argv = [config.python_bin, "-B", "-m", "model_selector.cli", "verifier-candidates",
-            "--catalog", ctx["catalog_path"], "--role", spec["role"]]
+            "--catalog", ctx["catalog_path"], "--role", spec["role"],
+            "--strategy", spec.get("strategy", "standard")]
+    if spec.get("codebase_required_jobs"):
+        argv.append("--codebase-required-jobs")
+    if now is not None:
+        argv.extend(["--now", str(now)])
+    intent = (ctx.get("selector_input", {}).get("routing_intent")
+              or (ctx.get("assessment") or {}).get("routing_intent"))
+    goal = None
+    if ctx.get("merge_candidate"):
+        intent = None
+    elif not intent:
+        # Older cached worker assignments predate assessment.routing_intent.
+        goal = (ctx.get("review_routing_goal") if ctx.get("review_only")
+                else ctx.get("selector_input", {}).get("goal"))
+    if intent:
+        argv.append(f"--routing-intent={intent}")
+    elif goal:
+        argv.append("--goal-stdin")
+    if ctx.get("last_exec_profile_id"):
+        argv.append(f"--worker-profile={ctx['last_exec_profile_id']}")
     for tool in selection["required_tools"]:
         argv.extend(["--tool", tool])
     for tier in selection["allowed_tiers"]:
         argv.extend(["--tier", str(tier)])
     for group in ctx.get("blocked_quota_groups", []):
-        argv.extend(["--blocked-group", group])
-    for profile in ctx.get("disabled_profiles", []):
+        until = ctx.get("runtime_cooldowns", {}).get(group)
+        if until is not None and group not in ctx.get("task_snapshot", {}).get("blocked_quota_groups", []):
+            argv.extend(["--cooling-group", group, str(until)])
+        else:
+            argv.extend(["--blocked-group", group])
+    excluded = set(ctx.get("disabled_profiles", []))
+    excluded.update(ctx.get("verifier_exclusions", {}).get(spec["role"], []))
+    for profile in sorted(excluded):
         argv.extend(["--disabled-profile", profile])
     if ctx.get("readiness_path"):
         argv.extend(["--readiness", ctx["readiness_path"]])
     try:
-        return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config), input_text=goal)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return 1, None, str(exc)
+
+
+def fixed_review_snapshot(config, ctx, now, output):
+    argv = [config.python_bin, "-B", "-m", "model_selector.cli", "math-readiness",
+            "--catalog", ctx["catalog_path"], "--readiness", ctx["readiness_path"],
+            "--output", str(output), "--now", str(now)]
+    return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
 def check_candidates(config, packet_path, catalog_path, readiness_path, now):
@@ -300,16 +415,16 @@ def update_readiness(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def _resolve_shell_command(command: str) -> list[str]:
+def _resolve_shell_command(command: str, *, login=True) -> list[str]:
     for shell in ("/bin/zsh", "/bin/bash"):
         if os.path.isfile(shell) and os.access(shell, os.X_OK):
-            return [shell, "-lc", command]
+            return [shell, "-lc" if login else "-c", command]
     return ["/bin/sh", "-c", command]
 
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str] | None = None,
+    env_overrides: dict[str, str] | None = None, login: bool = True,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -317,7 +432,7 @@ def run_verification_command(
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1", **(env_overrides or {})}
     with log_path.open("wb") as out_f:
         proc = subprocess.Popen(
-            _resolve_shell_command(command),
+            _resolve_shell_command(command, login=login),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,

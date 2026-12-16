@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -186,6 +187,10 @@ exit 1""",
             after2 = state_machine._handle_executing(conn, cfg, after1, lambda: 1002)
             self.assertEqual(after2["state"], "EXECUTING")
             self.assertEqual(after2["context"]["active_candidate_idx"], 1)
+            restarted = {**after2["context"], "active_candidate_idx": 0}
+            self.assertEqual(state_machine._pick_next_candidate(restarted)[0], 1)
+            pin = {"role": "code-reviewer", "profile": cands[0]["id"]}
+            self.assertEqual(state_machine._pick_verifier_candidate(restarted, pin), cands[0])
             self.assertEqual(after2["context"].get("blocked_quota_groups", []), [])
             mock_readiness.assert_not_called()
 
@@ -207,6 +212,57 @@ exit 1""",
         with patch.dict(os.environ, {"OMB_MAX_TIMEOUT_FALLBACKS": "-1"}):
             with self.assertRaises(ValueError):
                 RunnerConfig.from_env(state_dir=self.root / "state")
+
+    def test_initial_selector_quota_resume_reenters_plan_before_execution(self):
+        conn = store.connect(self.root / "initial.sqlite3")
+        self.addCleanup(conn.close)
+        ctx = {"task_snapshot": {}, "selector_input": {"task_id": "t", "goal": "math"},
+               "catalog_path": "catalog.json", "selector_state_path": "sel.db"}
+        store.create_run(conn, run_id="initial", plan_id="p", task_id="t", repo_root=str(self.root),
+                         base_sha="b" * 40, max_retries=2, now=1000, context=ctx)
+        run = store.commit_step(conn, "initial", next_state="PLAN_VALIDATED", reason="fixture", context=ctx, now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        with patch.object(state_machine.integrations, "recommend_model", return_value=(
+            2, {"status": "unavailable", "quota_resets": [1500]}, "",
+        )):
+            after = state_machine._handle_plan_validated(conn, cfg, run, lambda: 1000)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1500))
+        with patch.object(state_machine, "drive"):
+            state_machine.resume_run(conn, cfg, "initial", now_fn=lambda: 1500)
+        self.assertEqual(store.load_run(conn, "initial")["state"], "PLAN_VALIDATED")
+
+    def test_selector_timeout_returns_a_recordable_failure(self):
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        ctx = {"catalog_path": "catalog", "readiness_path": "ready"}
+        tools = state_machine.integrations
+        with patch.object(tools.subprocess, "run", side_effect=subprocess.TimeoutExpired("selector", 60)):
+            for response in (tools.check_candidates(cfg, "packet", "catalog", None, 1000),
+                             tools.fixed_review_snapshot(cfg, ctx, 1000, "output")):
+                self.assertEqual(response, (124, None, "json_tool_timeout"))
+
+    def test_auth_failure_waits_for_later_worker_group(self):
+        conn = store.connect(self.root / "auth.sqlite3")
+        self.addCleanup(conn.close)
+        cands = [dict(id=g, executor="agy", model="test", effort="high", environment="local", quota_group=g)
+                 for g in ("a", "b")]
+        run = store.create_run(conn, run_id="auth", plan_id="p", task_id="t", repo_root=str(self.root),
+                               base_sha="b" * 40, max_retries=2, now=1000, context={
+            "task_snapshot": {"goal": "g", "write_paths": [], "acceptance": ["ok"], "verification": []},
+            "selector_input": {"goal": "g"}, "catalog_path": "catalog.json", "candidates": cands,
+            "runtime_cooldowns": {"a": 1100, "b": 1200}, "blocked_quota_groups": ["a", "b"],
+        })
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            run = store.commit_step(conn, "auth", next_state=st, reason="fixture", context=run["context"], now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=[
+            (0, {"candidates": cands[:1]}, ""),
+            (0, {"candidates": cands[1:]}, ""),
+        ]), patch.object(
+            state_machine, "run_cli", return_value=failed,
+        ):
+            after = state_machine._handle_executing(conn, cfg, run, lambda: 1100)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1200))
 
     def test_executing_timeout_falls_back_prefers_diff_executor_on_zero_output_and_caps(self):
         conn = store.connect(self.root / "runner-timeout.sqlite3")
@@ -287,7 +343,7 @@ exit 1""",
         )
 
         cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=2)
-        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=lambda cfg, packet, *_: (0, json.loads(packet.read_text()), "")), \
              patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
             # 1st timeout: 0-byte hang on opencode-ergo -> skips ahead to different executor (agy-neon-high).
             with patch.object(state_machine, "run_cli", return_value=zero_timeout_res):
@@ -299,7 +355,7 @@ exit 1""",
                 [c["id"] for c in after1["context"]["candidates"]],
                 ["opencode-ergo", "agy-neon-high", "opencode-hydrogen-high"],
             )
-            self.assertIn("opencode-ergo", after1["context"]["disabled_profiles"])
+            self.assertIn("opencode-ergo", after1["context"]["exhausted_workers"])
             mock_readiness.assert_not_called()
 
             # 2nd timeout: partial output on agy-neon-high -> falls back to remaining opencode-hydrogen-high.
@@ -373,7 +429,10 @@ exit 1""",
         )
         self.assertTrue(needs_retry1)
         self.assertEqual(ctx["verifier_timeout_fallbacks"], {"code-reviewer": 1})
-        self.assertIn("opencode-ergo", ctx["disabled_profiles"])
+        self.assertIn("opencode-ergo", ctx["verifier_exclusions"]["code-reviewer"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), cands[1])
+        other = dict(spec, role="docs-auditor", profile=cands[0]["id"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, other), cands[0])
         self.assertNotIn("code-reviewer", ctx["verification_results"])
 
         # 2nd timeout -> fallback cap reached -> records blocked verifier result instead of looping.

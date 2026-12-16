@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from ..config import RunnerConfig
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint
 from ..preflight import review_evidence_lines
 from .. import store
 
@@ -26,13 +27,14 @@ def _run_code_review_deep(
     role = spec["role"]
     task = ctx["task_snapshot"]
     run_dir = config.state_dir / "runs" / run_id
-    reports_dir = run_dir / "reports"
+    reports_dir = report_directory(run_dir, run, spec)
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {"finders": {}})
-    finders_done = dict(sub.get("finders") or {})
+    finders_done = {key: report for key, report in (sub.get("finders") or {}).items()
+                    if _matches_revision(report, run, ctx)}
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -76,7 +78,26 @@ def _run_code_review_deep(
         return [], "done", None
 
     ctx["review_base_sha"] = effective_base_sha
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
+    def changed_checkout(records):
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["review snapshot changed or unavailable"], "evidence": [],
+            "unverified_items": [role], "next_action": "verify checkout and retry",
+        }
+        return records, "done", None
+
+    finder_keys = ("finder1", "finder2")
+    candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key})
+                  for key in finder_keys if key not in finders_done}
+    if any(cand is None for cand in candidates.values()):
+        return [], "no_candidate", None
+
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None:
+        return changed_checkout([])
+    diff_bundle = capture_review_diff(config, run, ctx, spec, run_dir, diff_base_sha=effective_base_sha)
+    if diff_bundle is None:
+        return [], "done", None
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     jscpd_summary = diff_bundle["jscpd_summary"]
@@ -85,18 +106,32 @@ def _run_code_review_deep(
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
 
-    review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
+    def contract_excerpts():
+        repo = Path(run["repo_root"])
+        return (_pkg().repo_profile.load_review_context_excerpt(repo, profile),
+                _pkg().repo_profile.load_review_spec_context_excerpt(repo, profile, changed_files))
+
+    review_context, review_spec_context = contract_excerpts()
+
+    def inputs_changed():
+        return (review_fingerprint(run, run_dir, config) != fingerprint
+                or contract_excerpts() != (review_context, review_spec_context))
+
+    identity = [effective_base_sha, run["current_sha"], fingerprint,
+                _pkg().integrations.canonical_digest([review_context, review_spec_context]),
+                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
+    if sub.get("review_identity") != identity:
+        finders_done = {}
+        sub = {"review_identity": identity, "finders": finders_done}
+        substeps[role] = sub
+        ctx["verifier_substeps"] = substeps
+
     review_context_block = (
         "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
         "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말고, 반대로 변경 사항이 이 문서의 필수 규칙(예: OpenSpec 변경, 계약/보안 경계)을 빠뜨렸는지는 반드시 점검할 것:\n"
         f"{review_context}"
     ) if review_context else None
 
-    review_spec_context = _pkg().repo_profile.load_review_spec_context_excerpt(
-        Path(run["repo_root"]),
-        profile,
-        changed_files,
-    )
     review_spec_context_block = (
         "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
         "승인된 명세 변경 없이 코드 변경이 아래 OpenSpec 계약이나 설계 철학을 위반·모순하는 경우, 단순 참고가 아닌 반드시 BLOCKER로 보고하고 해당 OpenSpec 파일·조항을 근거로 인용할 것:\n"
@@ -107,12 +142,14 @@ def _run_code_review_deep(
         ctx.get("verification_preflight"), effective_base_sha, run["current_sha"],
     )
 
-    pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
+    pending_finders = [k for k in finder_keys if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     if pending_finders:
-        cand = pick_candidate_fn(ctx, spec)
-        if cand is None:
+        for key in pending_finders:
+            if key not in candidates:
+                candidates[key] = pick_candidate_fn(ctx, {**spec, "substep": key})
+        if any(cand is None for cand in candidates.values()):
             return attempt_records, "no_candidate", None
 
         shared_diff_lines = [
@@ -121,7 +158,8 @@ def _run_code_review_deep(
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
             f"변경 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"변경 파일 목록 앞 200개(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"전체 변경 경로는 {diff_bundle['paths_file']}에서 확인하고 모든 파일을 검수하라.",
             f"diff 요약(git diff --stat):\n{diff_stat}",
             f"전체 diff 스냅샷 파일: {diff_path}",
             truncation_banner,
@@ -174,7 +212,7 @@ def _run_code_review_deep(
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
+                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", candidates[fkey], pr, att, now_fn))
                 for fkey, att, pr in jobs
             ]
             raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
@@ -182,9 +220,13 @@ def _run_code_review_deep(
         needs_retry = False
         failed_finder = None
         for fkey, att, (st, fn, res) in raw_outcomes:
+            cand = candidates[fkey]
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
-                finders_done[fkey] = res.structured_output
+                if _matches_revision(res.structured_output, run, ctx):
+                    finders_done[fkey] = res.structured_output
+                else:
+                    failed_finder = (fkey, "checked_sha_mismatch")
             elif res.status in ("quota_429", "auth_error"):
                 _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
                 needs_retry = True
@@ -234,6 +276,8 @@ def _run_code_review_deep(
         and not (f2.get("unverified_items") or [])
     )
     if unanimous_clean_pass:
+        if inputs_changed():
+            return changed_checkout(attempt_records)
         merged_ev: list[str] = []
         for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), str(report_path)]:
             if isinstance(item, str) and item and item not in merged_ev:
@@ -272,8 +316,12 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    # Persist completed work and refresh live routes before synthesis.
+    if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
+        return attempt_records, "retry", None
+
     # Otherwise run Parent Synthesizer
-    cand = pick_candidate_fn(ctx, spec)
+    cand = pick_candidate_fn(ctx, {**spec, "substep": "synth"})
     if cand is None:
         return attempt_records, "no_candidate", None
 
@@ -283,7 +331,8 @@ def _run_code_review_deep(
         f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}",
         f"원래 목표: {task['goal']}",
         f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+        f"변경 파일 목록 앞 200개(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+        f"전체 변경 경로는 {diff_bundle['paths_file']}에서 확인하고 모든 파일을 검수하라.",
         f"diff 요약(git diff --stat):\n{diff_stat}",
         f"전체 diff 스냅샷 파일: {diff_path}",
         truncation_banner,
@@ -308,8 +357,8 @@ def _run_code_review_deep(
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})
-    if res.status != "ok":
-        err = res.error_detail or res.status
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
+        err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
         report_path.write_text(
             f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
             f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n",
@@ -327,6 +376,8 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    if inputs_changed():
+        return changed_checkout(attempt_records)
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     report_path.write_text(

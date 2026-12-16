@@ -13,7 +13,7 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
 - **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
   - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
   - 등록된 PM 작업의 `work_item_id`를 Planner task에 넣으면 `start`가 해당 실행을 작업에 연결합니다. 독립 리뷰에는 `review --repo <PATH> --plan <PLAN> --task-id <TASK>`로 같은 task를 지정하거나 `--work-item-id <ID>`를 전달합니다. 리뷰의 기준 브랜치와 검증 옵션은 기존 방식으로 지정합니다. 두 출처의 ID가 다르면 실행 전에 오류를 반환합니다. ID를 생략하면 실행은 작업 연결 없이 기록됩니다.
-  - `logs/code-review-diff.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
+  - `logs/code-review-diff-<역할과 기준 SHA의 해시>-<패치 해시>.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
@@ -299,21 +299,45 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 파일럿에서 검수 역할별 모델 선택은 model-selector에 위임합니다.
 검수 명세의 `selection`에는 `required_tools`와 `allowed_tiers`를 지정합니다.
 병합 deep review에는 동일한 형식의 `merge_review_selection`을 사용합니다.
-selector는 카탈로그의 역할별 후보 목록에 기존 OpenGateway 가격 순위와 가용성을 적용한 뒤
-허용 등급과 도구 조건을 충족하는 후보만 반환합니다. 사용 가능한 후보가 없으면 대기 또는
-차단되며, 실제 호출 프로필은 실행 이력에서 확인할 수 있습니다. 기존 고정 프로필 명세도 지원합니다.
+Selector는 역할과 가용성, 허용 등급, 도구를 확인하고 [분야별 배정표](../model-selector/docs/MODEL_CANDIDATES.md)에 따라 후보를 정렬합니다.
+작업의 `routing_intent`가 검수에도 전달됩니다. 단독 검수에서는 `--routing-intent math`처럼
+분야를 지정하거나 `--plan`과 `--task-id`로 작업을 연결할 수 있습니다. 분야가 없으면
+Selector가 `--goal` 또는 계획에 적힌 작업 목표에서 분야를 추론합니다. 자동 생성된 파일 목록은
+추론에 쓰지 않습니다. 보호된 병합 후보는 기준 커밋의 정책을 따르며 분야 재지정을 허용하지 않습니다.
 
-EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다.
+기본 카탈로그에서 고정 프로필이나 별도 제약이 없는 일반 검수, 격리 테스트 및 EGM은
+Tier 2·3을 사용하고, 심층 코드 리뷰는 Tier 3을 사용합니다. 저장소에서 명시한
+`selection`은 재시도에도 그대로 유지합니다. 후보가 소진되면 대기하거나 차단합니다.
+`status --history`의 `verifier_selections`에는 후보 순서가, 실행 이력에는 실제 호출한
+프로필이 기록됩니다.
+
+| 단계 | 기본 배정 |
+| --- | --- |
+| 일반 테스트 및 문서 감사 | Ember |
+| 격리 테스트 및 일반 코드 리뷰 | DeepSeek Eco |
+| EGM 이해도·스타일 | Ember |
+| EGM 전체 방향·구조 | Neon |
+| EGM 설계 | Sol |
+| EGM 구현 준비·코드 대조 | DeepSeek Eco, 수학은 Sol |
+| 심층 코드 리뷰의 정확성·회귀 / 설계·중복 | Finder 1은 Sol, Finder 2는 Neon |
+| EGM 및 심층 코드 리뷰 종합 판정 | 기본 Sol, 분석·GUI는 Neon |
+
+수학 작업의 테스트와 일반 검수는 Sol을 우선합니다. 구현자를 아는 경우 일반 검수와
+종합 판정에는 다른 모델 계열을 우선합니다. 각 Finder와 EGM 렌즈는 독립적인
+컨텍스트에서 실행합니다. 두 Finder가 모두 지적과 미검증 항목 없이 통과하고
+diff가 잘리지 않았을 때만 심층 코드 리뷰의 종합 호출을 생략할 수 있습니다.
+
+EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다. `selection`을 함께 지정하면 고정하지 않은 단계만 Selector에 위임합니다. 역할 전체를 고정하는 `profile`과 `selection`은 함께 쓸 수 없습니다.
 아래 명세에서 `comprehension`과 `synth`는 역할의 기본 프로필을 사용합니다.
 
 ```json
 {
   "role": "docs-auditor",
   "strategy": "egm-docs",
-  "profile": "opencode-deepseek-ultrafast",
+  "profile": "opencode-deepseek-eco",
   "target_files": ["docs/design.md"],
   "lenses": ["comprehension", "codebase-details"],
-  "lens_profiles": {"codebase-details": "codex-sol"}
+  "lens_profiles": {"codebase-details": "codex-sol-62"}
 }
 ```
 
@@ -321,6 +345,7 @@ OpenCode의 `codebase-details` 렌즈는 기본 CLI 마감에 도달하면 부�
 검수 대상 SHA가 일치하고 근거와 파일 위치가 포함된 Blocker 또는 Major 지적을 담은 최종 `fail`
 판정이 있고 필수 하위 작업 지정이 없으면, 이를 로그에 먼저 저장한 뒤 독립 CLI 프로세스 그룹을 종료합니다.
 `codebase_required_jobs`에 필수 하위 작업의 설명을 문자열 배열로 지정할 수 있습니다.
+정상 종료 시에도 OpenCode의 상위 세션을 메모리로 내보내 지정한 하위 작업이 최종 보고 전에 성공했는지 확인합니다. 세션을 내보낼 수 없거나 완료 근거가 없으면 해당 검수를 통과시키지 않습니다.
 그 작업을 실제로 시작했고 마감 시 기다리고 있으면 최대 120초를 한 번 추가합니다.
 마감까지 판정을 확정하지 못하면 기존 지적을 보존하고 검수를 `unverified`로 기록합니다.
 
@@ -405,7 +430,8 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 이미 기준 커밋에 정책이 있으면 등록으로 덮어쓸 수 없습니다. 기준이 바뀌면 등록은 만료됩니다.
 
 **별도 Runner 검수**를 사용하는 Lagrangian은 위 `gui-external` 역할에
-`"runner_gui_profile": "agy-hydrogen-high"`를 지정합니다. 이 경우 서명 키를 사용하지 않습니다.
+검수 프로필을 기준 정책에 고정합니다. 아래는 `"runner_gui_profile": "agy-neon-high"`를
+지정한 예입니다. 이 경우 서명 키를 사용하지 않습니다.
 신뢰된 운영 환경에서 기준 정책의 계획을 추출하고 후보 빌드의 실제 엔진 파일을 지정합니다.
 후보 코드와 테스트에서 운영 DB, 검수 기록, 등록 디렉터리를 수정할 수 없도록 격리합니다.
 검수 프로필과 카탈로그, GUI 도구는 검수 담당자가 관리합니다.
@@ -414,7 +440,7 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 git -C "$checkout" show "$policy_commit:.github/acceptance/paged-reader.json" > "$plan"
 omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$base_sha" \
   --run-id "$review_id" --verify-gui-background --gui-backend cua \
-  --profile agy-hydrogen-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
+  --profile agy-neon-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
 ```
 
 실제 제공 중인 엔진과 빌드 해시가 일치하는지 확인한 뒤 검수 담당자가
@@ -550,7 +576,7 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 cd "$AGENT_MACHINERY_ROOT/model-selector"
 PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
   --readiness .state/readiness.local.json \
-  --event set-availability --profile codex-sol \
+  --event set-availability --profile codex-sol-62 \
   --availability available --verified-by operator
 ```
 

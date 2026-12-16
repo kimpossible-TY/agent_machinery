@@ -3,21 +3,11 @@ import json
 from pathlib import Path, PurePosixPath
 import sys
 
-from .egm_docs import EGM_LENS_MAP, EGM_PRESETS
+from ..catalog_schema import VERIFIER_STRATEGIES as VALID_STRATEGIES, EGM_LENSES
+from .egm_docs import EGM_PRESETS
 
 def _pkg():
     return sys.modules[__package__]
-
-VALID_STRATEGIES = frozenset({
-    "standard",
-    "code-review-deep",
-    "code-test-isolated",
-    "egm-docs",
-    "gui-external",
-    "gui-background",
-    "gui-live",
-    "gui-design",
-})
 
 DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
 
@@ -201,7 +191,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError("invalid_verifier_allowed_tiers")
             if not isinstance(tools, list) or any(not isinstance(t, str) or not t.strip() for t in tools):
                 raise VerifierSpecError("invalid_verifier_required_tools")
-            if profile or item.get("lens_profiles"):
+            if profile or (strategy != "egm-docs" and item.get("lens_profiles")):
                 raise VerifierSpecError("cannot_mix_verifier_selection_and_pins")
             normalized["selection"] = {"required_tools": list(tools), "allowed_tiers": list(tiers)}
 
@@ -251,7 +241,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError(f"invalid_egm_preset:{preset}")
             lenses = item.get("lenses")
             if lenses is not None:
-                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENS_MAP for lens in lenses):
+                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENSES for lens in lenses):
                     raise VerifierSpecError("invalid_egm_lenses")
                 if len(set(lenses)) != len(lenses):
                     raise VerifierSpecError("duplicate_egm_lenses")

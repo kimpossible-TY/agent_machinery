@@ -553,7 +553,7 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            rpath = _seed_readiness(root, ["codex-sol", "agy-neon-high"], now=1000)
+            rpath = _seed_readiness(root, ["codex-sol-62", "agy-neon-high"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({
@@ -597,8 +597,12 @@ args = sys.argv[1:]
 prompt = sys.stdin.read()
 out_path = Path(args[args.index("-o") + 1])
 if "독립 코드 테스터" in prompt:
-    sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 300\\n")
-    sys.exit(1)
+    Path("test/test_fallback.py").write_text(
+        "import unittest\\nfrom app import add\\nclass FB(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(add(10, -3), 7)\\n",
+        encoding="utf-8",
+    )
+    out_path.write_text(json.dumps({"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["fallback ok"], "unverified_items": [], "next_action": None}))
+    sys.exit(0)
 Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
 out_path.write_text(json.dumps({"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}))
 print(json.dumps({"type": "thread.started", "thread_id": "thr-ct"}))
@@ -612,14 +616,8 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
 assert "독립 코드 테스터" in prompt
-Path("test/test_fallback.py").write_text(
-    "import unittest\\nfrom app import add\\nclass FB(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(add(10, -3), 7)\\n",
-    encoding="utf-8",
-)
-print(json.dumps({
-    "conversation_id": "conv-fb",
-    "structured_output": {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["fallback ok"], "unverified_items": [], "next_action": None},
-}))
+sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 300\\n")
+sys.exit(1)
 """,
             )
             old_codex = os.environ.get("OMB_CODEX_BIN")
@@ -642,6 +640,13 @@ print(json.dumps({
                 ], now_val=1000)
                 self.assertEqual(c1, 0, msg=r1)
                 self.assertEqual(r1["state"], "DONE")
+                from contextlib import closing
+                from omb_runner import store
+                with closing(store.connect(db_path)) as conn:
+                    attempts = store.list_step_attempts(conn, "run-ct-429")
+                self.assertEqual([(a["executor"], a["status"]) for a in attempts
+                                  if a["step_name"] == "verify:code-tester:isolated"],
+                                 [("agy", "quota_429"), ("codex", "ok")])
                 wt_root = sdir / "runs" / "run-ct-429" / "worktrees"
                 self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
             finally:

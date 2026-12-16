@@ -25,13 +25,13 @@ ACTIVE_STATES = frozenset({
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
-    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
+    "PAUSED_QUOTA":    {"PLAN_VALIDATED", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
     "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
 }
 
@@ -366,6 +366,17 @@ def create_run(
         if work_item_id is not None:
             link_work_item(conn, work_item_id, run_id)
     return load_run(conn, run_id)
+
+
+def record_worker_selection(conn: sqlite3.Connection, run_id: str, index: int) -> None:
+    """Publish the rechecked worker before entering the blocking CLI call."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=json_set(context_json, '$.active_candidate_idx', ?) "
+            "WHERE run_id=? AND state='EXECUTING'", (index, run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("worker no longer executing")
 
 
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:

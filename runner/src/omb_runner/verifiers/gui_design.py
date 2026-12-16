@@ -7,6 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .common import capture_review_diff, _matches_revision, record_transient_failure
 from .. import store
 
 def _pkg():
@@ -204,7 +205,9 @@ def _run_gui_design(
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
+    if diff_bundle is None:
+        return [], "done", None
     changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
@@ -293,25 +296,15 @@ def _run_gui_design(
         _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
         return attempt_records, "retry", None
     if res.status == "transient_error":
-        transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-        key = f"{role}:{cand['id']}"
-        prev_retries = int(transient_retries.get(key, 0))
-        if prev_retries < 1:
-            transient_retries[key] = prev_retries + 1
-            ctx["verifier_transient_retries"] = transient_retries
-        else:
-            disabled = list(ctx.get("disabled_profiles", []))
-            if cand["id"] not in disabled:
-                disabled.append(cand["id"])
-            ctx["disabled_profiles"] = disabled
+        record_transient_failure(ctx, role, cand)
         return attempt_records, "retry", None
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
             "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
+            "findings": [(res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"],
             "checked_sha": run["current_sha"],
             "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
             "unverified_items": [role],

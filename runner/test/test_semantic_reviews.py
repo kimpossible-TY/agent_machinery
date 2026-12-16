@@ -65,7 +65,7 @@ class AcceptanceTests(SemanticTests):
                         {**questions, "a": semantic.question("a", {"no": "No", "yes": "Yes"})}):
             with self.assertRaisesRegex(ValueError, "request_sha256 mismatch"):
                 semantic.assess(self.config, {}, changed, binding={}, decision_file=saved)
-            cache = {}
+            cache = {"request_sha256": preview["request_sha256"], "response": None}
             with patch.object(semantic, "_invoke", return_value=response) as invoke:
                 for packet, reused in ((questions, False), (questions, True), (changed, False)):
                     meta, _ = semantic.assess(self.config, {}, packet, binding={}, live=True, live_cache=cache)

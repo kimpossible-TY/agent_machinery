@@ -69,6 +69,38 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_diff_preserves_link_and_bounds_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            (root / "external").write_text("not included")
+            (repo / "link").symlink_to("../external")
+            run = {"repo_root": str(repo), "base_sha": sha, "context": {"task_snapshot": {}}}
+            def capture():
+                return verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            link = capture()
+            self.assertEqual(link["changed_files"], ["link"])
+            self.assertIn("../external", link["inline_excerpt"])
+            self.assertNotIn("not included", link["inline_excerpt"])
+            (repo / "doc").write_text("한글" * 400)
+            with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 1500), patch.object(verifiers, "MAX_INLINE_DIFF_BYTES", 201):
+                bundle = capture()
+            self.assertTrue(bundle["file_truncated"] and bundle["inline_truncated"])
+            self.assertLessEqual(bundle["diff_path"].stat().st_size, 1500)
+            self.assertLessEqual(len(bundle["inline_excerpt"].encode()), 201)
+
+    def test_diff_command_failure_is_unverified(self):
+        from omb_runner.verifiers.common import capture_review_diff
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = {"repo_root": str(root), "base_sha": "base", "current_sha": "candidate"}
+            ctx = {}
+            with patch.object(subprocess, "check_output", side_effect=[b"stat", b"file", subprocess.CalledProcessError(1, "git")]):
+                self.assertIsNone(capture_review_diff(RunnerConfig(), run, ctx, {"role": "review"}, root))
+            self.assertEqual(ctx["verification_results"]["review"]["verdict"], "unverified")
+            self.assertFalse(list((root / "logs").glob("*.patch")))
+
     def test_diff_bundle_preserves_over_64kib_includes_untracked_and_emits_truncation_banner(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,6 +112,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             # Create >70 KiB tracked diff + an untracked new regular file
             big_payload = "".join(f"LINE_{i:04d} = '{'x' * 70}'\n" for i in range(900))
             cur_sha = _commit_file(repo, "src/big_module.py", big_payload, "add large module")
+            (repo / "image.bin").write_bytes(b"\0" + bytes(range(256)) * 250)
+            _git(repo, "add", "image.bin")
             (repo / "src" / "new_untracked.py").write_text("NEW_UNTRACKED_SENTINEL = True\n", encoding="utf-8")
 
             run = {
@@ -99,7 +133,10 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
 
             patch_path = Path(bundle["diff_path"])
             self.assertTrue(patch_path.is_file())
+            self.assertEqual(json.loads(bundle["paths_file"].read_text()), bundle["changed_files"])
             patch_text = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("GIT binary patch", patch_text)
+            self.assertIn("image.bin", patch_text)
             # Must NOT silently truncate at 64 KiB!
             self.assertGreater(len(patch_text), 70 * 1024)
             # Untracked new file must be included alongside tracked diffs
@@ -182,6 +219,12 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
             spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
             ctx = dict(run["context"])
+            with patch.object(verifiers, "_capture_diff_bundle") as capture:
+                _, unavailable, _ = verifiers._run_code_review_deep(
+                    conn, config, run, ctx, spec, pick_candidate_fn=lambda *_: None,
+                    next_attempt_fn=store.next_attempt_number, now_fn=lambda: 1000)
+                self.assertEqual(unavailable, "no_candidate")
+                capture.assert_not_called()
             with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 _, outcome, _ = verifiers._run_code_review_deep(
                     conn,
@@ -200,7 +243,9 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertEqual(vr["review_base_sha"], main_sha)
             self.assertEqual(vr["changed_files_count"], 3)
 
-            expected_patch = str(state_dir / "runs" / "rev-branch" / "logs" / "code-review-diff.patch")
+            patches = list((state_dir / "runs" / "rev-branch" / "logs").glob("code-review-diff-*.patch"))
+            self.assertEqual(len(patches), 1)
+            expected_patch = str(patches[0])
             for step in ("verify:code-reviewer:finder1", "verify:code-reviewer:finder2", "verify:code-reviewer:synth"):
                 prompt = captured_prompts[step]
                 self.assertIn(f"{main_sha}..{c3}", prompt)
@@ -217,7 +262,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertIn("중복", captured_prompts["verify:code-reviewer:finder2"])
             self.assertIn("OpenSpec", captured_prompts["verify:code-reviewer:finder2"])
 
-            report = (state_dir / "runs" / "rev-branch" / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+            report = next(Path(e) for e in vr["evidence"] if e.endswith("code-review-deep.md")).read_text(encoding="utf-8")
             self.assertIn(f"review_revision={main_sha}..{c3}", report)
             self.assertIn("changed_files_count=3", report)
 
@@ -537,7 +582,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                         "role": "code-reviewer",
                         "verdict": "pass",
                         "findings": [],
-                        "checked_sha": c2,
+                        "checked_sha": _git(repo, "rev-parse", "HEAD").stdout.strip(),
                         "evidence": ["full branch ok"],
                         "unverified_items": [],
                         "next_action": None,
