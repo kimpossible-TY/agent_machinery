@@ -77,6 +77,10 @@ def _field(value, key):
     return value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
 
 
+# Math review choices have a consumer-specific rounding allowance.
+_CHOICE_SUM_TOLERANCE = 0.01
+
+
 def _validated(raw, options):
     label = _field(raw, "choice")
     confidence = _field(raw, "confidence")
@@ -85,7 +89,7 @@ def _validated(raw, options):
             or probs.keys() != options.keys()
             or any(type(v) not in (float, int) or not 0 <= v <= 1
                    for v in [confidence, *probs.values()])
-            or abs(math.fsum(probs.values()) - 1) > .01
+            or abs(math.fsum(probs.values()) - 1) > _CHOICE_SUM_TOLERANCE
             or probs[label] != max(probs.values()) or abs(confidence - probs[label]) > .001):
         raise ReviewError("Invalid decision distribution")
     return label, confidence

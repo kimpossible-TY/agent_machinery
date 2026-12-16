@@ -256,3 +256,12 @@ when checking a specific line window.
 기본 동작은 미리보기다. 오프라인 미리보기에서만 `--preview-model`로 과거 모델의 요청을 재구성할 수 있다. `--decision-file`에 모델이 없으면 현재 모델부터 과거 모델까지 요청 해시가 일치하는 버전을 찾는다. 일치하는 버전이 없으면 재생을 거부한다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
 
 [실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)
+
+## 선택형 응답의 확률 합 허용 오차
+
+Model Selector의 라우팅 추천과 Runner의 의미 검수는 선택형 응답을 보조 신호로 사용하므로
+확률 합과 1의 차이를 0.02까지 허용한다. math-agent-linter의 수학 문서 검수는
+선택지별 확률 분포를 더 엄격하게 검증해 0.01까지 허용한다.
+예를 들어 다른 조건이 모두 맞으면 합이 0.985 또는 1.015인 응답은 추천과 의미 검수에서만 인정한다.
+이는 프로젝트의 용도별 기준이다. Decision 2 전환 후에도 기존 합산 방식과 신뢰도 일치 검사,
+개별 점수의 판정 기준을 유지한다.

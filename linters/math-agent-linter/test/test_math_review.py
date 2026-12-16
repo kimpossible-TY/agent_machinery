@@ -15,6 +15,19 @@ from math_agent_linter.review.pairs import calibrate_style, compare
 from math_agent_linter.review.reading import read_passages
 
 
+@pytest.mark.parametrize("other", [.065, .075, .085, .095, .105, .115])
+def test_math_review_choice_sum_tolerance(other):
+    from math_agent_linter.review.engine import _validated
+
+    probs = {"yes": .91, "no": other}
+    answer = {"type": "choice", "choice": "yes", "confidence": .91, "probabilities": probs}
+    if other in (.085, .095):
+        assert _validated(answer, probs) == ("yes", .91)
+    else:
+        with pytest.raises(ReviewError):
+            _validated(answer, probs)
+
+
 def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
