@@ -183,12 +183,12 @@ class AdvisoryTests(unittest.TestCase):
     def test_advisory_choice_sum_tolerance(self):
         from model_selector.choices import parse_choice
 
-        for other in (.065, .075, .085, .095, .105, .115):
+        for other in (.06999, .07, .075, .07999, .08, .085, .095, .10, .10001, .105, .11, .11001):
             with self.subTest(other=other):
                 probs = {"yes": .91, "no": other}
                 answer = {"type": "choice", "choice": "yes", "confidence": .91,
                           "probabilities": probs}
-                if other in (.065, .115):
+                if other in (.06999, .11001):
                     with self.assertRaises(ValueError):
                         parse_choice(answer, probs)
                 else:

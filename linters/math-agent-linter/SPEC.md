@@ -257,11 +257,5 @@ when checking a specific line window.
 
 [실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)
 
-## 선택형 응답의 확률 합 허용 오차
-
-Model Selector의 라우팅 추천과 Runner의 의미 검수는 선택형 응답을 보조 신호로 사용하므로
-확률 합과 1의 차이를 0.02까지 허용한다. math-agent-linter의 수학 문서 검수는
-선택지별 확률 분포를 더 엄격하게 검증해 0.01까지 허용한다.
-예를 들어 다른 조건이 모두 맞으면 합이 0.985 또는 1.015인 응답은 추천과 의미 검수에서만 인정한다.
-이는 프로젝트의 용도별 기준이다. Decision 2 전환 후에도 기존 합산 방식과 신뢰도 일치 검사,
-개별 점수의 판정 기준을 유지한다.
+`review` 하위 명령의 선택형 응답 검증과 일반 검사의 차이는
+[용도별 확률 합 허용 오차](../../runner/SEMANTIC_REVIEWS.md#선택형-응답의-확률-합-허용-오차)를 참조한다.

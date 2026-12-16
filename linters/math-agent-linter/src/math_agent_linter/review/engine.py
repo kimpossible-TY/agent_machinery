@@ -89,7 +89,8 @@ def _validated(raw, options):
             or probs.keys() != options.keys()
             or any(type(v) not in (float, int) or not 0 <= v <= 1
                    for v in [confidence, *probs.values()])
-            or abs(math.fsum(probs.values()) - 1) > _CHOICE_SUM_TOLERANCE
+            or not (1 - _CHOICE_SUM_TOLERANCE <= math.fsum(probs.values())
+                    <= 1 + _CHOICE_SUM_TOLERANCE)
             or probs[label] != max(probs.values()) or abs(confidence - probs[label]) > .001):
         raise ReviewError("Invalid decision distribution")
     return label, confidence

@@ -18,7 +18,8 @@ def parse_choice(answer, criteria):
     for p in [confidence, *probabilities.values()]:
         if type(p) not in (float, int) or not 0 <= p <= 1 or not math.isfinite(p):
             raise ValueError("invalid choice probability")
-    if (abs(sum(probabilities.values()) - 1) > _CHOICE_SUM_TOLERANCE
+    if (not (1 - _CHOICE_SUM_TOLERANCE <= sum(probabilities.values())
+                    <= 1 + _CHOICE_SUM_TOLERANCE)
             or probabilities[choice] != max(probabilities.values())
             or abs(confidence - probabilities[choice]) > 0.001):
         raise ValueError("inconsistent choice distribution")
