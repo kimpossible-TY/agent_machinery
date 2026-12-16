@@ -408,6 +408,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ctx["routing_mode"] = "selector"
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500), (None, None))
 
+    def test_direct_opencode_sol_uses_openai_quota(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            cli="opencode", model="openai/gpt-6.2-sol")
+        self.assertEqual(result["candidates"][0]["quota_group"], "openai-api")
+
     def test_standalone_pin_retains_original_floor(self):
         from math_runner.selector import checked_math_candidates
         sample = _sample_catalog()

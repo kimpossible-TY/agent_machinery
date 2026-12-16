@@ -1965,7 +1965,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
         allowed = ctx["fixed_review_profiles"]
         disabled_profiles.update(ctx.get("fixed_review_timers", {}))
         disabled_profiles.update(ctx.get("fixed_review_ineligible", []))
-        if not (pin and "selection" in spec):
+        if not spec.get("profile"):
             disabled_profiles.update(ctx.get("fixed_review_missing_defaults", []))
         # A reused ID cannot authorize a different model or quota group.
         for saved in ctx.get("candidates", []):
@@ -2488,7 +2488,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                            and set(spec["selection"]["required_tools"]).issubset(p.get("tools") or [])]
             for spec in pending if spec.get("selection") and spec.get("lens_profiles")
         }
-        # Fixed reviews use the same baseline as the catalog's review defaults.
+        # Automatic reviews use the same baseline as the catalog's review defaults.
         required = {"repository", "shell"}
         ctx["fixed_review_missing_defaults"] = [
             p["id"] for p in profiles if not isinstance(p.get("tools"), list) or not required.issubset(p["tools"])

@@ -117,6 +117,17 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 else:
                     self.assertFalse((mirror / "src/app.py").exists())
 
+    def test_snapshot_detects_directory_link_retargeting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            link = root / "link"
+            for name in ("first", "second"):
+                (root / name).mkdir()
+                link.symlink_to(name)
+                self.assertEqual(verifiers._snapshot_worktree_files(root), {"link": "symlink:" + name})
+                link.unlink()
+            self.assertEqual(verifiers._snapshot_worktree_files(root), {})
+
     def test_mirror_relative_link_without_following_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

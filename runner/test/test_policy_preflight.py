@@ -696,6 +696,8 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
         style["selection"] = {"required_tools": ["repository"], "allowed_tiers": [2]}
         ctx["fixed_review_missing_defaults"] = ["fixed"]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, {"role": "docs", "profile": "fixed"}), fixed)
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, {"role": "docs"}))
         ctx["fixed_lens_eligible"]["docs-auditor"].append("fixed")
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, style), fixed)
         ctx["fixed_review_ineligible"] = ["fixed"]

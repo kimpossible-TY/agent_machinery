@@ -569,6 +569,8 @@ def resolve_routing_candidates(
         chosen_model = model or base["model"]
         chosen_effort = explicit_effort or base["effort"]
         chosen_group = base["quota_group"]
+        if cli == "opencode" and chosen_model.startswith("openai/"):
+            chosen_group = "openai-api"
         chosen_id = base["id"]
         if (chosen_model, chosen_effort) != (base["model"], base["effort"]):
             identity = json.dumps([cli, chosen_model, chosen_effort]).encode()
@@ -633,7 +635,7 @@ def resolve_routing_candidates(
         pin_resets = _reset_times(pool[:1], group_resets, profile_resets)
         if pin_resets:
             return {"status": "paused_quota", "routing_mode": "selector",
-                    "resume_after": pin_resets[0]}
+                    "resolved_catalog_sha": resolved_catalog_sha, "resume_after": pin_resets[0]}
         return {"status": "assigned", "routing_mode": "selector", "selector_task_id": None,
                 "resolved_catalog_sha": resolved_catalog_sha, "explicit_effort": explicit_effort,
                 "dispatch_assignment": {"standalone_minimum_tier": floor, "assessment": {"minimum_tier": floor},

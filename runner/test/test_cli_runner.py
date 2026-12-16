@@ -32,6 +32,21 @@ class CliRunnerTests(unittest.TestCase):
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 self.assertIsNone(read_review_progress(path).session_id)
 
+    def test_overflow_only_recovers_parent_provider_error(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            events = [{"type": "step_start", "sessionID": "parent"},
+                      {"type": "error", "sessionID": "parent", "message": "429"},
+                      {"type": "error", "sessionID": "child", "message": "401"}]
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            for limit in ("EGM_LOG_LIMIT", "EGM_RECORD_LIMIT"):
+                with patch("omb_runner.adapters.opencode." + limit, 1):
+                    progress = read_review_progress(path, final=True)
+                    self.assertIn("429", progress.provider_error)
+                    self.assertIsNone(progress.session_id)
+                    self.assertIsNone(progress.report)
+
     def test_long_log_preserves_final_report_and_wait(self):
         from omb_runner.adapters.opencode import read_review_progress
         report = {"verdict": "fail", "findings": ["Major regression"]}
