@@ -19,7 +19,7 @@ import time
 from . import __version__, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
-from .verifiers.common import _matches_revision
+from .verifiers.common import _matches_revision, record_transient_failure
 from .config import RunnerConfig
 from . import integrations
 from .preflight import review_evidence_lines
@@ -2094,16 +2094,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             verifiers._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
             needs_retry = True
         elif res.status == "transient_error":
-            transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-            key = f"{role}:{cand['id']}"
-            prev_retries = int(transient_retries.get(key, 0))
-            if prev_retries < 1:
-                transient_retries[key] = prev_retries + 1
-                ctx["verifier_transient_retries"] = transient_retries
-            else:
-                disabled_profiles = ctx.setdefault("verifier_exclusions", {}).setdefault(role, [])
-                if cand["id"] not in disabled_profiles:
-                    disabled_profiles.append(cand["id"])
+            record_transient_failure(ctx, role, cand)
             needs_retry = True
         elif res.status == "timed_out":
             verifier_timeout_fallbacks = dict(ctx.get("verifier_timeout_fallbacks", {}))
@@ -2353,7 +2344,8 @@ def _verifier_resets(ctx, specs, now):
     resets = set()
     for spec in specs:
         for step in _pending_verifier_steps(ctx, spec):
-            if _pick_verifier_candidate(ctx, step) is not None:
+            candidate = _pick_verifier_candidate(ctx, step)
+            if candidate and supports_step(candidate, step.get("substep"), step.get("codebase_required_jobs")):
                 continue
             deadlines = _step_resets(ctx, step, now)
             if not deadlines:

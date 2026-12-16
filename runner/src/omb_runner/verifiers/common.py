@@ -153,7 +153,7 @@ def _capture_diff_bundle(
 
     diff_stat = diff("--stat").strip()
     changed_files = [p for p in diff("--name-only", "-z").split("\0") if p]
-    diff_text = diff("--binary")
+    diff_text = diff("--full-index")
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
@@ -171,14 +171,16 @@ def _capture_diff_bundle(
         try:
             if not fp.resolve().is_relative_to(repo_resolved):
                 continue
-            raw_text = fp.read_text(encoding="utf-8", errors="replace")
+            with fp.open("rb") as stream:
+                raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
         except OSError as exc:
             raise ValueError("untracked_input_unreadable") from exc
         if rel not in seen_files:
             changed_files.append(rel)
             seen_files.add(rel)
-        body = raw_text[:_pkg().MAX_UNTRACKED_FILE_BYTES]
-        trunc_note = f"\n... [untracked file truncated at {_pkg().MAX_UNTRACKED_FILE_BYTES} chars of {len(raw_text)}]" if len(raw_text) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
+        body = ("[binary file]" if b"\0" in raw else
+                raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
+        trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
         untracked_parts.append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
 
     if untracked_parts:
@@ -276,6 +278,17 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         started_at=started_at,
         finished_at=finished_at,
     )
+
+def record_transient_failure(ctx, role, cand):
+    retries = ctx.setdefault("verifier_transient_retries", {})
+    key = f"{role}:{cand['id']}"
+    if not retries.get(key):
+        retries[key] = 1
+        return
+    excluded = ctx.setdefault("verifier_exclusions", {}).setdefault(role, [])
+    if cand["id"] not in excluded:
+        excluded.append(cand["id"])
+
 
 def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: dict, res, finished_at: int) -> None:
     if res.status == "quota_429":

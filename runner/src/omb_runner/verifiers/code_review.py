@@ -86,6 +86,12 @@ def _run_code_review_deep(
         }
         return records, "done", None
 
+    finder_keys = ("finder1", "finder2")
+    candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key})
+                  for key in finder_keys if key not in finders_done}
+    if any(cand is None for cand in candidates.values()):
+        return [], "no_candidate", None
+
     fingerprint = review_fingerprint(run, run_dir, config)
     if fingerprint is None:
         return changed_checkout([])
@@ -136,11 +142,13 @@ def _run_code_review_deep(
         ctx.get("verification_preflight"), effective_base_sha, run["current_sha"],
     )
 
-    pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
+    pending_finders = [k for k in finder_keys if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     if pending_finders:
-        candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key}) for key in pending_finders}
+        for key in pending_finders:
+            if key not in candidates:
+                candidates[key] = pick_candidate_fn(ctx, {**spec, "substep": key})
         if any(cand is None for cand in candidates.values()):
             return attempt_records, "no_candidate", None
 

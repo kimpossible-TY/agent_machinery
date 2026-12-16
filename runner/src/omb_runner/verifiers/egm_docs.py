@@ -186,9 +186,7 @@ def _run_egm_docs(
 
     if uncompleted:
         candidates = {lens: lens_candidate(lens) for lens in uncompleted}
-        if any(cand is None for cand in candidates.values()):
-            return attempt_records, "no_candidate", None
-        if ("codebase-details" in candidates and not supports_step(
+        if (candidates.get("codebase-details") and not supports_step(
                 candidates["codebase-details"], "codebase-details", spec.get("codebase_required_jobs"))):
             ctx.setdefault("verification_results", {})[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
@@ -197,6 +195,8 @@ def _run_egm_docs(
                 "next_action": "Check the OpenCode profile, tier and readiness.",
             }
             return [], "done", None
+        if any(cand is None for cand in candidates.values()):
+            return attempt_records, "no_candidate", None
 
         jobs = []
         target_list_str = "\n".join(f"- {p}" for p in target_paths)
@@ -428,7 +428,7 @@ def _run_egm_docs(
     if cand is None:
         return attempt_records, "no_candidate", None
 
-    synth_persona = (egm_root / "agents" / "synthesizer.md").read_text(encoding="utf-8", errors="replace")
+    synth_persona = templates["agents/synthesizer.md"]
     synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:synth")
     synth_prompt = "\n\n".join([
         f"Mode: REVIEW\nTargetFiles: {', '.join(spec['target_files'])} (checked_sha={run['current_sha']})",

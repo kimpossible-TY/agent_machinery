@@ -7,7 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import capture_review_diff, _matches_revision
+from .common import capture_review_diff, _matches_revision, record_transient_failure
 from .. import gui_backends, store
 
 def _pkg():
@@ -693,17 +693,7 @@ def _run_gui_verify(
         _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
         return attempt_records, "retry", None
     if res.status == "transient_error":
-        transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-        key = f"{role}:{cand['id']}"
-        prev_retries = int(transient_retries.get(key, 0))
-        if prev_retries < 1:
-            transient_retries[key] = prev_retries + 1
-            ctx["verifier_transient_retries"] = transient_retries
-        else:
-            disabled = list(ctx.get("disabled_profiles", []))
-            if cand["id"] not in disabled:
-                disabled.append(cand["id"])
-            ctx["disabled_profiles"] = disabled
+        record_transient_failure(ctx, role, cand)
         return attempt_records, "retry", None
 
     if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):

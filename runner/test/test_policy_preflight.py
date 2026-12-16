@@ -668,6 +668,14 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="codebase-details")), jobs)
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="style", profile="fixed")), fixed)
 
+    def test_wrong_executor_pin_cannot_wait_on_other_lens(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "lenses": ["style", "codebase-details"],
+                "codebase_required_jobs": ["review"], "lens_profiles": {"style": "busy", "codebase-details": "wrong"}}
+        ctx = {"candidates": [{"id": "busy", "quota_group": "a", "executor": "opencode"},
+                              {"id": "wrong", "quota_group": "b", "executor": "codex"}],
+               "runtime_cooldowns": {"a": 1500}, "blocked_quota_groups": ["a"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
     def test_pinned_egm_waits_for_preset_then_synth_only(self):
         spec = {"role": "docs", "strategy": "egm-docs", "preset": "light",
                 "profile": "primary", "lens_profiles": {"synth": "final"}}

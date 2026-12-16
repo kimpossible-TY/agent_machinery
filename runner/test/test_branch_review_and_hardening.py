@@ -91,6 +91,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             # Create >70 KiB tracked diff + an untracked new regular file
             big_payload = "".join(f"LINE_{i:04d} = '{'x' * 70}'\n" for i in range(900))
             cur_sha = _commit_file(repo, "src/big_module.py", big_payload, "add large module")
+            (repo / "image.bin").write_bytes(b"\0" + bytes(range(256)) * 250)
+            _git(repo, "add", "image.bin")
             (repo / "src" / "new_untracked.py").write_text("NEW_UNTRACKED_SENTINEL = True\n", encoding="utf-8")
 
             run = {
@@ -111,6 +113,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             patch_path = Path(bundle["diff_path"])
             self.assertTrue(patch_path.is_file())
             patch_text = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("GIT binary patch", patch_text)
+            self.assertIn("image.bin", patch_text)
             # Must NOT silently truncate at 64 KiB!
             self.assertGreater(len(patch_text), 70 * 1024)
             # Untracked new file must be included alongside tracked diffs
@@ -193,6 +197,12 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
             spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
             ctx = dict(run["context"])
+            with patch.object(verifiers, "_capture_diff_bundle") as capture:
+                _, unavailable, _ = verifiers._run_code_review_deep(
+                    conn, config, run, ctx, spec, pick_candidate_fn=lambda *_: None,
+                    next_attempt_fn=store.next_attempt_number, now_fn=lambda: 1000)
+                self.assertEqual(unavailable, "no_candidate")
+                capture.assert_not_called()
             with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 _, outcome, _ = verifiers._run_code_review_deep(
                     conn,

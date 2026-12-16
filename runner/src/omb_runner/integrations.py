@@ -36,7 +36,7 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     try:
         if git("rev-parse", "HEAD").strip().decode("ascii") != head:
             return None
-        digest = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"))
+        digest = hashlib.sha256(git("diff", "--full-index", "--no-ext-diff", "--no-textconv", head, "--"))
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue
