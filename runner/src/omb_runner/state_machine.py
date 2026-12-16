@@ -951,7 +951,7 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
         catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [], f"review_catalog_load_failed:{exc}"
-    catalog = _normalized_review_catalog(catalog)
+    catalog = _normalized_review_catalog(catalog, fixed_specs=ctx.get("verification_specs", []))
     if not catalog:
         return [], "review_catalog_invalid"
 
@@ -2379,14 +2379,17 @@ def _verifier_resets(ctx, specs, now):
     return sorted(resets)
 
 
-def _normalized_review_catalog(catalog, *, legacy_merge_pin=None):
+def _normalized_review_catalog(catalog, *, fixed_specs=()):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
         normalized = normalize_legacy_ranks(catalog)
-        if legacy_merge_pin and normalized is not catalog:
+        if fixed_specs and normalized is not catalog:
+            pins = {pid for spec in fixed_specs if "selection" not in spec
+                    for pid in (spec.get("profile"), *spec.get("lens_profiles", {}).values()) if pid}
             for profile in normalized["profiles"]:
-                if profile.get("id") == legacy_merge_pin:
-                    profile.setdefault("tools", ["repository", "shell"])
+                if profile.get("id") in pins:
+                    # A legacy pin grants no capabilities to automatic selection.
+                    profile.setdefault("tools", [])
         validate_catalog(normalized)
         return normalized if normalized["profiles"] else None
     except (ValueError, KeyError, TypeError):
@@ -2460,9 +2463,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not catalog_path or not Path(catalog_path).is_file():
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)
-        legacy_pin = next((s.get("profile") for s in pending if s.get("strategy") == "code-review-deep"), None)
         catalog = _normalized_review_catalog(_load_catalog_dict({"catalog_path": catalog_path}),
-                                             legacy_merge_pin=legacy_pin if ctx.get("merge_candidate") else None)
+                                             fixed_specs=ctx.get("verification_specs") or pending)
         if not catalog:
             return store.commit_step(conn, run_id, next_state="BLOCKED",
                                      reason="verifier_selector_failed", context=ctx, now=now)

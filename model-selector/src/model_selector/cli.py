@@ -174,23 +174,30 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                                else "previous_policy"
             })
             fallback_ids = [p["id"] for p in result["fallbacks"]] if assignment_intent(task, catalog, assessment) == "math" else []
-            current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
+            pool = [selected, *result["fallbacks"]]
+            outages = []
+            if readiness and not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
+                outages = [c["id"] for c in pool
+                           if readiness["profiles"].get(c["id"], {}).get("availability") == "unavailable"]
+                if outages:
+                    pool = math_retry_pool(pool, catalog["profiles"], outages)
+                    ids = {c["id"] for c in pool}
+                    result = {**result, "fallbacks": [c for c in pool if c != selected],
+                              "candidate_order": [pid for pid in result.get("candidate_order", [c["id"] for c in pool])
+                                                  if pid in ids]}
+            current = current_candidates(task, catalog, pool, assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
                 pin = task.get("requested_profile")
                 if readiness and (pin or assignment_intent(task, catalog, assessment) == "math"):
-                    pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
                     recovered = (resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
                                  if cooling else catalog)
                     peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
                     if pin:
                         peers = [c for c in peers if c == selected]
-                    elif selected not in peers:
-                        # An auth outage can restore a regular authorized peer, never initiate paid failover.
-                        state = readiness["profiles"].get(selected["id"], {})
-                        peers = (math_retry_pool(peers, catalog["profiles"], [selected["id"]])
-                                 if state.get("availability") == "unavailable" else [])
+                    elif selected not in peers and selected in pool and selected["id"] not in outages:
+                        peers = []
                     ready = [c for c in current if c in peers]
                     if ready:
                         primary = ready[0]

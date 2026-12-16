@@ -67,6 +67,31 @@ class CodeTestIsolatedTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_explicit_ignored_input_covers_excluded_cache(self):
+        from omb_runner.verifiers.common import ignored_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / ".cache" / "binary"
+            binary.parent.mkdir()
+            binary.write_bytes(b"original")
+            before = ignored_snapshot(root, [".cache/binary"])
+            binary.write_bytes(b"changed")
+            self.assertNotEqual(before, ignored_snapshot(root, [".cache/binary"]))
+            self.assertEqual(_snapshot_worktree_files(root), {})
+
+    def test_changed_link_must_stay_in_both_checkouts(self):
+        from omb_runner.verifiers.code_test import _unsafe_test_links
+        with tempfile.TemporaryDirectory() as directory:
+            root, repo = Path(directory) / "test", Path(directory) / "repo"
+            root.mkdir()
+            repo.mkdir()
+            (repo / "escape").symlink_to("..")
+            for target in ("local", "escape/file", "../file", str(root / "file"), "link"):
+                (root / "link").symlink_to(target)
+                unsafe = _unsafe_test_links(root, repo, ["link"], _snapshot_worktree_files(root))
+                self.assertEqual(unsafe, [] if target == "local" else ["link"], target)
+                (root / "link").unlink()
+
     def test_patch_roundtrip_detects_executable_bit(self):
         from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
         with tempfile.TemporaryDirectory() as directory:

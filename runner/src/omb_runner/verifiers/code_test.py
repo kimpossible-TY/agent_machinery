@@ -19,6 +19,27 @@ def _pkg():
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return _pkg().repo_profile.match_posix_glob(rel_posix, patterns)
 
+def _unsafe_test_links(root, repo, paths, snapshot):
+    unsafe = []
+    for rel in paths:
+        if not snapshot.get(rel, "").startswith("symlink:"):
+            continue
+        try:
+            target = Path(os.readlink(root / rel))
+            if target.is_absolute():
+                raise ValueError("absolute_test_link")
+            for base in (root, repo):
+                path = (base / rel).parent / target
+                try:
+                    resolved = path.resolve(strict=True)
+                except FileNotFoundError:
+                    resolved = path.resolve()
+                resolved.relative_to(base.resolve())
+        except (OSError, ValueError, RuntimeError):
+            unsafe.append(rel)
+    return unsafe
+
+
 def _test_entry(path: Path):
     if path.is_symlink():
         return ("link", os.readlink(path))
@@ -262,14 +283,33 @@ def _run_code_test_isolated(
             _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
             return attempt_records, "retry", None
 
+        observed = inputs(worktree_dir)
+        if observed is None:
+            return changed_checkout(attempt_records)
         after_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
         deleted = {p for p in before_snap if p not in after_snap}
         all_touched = sorted(changed_or_added | deleted)
         illegal_product_changes = [p for p in all_touched if not _pkg()._is_allowed_test_path(p, test_paths)]
+        illegal_product_changes = sorted(set(illegal_product_changes) | {
+            str(path) for path in expected.keys() | observed.keys() if expected.get(path) != observed.get(path)
+        })
         tester_test_changes = [p for p in all_touched if _pkg()._is_allowed_test_path(p, test_paths)]
 
         results = dict(ctx.get("verification_results") or {})
+
+        unsafe_links = _unsafe_test_links(worktree_dir, repo_root, tester_test_changes, after_snap)
+        if unsafe_links:
+            patch_path.unlink(missing_ok=True)
+            reason = f"unsafe_test_links: {unsafe_links}"
+            report_path.write_text(reason + "\n", encoding="utf-8")
+            results[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [reason], "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:test_patch"], "next_action": "use repository-local relative links",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
 
         # Physical product-source immutability gate
         def reject_product_changes(illegal_product_changes):
@@ -332,19 +372,6 @@ def _run_code_test_isolated(
 
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
-            links = [path for path in tester_test_changes
-                     if any(snap.get(path, "").startswith("symlink:") for snap in (before_snap, after_snap))]
-            if links:
-                patch_path.unlink(missing_ok=True)
-                reason = f"Cannot export symlink changes in test patch: {links}"
-                report_path.write_text(reason + "\n", encoding="utf-8")
-                results[role] = {
-                    "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
-                    "findings": [reason], "evidence": [str(report_path)],
-                    "unverified_items": [f"{role}:test_patch"], "next_action": "retry with regular test files",
-                }
-                ctx["verification_results"] = results
-                return attempt_records, "done", None
             patch_written = _pkg()._export_unified_test_patch(before_entries, worktree_dir, tester_test_changes, patch_path)
         if not patch_written:
             patch_path.unlink(missing_ok=True)
