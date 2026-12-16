@@ -95,6 +95,9 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         return
     ctx["resolved_catalog_sha"] = fresh.get("resolved_catalog_sha")
     old = ctx.get("candidates", []) + ctx.get("deferred_candidates", [])
+    # Refresh may omit a previously authorized worker during an auth outage.
+    # Keep only IDs for the next readiness check, never stale dispatch routes.
+    ctx["prior_default_ids"] = sorted(set(ctx.get("prior_default_ids", [])) | {c["id"] for c in old})
     active = fresh.get("candidates", [])
     deferred = fresh.get("deferred_candidates", [])
     sessions = ctx.get("resume_sessions") or {}
@@ -152,6 +155,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
         preferred=ctx.get("question_worker"), disabled_profiles=ctx.get("disabled_profiles", []),
+        prior_default_ids=ctx.get("prior_default_ids", []),
     )
     if deferred or ctx.get("candidate_order"):
         candidates = [*candidates, *(c for c in deferred if c in current)]
@@ -678,6 +682,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     ctx.pop("resolved_catalog_sha", None)
     r_status = routing.get("status")
     if r_status == "assigned":
+        ctx.pop("prior_default_ids", None)
         ctx["routing_mode"] = routing["routing_mode"]
         ctx["dispatch_assignment"] = routing.get("dispatch_assignment")
         ctx["candidates"] = routing["candidates"]

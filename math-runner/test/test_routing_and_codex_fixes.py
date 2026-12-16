@@ -470,6 +470,18 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
         ctx["disabled_profiles"] = ["codex-sol"]
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
+        from math_runner.state_machine import _refresh_default_candidates
+        ctx["disabled_profiles"] = []
+        state = json.loads(ready.read_text())
+        state["profiles"]["codex-sol"] = {"availability": "unavailable", "last_error_code": "auth_error"}
+        ready.write_text(json.dumps(state))
+        for now in (1502, 1503):
+            _refresh_default_candidates(cfg, self.run_dir, ctx, now)
+            self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, now), (None, None))
+        state["profiles"].clear()
+        ready.write_text(json.dumps(state))
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1504)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1504)[1]["id"], "codex-sol")
 
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()

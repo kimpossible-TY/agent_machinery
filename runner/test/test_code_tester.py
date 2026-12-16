@@ -122,7 +122,10 @@ class CodeTestIsolatedTests(unittest.TestCase):
             link.symlink_to("new")
             (root / "added").symlink_to("missing")
             patch_file = root / "changes.patch"
-            self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "color.ui",
+                                         "GIT_CONFIG_VALUE_0": "always"}):
+                self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            self.assertNotIn(b"\x1b", patch_file.read_bytes())
             link.unlink()
             link.symlink_to("old")
             (root / "added").unlink()
@@ -804,6 +807,19 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                 self.assertEqual(c1, 0, msg=r1)
                 self.assertEqual(r1["state"], "DONE")
                 self.assertEqual(r1["verification_results"]["code-tester"]["verdict"], "pass")
+
+                for index, target in enumerate(("src/app.py", str(bin_path))):
+                    rc, result = self._run_cli([
+                        "--db", str(db_path), "--state-dir", str(sdir),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--copy-ignored-path", "prebuilt/helper-bin",
+                        "--test-cmd", f"echo changed >> '{target}'",
+                        "--authorize", "--max-retries", "0", "--run-id", f"run-ct-change-{index}",
+                    ])
+                    self.assertEqual(rc, 1, result)
+                    self.assertEqual(result["verification_results"]["code-tester"]["verdict"], "unverified")
+                bin_path.write_text("#!/bin/sh\necho PREBUILT_OK\n", encoding="utf-8")
 
                 # 2. Tampering with mirrored ignored binary is caught by SHA-256 immutability gate!
                 tamper_flag.write_text("1", encoding="utf-8")
