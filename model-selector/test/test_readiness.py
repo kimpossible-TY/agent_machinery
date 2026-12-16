@@ -36,6 +36,18 @@ TASK_PLANNER_BIN = _resolve_task_planner()
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_busy_writer_expires_without_changing_readiness(self):
+        import fcntl
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            with path.with_suffix(".json.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with patch("model_selector.readiness_schema.time.monotonic", side_effect=[1, 5]):
+                    with self.assertRaisesRegex(TimeoutError, "readiness_lock_timeout"):
+                        update_readiness(path, event="quota_429", quota_group="g", blocked_until=100)
+                self.assertFalse(path.exists())
+
     def setUp(self):
         self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))
         self.example_catalog = json.loads((ROOT / "examples/catalog.json").read_text(encoding="utf-8"))

@@ -217,7 +217,15 @@ def update_readiness(
 
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("readiness_lock_timeout") from exc
+                time.sleep(0.05)
         if path.is_symlink():
             raise InvalidInput("readiness_symlink_rejected")
         if path.exists():
