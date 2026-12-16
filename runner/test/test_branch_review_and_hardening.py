@@ -132,6 +132,22 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 else:
                     self.assertFalse((mirror / "src/app.py").exists())
 
+    def test_staged_directory_link_does_not_delete_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            for checkout in (repo, mirror):
+                _init_git_repo(checkout)
+                (checkout / "other").mkdir()
+                (checkout / "other/app.py").write_text("keep")
+                _git(checkout, "add", "other")
+                _git(checkout, "commit", "-m", "target")
+            _git(repo, "rm", "src/app.py")
+            (repo / "src").symlink_to("other")
+            _git(repo, "add", "-A")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertTrue((mirror / "src").is_symlink())
+            self.assertEqual((mirror / "other/app.py").read_text(), "keep")
+
     def test_snapshot_detects_directory_link_retargeting(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

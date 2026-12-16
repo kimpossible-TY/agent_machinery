@@ -40,6 +40,12 @@ class CliRunnerTests(unittest.TestCase):
                       {"type": "error", "sessionID": "parent", "message": "429"},
                       {"type": "error", "sessionID": "child", "message": "401"}]
             path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            with path.open("a") as stream:
+                stream.write('{"type":')
+            progress = read_review_progress(path, final=True)
+            self.assertIn("429", progress.provider_error)
+            self.assertIsNone(progress.session_id)
+            self.assertIsNone(progress.report)
             for limit in ("EGM_LOG_LIMIT", "EGM_RECORD_LIMIT"):
                 with patch("omb_runner.adapters.opencode." + limit, 1):
                     progress = read_review_progress(path, final=True)
