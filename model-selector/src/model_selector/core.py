@@ -3,6 +3,7 @@ import math
 import re
 
 from . import floors, routing
+from .catalog_schema import reviewer_order, supports_step, preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 
 POLICY_VERSION = "4"
@@ -29,18 +30,8 @@ CLARIFICATION_QUESTIONS = {
 }
 
 
-class InvalidInput(ValueError):
-    pass
-
-
 class MissingScoreDistribution(InvalidInput):
     pass
-
-
-def strings(value, name):
-    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
-        raise InvalidInput(f"{name} must be a list of nonempty strings")
-    return value
 
 
 def validate(task, catalog):
@@ -55,41 +46,12 @@ def validate(task, catalog):
     strings(task.get("blocked_quota_groups", []), "blocked_quota_groups")
     if task.get("preference", "balanced") not in ("balanced", "quality", "economy"):
         raise InvalidInput("unknown preference")
-    if not isinstance(catalog.get("profiles"), list):
-        raise InvalidInput("profiles must be a list")
-    seen = set()
-    for p in catalog["profiles"]:
-        if not isinstance(p, dict):
-            raise InvalidInput("profile must be a JSON object")
-        for key in ("id", "executor", "model", "effort", "environment", "quota_group"):
-            if not isinstance(p.get(key), str) or not p[key]:
-                raise InvalidInput(f"profile {key} is required")
-        if p["id"] in seen:
-            raise InvalidInput("duplicate profile id")
-        seen.add(p["id"])
-        if "tools" not in p:
-            raise InvalidInput("profile tools is required")
-        strings(p["tools"], "tools")
-        if p.get("availability") not in ("available", "unavailable", "unknown"):
-            raise InvalidInput("invalid availability")
-        for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
-            if type(p.get(key)) is not int or p[key] < 0:
-                raise InvalidInput(f"{key} must be a nonnegative integer")
-        if "fallback_only" in p and not isinstance(p["fallback_only"], bool):
-            raise InvalidInput("fallback_only must be a boolean")
-    routing_prefs = catalog.get("routing_preferences")
-    if routing_prefs is not None:
-        if not isinstance(routing_prefs, dict):
-            raise InvalidInput("routing_preferences must be a mapping")
-        for intent_name, profile_ids in routing_prefs.items():
-            if not isinstance(intent_name, str) or not intent_name.strip():
-                raise InvalidInput("routing_preferences keys must be nonempty strings")
-            strings(profile_ids, f"routing_preferences.{intent_name}")
+    validate_catalog(catalog)
     explicit = task.get("requested_profile")
     if explicit is not None and (not isinstance(explicit, str) or not explicit):
         raise InvalidInput("requested_profile must be a nonempty profile id")
     intent = task.get("routing_intent")
-    if intent is not None and (not isinstance(intent, str) or not intent.strip()):
+    if intent is not None and (not isinstance(intent, str) or not intent.strip() or "\x00" in intent):
         raise InvalidInput("routing_intent must be a nonempty string")
 
 
@@ -202,46 +164,102 @@ def score_min_confidence(metrics):
     return SCORE_MIN_CONFIDENCE
 
 
-def preference_key(profile, preference):
-    if preference == "quality":
-        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
-    if preference == "economy":
-        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
-    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
+# Only infer an ordering when the operator enabled it and the planner supplied
+# no intent. Never infer permissions, tools, placement or a lower risk tier.
+_INTENT_HINTS = (
+    ("math", r"\b(?:pdes?|theorems?|math(?:ematics|ematical)?|numerical (?:analysis|methods?)|"
+             r"proof of correctness|prove convergence)\b|수학|수치 ?해석|미분방정식|"
+             r"(?:정리|수렴성|정확성)(?:의|을|를)?\s*증명|수식 검증"),
+    ("analysis", r"\b(?:research|analy[sz]e (?:the )?(?:repository|codebase)|literature review)\b"
+                 r"|기술 조사|(?:저장소|코드베이스)\s*(?:구조\s*)?분석"),
+    ("debugging", r"\b(?:debug(?:ging)?|diagnose|root cause)\b|디버깅|원인 추적"),
+    ("refactoring", r"\brefactor(?:ing)?\b|리팩터링|리팩토링"),
+    ("documentation", r"\b(?:readme|documentation|docs only)\b|문서 작성|문서 수정"),
+    ("routine", r"\b(?:typo|reformat|yaml)\b|오탈자|오타 수정|단순 수정"),
+)
+
+
+def task_intent(task, catalog):
+    intent = task.get("routing_intent")
+    if intent or not catalog.get("infer_intent"):
+        return intent
+    for name, pattern in _INTENT_HINTS:
+        if re.search(pattern, task.get("goal", ""), re.I):
+            return name
+    return "implementation"
 
 
 def sort_candidates(candidates, task, catalog):
     """Order post-filter eligible profiles by fallback flag, optional intent, and preference."""
     preference = task.get("preference", "balanced")
-    intent = task.get("routing_intent")
+    intent = task_intent(task, catalog)
     preferred_order = (catalog.get("routing_preferences") or {}).get(intent, []) if intent else []
-    rank = {}
-    for idx, pid in enumerate(preferred_order):
-        rank.setdefault(pid, idx)
-    default_rank = len(preferred_order)
-    candidates.sort(key=lambda p: (
-        bool(p.get("fallback_only", False)),
-        rank.get(p["id"], default_rank),
-        preference_key(p, preference),
-    ))
+    sort_profiles(candidates, preferred_order, preference)
 
 
-def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=()):
-    """Return eligible local verifiers in the resolved catalog's price-aware order."""
+def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
+                        strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False, worker_model=None, worker_family=None):
+    """Rank each verification step within the same authorized role, tools and tiers."""
+    if strategy not in VERIFIER_STRATEGIES:
+        raise InvalidInput("unsupported verifier strategy")
     strings(required_tools, "required_tools")
     if not allowed_tiers or any(type(t) is not int or t < 0 for t in allowed_tiers):
         raise InvalidInput("allowed_tiers must contain capability tiers")
     task = {"goal": "verification", "required_tools": required_tools, "environment": "local",
             "routing_intent": role, "preference": "economy", "blocked_quota_groups": blocked_groups}
-    pool = catalog.get("routing_preferences", {}).get(role, [])
-    candidates = [p for p in eligible(task, catalog)
+    pool = (catalog.get("routing_preferences") or {}).get(role, [])
+    authorized = [p for p in eligible(task, catalog)
                   if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
-    sort_candidates(candidates, task, catalog)
+    routes = catalog.get("verifier_routes", {}).get(role, {})
+    if not worker_model:
+        worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
+        if worker:
+            worker_model, worker_family = worker["model"], worker.get("family")
+    same_family = set()
+    if worker_model:
+        def model_name(model):
+            return model.split("/")[-1].removeprefix("antigravity-")
+        aliases = {p.get("family") for p in catalog["profiles"]
+                   if model_name(p["model"]) == model_name(worker_model) and isinstance(p.get("family"), str)}
+        if not worker_family and len(aliases) == 1:
+            worker_family = next(iter(aliases))
+        same_family = {p["id"] for p in authorized if not p.get("family")
+                       or p.get("family") == worker_family
+                       or model_name(p["model"]) == model_name(worker_model)}
+
+    def ordered(step):
+        choices = routes.get(step, {})
+        order = choices.get(routing_intent, choices.get("default", role))
+        ranked = authorized.copy()
+        sort_candidates(ranked, dict(task, routing_intent=order), catalog)
+        # Do not downgrade a specialist verdict or advance a paid fallback
+        # solely for family diversity. Finders and lenses keep their specialties.
+        if choices and same_family and ("." not in step or step.endswith(".synth")):
+            return reviewer_order(ranked, same_family)
+        return ranked
+
+    steps = [step for step in routes if step.startswith(strategy + ".")]
+    if strategy == "egm-docs" and required_jobs and "egm-docs.codebase-details" not in steps:
+        steps.append("egm-docs.codebase-details")
+    substeps = {}
+    for step in steps:
+        name = step.split(".", 1)[1]
+        substeps[name] = [p["id"] for p in ordered(step) if supports_step(p, name, required_jobs)]
+    candidates = ordered(strategy)
     fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
-    return {"candidates": [{k: p[k] for k in fields} for p in candidates],
+    return {"candidates": [{**{k: p[k] for k in fields},
+                            **({"fallback_only": True} if p.get("fallback_only") else {})} for p in candidates],
+            **({"same_worker_family": [p["id"] for p in candidates if p["id"] in same_family]}
+               if same_family else {}),
+            **({"substeps": substeps} if substeps else {}),
+            **({"routing_intent": routing_intent} if routing_intent else {}),
             "catalog_version": catalog.get("version"),
             "reason_codes": ["eligible_role_tools_tier" if candidates else "no_eligible_verifier"],
             "execution_authorized": False}
+
+
+def public_profile(profile):
+    return {key: profile[key] for key in ("id", "executor", "model", "effort", "environment", "quota_group")}
 
 
 def route(task, catalog, response=None):
@@ -271,6 +289,8 @@ def route(task, catalog, response=None):
         sort_candidates(fallbacks, task, catalog)
         candidates = [chosen, *fallbacks]
         assessment = {"spec_status": "not_evaluated"}
+        if task_intent(task, catalog) == "math":
+            assessment["minimum_tier"] = chosen["capability_tier"]
         reason = "user_selected_profile"
     else:
         if not task.get("acceptance"):
@@ -378,8 +398,10 @@ def route(task, catalog, response=None):
         assessment["independent_verification_recommended"] = assessment["impact_tier"] >= 3
         sort_candidates(candidates, task, catalog)
         reason = "eligible_profile_meets_rubric"
-    def public(p):
-        return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-    return {**result, "assessment": assessment, "status": "assigned", "selection": public(candidates[0]),
-            "fallbacks": [public(p) for p in candidates[1:]], "reason_codes": [reason],
+    # A worker pin bypasses grading but independent verifiers still need the domain.
+    if catalog.get("infer_intent"):
+        assessment["routing_intent"] = task_intent(task, catalog)
+
+    return {**result, "assessment": assessment, "status": "assigned", "selection": public_profile(candidates[0]),
+            "fallbacks": [public_profile(p) for p in candidates[1:]], "reason_codes": [reason],
             "execution_authorized": False}

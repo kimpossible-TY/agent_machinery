@@ -36,6 +36,24 @@ TASK_PLANNER_BIN = _resolve_task_planner()
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_cli_reports_lock_timeout(self):
+        from unittest.mock import patch
+        with patch.object(cli, "update_readiness", side_effect=TimeoutError("readiness_lock_timeout")), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["update-readiness", "--readiness", "unused", "--event", "auth_error", "--profile", "test"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason_codes"], ["readiness_lock_timeout"])
+
+    def test_busy_writer_expires_without_changing_readiness(self):
+        import fcntl
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            with path.with_suffix(".json.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with patch("model_selector.readiness_schema.time.monotonic", side_effect=[1, 5]):
+                    with self.assertRaisesRegex(TimeoutError, "readiness_lock_timeout"):
+                        update_readiness(path, event="quota_429", quota_group="g", blocked_until=100)
+                self.assertFalse(path.exists())
+
     def setUp(self):
         self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))
         self.example_catalog = json.loads((ROOT / "examples/catalog.json").read_text(encoding="utf-8"))
@@ -66,8 +84,8 @@ class ReadinessTests(unittest.TestCase):
             by_id = {p["id"]: p for p in resolved["profiles"]}
             self.assertEqual(by_id["agy-neon-high"]["availability"], "available")
             # Every other profile in catalog.local.json stays unknown.
-            self.assertEqual(by_id["codex-sol"]["availability"], "unknown")
-            self.assertEqual(by_id["agy-hydrogen-low"]["availability"], "unknown")
+            self.assertEqual(by_id["codex-sol-62"]["availability"], "unknown")
+            self.assertEqual(by_id["opencode-deepseek-eco"]["availability"], "unknown")
 
     def test_unverified_available_promotion_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -76,7 +94,7 @@ class ReadinessTests(unittest.TestCase):
                 update_readiness(
                     rpath,
                     event="set-availability",
-                    profile_id="codex-sol",
+                    profile_id="codex-sol-62",
                     availability="available",
                     verified_by=None,
                     now=1000,
@@ -86,7 +104,7 @@ class ReadinessTests(unittest.TestCase):
             bad_path.write_text(json.dumps({
                 "schema_version": 1,
                 "updated_at": 1000,
-                "profiles": {"codex-sol": {"availability": "available"}},
+                "profiles": {"codex-sol-62": {"availability": "available"}},
                 "quota_groups": {},
             }))
             bad_path.chmod(0o600)
@@ -96,7 +114,7 @@ class ReadinessTests(unittest.TestCase):
     def test_quota_429_masks_group_until_expiry_without_promoting_unknown(self):
         with tempfile.TemporaryDirectory() as directory:
             rpath = Path(directory) / "readiness.local.json"
-            # Verify only agy-neon-high; leave agy-hydrogen-low as unknown.
+            # Verify only agy-neon-high; leave opencode-deepseek-eco as unknown.
             update_readiness(
                 rpath,
                 event="set-availability",
@@ -138,13 +156,23 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(by_id_unmasked["agy-neon-high"]["availability"], "available")
             self.assertEqual(by_id_unmasked["opencode-neon-high"]["availability"], "unknown")
 
+    def test_legacy_sol_probe_does_not_enable_new_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "readiness.json"
+            for pid in ("codex-sol", "codex-sol-deep"):
+                update_readiness(path, event="set-availability", profile_id=pid,
+                                 availability="available", verified_by="live_probe", now=1000)
+            resolved = resolve_catalog(self.local_catalog, load_readiness(path), now=1001)
+            sol = [p["availability"] for p in resolved["profiles"] if p["model"] == "gpt-6.2-sol"]
+            self.assertEqual(sol, ["unknown", "unknown"])
+
     def test_auth_error_demotes_even_after_cooldown_expiry(self):
         with tempfile.TemporaryDirectory() as directory:
             rpath = Path(directory) / "readiness.local.json"
             update_readiness(
                 rpath,
                 event="set-availability",
-                profile_id="codex-sol",
+                profile_id="codex-sol-62",
                 availability="available",
                 verified_by="live_probe",
                 now=1000,
@@ -159,13 +187,13 @@ class ReadinessTests(unittest.TestCase):
             update_readiness(
                 rpath,
                 event="auth_error",
-                profile_id="codex-sol",
+                profile_id="codex-sol-62",
                 now=1200,
             )
             r = load_readiness(rpath)
             resolved = resolve_catalog(self.local_catalog, r, now=3000)
             by_id = {p["id"]: p for p in resolved["profiles"]}
-            self.assertEqual(by_id["codex-sol"]["availability"], "unavailable")
+            self.assertEqual(by_id["codex-sol-62"]["availability"], "unavailable")
 
     def test_symlink_and_loose_permissions_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,7 +202,7 @@ class ReadinessTests(unittest.TestCase):
             update_readiness(
                 good,
                 event="set-availability",
-                profile_id="codex-sol",
+                profile_id="codex-sol-62",
                 availability="available",
                 verified_by="operator",
                 now=1000,

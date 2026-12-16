@@ -78,13 +78,13 @@ Fresh rubric assignments report `assessment.spec_status = "sufficient"`, `minimu
 
 ### Resume
 
-The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. Losing eligibility produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks retain their original order and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
+The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. For automatic math requests, an eligible assigned peer can temporarily take over while the original selection cools. The response lists cooling alternatives in `deferred_fallbacks`. If all eligible routes are cooling, or the explicit pin is cooling, wait for the earliest `quota_resets` in the `unavailable / stored_assignment_cooling` response. For automatic math assignments, a readiness outage of any assigned profile allows only previously assigned regular alternatives, including waiting for their cooldowns. It cannot promote a paid fallback. Losing the original route identity or having no authorized recovery path produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks preserve order within each current payment class and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
 
 Immediately before each worker attempt the runner calls `check-candidates` with the current catalog, configured readiness and saved requirements. It also applies its run-local quota blocks and disabled profiles. Its local worker adapters accept local profiles. Cloud work needs a cloud executor.
 
 ## Integration and next steps
 
-PM invokes the CLI and consumes `selection`, `fallbacks`, and `reason_codes`. It preserves
+PM invokes the CLI and consumes `selection`, `fallbacks`, `candidate_order`, `deferred_fallbacks`, `quota_resets`, and `reason_codes`. It preserves
 the Planner DAG and checks shared file/window conflicts. `agent-desktop` parallel capability
 is not artificially serialized by this selector. MCP adapter, catalog discovery, per-task
 OpenMausBot model application, outcome recording, and failure reclassification remain
@@ -133,12 +133,8 @@ or demote failing credentials (`--event auth_error --profile ...`). Promoting a 
 
 ## Installed model candidates
 
-See [local model candidates](docs/MODEL_CANDIDATES.md) for the local model-list
-inventory (updated 2026-11-20 for the 15-profile Gemini Hydrogen + Neon scheme,
-with Flash, Argon, `hydrogen-xhigh`, and Carbon excluded), supported intents,
-shared `google-primary` quota handling, refresh command, and readiness boundaries
-(validated with offline Decisions fixtures and local model lists; see
-[LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) for earlier API authentication
-evidence). `config/catalog.local.json` holds candidate profiles with
-`availability: unknown` until verified profiles are marked `available`; the
-smoke-test examples remain unchanged.
+See [local model candidates](docs/MODEL_CANDIDATES.md) for the four model families,
+task and verifier routing, and readiness checks. The local catalog uses Ember 1.1,
+DeepSeek V4.1 Flash Eco, GPT-6.2 Sol and Gemini 4 Neon. Each route starts with
+`availability: unknown`. Run the inventory check and verify the relevant execution
+path before activating a profile. Offline fixtures use separate catalogs.
