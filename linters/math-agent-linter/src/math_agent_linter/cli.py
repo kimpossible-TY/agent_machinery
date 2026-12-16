@@ -304,7 +304,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="math-agent-linter",
         description=(
             "Semantic linter for mathematical Typst notes powered by "
-            "Gemini Decisions API (gemini-decision-1)."
+            "Gemini Decisions API (gemini-decision-2)."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

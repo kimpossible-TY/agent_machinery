@@ -311,6 +311,10 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertNotIn("paid", [c["id"] for c in result["candidates"]])
         ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        ctx.update(routing_mode="selector_fallback")
+        ctx["routing_request"]["live_selector"] = True
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        self.assertEqual(ctx["dispatch_assignment"]["standalone_minimum_tier"], 0)
         ctx["question_worker"] = ctx["candidates"][1]["id"]
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 1)
         ctx["question_worker"] = ctx["candidates"][0]["id"]

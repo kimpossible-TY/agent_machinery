@@ -368,7 +368,7 @@ CALL_LOG = []
 
 def request_body(task):
     context = {k: task[k] for k in ("goal", "acceptance", "required_tools") if k in task}
-    return {"model": "gemini-decision-1", "input": json.dumps(context, ensure_ascii=False)}
+    return {"model": "gemini-decision-2", "input": json.dumps(context, ensure_ascii=False)}
 
 def evaluate(task, key, timeout=30):
     CALL_LOG.append((task["task_id"], key))

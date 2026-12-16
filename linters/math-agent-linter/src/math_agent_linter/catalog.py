@@ -1,4 +1,4 @@
-"""Question catalog and batching utilities for gemini-decision-1 (SPEC.md Section 5).
+"""Question catalog and batching utilities for gemini-decision-2 (SPEC.md Section 5).
 
 Defines all 37 templates across the 6 semantic groups (S, B, E, P, R, V):
 - 2 routing templates (`S_role`, `E_role`)

@@ -40,9 +40,9 @@ PDE_REPO_ROOT=/path/to/Partial_Differential_Equations \
   uv run python -m test.benchmark.runner --dry-run
 ```
 
-## Running Live Phase 2 Calibration (`gemini-decision-1`)
+## Running Live Phase 2 Calibration (`gemini-decision-2`)
 
-Live mode calls the real Gemini Decisions API (`gemini-decision-1`, `v1beta`) and requires `GEMINI_API_KEY`:
+Live mode calls the real Gemini Decisions API (`gemini-decision-2`, `v1beta`) and requires `GEMINI_API_KEY`:
 
 ```bash
 export GEMINI_API_KEY="your-api-key"

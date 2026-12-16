@@ -139,6 +139,10 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     _restore_legacy_cooldowns(ctx)
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
+    # Older live fallbacks retained only the deterministic local candidate list.
+    if (ctx.get("routing_mode") == "selector_fallback" and not ctx.get("dispatch_assignment")
+            and request.get("live_selector") and not any(request.get(k) for k in ("profile_id", "decision_file", "cli"))):
+        ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assessment": {}}
     if ctx.get("routing_mode") == "selector" and not ctx.get("dispatch_assignment"):
         ctx["quota_resets"] = []
         return None, None
