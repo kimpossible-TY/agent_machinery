@@ -320,3 +320,20 @@ def update_readiness(
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+
+
+def record_readiness_event(ctx, writer, config, **event):
+    """Retry a busy writer once and expose failures without copying provider text."""
+    for attempt in range(2):
+        code, result, error = writer(config, **event)
+        if not code:
+            return
+        busy = "readiness_lock_timeout" in str(error) or "readiness_lock_timeout" in str(result)
+        if not busy or attempt:
+            break
+    ctx.setdefault("readiness_write_failures", []).append({
+        "event": event["event"], "profile_id": event.get("profile_id"),
+        "quota_group": event.get("quota_group"), "blocked_until": event.get("blocked_until"),
+        "at": event["now"], "exit_code": code, "attempts": attempt + 1,
+        "reason": "lock_timeout" if busy else "write_failed",
+    })

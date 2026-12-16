@@ -471,6 +471,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                             catalog_path=str(path), profile_id="codex-sol")
         self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
         self.assertEqual(result["dispatch_assignment"]["assessment"]["minimum_tier"], 3)
+        from math_runner.state_machine import _pick_dispatch_candidate
+        ctx = {"routing_mode": "profile", "candidates": result["candidates"],
+               "routing_request": {"catalog_path": str(path), "profile_id": "codex-sol"},
+               "runtime_cooldowns": {"chatgpt-primary": 1500}}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501)[1]["id"], "codex-sol")
         for strict in (False, True):
             sample["require_verified_math_profiles"] = strict
             path.write_text(json.dumps(sample))

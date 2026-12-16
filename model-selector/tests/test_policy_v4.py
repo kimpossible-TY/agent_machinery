@@ -184,6 +184,11 @@ class AdvisoryTests(unittest.TestCase):
         self.packet = {"request": {"input": "test", "questions": {"plan_0": SPEC_GAP}},
                        "fixture": {"answers": {"plan_0": choice("sufficient")}}}
 
+    def test_mismatched_model_does_not_send(self):
+        with patch.object(advisory, "send_request") as send:
+            self.assertEqual(advisory.main(["--live", "--expected-model", "obsolete"]), 2)
+            send.assert_not_called()
+
     def test_strict_separation_and_output_filtering(self):
         with patch.object(advisory, "read_api_key", side_effect=AssertionError):
             self.assertTrue(advisory.evaluate(self.packet)["simulation"])

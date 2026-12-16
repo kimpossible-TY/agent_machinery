@@ -55,7 +55,10 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--live", action="store_true")
     source.add_argument("--fixture", action="store_true")
+    parser.add_argument("--expected-model", help="Reject a mismatched client before reading credentials")
     args = parser.parse_args(argv)
+    if args.expected_model is not None and args.expected_model != MODEL:
+        return 2
     try:
         raw = sys.stdin.buffer.read(MAX_PACKET + 1)
         if len(raw) > MAX_PACKET:
