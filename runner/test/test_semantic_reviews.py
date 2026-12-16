@@ -97,7 +97,7 @@ class AcceptanceTests(SemanticTests):
         questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
         preview, _ = semantic.assess(self.config, {}, questions, binding={})
         saved = fixture(preview, {"plan_0": "yes"})
-        for model in (None, "gemini-decision-1", "gemini-decision-2"):
+        for model in (None, "gemini-decision-1", "gemini-decision-2", "manual"):
             if model:
                 saved["model"] = model
             path = self.save("replay.json", saved)

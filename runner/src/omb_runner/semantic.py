@@ -72,7 +72,7 @@ def _invoke(config, packet, live):
 
 
 DECISION_MODEL = "gemini-decision-2"
-FIXTURE_MODELS = (DECISION_MODEL, "gemini-decision-1")
+OFFLINE_ADAPTER_MODELS = (DECISION_MODEL, "gemini-decision-1")
 
 
 def assess(config, data, questions, *, binding, live=False, decision_file=None, live_cache=None):
@@ -103,8 +103,8 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             raise ValueError("fixture request_sha256 mismatch")
         # The offline adapter model is a wire version, not the source of saved answers.
         fixture_model = fixture.get("model")
-        if fixture_model is not None and fixture_model not in FIXTURE_MODELS:
-            raise ValueError("unsupported fixture model")
+        if not isinstance(fixture_model, str) or not fixture_model.strip() or not fixture_model.isprintable():
+            fixture_model = None
         packet["fixture"] = {"answers": fixture.get("answers")}
     # A verifier may be retried after a timeout or quota pause. Keep only the
     # validated labels and counters in its checkpoint, never the input text.
@@ -118,7 +118,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             raise AdvisoryVersionError("incompatible selector")
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
-                or result.get("model") not in ((DECISION_MODEL,) if live else FIXTURE_MODELS)
+                or result.get("model") not in ((DECISION_MODEL,) if live else OFFLINE_ADAPTER_MODELS)
                 or result.get("execution_authorized") is not False
                 or not isinstance(result.get("answers"), dict) or result["answers"].keys() != questions.keys()):
             raise ValueError("invalid advisory response")

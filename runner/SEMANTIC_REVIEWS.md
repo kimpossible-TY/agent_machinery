@@ -105,7 +105,7 @@ runner/bin/omb-runner egm-search --repo "$repo" --revision "$rev" \
   Selector 버전을 확인하세요. 같은 요청의 실패도 체크포인트에 저장되므로
   버전을 맞춘 뒤 새 실행으로 다시 확인하세요. 오프라인 재생은 기존 모델의
   기록도 요청 해시와 응답 형식이 일치하면 허용합니다. 재생 결과의 `model`은
-  저장된 기록의 모델명이며 출처가 없으면 `null`입니다.
+  저장된 기록의 출처 문자열입니다. 수동 기록의 `manual`도 허용하며 출처가 없으면 `null`입니다.
 * 실제 호출은 [Selector의 키 설정](../model-selector/README.md)을 사용합니다.
   Gemini Decisions에 한 묶음으로 보내며 비용이 발생할 수 있습니다.
   민감한 텍스트나 코드가 포함된 경우 외부 전송 권한과 발췌 범위를 먼저 검토하세요.
