@@ -46,8 +46,13 @@ Tier 2 profiles can satisfy minimum Tier 1 requirements. An explicit verifier
 With `infer_intent` enabled, a missing intent uses local Korean and English goal
 hints and defaults to `implementation`. The selected intent appears in
 `assessment.routing_intent`. Explicit intent takes precedence. An unmapped intent
-uses generic preference order. No extra model call is made. A direct
-`requested_profile` keeps its existing eligibility and resume rules. If an old
+uses generic preference order. No extra model call is made. A `requested_profile`
+must be eligible at assignment and on cache lookup. For math, including math
+inferred from the goal, a pin selects the initial worker. If it becomes unavailable
+during dispatch or retry, the runner may switch providers within the assigned
+fallback list. Peers must still meet the original tier floor, tools, environment
+and readiness requirements. Paid fallback-only profiles cannot enter this pinned
+fallback list. A cooling pin at assignment waits for its reset. If an old
 assignment loses its profile or model identity, the selector returns `needs_review`.
 Issue a revised task ID for a new assignment.
 

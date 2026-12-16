@@ -69,6 +69,21 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_mirror_relative_link_without_following_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            mirror.mkdir()
+            (repo / "link").symlink_to("a.txt")
+            (mirror / "link").symlink_to("old")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "link").readlink(), Path("a.txt"))
+            (repo / "link").unlink()
+            (repo / "link").symlink_to("../external")
+            with self.assertRaises(ValueError):
+                verifiers._mirror_dirty_working_tree(repo, mirror)
+
     def test_diff_preserves_link_and_bounds_utf8_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -133,6 +148,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
 
             patch_path = Path(bundle["diff_path"])
             self.assertTrue(patch_path.is_file())
+            self.assertEqual(json.loads(bundle["paths_file"].read_text()), bundle["changed_files"])
             patch_text = patch_path.read_text(encoding="utf-8")
             self.assertNotIn("GIT binary patch", patch_text)
             self.assertIn("image.bin", patch_text)

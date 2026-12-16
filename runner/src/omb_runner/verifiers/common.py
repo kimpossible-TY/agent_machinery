@@ -217,6 +217,10 @@ def _capture_diff_bundle(
     inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = encoded[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", "ignore")
     changed_files = sorted(set(changed_files))
+    paths_bytes = json.dumps(changed_files, ensure_ascii=False, indent=2).encode("utf-8")
+    paths_digest = hashlib.sha256(paths_bytes).hexdigest()
+    paths_file = log_dir / f"changed-files-{scope}-{paths_digest}.json"
+    write_bytes_atomic(paths_file, paths_bytes)
 
     if inline_truncated:
         truncation_banner = (
@@ -232,13 +236,17 @@ def _capture_diff_bundle(
         try:
             jscpd_out = Path(tempfile.mkdtemp(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir))
             candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
-            targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
-            if not targets:
-                targets = [str(repo)]
-            subprocess.run(
-                [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
-            )
+            targets = []
+            for rel in candidate_rels:
+                path = repo / rel
+                if (not path.is_symlink() and path.resolve().is_relative_to(repo_resolved)
+                        and path.is_file()):
+                    targets.append(str(path))
+            if targets:
+                subprocess.run(
+                    [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+                )
             rep = jscpd_out / "jscpd-report.json"
             if rep.is_file():
                 try:
@@ -259,6 +267,7 @@ def _capture_diff_bundle(
         "diff_path": diff_path,
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
+        "paths_file": paths_file,
         "inline_excerpt": inline_excerpt,
         "inline_truncated": inline_truncated,
         "file_truncated": file_truncated,
@@ -399,7 +408,7 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         capture_output=True,
         text=True,
         timeout=30,
-        check=False,
+        env=_pkg().repo_profile.clean_git_env(), check=True,
     )
     if proc.returncode != 0 or not proc.stdout:
         return
@@ -426,7 +435,8 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
             orig_posix = PurePosixPath(orig_rel)
             if not orig_posix.is_absolute() and ".." not in orig_posix.parts:
                 orig_dst = worktree_dir / orig_posix
-                if orig_dst.exists() and not (repo_root / orig_posix).exists():
+                orig_dst.parent.resolve().relative_to(wt_resolved)
+                if not os.path.lexists(repo_root / orig_posix):
                     orig_dst.unlink(missing_ok=True)
 
         rel_posix = PurePosixPath(rel)
@@ -434,18 +444,27 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
             continue
         src = repo_root / rel_posix
         dst = worktree_dir / rel_posix
-        if "D" in xy or not src.exists():
+        src.parent.resolve().relative_to(repo_resolved)
+        dst.parent.resolve().relative_to(wt_resolved)
+        if not os.path.lexists(src):
             dst.unlink(missing_ok=True)
             continue
-        if src.is_symlink() or not src.is_file():
-            continue
-        try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            dst.unlink()
+        if src.is_symlink():
+            target = os.readlink(src)
+            if Path(target).is_absolute():
+                raise ValueError("absolute_link_not_isolated")
             src.resolve().relative_to(repo_resolved)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.parent.resolve().relative_to(wt_resolved)
-        except ValueError:
-            continue
-        shutil.copy2(src, dst)
+            (dst.parent / target).resolve().relative_to(wt_resolved)
+            dst.unlink(missing_ok=True)
+            dst.symlink_to(target)
+        elif src.is_file():
+            shutil.copy2(src, dst)
+        elif not src.is_dir():
+            raise ValueError("unsupported_worktree_entry")
+
 
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
     if not ignored_paths:

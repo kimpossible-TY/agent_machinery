@@ -29,7 +29,7 @@ def _export_unified_test_patch(
     for rel in touched_test_paths:
         old_text = before_texts.get(rel)
         target = worktree_dir / rel
-        new_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
+        new_text = target.read_text(encoding="utf-8", errors="replace") if not target.is_symlink() and target.is_file() else None
         old_lines = old_text.splitlines(keepends=True) if old_text is not None else []
         new_lines = new_text.splitlines(keepends=True) if new_text is not None else []
         fromfile = f"a/{rel}" if old_text is not None else "/dev/null"
@@ -171,19 +171,27 @@ def _run_code_test_isolated(
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     try:
-        _pkg()._create_isolated_worktree(
-            repo_root,
-            worktree_dir,
-            run["current_sha"],
-            copy_ignored_paths=spec.get("copy_ignored_paths") or [],
-        )
+        try:
+            _pkg()._create_isolated_worktree(
+                repo_root,
+                worktree_dir,
+                run["current_sha"],
+                copy_ignored_paths=spec.get("copy_ignored_paths") or [],
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [f"isolated_checkout_failed: {exc}"], "evidence": [],
+                "unverified_items": [role], "next_action": "check worktree inputs and retry",
+            }
+            return [], "done", None
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}
         for rel in before_snap:
             if _pkg()._is_allowed_test_path(rel, test_paths):
                 fp = worktree_dir / rel
-                if fp.is_file():
+                if not fp.is_symlink() and fp.is_file():
                     before_test_texts[rel] = fp.read_text(encoding="utf-8", errors="replace")
 
         prompt = "\n".join([
@@ -193,7 +201,8 @@ def _run_code_test_isolated(
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
             f"워커 변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"변경 파일 목록 앞 200개(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"전체 변경 경로는 {diff_bundle['paths_file']}에서 확인하고 모든 파일을 검수하라.",
             f"허용된 테스트 작성 경로(이 경로 밖은 절대 수정 금지): {json.dumps(test_paths, ensure_ascii=False)}",
             f"기준 검증 명령: {json.dumps(configured_cmds, ensure_ascii=False)}",
             f"diff 요약(git diff --stat):\n{diff_stat}",

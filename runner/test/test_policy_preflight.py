@@ -573,6 +573,13 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(state_machine._select_review_only_candidates({"catalog_path": str(self.catalog)}, {}),
                          ([], "review_catalog_invalid"))
 
+    def test_standalone_schemas_match_selector(self):
+        root = Path(__file__).resolve().parents[2]
+        for filename in ("catalog_schema.py", "readiness_schema.py"):
+            source = (root / "model-selector/src/model_selector" / filename).read_bytes()
+            for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+                self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
+
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
         self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
