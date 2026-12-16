@@ -808,7 +808,7 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                 self.assertEqual(r1["state"], "DONE")
                 self.assertEqual(r1["verification_results"]["code-tester"]["verdict"], "pass")
 
-                for index, target in enumerate(("src/app.py", str(bin_path))):
+                for index, target in enumerate(("src/app.py", "test/test_basic.py", str(bin_path))):
                     rc, result = self._run_cli([
                         "--db", str(db_path), "--state-dir", str(sdir),
                         "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),

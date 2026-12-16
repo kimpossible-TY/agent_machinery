@@ -180,8 +180,8 @@ def _run_egm_docs(
         return [], "retry", None
     if None in resolve_targets() or any(not (egm_root / name).is_file() for name in template_names):
         return invalid_inputs([])
-    # Do not hash the checkout just to wait for quota.
-    if any(lens_candidate(step) is None for step in pending_egm_steps(spec, sub)):
+    # Changed inputs reopen all lenses, even if the old synthesis route is cooling.
+    if any(step != "synth" and lens_candidate(step) is None for step in pending_egm_steps(spec, sub)):
         return [], "no_candidate", None
 
     digest, target_paths, goldfish_ctx_paths, templates = read_inputs()

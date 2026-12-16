@@ -250,6 +250,13 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertIn("src/big_module.py", bundle["changed_files"])
             self.assertIn("src/new_untracked.py", bundle["changed_files"])
             self.assertIn("NEW_UNTRACKED_SENTINEL = True", patch_text)
+            from omb_runner.verifiers.common import review_fingerprint
+            fingerprint = review_fingerprint(run, run_dir, config)
+            self.assertIsNotNone(fingerprint)
+            (repo / "src/new_untracked.py").chmod(0o755)
+            self.assertNotEqual(fingerprint, review_fingerprint(run, run_dir, config))
+            executable = verifiers._capture_diff_bundle(config, run, {"role": "code-reviewer"}, run_dir)
+            self.assertIn("new file mode 100755", Path(executable["diff_path"]).read_text())
             self.assertIn("src/big_module.py", bundle["diff_stat"])
             # Explicit truncation banner emitted for >24 KiB inline excerpt
             self.assertTrue(bundle["inline_truncated"])

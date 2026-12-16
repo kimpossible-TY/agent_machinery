@@ -241,6 +241,14 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.assertEqual(outcome, "done")
         self.assertEqual([(row.profile_id, row.attempt) for row in records], [("review-cheap", 2), ("synthesis", 1)])
 
+    def test_edited_input_reopens_lenses_when_synthesis_is_cooling(self):
+        self.ctx["blocked_quota_groups"] = ["synthesis"]
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(len(self._run_egm()[0]), 2)
+            self.assertEqual(self._run_egm()[0], [])
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("changed")
+            self.assertEqual(len(self._run_egm()[0]), 2)
+
     def test_timed_out_lens_retries_once_and_stays_unverified(self):
         with patch.object(
             verifiers, "_run_fresh_verifier_cli", side_effect=[self._result("timed_out"), self._result()],

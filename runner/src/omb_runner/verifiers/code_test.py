@@ -446,11 +446,15 @@ def _run_code_test_isolated(
                         det_failures.append(f"{log_fmt}_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
             cmd_results.append(rec)
             current = _pkg()._snapshot_worktree_files(worktree_dir)
-            modified = sorted(path for path in before_snap.keys() | current.keys()
-                              if before_snap.get(path) != current.get(path)
-                              and not _pkg()._is_allowed_test_path(path, test_paths))
+            modified = sorted(path for path in after_snap.keys() | current.keys()
+                              if after_snap.get(path) != current.get(path))
             if modified:
+                tests_changed = [path for path in modified if _pkg()._is_allowed_test_path(path, test_paths)]
+                if tests_changed:
+                    return changed_checkout(attempt_records)
                 return reject_product_changes(modified)
+            if inputs(worktree_dir) != expected:
+                return changed_checkout(attempt_records)
 
         if not commands_to_run:
             det_unverified.append(f"{role}:no_test_commands")

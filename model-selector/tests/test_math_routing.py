@@ -205,6 +205,12 @@ class MathRoutingTests(unittest.TestCase):
                                        "--readiness", "snapshot", "--now", "1200"]), 0)
         self.assertEqual(json.loads(output.getvalue())["candidates"], [])
 
+        packet = {"task": self.task, "assessment": first["assessment"], "candidates": first["fallbacks"],
+                  "disabled_profiles": ["unassigned-reviewer"]}
+        with (patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], first["fallbacks"])
+
     def test_cached_math_uses_active_peer_until_primary_recovers(self):
         self.task.update(routing_intent="math")
         def assign(now, profiles):
