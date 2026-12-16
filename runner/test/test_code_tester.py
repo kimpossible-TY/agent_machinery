@@ -104,7 +104,14 @@ class CodeTestIsolatedTests(unittest.TestCase):
             script.chmod(0o755)
             self.assertNotEqual(snap, _snapshot_worktree_files(root))
             patch_file = root / "mode.patch"
-            self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            overrides = {"GIT_DIR": str(root / "foreign.git"), "GIT_WORK_TREE": str(root)}
+            with patch.dict(os.environ, overrides), patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+                self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            git_calls = [call for call in calls.call_args_list if call.args[0][0] == "git"]
+            self.assertEqual([call.args[0][1] for call in git_calls], ["diff", "apply"])
+            for call in git_calls:
+                self.assertTrue(overrides.keys().isdisjoint(call.kwargs["env"]))
+                self.assertGreater(call.kwargs["timeout"], 0)
             script.chmod(0o644)
             subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
             self.assertTrue(script.stat().st_mode & 0o100)
@@ -201,6 +208,7 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 subprocess.run(["git", "commit", "-q", "-m", "add package"], cwd=repo, check=True)
                 rpath = _seed_readiness(root, ["agy-neon-high"])
                 plan_path = root / "plan.json"
+                base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
                 command = "python3 -B -m unittest discover -s tools/pkg/tests -v"
                 plan_path.write_text(json.dumps({
                     "schema_version": 1, "plan_id": "nested", "project_root": str(repo),
@@ -216,6 +224,8 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 test_text = (
                     "import unittest\nfrom pathlib import Path\nclass AnswerTests(unittest.TestCase):\n"
                     "    def test_answer(self):\n"
+                    "        import os\n"
+                    f"        self.assertEqual(os.environ.get('OMB_DIFF_BASE'), {base!r})\n"
                     "        self.assertEqual(Path('tools/pkg/web/app.js').read_text().strip(), 'export const answer = 42;')\n"
                     "    @unittest.skip('optional environment integration')\n"
                     "    def test_optional(self):\n        pass\n"
