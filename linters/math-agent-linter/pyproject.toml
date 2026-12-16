@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "math-agent-linter"
 version = "0.1.0"
-description = "Semantic linter for mathematical Typst notes powered by Gemini Decisions API (gemini-decision-1)."
+description = "Semantic linter for mathematical Typst notes powered by Gemini Decisions API (gemini-decision-2)."
 readme = "SPEC.md"
 requires-python = ">=3.11"
 dependencies = [

@@ -1,4 +1,4 @@
-"""Salsa/Bazel-style Content-Addressed Incremental Evaluation Cache for gemini-decision-1."""
+"""Salsa/Bazel-style Content-Addressed Incremental Evaluation Cache for gemini-decision-2."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ CACHE_SCHEMA_VERSION = "salsa-v1"
 ENV_CACHE_DIR = "MATH_AGENT_LINTER_CACHE_DIR"
 ENV_NO_CACHE = "MATH_AGENT_LINTER_NO_CACHE"
 
+DEFAULT_DECISION_MODEL = "gemini-decision-2"
 DEFAULT_CACHE_FILENAME = "decision_cache.sqlite3"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[3] / ".cache"
 DEFAULT_CACHE_PATH = DEFAULT_CACHE_DIR / DEFAULT_CACHE_FILENAME
@@ -635,7 +636,7 @@ def compute_question_cache_key(
     doc: ParsedDocument,
     spec: QuestionSpec,
     *,
-    model: str = "gemini-decision-1",
+    model: str = DEFAULT_DECISION_MODEL,
     glossary_text: str | None = None,
     rendered: Any | None = None,
     media_blocks: Sequence[Mapping[str, Any]] | None = None,
@@ -668,7 +669,7 @@ def compute_document_cache_keys(
     doc: ParsedDocument,
     questions: Sequence[QuestionSpec],
     *,
-    model: str = "gemini-decision-1",
+    model: str = DEFAULT_DECISION_MODEL,
     glossary_text: str | None = None,
     rendered: Any | None = None,
     media_blocks: Sequence[Mapping[str, Any]] | None = None,

@@ -352,15 +352,15 @@ def test_salsa_cache_invariance_for_lexicon_and_definition_next_p() -> None:
     idx_lex = DocumentDependencyIndex(doc_a_lex)
 
     for q in qs_a:
-        ka = idx_a.compute_key(q, model="gemini-decision-1")
-        klex = idx_lex.compute_key(q, model="gemini-decision-1")
+        ka = idx_a.compute_key(q, model="gemini-decision-2")
+        klex = idx_lex.compute_key(q, model="gemini-decision-2")
         if q.template_id == "P_register_shorthand":
             assert ka != klex
         else:
             assert ka == klex, f"lexicon_summary polluted cache key for {q.template_id}"
 
         if q.block_id in {b.block_id for b in doc_a.blocks if b.kind == "B"}:
-            kb = idx_b.compute_key(q, model="gemini-decision-1")
+            kb = idx_b.compute_key(q, model="gemini-decision-2")
             if q.template_id == "B_definition_rationale":
                 assert ka != kb
             else:

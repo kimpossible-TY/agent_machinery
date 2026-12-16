@@ -1644,7 +1644,7 @@ def build_tagged_text(
     glossary_summary: str = "",
     line_range: tuple[int, int] | None = None,
 ) -> str:
-    """Insert inline [S..]/[B..]/[E..]/[P..]/[V..]/[R..] markers for gemini-decision-1.
+    """Insert inline [S..]/[B..]/[E..]/[P..]/[V..]/[R..] markers for gemini-decision-2.
 
     If `line_range` is provided (1-indexed inclusive), only that slice of `text` is
     rendered into the tagged body (used for `section-check`).

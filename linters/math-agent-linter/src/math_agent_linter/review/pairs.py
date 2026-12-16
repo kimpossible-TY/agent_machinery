@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import random
 
-from .engine import Plan, ReviewError, digest, load_json, read_bytes, select_lines, verdict
+from .engine import validate_review_options, Plan, ReviewError, digest, load_json, read_bytes, select_lines, verdict
 from .evidence import changes
 
 # Distilled preferences, tagged with contributing case numbers for chapter holdout.
@@ -126,6 +126,7 @@ def _consensus(answers, entries):
 
 def compare(before, after, *, before_lines=None, lines=None, seed=None, checks=None,
             profile=None, **options):
+    validate_review_options(**options)
     checks = set(checks or ("strategy", "style", "regression"))
     if checks - {"strategy", "style", "regression"} or profile and "style" not in checks:
         raise ReviewError("Unknown check or style profile without a style check")
@@ -213,6 +214,7 @@ def _metrics(rows):
 
 
 def calibrate_style(path: Path, *, seed=None, **options):
+    validate_review_options(**options)
     pairs = _historical_pairs(path)
     seed = _seed(seed, pairs)
     rng = random.Random(seed)

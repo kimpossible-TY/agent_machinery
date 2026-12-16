@@ -54,18 +54,83 @@ class SemanticTests(unittest.TestCase):
 
 
 class AcceptanceTests(SemanticTests):
+    def test_legacy_selector_can_replay_offline_only(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        saved = self.save("old.json", fixture(preview, {"plan_0": "yes"}))
+        reply = {"model": "gemini-decision-1", "simulation": True, "execution_authorized": False,
+                 "answers": {"plan_0": {"choice": "yes", "confidence": .95}}}
+        with patch.object(semantic.subprocess, "run") as invoke:
+            invoke.side_effect = [
+                semantic.subprocess.CompletedProcess([], 0, stdout=json.dumps(reply).encode()),
+                semantic.subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(reply, simulation=False)).encode()),
+            ]
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
+            self.assertTrue(meta["simulation"])
+            self.assertIsNone(meta["model"])
+            self.assertEqual(answers["plan_0"]["choice"], "yes")
+            invoke.assert_called_once()
+            self.assertIn("--fixture", invoke.call_args.args[0])
+            self.assertNotIn("--expected-model", invoke.call_args.args[0])
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True)
+            self.assertIn("--expected-model", invoke.call_args.args[0])
+            self.assertEqual(meta["status"], "unavailable")
+            self.assertFalse(answers)
+
+    def test_live_report_hash_replays_without_reusing_legacy_checkpoint(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        cache = {"request_sha256": preview["request_sha256"], "response": None}
+        reply = {"model": semantic.DECISION_MODEL, "simulation": False, "execution_authorized": False,
+                 "answers": {"plan_0": {"choice": "yes", "confidence": .95}}}
+        with patch.object(semantic, "_invoke", return_value=reply) as send:
+            live, _ = semantic.assess(self.config, {}, questions, binding={}, live=True, live_cache=cache)
+            send.assert_called_once()
+        self.assertEqual(live["request_sha256"], preview["request_sha256"])
+        self.assertNotEqual(cache["checkpoint_sha256"], live["request_sha256"])
+        saved = self.save("live.json", dict(fixture(preview, {"plan_0": "yes"}), model=live["model"],
+                                            request_sha256=live["request_sha256"]))
+        replay, _ = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
+        self.assertEqual(replay["request_sha256"], live["request_sha256"])
+        self.assertEqual(replay["status"], "evaluated")
+
+    def test_fixture_model_comes_only_from_saved_metadata(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        saved = fixture(preview, {"plan_0": "yes"})
+        for model in (None, "gemini-decision-1", "gemini-decision-2", "manual"):
+            if model:
+                saved["model"] = model
+            path = self.save("replay.json", saved)
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=path)
+            self.assertEqual(meta["status"], "evaluated")
+            self.assertEqual(meta["model"], model)
+            self.assertEqual(answers["plan_0"]["choice"], "yes")
+
+    def test_incompatible_live_selector_is_cached_per_request(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        cache = {}
+        with patch.object(semantic.subprocess, "run") as invoke:
+            invoke.return_value.returncode = 2
+            for reused in (False, True):
+                meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True, live_cache=cache)
+                self.assertEqual(meta["reason"], "incompatible_selector")
+                self.assertEqual(meta["reused"], reused)
+                self.assertFalse(answers)
+            invoke.assert_called_once()
+
     def test_order_changes_invalidate_both_fixture_and_checkpoint(self):
         questions = {key: semantic.question(key, {"yes": "Yes", "no": "No"}) for key in ("a", "b")}
         choices = dict.fromkeys(questions, "yes")
         preview, _ = semantic.assess(self.config, {}, questions, binding={})
         saved = self.save("ordered.json", fixture(preview, choices))
-        response = {"simulation": False, "model": "gemini-decision-1", "execution_authorized": False,
+        response = {"simulation": False, "model": "gemini-decision-2", "execution_authorized": False,
                     "answers": {k: {"choice": v, "confidence": .95} for k, v in choices.items()}}
         for changed in (dict(reversed(list(questions.items()))),
                         {**questions, "a": semantic.question("a", {"no": "No", "yes": "Yes"})}):
             with self.assertRaisesRegex(ValueError, "request_sha256 mismatch"):
                 semantic.assess(self.config, {}, changed, binding={}, decision_file=saved)
-            cache = {}
+            cache = {"request_sha256": preview["request_sha256"], "response": None}
             with patch.object(semantic, "_invoke", return_value=response) as invoke:
                 for packet, reused in ((questions, False), (questions, True), (changed, False)):
                     meta, _ = semantic.assess(self.config, {}, packet, binding={}, live=True, live_cache=cache)
@@ -282,7 +347,7 @@ class EGMSemanticTests(SemanticTests):
         cache = {}
         def check():
             return prioritize(self.search, [hit], self.config, live=True, live_cache=cache)
-        answer = {"model": "gemini-decision-1", "simulation": False, "execution_authorized": False,
+        answer = {"model": "gemini-decision-2", "simulation": False, "execution_authorized": False,
                   "answers": {"egm_0": {"choice": "contradicted", "confidence": .96, "raw": "private"}},
                   "decision_usage": {"total_input_tokens": 521}, "raw": "private"}
         with patch.object(semantic, "_invoke", side_effect=[answer, OSError("private"), answer]) as send:

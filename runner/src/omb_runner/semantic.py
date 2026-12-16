@@ -48,19 +48,31 @@ def question(instructions, criteria):
     return {"type": "choice", "instructions": GUARD + instructions, "criteria": criteria}
 
 
+class AdvisoryVersionError(ValueError):
+    pass
+
+
 def _invoke(config, packet, live):
     # Keep the user's checkout out of the module search path and never put keys,
     # source text or fixtures on the command line. The selector owns transport.
     root = config.model_selector_root.resolve()
-    proc = subprocess.run(
-        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture"],
-        cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
-        env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False,
-    )
+    command = [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture"]
+    options = dict(cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
+                   env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False)
+    # Both adapter versions accept --fixture. Only live calls require a model pin.
+    if live:
+        command.extend(["--expected-model", DECISION_MODEL])
+    proc = subprocess.run(command, **options)
+    if proc.returncode == 2:
+        raise AdvisoryVersionError("incompatible selector")
     if proc.returncode:
         raise ValueError("advisory unavailable")
     return load_json(proc.stdout)
+
+
+DECISION_MODEL = "gemini-decision-2"
+OFFLINE_ADAPTER_MODELS = (DECISION_MODEL, "gemini-decision-1")
 
 
 def assess(config, data, questions, *, binding, live=False, decision_file=None, live_cache=None):
@@ -89,17 +101,24 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
         fixture = load_json(read_file(decision_file, limit=256 * 1024))
         if not isinstance(fixture, dict) or fixture.get("request_sha256") != digest:
             raise ValueError("fixture request_sha256 mismatch")
+        # The offline adapter model is a wire version, not the source of saved answers.
+        fixture_model = fixture.get("model")
+        if not isinstance(fixture_model, str) or not fixture_model.strip() or not fixture_model.isprintable():
+            fixture_model = None
         packet["fixture"] = {"answers": fixture.get("answers")}
     # A verifier may be retried after a timeout or quota pause. Keep only the
     # validated labels and counters in its checkpoint, never the input text.
     cache = live_cache if live else None
-    reused = cache is not None and cache.get("request_sha256") == digest
+    checkpoint_key = canonical_digest({"request": digest, "model": DECISION_MODEL}) if live else None
+    reused = cache is not None and cache.get("checkpoint_sha256") == checkpoint_key
     if cache is not None:
         meta["reused"] = reused
     try:
+        if reused and cache.get("reason") == "incompatible_selector":
+            raise AdvisoryVersionError("incompatible selector")
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
-                or result.get("model") != "gemini-decision-1"
+                or result.get("model") not in ((DECISION_MODEL,) if live else OFFLINE_ADAPTER_MODELS)
                 or result.get("execution_authorized") is not False
                 or not isinstance(result.get("answers"), dict) or result["answers"].keys() != questions.keys()):
             raise ValueError("invalid advisory response")
@@ -118,15 +137,20 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             }
         if cache is not None and not reused:
             cache.clear()
-            cache.update(request_sha256=digest, response={
+            cache.update(checkpoint_sha256=checkpoint_key, response={
                 "simulation": False, "execution_authorized": False, "model": result["model"],
                 "answers": {k: {"choice": v["choice"], "confidence": v["confidence"]}
                             for k, v in result["answers"].items()},
                 "decision_usage": meta.get("decision_usage", {}),
             })
-        return {**meta, "status": "evaluated", "model": result["model"]}, answers
+        return {**meta, "status": "evaluated", "model": result["model"] if live else fixture_model}, answers
+    except AdvisoryVersionError:
+        if cache is not None and not reused:
+            cache.clear()
+            cache.update(checkpoint_sha256=checkpoint_key, response=None, reason="incompatible_selector")
+        return {**meta, "status": "unavailable", "reason": "incompatible_selector"}, {}
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.TimeoutExpired):
         if cache is not None and not reused:
             cache.clear()
-            cache.update(request_sha256=digest, response=None)
+            cache.update(checkpoint_sha256=checkpoint_key, response=None)
         return {**meta, "status": "unavailable"}, {}

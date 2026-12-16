@@ -4,7 +4,7 @@ Covers:
 1. Question generation gating for `P_missing_paragraph_break` and `P_spurious_paragraph_break`.
 2. Decisions API schema compliance, positive phrasing, and zero held-out leakage.
 3. Conjunctive Gate Tier-B integration (quorum in full-subsection vs. strict in `--lines`).
-4. Live `gemini-decision-1` detection on synthetic Typst fixtures (missing break,
+4. Live `gemini-decision-2` detection on synthetic Typst fixtures (missing break,
    spurious break, and clean well-segmented prose).
 """
 
@@ -355,7 +355,7 @@ def test_paragraph_tab_templates_tier_b_quorum_and_strict_scoped_gating() -> Non
 
 
 # ---------------------------------------------------------------------------
-# 4. Live `gemini-decision-1` detection on synthetic Typst fixtures
+# 4. Live `gemini-decision-2` detection on synthetic Typst fixtures
 # ---------------------------------------------------------------------------
 
 

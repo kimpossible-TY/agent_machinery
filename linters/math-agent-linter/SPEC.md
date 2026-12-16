@@ -2,7 +2,7 @@
 
 ## 1. 목적 및 도구 간 역할 경계
 
-`math-agent-linter`는 수학 Typst 노트를 작성하는 AI 에이전트가 저자의 탐색적·동기 중심 서술 스타일과 인지적 가독성 기준을 끝까지 일관되게 유지하도록 **`gemini-decision-1` (Gemini Decisions API)** 기반으로 평가·진단하는 의미론적 Linter다.
+`math-agent-linter`는 수학 Typst 노트를 작성하는 AI 에이전트가 저자의 탐색적·동기 중심 서술 스타일과 인지적 가독성 기준을 끝까지 일관되게 유지하도록 **`gemini-decision-2` (Gemini Decisions API)** 기반으로 평가·진단하는 의미론적 Linter다.
 
 * **원본 집필 스타일 기준서**: [TARGET_WRITING_STYLE.md](./TARGET_WRITING_STYLE.md) (기존 `SKILL.md`에서 저장소 루트 스킬 혼동을 막기 위해 개명)
 * **`typst-linter`와의 엄격한 경계** (`../typst-linter`):
@@ -35,7 +35,7 @@
 
 ## 3. 운영 워크플로우 (독립 수학 집필 4단계 게이트 — `omb-runner` 완전 분리)
 
-`gemini-decision-1`의 제로 출력 토큰 비용(\$0 output tokens)과 ~200ms 응답 속도를 살려, `omb-runner`와 완전히 분리된 경량 수학 전용 게이트로 운영한다.
+`gemini-decision-2`의 제로 출력 토큰 비용(\$0 output tokens)과 ~200ms 응답 속도를 살려, `omb-runner`와 완전히 분리된 경량 수학 전용 게이트로 운영한다.
 
 1. **Stage 1 — `section-check` (소절 `===` 작성 직후 실시간 텍스트 게이트)**:
    * **입력**: 방금 작성한 소절 `.typ` 블록 태깅 텍스트 + 앞선 소절들에서 확정된 핵심 용어·기호 목록 요약 + 파일 내/카탈로그 참조 원문 (PDF 컴파일 생략).
@@ -65,8 +65,8 @@
 * `[R01]..[Rnn]`: `@label`, `#(s.ref)("...")`, `#project-ref(...)` 인용 문장과 실제 해석된 타겟 원문(`[Target_R01]`) 쌍
 * `[V01]..[Vnn]`: `mannot-scope` / `local-scope-annotations`, `#flowbox`, `#figure`(CeTZ / Fletcher) 시각 블록 (멀티모달 모드에서는 매칭된 페이지/크롭 이미지 첨부)
 
-### 4.2 `gemini-decision-1` API 호출 규격
-* **엔드포인트**: `google-genai >= 3.2.0`, `http_options={"api_version": "v1beta"}`, `client.decisions.create(model="gemini-decision-1", ...)`
+### 4.2 `gemini-decision-2` API 호출 규격
+* **엔드포인트**: `google-genai >= 3.2.0`, `http_options={"api_version": "v1beta"}`, `client.decisions.create(model="gemini-decision-2", ...)`
 * **문항 키 규칙**: `"{BlockID}__{TemplateID}"` (예: `E08__spatial_deixis_prose`, 정규식 `[A-Za-z0-9_-]{1,64}` 준수, 요청당 최대 1,000문항 이내; 초과 시 소절 묶음으로 자동 분할).
 * **지시문(`instructions`) 작성 절대 원칙**:
   1. 모델은 문항 키를 볼 수 없으므로 `instructions` 본문 안에 반드시 평가 대상 블록 태그(예: `"In equation block [E08] and its surrounding sentences..."`)를 명시한다.
@@ -217,7 +217,7 @@
 * **Phase 0 (완료)**: 본 `SPEC.md`로 데이터 계약, 역할 경계, 2단계 워크플로우, 전체 문항 카탈로그 확정.
 * **Phase 1 (4트랙 병렬 구현 — 파일 비중첩)**:
   1. **Track 1 (`src/math_agent_linter/parser/`)**: `.typ` AST 블록 분할·태거(`[S]`, `[B]`, `[E]`, `[P]`, `[R]`, `[V]`), 로컬/프로젝트 참조 원문 리졸버, 정량 밀도 계산기.
-  2. **Track 2 (`src/math_agent_linter/engine/`)**: `gemini-decision-1` 배치 빌더·클라이언트(`section-check` / `document-check`), Typst PDF/이미지 렌더 파이프라인, 점수 집계 및 처방 생성기.
+  2. **Track 2 (`src/math_agent_linter/engine/`)**: `gemini-decision-2` 배치 빌더·클라이언트(`section-check` / `document-check`), Typst PDF/이미지 렌더 파이프라인, 점수 집계 및 처방 생성기.
   3. **Track 3 (`test/benchmark/`)**: `Partial_Differential_Equations` 3장(Gold Positive) vs `4.1.typ`(Hard Negative 결함 구간 라벨링 + 합성 교란 케이스) 벤치마크 러너 및 분리 마진 리포터.
   4. **Track 4 (`TARGET_WRITING_STYLE.md`)**: 2.2절의 인지 피로 최소화 규칙(공간 지시 산문 금지 및 `mannot` 대체, 산문 대수 금지, 어휘 고정, 시각화 1:1 대응 및 도표 누락 기준)을 집필 가이드 본문에 통합.
 * **Phase 2 (단일 수렴 보정)**:
@@ -253,6 +253,9 @@ when checking a specific line window.
 - `impact --repo-root BOOK`은 현재 정리문과 옛 위키의 차이를 찾아 직접 인용을 검수한다. 간접 인용은 후속 검토용이다.
 - `calibrate-style --cases FILE`은 2026년 12월 12일의 편집 25건 중 사전 확인한 원문과 수정문 9쌍만 사용한다. 해당 장에 근거한 문체 기준을 제외하고 두 방향에서 평가한다.
 
-기본 동작은 미리보기다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
+기본 동작은 미리보기다. 오프라인 미리보기에서만 `--preview-model`로 과거 모델의 요청을 재구성할 수 있다. `--decision-file`에 모델이 없으면 현재 모델부터 과거 모델까지 요청 해시가 일치하는 버전을 찾는다. 일치하는 버전이 없으면 재생을 거부한다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
 
 [실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)
+
+`review` 하위 명령의 선택형 응답 검증과 일반 검사의 차이는
+[용도별 확률 합 허용 오차](../../runner/SEMANTIC_REVIEWS.md#선택형-응답의-확률-합-허용-오차)를 참조한다.

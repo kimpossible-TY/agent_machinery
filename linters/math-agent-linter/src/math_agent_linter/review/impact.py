@@ -10,7 +10,7 @@ import re
 from ..math_wiki import inspect_cards, read_project_file, read_project_wiki
 from ..parser.blocks import LineIndex, extract_blocks, parse_macro_call
 from ..parser.references import _SKIP_DIRS, _scan_label_definitions, _scan_reference_occurrences
-from .engine import Plan, ReviewError, digest, read_bytes, verdict
+from .engine import validate_review_options, Plan, ReviewError, digest, read_bytes, verdict
 from .evidence import changes as text_changes
 
 CHANGE = {
@@ -180,6 +180,7 @@ def _enqueue(plan, card, change, sites):
 
 
 def impact(root: Path, *, baseline=None, labels=(), include_aliases=False, offset=0, limit=20, **options):
+    validate_review_options(**options)
     root = root.resolve(strict=True)
     if not root.is_dir() or not 1 <= limit <= 20 or offset < 0:
         raise ReviewError("Select a project directory, a nonnegative offset and a limit from 1 to 20")

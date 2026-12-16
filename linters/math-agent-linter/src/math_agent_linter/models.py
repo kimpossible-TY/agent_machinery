@@ -80,7 +80,7 @@ class QuestionSpec(BaseModel):
 
 
 class DecisionAnswer(BaseModel):
-    """Normalized answer returned by gemini-decision-1 for one QuestionSpec."""
+    """Normalized answer returned by gemini-decision-2 for one QuestionSpec."""
 
     key: str
     qtype: QuestionType
