@@ -152,6 +152,19 @@ def _make_design_acceptance_plan(root: Path, cases: list[dict], features: list[d
     return path
 
 
+class GuiRetryTests(unittest.TestCase):
+    def test_modified_checkout_cannot_be_retried(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.common import gui_attempt_status
+        for status in ("quota_429", "auth_error", "transient_error"):
+            with patch("omb_runner.verifiers._record_quota_or_auth") as feedback:
+                args = (None, "run", {}, "gui", {"id": "worker"}, SimpleNamespace(status=status), 1000)
+                self.assertEqual(gui_attempt_status(*args, {}, {"changed": "hash"}), (["changed"], False))
+                self.assertEqual(feedback.called, status != "transient_error")
+                self.assertEqual(gui_attempt_status(*args, {}, {}), ([], True))
+
+
 class GuiBackendsUnitTest(unittest.TestCase):
     def test_receipt_requires_successful_action_and_post_action_observation(self):
         for backend, key, observe in (("cua", "tool", "get_window_state"),

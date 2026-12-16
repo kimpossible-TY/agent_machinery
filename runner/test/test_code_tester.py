@@ -67,6 +67,27 @@ class CodeTestIsolatedTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_patch_roundtrip_preserves_link_targets(self):
+        from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("old", "new"):
+                (root / name).mkdir()
+            link = root / "link"
+            link.symlink_to("old")
+            before = {"link": _test_entry(link)}
+            link.unlink()
+            link.symlink_to("new")
+            (root / "added").symlink_to("missing")
+            patch_file = root / "changes.patch"
+            self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            link.unlink()
+            link.symlink_to("old")
+            (root / "added").unlink()
+            subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
+            self.assertEqual(link.readlink(), Path("new"))
+            self.assertEqual((root / "added").readlink(), Path("missing"))
+
     def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
         for sub in ("test", "tests", "__tests__"):
             with self.subTest(sub=sub):

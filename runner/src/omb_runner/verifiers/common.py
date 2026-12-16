@@ -314,6 +314,18 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         finished_at=finished_at,
     )
 
+def gui_attempt_status(config, run_id, ctx, role, cand, res, finished_at, before, after):
+    """Record provider feedback, but never retry over a modified checkout."""
+    changed = [path for path in sorted(before.keys() | after.keys()) if before.get(path) != after.get(path)]
+    if res.status in ("quota_429", "auth_error"):
+        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
+    elif res.status == "transient_error" and not changed:
+        record_transient_failure(ctx, role, cand)
+    else:
+        return changed, False
+    return changed, not changed
+
+
 def record_transient_failure(ctx, role, cand):
     retries = ctx.setdefault("verifier_transient_retries", {})
     key = f"{role}:{cand['id']}"
