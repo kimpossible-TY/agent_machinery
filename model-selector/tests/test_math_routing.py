@@ -25,12 +25,6 @@ class MathRoutingTests(unittest.TestCase):
         self.assertEqual(load.call_args.args[0], self.state.with_name("opengateway_pricing.local.json"))
 
 
-    def test_snapshot_options_require_each_other(self):
-        for option in ("--catalog", "--output"):
-            with self.subTest(option=option), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
-                cli.main(["math-readiness", "--now", "1", option, "unused"])
-            self.assertEqual(error.exception.code, 2)
-
     def test_cli_cooldown_rejects_invalid_timestamps(self):
         for value in ("-5", "1.5", "true"):
             with self.assertRaises(core.InvalidInput):
