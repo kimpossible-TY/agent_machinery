@@ -497,6 +497,8 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(rc_q, 10)
         sum_q = json.loads(out_q)
         self.assertEqual(sum_q["state"], "PAUSED_QUOTA")
+        self.assertIsNone(sum_q["routing"]["active_candidate"])
+        self.assertIsNotNone(sum_q["routing"]["last_dispatched_candidate"])
         self.assertEqual(sum_q["pause_reason"], "quota_exhausted")
         self.assertEqual(sum_q["resume_after"], 1_700_000_120)
         # Readiness file automatically created/updated by model-selector

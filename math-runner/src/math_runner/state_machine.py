@@ -72,21 +72,6 @@ def _skill_paths(config: MathRunnerConfig) -> dict[str, str]:
     }
 
 
-def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any] | None]:
-    candidates = ctx.get("candidates") or []
-    start = int(ctx.get("active_candidate_idx") or 0)
-    blocked_groups = set(ctx.get("blocked_quota_groups") or [])
-    disabled_profiles = set(ctx.get("disabled_profiles") or [])
-    for idx in range(start, len(candidates)):
-        cand = candidates[idx]
-        if cand["quota_group"] in blocked_groups:
-            continue
-        if cand["id"] in disabled_profiles:
-            continue
-        return idx, cand
-    return None, None
-
-
 def _refresh_default_candidates(config, run_dir, ctx, now):
     """Refresh automatic catalog choices without restarting an authoring or repair step."""
     request = ctx["routing_request"]
@@ -916,6 +901,7 @@ def _execute_cli_with_boundary(
         return "committed", committed
 
     ctx.pop("question_worker", None)
+    ctx["last_dispatched_candidate"] = dict(cand)
     attempt = store.next_attempt_number(conn, run_id, step_name)
     resume_sid = (
         (ctx.get("resume_sessions") or {}).get(cand["id"])
@@ -1258,6 +1244,7 @@ def _execute_aci_repair_step(
     step_sub = ctx.get("active_repair_subsection") or "scope"
     step_name = f"{step_prefix}:{step_sub}"
     ctx.pop("question_worker", None)
+    ctx["last_dispatched_candidate"] = dict(cand)
     attempt = store.next_attempt_number(conn, run_id, step_name)
 
     old_text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
@@ -2714,10 +2701,11 @@ def build_summary(
     rdir = config.state_dir / "runs" / run_id
     step_rows = store.list_step_attempts(conn, run_id)
 
-    idx, active_cand = _pick_next_candidate(ctx)
-    if active_cand is None and ctx.get("candidates"):
-        cands = ctx["candidates"]
-        active_cand = cands[min(int(ctx.get("active_candidate_idx") or 0), len(cands) - 1)]
+    idx = ctx.get("active_candidate_idx")
+    candidates = ctx.get("candidates") or []
+    active_cand = None
+    if run["state"] not in {"PAUSED_QUOTA", "BLOCKED"} and isinstance(idx, int) and 0 <= idx < len(candidates):
+        active_cand = candidates[idx]
 
     concise_attempts = [
         {
@@ -2751,6 +2739,7 @@ def build_summary(
         "routing": {
             "mode": ctx.get("routing_mode"),
             "active_candidate": active_cand,
+            "last_dispatched_candidate": ctx.get("last_dispatched_candidate"),
             "candidate_count": len(ctx.get("candidates") or []),
             "blocked_quota_groups": ctx.get("blocked_quota_groups") or [],
         },

@@ -139,6 +139,8 @@ def normalize_verification_specs(
         if not isinstance(role, str) or not role.strip():
             raise VerifierSpecError("verifier_role_must_be_nonempty_string")
         role = role.strip()
+        if ":" in role:
+            raise VerifierSpecError("verifier_role_contains_step_separator")
         if role in seen:
             raise VerifierSpecError(f"duplicate_verifier_role:{role}")
         seen.add(role)

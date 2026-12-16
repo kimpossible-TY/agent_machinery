@@ -18,6 +18,10 @@ from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification
 
 
 class EgmLensProfilesTest(unittest.TestCase):
+    def test_role_cannot_alias_deep_step(self):
+        with self.assertRaisesRegex(VerifierSpecError, "step_separator"):
+            normalize_verification_specs(raw_specs=[{"role": "audit"}, {"role": "audit:finder1"}])
+
     def setUp(self):
         self.enterContext(patch("omb_runner.verifiers.egm_docs.review_fingerprint", return_value="tree"))
         tmp = TemporaryDirectory()
