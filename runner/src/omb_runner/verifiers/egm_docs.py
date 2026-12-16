@@ -130,8 +130,11 @@ def _run_egm_docs(
     template_names = {name for lens in lenses for name in EGM_LENS_MAP[lens] if name}
     template_names.add("agents/synthesizer.md")
 
+    def resolve_targets():
+        return [_pkg()._resolve_repo_relative_file(repo, rel) for rel in spec["target_files"]]
+
     def read_inputs():
-        targets = [_pkg()._resolve_repo_relative_file(repo, rel) for rel in spec["target_files"]]
+        targets = resolve_targets()
         if None in targets:
             return None, [], [], {}
         try:
@@ -168,6 +171,8 @@ def _run_egm_docs(
                      if _matches_revision(report, run, ctx)}
     substeps[role] = sub
     ctx["verifier_substeps"] = substeps
+    if None in resolve_targets() or any(not (egm_root / name).is_file() for name in template_names):
+        return invalid_inputs([])
     # Do not hash the checkout just to wait for quota.
     if any(lens_candidate(step) is None for step in pending_egm_steps(spec, sub)):
         return [], "no_candidate", None

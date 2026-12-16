@@ -260,6 +260,12 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.assertEqual(spec["lens_profiles"]["synth"], "synthesis")
         self.assertEqual(spec["selection"], self.raw_spec["selection"])
 
+    def test_missing_document_precedes_cooldown(self):
+        self.ctx["blocked_quota_groups"] = [row["quota_group"] for row in self.ctx["candidates"]]
+        (Path(self.run_row["repo_root"]) / "guide.md").unlink()
+        self.assertEqual(self._run_egm()[1], "done")
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
+
     def test_deleted_context_preserves_lens_attempts(self):
         self.raw_spec.update(lenses=["comprehension"], lens_profiles={})
         def remove_context(*args, **kwargs):

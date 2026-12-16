@@ -608,6 +608,9 @@ def resolve_routing_candidates(
         chosen_effort = explicit_effort or base["effort"]
         chosen_group = base["quota_group"]
         chosen_id = base["id"]
+        if (chosen_model, chosen_effort) != (base["model"], base["effort"]):
+            identity = json.dumps([cli, chosen_model, chosen_effort]).encode()
+            chosen_id += "-" + hashlib.sha256(identity).hexdigest()[:24]
 
         # Match catalog profile metadata (id / quota_group) when model matches catalog
         if catalog_path and Path(catalog_path).is_file():
@@ -618,6 +621,8 @@ def resolve_routing_candidates(
                         (model and p.get("model") == model) or (not model and p.get("model") == chosen_model)
                     ):
                         chosen_group = str(p.get("quota_group") or chosen_group)
+                        if explicit_effort and explicit_effort != p.get("effort"):
+                            continue
                         chosen_id = str(p.get("id") or chosen_id)
                         if not explicit_effort and p.get("effort"):
                             chosen_effort = str(p["effort"])

@@ -647,7 +647,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
     if progress is not None:
         # Classify only parent provider events. A finding may quote an API error.
-        combined_tail = progress.provider_error or ""
+        startup_error = stderr_tail if not progress.session_id and not stdout_tail.strip() else ""
+        combined_tail = progress.provider_error or startup_error
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):

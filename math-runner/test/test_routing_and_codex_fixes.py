@@ -204,6 +204,16 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                              (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
             self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
 
+    def test_direct_profiles_separate_auth_but_share_quota(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        def choose(**options):
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=1000,
+                                              catalog_path=str(self.case_dir / "missing"), **options)["candidates"][0]
+        profiles = [choose(), choose(cli="codex", model="custom"), choose(cli="codex", effort="low")]
+        self.assertEqual(len({p["id"] for p in profiles}), 3)
+        self.assertEqual({p["quota_group"] for p in profiles}, {"chatgpt-primary"})
+
     def test_catalogless_worker_observes_cooldowns_before_dry_run(self):
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
         result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
