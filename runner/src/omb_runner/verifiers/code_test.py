@@ -1,5 +1,5 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
-import difflib
+import tempfile
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -19,37 +19,51 @@ def _pkg():
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return _pkg().repo_profile.match_posix_glob(rel_posix, patterns)
 
-def _export_unified_test_patch(
-    before_texts: dict[str, str],
-    worktree_dir: Path,
-    touched_test_paths: list[str],
-    patch_path: Path,
-) -> bool:
-    chunks: list[str] = []
-    for rel in touched_test_paths:
-        old_text = before_texts.get(rel)
-        target = worktree_dir / rel
-        new_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-        old_lines = old_text.splitlines(keepends=True) if old_text is not None else []
-        new_lines = new_text.splitlines(keepends=True) if new_text is not None else []
-        fromfile = f"a/{rel}" if old_text is not None else "/dev/null"
-        tofile = f"b/{rel}" if new_text is not None else "/dev/null"
-        diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile))
-        if diff_lines:
-            header = [f"diff --git a/{rel} b/{rel}\n"]
-            if old_text is None and new_text is not None:
-                header.append("new file mode 100644\n")
-            elif old_text is not None and new_text is None:
-                header.append("deleted file mode 100644\n")
-            body = "".join(header) + "".join(diff_lines)
-            if not body.endswith("\n"):
-                body += "\n\\ No newline at end of file\n"
-            chunks.append(body)
-    if not chunks:
-        patch_path.unlink(missing_ok=True)
-        return False
-    patch_path.write_text("".join(chunks), encoding="utf-8")
-    return True
+def _test_entry(path: Path):
+    if path.is_symlink():
+        return ("link", os.readlink(path))
+    if path.is_file():
+        return ("executable" if path.stat().st_mode & 0o100 else "file", path.read_bytes())
+    return None
+
+
+def _export_unified_test_patch(before_entries, worktree_dir, touched_test_paths, patch_path):
+    """Let Git encode file modes, links, binary data and missing final newlines."""
+    patch_path.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for side in ("a", "b"):
+            (root / side).mkdir()
+        for rel in touched_test_paths:
+            path = worktree_dir / rel
+            if not path.is_relative_to(worktree_dir) or ".." in Path(rel).parts:
+                raise ValueError("invalid_test_path")
+            # A directory may have been replaced by a link or a regular file.
+            replaced = any(parent.is_symlink() or parent.is_file()
+                           for parent in path.parents if parent != worktree_dir and parent.is_relative_to(worktree_dir))
+            after = None if replaced else _test_entry(path)
+            for side, entry in (("a", before_entries.get(rel)), ("b", after)):
+                if entry is None:
+                    continue
+                dest = root / side / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                kind, data = entry
+                if kind == "link":
+                    dest.symlink_to(data)
+                else:
+                    dest.write_bytes(data)
+                    dest.chmod(0o755 if kind == "executable" else 0o644)
+        diff = subprocess.run(
+            ["git", "diff", "--no-index", "--no-prefix", "--no-ext-diff", "--no-textconv",
+             "--binary", "--no-renames", "--", "a", "b"], cwd=root, capture_output=True,
+        )
+        if diff.returncode == 0:
+            return False
+        if diff.returncode != 1 or not diff.stdout:
+            raise RuntimeError("test_patch_export_failed")
+        patch_path.write_bytes(diff.stdout)
+        return True
+
 
 def _run_isolated_tester_cli(
     config: RunnerConfig,
@@ -187,12 +201,8 @@ def _run_code_test_isolated(
             return [], "done", None
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
-        before_test_texts: dict[str, str] = {}
-        for rel in before_snap:
-            if _pkg()._is_allowed_test_path(rel, test_paths):
-                fp = worktree_dir / rel
-                if fp.is_file():
-                    before_test_texts[rel] = fp.read_text(encoding="utf-8", errors="replace")
+        before_entries = {rel: _test_entry(worktree_dir / rel) for rel in before_snap
+                          if _pkg()._is_allowed_test_path(rel, test_paths)}
 
         prompt = "\n".join([
             "역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.",
@@ -294,7 +304,7 @@ def _run_code_test_isolated(
 
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
-            patch_written = _pkg()._export_unified_test_patch(before_test_texts, worktree_dir, tester_test_changes, patch_path)
+            patch_written = _pkg()._export_unified_test_patch(before_entries, worktree_dir, tester_test_changes, patch_path)
         if not patch_written:
             patch_path.unlink(missing_ok=True)
 

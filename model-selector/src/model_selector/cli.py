@@ -177,27 +177,32 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment,
                                          fallback_ids=fallback_ids)
             if selected not in current:
-                # Automatic math dispatch can reuse any still-authorized peer.
-                # Keep the SQLite assignment immutable, including the original rank order.
-                if current and not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
-                    pool = [selected, *result["fallbacks"]]
-                    primary = current[0]
-                    rotated = {**result, "reused": True, "assessment": assessment,
-                               "selection": primary, "fallbacks": [c for c in pool if c != primary],
-                               "candidate_order": result.get("candidate_order", [c["id"] for c in pool])}
-                    return _available_assignment(rotated, task, catalog, raw_catalog, readiness, now, digest)
-                if readiness and (task.get("requested_profile") or assignment_intent(task, catalog, assessment) == "math"):
+                pin = task.get("requested_profile")
+                if readiness and (pin or assignment_intent(task, catalog, assessment) == "math"):
                     pool = [selected, *result["fallbacks"]]
                     cooling = _deadlines(readiness, pool, now)
-                    if cooling:
-                        recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
-                        peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
-                        if task.get("requested_profile"):
-                            peers = [c for c in peers if c == selected]
-                        resets = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
-                        if resets:
-                            return {"task_id": task["task_id"], "status": "unavailable",
-                                    "reason_codes": ["stored_assignment_cooling"], "quota_resets": resets}
+                    recovered = (resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
+                                 if cooling else catalog)
+                    peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
+                    if pin:
+                        peers = [c for c in peers if c == selected]
+                    elif selected not in peers:
+                        # An auth outage can restore a regular authorized peer, never initiate paid failover.
+                        state = readiness["profiles"].get(selected["id"], {})
+                        regular = {p["id"] for p in catalog["profiles"] if not p.get("fallback_only")}
+                        peers = [c for c in peers if c["id"] in regular and state.get("availability") == "unavailable"]
+                    ready = [c for c in current if c in peers]
+                    if ready:
+                        primary = ready[0]
+                        rotated = {**result, "reused": True, "assessment": assessment,
+                                   "selection": primary, "fallbacks": [c for c in pool if c in peers and c != primary],
+                                   "candidate_order": [pid for pid in result.get("candidate_order", [c["id"] for c in pool])
+                                                       if any(c["id"] == pid for c in peers)]}
+                        return _available_assignment(rotated, task, catalog, raw_catalog, readiness, now, digest)
+                    resets = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
+                    if resets:
+                        return {"task_id": task["task_id"], "status": "unavailable",
+                                "reason_codes": ["stored_assignment_cooling"], "quota_resets": resets}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             return _available_assignment({**result, "reused": True, "assessment": assessment},
                                          task, catalog, raw_catalog, readiness, now, digest)

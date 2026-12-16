@@ -228,6 +228,9 @@ class CliRunnerTests(unittest.TestCase):
             result, _ = run_case(root, [start, *reply({"bad": True})], (), stop=False, early=True)
             self.assertEqual(result.status, "invalid_output")
             self.assertNotEqual(result.error_detail, "egm_required_jobs_unverified")
+            result, _ = run_case(root, [start, *reply({"bad": True})], ("check docs",),
+                                 stop=False, early=True, startup_error="429 Retry-After: 30")
+            self.assertEqual(result.error_detail, "egm_required_jobs_unverified")
             result, _ = run_case(root, [{"structured_output": report}], (), stop=False, early=True)
             self.assertEqual(result.structured_output, report)
             result, _ = run_case(root, [{"structured_output": report}], ("check docs",), stop=False, early=True)

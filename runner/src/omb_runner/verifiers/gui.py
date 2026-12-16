@@ -7,7 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import capture_review_diff, _matches_revision, record_transient_failure
+from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import gui_backends, store
 
 def _pkg():
@@ -689,11 +689,9 @@ def _run_gui_verify(
     after_snap = _pkg()._snapshot_worktree_files(repo_root)
     attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
-        return attempt_records, "retry", None
-    if res.status == "transient_error":
-        record_transient_failure(ctx, role, cand)
+    modified_repo_paths, retry = gui_attempt_status(
+        config, run_id, ctx, role, cand, res, finished_at, before_snap, after_snap)
+    if retry:
         return attempt_records, "retry", None
 
     if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
@@ -707,6 +705,10 @@ def _run_gui_verify(
             "unverified_items": [role],
             "next_action": "inspect GUI verifier CLI logs",
         }
+        if modified_repo_paths:
+            results[role]["verdict"] = "unverified"
+            results[role]["findings"].append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
+            results[role]["unverified_items"].append(f"{role}:repo_immutability")
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
@@ -717,11 +719,6 @@ def _run_gui_verify(
     llm_verdict = out.get("verdict", "unverified")
 
     # Hard Gate 1: Repo immutability check
-    modified_repo_paths: list[str] = []
-    for rel in sorted(set(before_snap.keys()) | set(after_snap.keys())):
-        if before_snap.get(rel) != after_snap.get(rel):
-            modified_repo_paths.append(rel)
-
     hard_unverified = False
     if modified_repo_paths:
         hard_unverified = True
