@@ -57,8 +57,7 @@ def _invoke(config, packet, live):
     # source text or fixtures on the command line. The selector owns transport.
     root = config.model_selector_root.resolve()
     proc = subprocess.run(
-        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture",
-         "--expected-model", DECISION_MODEL],
+        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", *(["--live", "--expected-model", DECISION_MODEL] if live else ["--fixture"])],
         cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
         env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False,
@@ -111,7 +110,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     try:
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
-                or result.get("model") != DECISION_MODEL
+                or result.get("model") not in ((DECISION_MODEL,) if live else (DECISION_MODEL, "gemini-decision-1"))
                 or result.get("execution_authorized") is not False
                 or not isinstance(result.get("answers"), dict) or result["answers"].keys() != questions.keys()):
             raise ValueError("invalid advisory response")

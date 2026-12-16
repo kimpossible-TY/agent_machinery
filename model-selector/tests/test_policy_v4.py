@@ -186,6 +186,7 @@ class AdvisoryTests(unittest.TestCase):
 
     def test_mismatched_model_does_not_send(self):
         with patch.object(advisory, "send_request") as send:
+            self.assertEqual(advisory.main(["--live"]), 2)
             self.assertEqual(advisory.main(["--live", "--expected-model", "obsolete"]), 2)
             send.assert_not_called()
 

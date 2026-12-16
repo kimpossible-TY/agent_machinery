@@ -54,6 +54,25 @@ class SemanticTests(unittest.TestCase):
 
 
 class AcceptanceTests(SemanticTests):
+    def test_legacy_selector_can_replay_offline_only(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        preview, _ = semantic.assess(self.config, {}, questions, binding={})
+        saved = self.save("old.json", fixture(preview, {"plan_0": "yes"}))
+        reply = {"model": "gemini-decision-1", "simulation": True, "execution_authorized": False,
+                 "answers": {"plan_0": {"choice": "yes", "confidence": .95}}}
+        with patch.object(semantic.subprocess, "run") as invoke:
+            invoke.return_value.returncode = 0
+            invoke.return_value.stdout = json.dumps(reply).encode()
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
+            self.assertTrue(meta["simulation"])
+            self.assertEqual(answers["plan_0"]["choice"], "yes")
+            self.assertNotIn("--expected-model", invoke.call_args.args[0])
+            invoke.return_value.stdout = json.dumps(dict(reply, simulation=False)).encode()
+            meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True)
+            self.assertIn("--expected-model", invoke.call_args.args[0])
+            self.assertEqual(meta["status"], "unavailable")
+            self.assertFalse(answers)
+
     def test_order_changes_invalidate_both_fixture_and_checkpoint(self):
         questions = {key: semantic.question(key, {"yes": "Yes", "no": "No"}) for key in ("a", "b")}
         choices = dict.fromkeys(questions, "yes")
