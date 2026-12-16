@@ -206,6 +206,16 @@ def _run_code_test_isolated(
 
     ignored = spec.get("copy_ignored_paths") or []
 
+    def at_candidate():
+        try:
+            head = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=worktree_dir,
+                env=_pkg().repo_profile.clean_git_env(), timeout=30, text=True,
+            )
+            return head.strip() == run["current_sha"]
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return False
+
     def inputs(root):
         try:
             return ignored_snapshot(root, ignored)
@@ -246,7 +256,7 @@ def _run_code_test_isolated(
                 "unverified_items": [role], "next_action": "check worktree inputs and retry",
             }
             return [], "done", None
-        if (review_fingerprint(run, run_dir, config) != fingerprint
+        if (not at_candidate() or review_fingerprint(run, run_dir, config) != fingerprint
                 or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
             return changed_checkout(attempt_records)
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
@@ -288,7 +298,7 @@ def _run_code_test_isolated(
             return attempt_records, "retry", None
 
         observed = inputs(worktree_dir)
-        if observed is None:
+        if not at_candidate() or observed is None:
             return changed_checkout(attempt_records)
         after_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
@@ -419,9 +429,12 @@ def _run_code_test_isolated(
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
             c_code, timed_out = _pkg().integrations.run_verification_command(
-                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, login=False,
-                timeout_sec=config.default_gate_timeout_sec, env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
+                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, posix_shell=True,
+                timeout_sec=config.default_gate_timeout_sec,
+                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
             )
+            if not at_candidate():
+                return changed_checkout(attempt_records)
             rec: dict = {
                 "command": cmd,
                 "exit_code": c_code,
@@ -461,7 +474,7 @@ def _run_code_test_isolated(
         if not commands_to_run:
             det_unverified.append(f"{role}:no_test_commands")
 
-        if (review_fingerprint(run, run_dir, config) != fingerprint
+        if (not at_candidate() or review_fingerprint(run, run_dir, config) != fingerprint
                 or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
             return changed_checkout(attempt_records)
         out = dict(res.structured_output)
