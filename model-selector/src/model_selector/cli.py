@@ -220,7 +220,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 status = route(task, recovered, response)["status"]
                 if status == "needs_decision":
                     risk = floors.assess(task)
-                    minimum = max(risk["impact"], risk["complexity"])
+                    minimum = max(1, risk["impact"], risk["complexity"])
                     if not any(c["capability_tier"] >= minimum for c in eligible(task, recovered)):
                         continue
                 if status in ("assigned", "needs_decision"):
@@ -478,9 +478,11 @@ def main(argv=None):
             )
             print(json.dumps({"status": "ok", "schema_version": 1, "updated_at": updated["updated_at"]}, ensure_ascii=False, indent=2))
             return 0
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error):
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         # Avoid echoing JSON inputs, paths, or upstream responses into bot transcripts.
-        print(json.dumps({"status": "error", "reason_codes": ["invalid_input_state_or_provider_failure"]}))
+        busy = args.command == "update-readiness" and isinstance(exc, TimeoutError) and str(exc) == "readiness_lock_timeout"
+        reason = "readiness_lock_timeout" if busy else "invalid_input_state_or_provider_failure"
+        print(json.dumps({"status": "error", "reason_codes": [reason]}))
         return 1
 
 

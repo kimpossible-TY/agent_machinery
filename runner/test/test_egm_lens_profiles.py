@@ -276,6 +276,24 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.assertEqual((len(records), outcome), (1, "done"))
         self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
 
+    def test_changed_document_reopens_delegation_before_pinned_synthesis(self):
+        self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")
+        self.raw_spec.pop("profile")
+        self.raw_spec.update(lenses=["comprehension"], lens_profiles={"synth": "synthesis"},
+                             selection={"allowed_tiers": [2, 3], "required_tools": ["shell"]})
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": self.ctx["candidates"]}}
+        self.ctx.update(fixed_review_profiles={c["id"]: c for c in self.ctx["candidates"]},
+                        fixed_review_catalog=self.ctx["catalog_path"],
+                        fixed_lens_eligible={"docs-auditor": ["synthesis"]})
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(self._run_egm()[1], "retry")
+            response = self.ctx["verifier_selections"].pop("docs-auditor")
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("Revised")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.ctx["verifier_selections"]["docs-auditor"] = response
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:comprehension"], 2)
+
     def test_recheck_lenses_after_uncommitted_document_change(self):
         self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")
         with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):

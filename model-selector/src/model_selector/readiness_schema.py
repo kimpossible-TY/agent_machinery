@@ -328,7 +328,7 @@ def record_readiness_event(ctx, writer, config, **event):
         code, result, error = writer(config, **event)
         if not code:
             return
-        busy = "readiness_lock_timeout" in str(error) or "readiness_lock_timeout" in str(result)
+        busy = isinstance(result, dict) and result.get("reason_codes") == ["readiness_lock_timeout"]
         if not busy or attempt:
             break
     ctx.setdefault("readiness_write_failures", []).append({

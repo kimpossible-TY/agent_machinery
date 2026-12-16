@@ -72,6 +72,16 @@ class MathRoutingTests(unittest.TestCase):
     def route(self):
         return core.route(self.task, self.catalog, self.response)
 
+    def test_no_automatic_math_wait_for_tier_zero(self):
+        self.task.update(routing_intent="math", goal="Fix typo")
+        for profile in self.catalog["profiles"]:
+            profile["capability_tier"] = 0
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {c["id"]: {"blocked_until": 1200} for c in self.catalog["profiles"]}}
+        result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1000)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertFalse(result.get("quota_resets"))
+
     def test_wait_for_math_candidate_meeting_risk_floor(self):
         self.task.update(routing_intent="math", goal="Recover saved data after a database rollback")
         readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},

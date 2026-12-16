@@ -168,7 +168,7 @@ class Plan:
             raise ReviewError("Preview, live evaluation and fixture replay are separate operations")
         if preview_model is not None and (live or decision_file is not None):
             raise ReviewError("Model overrides are only available for offline previews")
-        data = load_json(read_bytes(decision_file)) if decision_file is not None else None
+        data = load_json(read_bytes(decision_file)) if self.batches and decision_file is not None else None
         model = (data.get("model", DEFAULT_DECISION_MODEL) if isinstance(data, dict)
                  else preview_model or DEFAULT_DECISION_MODEL)
         if model not in ("gemini-decision-1", DEFAULT_DECISION_MODEL):

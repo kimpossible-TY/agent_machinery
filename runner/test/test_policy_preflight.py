@@ -586,7 +586,7 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_standalone_schemas_match_selector(self):
         root = Path(__file__).resolve().parents[2]
-        for filename in ("catalog_schema.py", "readiness_schema.py"):
+        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py"):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
             for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")

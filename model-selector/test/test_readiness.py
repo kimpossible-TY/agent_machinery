@@ -36,6 +36,12 @@ TASK_PLANNER_BIN = _resolve_task_planner()
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_cli_reports_lock_timeout(self):
+        from unittest.mock import patch
+        with patch.object(cli, "update_readiness", side_effect=TimeoutError("readiness_lock_timeout")), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["update-readiness", "--readiness", "unused", "--event", "auth_error", "--profile", "test"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason_codes"], ["readiness_lock_timeout"])
+
     def test_busy_writer_expires_without_changing_readiness(self):
         import fcntl
         from unittest.mock import patch

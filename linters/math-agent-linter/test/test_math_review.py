@@ -498,8 +498,9 @@ def test_bad_fixtures_never_fall_back_to_a_model(tmp_path, passages):
             compare(*passages, checks=["style"], decision_file=f)
 
 
-def test_oversize_packet_and_empty_plan():
+def test_oversize_packet_and_empty_plan(tmp_path):
     empty = Plan("test")
+    assert empty.evaluate(decision_file=tmp_path / "missing.json")[0]["status"] == "no_candidates"
     assert empty.evaluate(live=True, resource=Fake())[0]["status"] == "no_candidates"
     empty.add({"huge": "c" * 100000}, [("style", "Which?", pairs.STYLE)])
     fake = Fake()
