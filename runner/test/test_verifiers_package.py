@@ -109,7 +109,7 @@ class VerifiersPackageTest(unittest.TestCase):
                 self.assertIn("codex:default", ctx["blocked_quota_groups"])
                 self.assertEqual(ctx["quota_resets"], [1060])
                 patched_upd.reset_mock()
-                patched_upd.return_value = (1, None, "readiness_lock_timeout")
+                patched_upd.return_value = (1, {"reason_codes": ["readiness_lock_timeout"]}, "")
                 verifiers._record_quota_or_auth(cfg, "run-1", ctx, cand, res, 1001)
                 self.assertEqual(patched_upd.call_count, 2)
                 self.assertEqual(ctx["readiness_write_failures"][0]["blocked_until"], 1061)

@@ -4,12 +4,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 
 from .catalog_schema import dispatch_order, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
+from .selector_transport import _run_json_tool, _selector_env
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
 from .workspace_guard import sha256_file
 
@@ -45,48 +45,6 @@ DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
         "quota_group": "google-primary",
     },
 }
-
-
-def _selector_env(config: MathRunnerConfig) -> dict[str, str]:
-    src = str(config.model_selector_root / "src")
-    prev = os.environ.get("PYTHONPATH", "")
-    return {"PYTHONPATH": f"{src}:{prev}" if prev else src}
-
-
-def _run_json_tool(
-    argv: list[str],
-    *,
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-    timeout: int = 60,
-) -> tuple[int, dict | None, str]:
-    merged_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1"}
-    if env:
-        merged_env.update(env)
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd) if cwd else None,
-            env=merged_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return 124, None, "json_tool_timeout"
-    except (OSError, ValueError):
-        return 1, None, "json_tool_execution_failed"
-    parsed = None
-    raw = (proc.stdout or "").strip()
-    if raw:
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                parsed = obj
-        except ValueError:
-            parsed = None
-    return proc.returncode, parsed, proc.stderr or proc.stdout
 
 
 def _has_readiness(path):
@@ -192,6 +150,10 @@ def update_readiness(
             data = persist(Path(readiness_path), event=event, profile_id=profile_id,
                            quota_group=quota_group, blocked_until=blocked_until,
                            source_run_id=source_run_id, reason=reason, now=now)
+        except TimeoutError as exc:
+            if str(exc) == "readiness_lock_timeout":
+                return 1, {"reason_codes": ["readiness_lock_timeout"]}, ""
+            return 1, None, str(exc)
         except (ValueError, OSError) as exc:
             return 1, None, str(exc)
         return 0, data, ""

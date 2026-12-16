@@ -167,10 +167,17 @@ def _run_egm_docs(
 
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {})
+    scheduled_steps = set(pending_egm_steps(spec, sub))
     sub["lenses"] = {name: report for name, report in (sub.get("lenses") or {}).items()
                      if _matches_revision(report, run, ctx)}
     substeps[role] = sub
     ctx["verifier_substeps"] = substeps
+    def needs_selection_refresh():
+        reopened = set(pending_egm_steps(spec, sub)) - scheduled_steps
+        return "selection" in spec and bool(reopened - lens_profiles.keys())
+
+    if needs_selection_refresh():
+        return [], "retry", None
     if None in resolve_targets() or any(not (egm_root / name).is_file() for name in template_names):
         return invalid_inputs([])
     # Do not hash the checkout just to wait for quota.
@@ -186,6 +193,8 @@ def _run_egm_docs(
         (egm_report_dir / "document_references.json").unlink(missing_ok=True)
     lenses_done = sub.setdefault("lenses", {})
     substeps[role] = sub
+    if needs_selection_refresh():
+        return [], "retry", None
     lens_retries = dict(sub.get("lens_retries") or {})
     not_run = list(sub.get("not_run") or [])
     partial_lenses = {name: report for name, report in (sub.get("partial_lenses") or {}).items()

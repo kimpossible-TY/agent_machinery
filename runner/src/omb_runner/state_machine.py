@@ -2632,6 +2632,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
             def _run_spec_isolated(spec_item: dict):
                 local_ctx = copy.deepcopy(ctx)
+                local_ctx["readiness_write_failures"] = []
                 recs, okind, preason = verifiers.run_specialized_verifier(
                     None,
                     config,
@@ -2660,6 +2661,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
             for spec_item, local_ctx, recs, okind, _preason in par_results:
                 role = spec_item["role"]
+                ctx.setdefault("readiness_write_failures", []).extend(local_ctx["readiness_write_failures"])
                 attempt_records.extend(recs)
                 if role in (local_ctx.get("verification_results") or {}):
                     results_map[role] = local_ctx["verification_results"][role]

@@ -53,6 +53,7 @@ class VerifierSpeedupTests(unittest.TestCase):
             # Both specs must enter concurrently to pass the barrier.
             barrier.wait()
             ran_roles.append(role)
+            local_ctx.setdefault("readiness_write_failures", []).append({"role": role})
             vmap = dict(local_ctx.get("verification_results") or {})
             vmap[role] = {"role": role, "verdict": "pass", "findings": [], "checked_sha": head}
             local_ctx["verification_results"] = vmap
@@ -68,6 +69,7 @@ class VerifierSpeedupTests(unittest.TestCase):
                 base_sha=base,
                 max_retries=1,
                 context={
+                    "readiness_write_failures": [{"role": "earlier"}],
                     "task_snapshot": {"goal": "g", "write_paths": ["app.py"], "acceptance": ["ok"], "verification": []},
                     "candidates": [{"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}],
                     "verification_specs": [
@@ -84,6 +86,8 @@ class VerifierSpeedupTests(unittest.TestCase):
                 after = state_machine._handle_verifying(conn, cfg, run, lambda: 1001)
 
             self.assertEqual(after["state"], "GATING")
+            self.assertCountEqual([f["role"] for f in after["context"]["readiness_write_failures"]],
+                                  ["earlier", "code-reviewer", "code-tester"])
             self.assertEqual(set(ran_roles), {"code-reviewer", "code-tester"})
             self.assertEqual(set(after["context"]["verification_results"].keys()), {"code-reviewer", "code-tester"})
 
