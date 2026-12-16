@@ -205,6 +205,16 @@ class MathRoutingTests(unittest.TestCase):
                                        "--readiness", "snapshot", "--now", "1200"]), 0)
         self.assertEqual(json.loads(output.getvalue())["candidates"], [])
 
+        readiness["profiles"]["standard"] = {"availability": "unknown"}
+        held = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1200)
+        self.assertEqual(held["status"], "needs_review")
+        packet["candidates"] = [first["selection"], *first["fallbacks"]]
+        with (patch.object(cli, "load", side_effect=[packet, self.catalog]),
+              patch.object(cli, "load_readiness", return_value=readiness), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
+                                       "--readiness", "snapshot", "--now", "1200"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
         packet = {"task": self.task, "assessment": first["assessment"], "candidates": first["fallbacks"],
                   "disabled_profiles": ["unassigned-reviewer"]}
         with (patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output):

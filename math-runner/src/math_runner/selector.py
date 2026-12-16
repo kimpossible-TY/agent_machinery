@@ -87,7 +87,7 @@ def _math_snapshot(config, readiness, catalog, output, now, runtime=None):
         return {key: row["blocked_until"] for key, row in state[section].items()
                 if (row.get("blocked_until") or 0) > now}
 
-    disabled = {pid for pid, row in state["profiles"].items() if row.get("availability") == "unavailable"}
+    disabled = {pid for pid, row in state["profiles"].items() if row.get("availability") in ("unavailable", "unknown")}
     return deadlines("quota_groups"), disabled, deadlines("profiles"), catalog, digest
 
 

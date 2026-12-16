@@ -478,6 +478,10 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         for now in (1502, 1503):
             _refresh_default_candidates(cfg, self.run_dir, ctx, now)
             self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, now), (None, None))
+        state["profiles"]["codex-sol"] = {"availability": "unknown"}
+        ready.write_text(json.dumps(state))
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1503)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1503), (None, None))
         state["profiles"].clear()
         ready.write_text(json.dumps(state))
         _refresh_default_candidates(cfg, self.run_dir, ctx, 1504)
