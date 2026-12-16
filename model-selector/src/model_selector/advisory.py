@@ -64,6 +64,9 @@ def main(argv=None):
         if len(raw) > MAX_PACKET:
             raise ValueError("advisory packet too large")
         result = evaluate(json.loads(raw), live=args.live)
+        if args.fixture and args.expected_model is None:
+            # Legacy fixture clients check this wire identifier even for simulations.
+            result["model"] = "gemini-decision-1"
     except (ValueError, TypeError, OSError, KeyError, OverflowError, RecursionError):
         print(json.dumps({"status": "unavailable", "execution_authorized": False}))
         return 1

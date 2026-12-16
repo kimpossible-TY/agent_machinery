@@ -128,6 +128,20 @@ class _Resource:
         return response
 
 
+def validate_review_options(*, live=False, decision_file=None, show_input=False,
+                            preview_model=None, max_calls=MAX_CALLS, **_):
+    if not 1 <= max_calls <= MAX_CALLS:
+        raise ReviewError("Choose a call cap from 1 to 20")
+    if sum((live, decision_file is not None, show_input)) > 1:
+        raise ReviewError("Preview, live evaluation and fixture replay are separate operations")
+    if preview_model is not None and (live or decision_file is not None):
+        raise ReviewError("Model overrides are only available for offline previews")
+    model = preview_model if preview_model is not None else DEFAULT_DECISION_MODEL
+    if model not in OFFLINE_MODELS:
+        raise ReviewError("Unsupported offline review model")
+    return model
+
+
 class Plan:
     """Separate data preparation from evaluation. Local identities stay out of packets."""
 
@@ -163,15 +177,8 @@ class Plan:
 
     def evaluate(self, *, live=False, decision_file=None, max_calls=MAX_CALLS, expect_request_sha256=None,
                  cache_dir=None, no_cache=False, show_input=False, resource=None, preview_model=None):
-        if not 1 <= max_calls <= MAX_CALLS:
-            raise ReviewError("Choose a call cap from 1 to 20")
-        if sum((live, decision_file is not None, show_input)) > 1:
-            raise ReviewError("Preview, live evaluation and fixture replay are separate operations")
-        if preview_model is not None and (live or decision_file is not None):
-            raise ReviewError("Model overrides are only available for offline previews")
-        model = preview_model if preview_model is not None else DEFAULT_DECISION_MODEL
-        if model not in OFFLINE_MODELS:
-            raise ReviewError("Unsupported offline review model")
+        model = validate_review_options(live=live, decision_file=decision_file, show_input=show_input,
+                                        preview_model=preview_model, max_calls=max_calls)
 
         def build_packets(version):
             packets = self.payloads(version)

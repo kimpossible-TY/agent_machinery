@@ -61,13 +61,15 @@ class AcceptanceTests(SemanticTests):
         reply = {"model": "gemini-decision-1", "simulation": True, "execution_authorized": False,
                  "answers": {"plan_0": {"choice": "yes", "confidence": .95}}}
         with patch.object(semantic.subprocess, "run") as invoke:
-            invoke.return_value.returncode = 0
-            invoke.return_value.stdout = json.dumps(reply).encode()
+            invoke.side_effect = [
+                semantic.subprocess.CompletedProcess([], 2),
+                semantic.subprocess.CompletedProcess([], 0, stdout=json.dumps(reply).encode()),
+                semantic.subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(reply, simulation=False)).encode()),
+            ]
             meta, answers = semantic.assess(self.config, {}, questions, binding={}, decision_file=saved)
             self.assertTrue(meta["simulation"])
             self.assertEqual(answers["plan_0"]["choice"], "yes")
             self.assertNotIn("--expected-model", invoke.call_args.args[0])
-            invoke.return_value.stdout = json.dumps(dict(reply, simulation=False)).encode()
             meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True)
             self.assertIn("--expected-model", invoke.call_args.args[0])
             self.assertEqual(meta["status"], "unavailable")

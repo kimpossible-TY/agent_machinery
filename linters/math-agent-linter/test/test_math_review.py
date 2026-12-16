@@ -63,6 +63,14 @@ def test_conflicting_preview_options_precede_source_access(args, capsys):
     assert "offline previews" in json.loads(capsys.readouterr().out)["error"]
 
 
+def test_python_review_validates_options_before_sources(tmp_path):
+    missing = tmp_path / "missing"
+    for fn, paths in ((compare, (missing, missing)), (impact, (missing,)),
+                      (read_passages, (missing,)), (calibrate_style, (missing,))):
+        with pytest.raises(ReviewError, match="offline previews"):
+            fn(*paths, preview_model="gemini-decision-1", live=True)
+
+
 def test_packet_limit_precedes_fixture_access(monkeypatch, passages, tmp_path):
     with pytest.raises(ReviewError, match="no longer matches"):
         compare(*passages, decision_file=tmp_path / "missing.json", expect_request_sha256="bad")

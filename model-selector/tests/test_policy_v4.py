@@ -184,6 +184,15 @@ class AdvisoryTests(unittest.TestCase):
         self.packet = {"request": {"input": "test", "questions": {"plan_0": SPEC_GAP}},
                        "fixture": {"answers": {"plan_0": choice("sufficient")}}}
 
+    def test_legacy_fixture_client_receives_compatible_simulation(self):
+        with patch("sys.stdin") as stdin, patch("sys.stdout", new_callable=io.StringIO) as out, \
+                patch.object(advisory, "send_request", side_effect=AssertionError):
+            stdin.buffer.read.return_value = json.dumps(self.packet).encode()
+            self.assertEqual(advisory.main(["--fixture"]), 0)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["model"], "gemini-decision-1")
+            self.assertTrue(result["simulation"])
+
     def test_mismatched_model_does_not_send(self):
         with patch.object(advisory, "send_request") as send:
             self.assertEqual(advisory.main(["--live"]), 2)

@@ -56,12 +56,14 @@ def _invoke(config, packet, live):
     # Keep the user's checkout out of the module search path and never put keys,
     # source text or fixtures on the command line. The selector owns transport.
     root = config.model_selector_root.resolve()
-    proc = subprocess.run(
-        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", *(["--live", "--expected-model", DECISION_MODEL] if live else ["--fixture"])],
-        cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
-        env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False,
-    )
+    command = [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture"]
+    options = dict(cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
+                   env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
+                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False)
+    proc = subprocess.run([*command, "--expected-model", DECISION_MODEL], **options)
+    if not live and proc.returncode == 2:
+        # Old selectors support the same offline packet without the version flag.
+        proc = subprocess.run(command, **options)
     if proc.returncode == 2:
         raise AdvisoryVersionError("incompatible selector")
     if proc.returncode:

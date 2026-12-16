@@ -5,7 +5,7 @@ from collections import defaultdict
 
 from ..parser.blocks import extract_blocks, extract_glossary_summary
 from ..parser.references import _scan_label_definitions, _scan_reference_occurrences
-from .engine import Plan, ReviewError, digest, read_bytes, select_lines, verdict
+from .engine import validate_review_options, Plan, ReviewError, digest, read_bytes, select_lines, verdict
 
 NEED = {
     "need_stated": "A specific obstruction, missing capability or open subgoal is clear before the cut.",
@@ -95,6 +95,7 @@ def _anticipation(before, after):
 
 def read_passages(path, *, lines=None, subsection=None, prior=(), glossary=None, checks=None,
                   offset=0, limit=10, **options):
+    validate_review_options(**options)
     checks = set(checks or ("prerequisites", "anticipation"))
     if checks - {"prerequisites", "anticipation"}:
         raise ReviewError("Unknown reader check")

@@ -131,8 +131,6 @@ def run_review(args):
     params.pop("review_command")
     fn = params.pop("review_function")
     try:
-        if params["preview_model"] is not None and (params["live"] or params["decision_file"] is not None):
-            raise ReviewError("Model overrides are only available for offline previews")
         report = fn(**params)
     except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, OverflowError) as exc:
         message = str(exc) if isinstance(exc, ReviewError) else f"Invalid review input ({type(exc).__name__})"
