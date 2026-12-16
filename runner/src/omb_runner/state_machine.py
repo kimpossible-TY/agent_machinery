@@ -1927,7 +1927,14 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     blocked_groups = set(ctx.get("blocked_quota_groups", []))
     disabled_profiles = set(ctx.get("disabled_profiles", []))
     disabled_profiles.update(ctx.get("verifier_exclusions", {}).get(spec.get("role"), []))
-    if "selection" in spec and spec.get("substep") not in spec.get("lens_profiles", {}):
+    pin = spec.get("lens_profiles", {}).get(spec.get("substep"))
+    if "selection" in spec and pin and "fixed_review_profiles" in ctx:
+        # A pinned lens is checked against the resolved local snapshot even
+        # when no delegated step remains and no selector subprocess is needed.
+        if pin not in ctx.get("fixed_lens_eligible", {}).get(spec["role"], []):
+            return None
+        spec = dict(spec, profile=pin)
+    elif "selection" in spec:
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
         candidates = response.get("candidates", [])
         order = response.get("substeps", {}).get(spec.get("substep"))
@@ -1936,6 +1943,11 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
             by_id = {cand["id"]: cand for cand in candidates}
             candidates = [by_id[pid] for pid in order if pid in by_id]
         candidates = [c for c in candidates if supports_step(c, spec.get("substep"), spec.get("codebase_required_jobs"))]
+        pin = spec.get("lens_profiles", {}).get(spec.get("substep"))
+        if pin:
+            if pin in ctx.get("fixed_review_ineligible", []):
+                return None
+            candidates = [c for c in candidates if c["id"] == pin]
         # Reuse the previous reviewer only within the freshly authorized pool.
         step = spec.get("substep") or "default"
         prior = ctx.get("previous_reviewers", {}).get(spec["role"], {}).get(step)
@@ -2316,12 +2328,17 @@ def _pending_verifier_steps(ctx, spec):
 
 def _step_resets(ctx, step, now):
     timers = ctx.get("runtime_cooldowns", {})
-    if "selection" in step and not step.get("profile"):
+    pin = step.get("lens_profiles", {}).get(step.get("substep"))
+    if "selection" in step and not (pin and "fixed_review_profiles" in ctx):
+        if pin and pin in ctx.get("fixed_review_ineligible", []):
+            return set()
         response = ctx.get("verifier_selections", {}).get(step["role"], {})
         disabled = set(ctx.get("disabled_profiles", []))
         disabled.update(ctx.get("verifier_exclusions", {}).get(step["role"], []))
         resets = set()
         for row in [*response.get("candidates", []), *response.get("cooldowns", [])]:
+            if pin and row.get("id") != pin:
+                continue
             if row.get("id") in disabled or not supports_step(row, step.get("substep"), step.get("codebase_required_jobs")):
                 continue
             until = max(row.get("until", 0), timers.get(row.get("quota_group"), 0))
@@ -2454,6 +2471,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
         profiles = catalog["profiles"]
+        ctx["fixed_lens_eligible"] = {
+            spec["role"]: [p["id"] for p in profiles
+                           if p["capability_tier"] in spec["selection"]["allowed_tiers"]
+                           and set(spec["selection"]["required_tools"]).issubset(p.get("tools") or [])]
+            for spec in pending if spec.get("selection") and spec.get("lens_profiles")
+        }
         # Fixed reviews use the same baseline as the catalog's review defaults.
         required = {"repository", "shell"}
         ctx["fixed_review_ineligible"] = [
@@ -2482,6 +2505,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     for spec in pending:
         if "selection" in spec and spec.get("strategy") != "gui-external":
+            if spec.get("lens_profiles") and not any(
+                    not step.get("profile") for step in _pending_verifier_steps(ctx, spec)):
+                ctx.get("verifier_selections", {}).pop(spec["role"], None)
+                continue
             rc, response, _ = integrations.verifier_candidates(config, ctx, spec, now=now)
             if rc or not response or not isinstance(response.get("candidates"), list):
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
@@ -3659,6 +3686,7 @@ def build_summary(conn, run_id: str) -> dict:
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        "readiness_write_failures": ctx.get("readiness_write_failures", []),
         **({"selector_diagnostic": ctx["selector_diagnostic"]} if ctx.get("selector_diagnostic") else {}),
         **({"verification_plan_error": ctx["verification_plan_error"]} if "verification_plan_error" in ctx else {}),
         "last_attempt": {

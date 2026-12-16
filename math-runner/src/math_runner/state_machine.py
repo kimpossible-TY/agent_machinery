@@ -9,6 +9,7 @@ import shlex
 import time
 from typing import Any
 
+from .readiness_schema import record_readiness_event
 from . import __version__
 from . import aci
 from .adapters import CliRequest
@@ -139,6 +140,10 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     _restore_legacy_cooldowns(ctx)
     request = ctx.get("routing_request") or {}
     candidates = ctx.get("candidates") or []
+    if (ctx.get("routing_mode") == "profile" and not ctx.get("dispatch_assignment")
+            and request.get("profile_id") and request.get("catalog_path") and not request.get("cli")):
+        # Legacy pins authorize only the saved identity, never new fallback IDs.
+        ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assigned_fallback_ids": []}
     # Older live fallbacks retained only the deterministic local candidate list.
     if (ctx.get("routing_mode") == "selector_fallback" and not ctx.get("dispatch_assignment")
             and request.get("live_selector") and not any(request.get(k) for k in ("profile_id", "decision_file", "cli"))):
@@ -1013,8 +1018,7 @@ def _execute_cli_with_boundary(
         )
         reset_ts = finished_at + cooldown
         if readiness_path:
-            selector.update_readiness(
-                config,
+            record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="quota_429",
                 quota_group=cand["quota_group"],
@@ -1056,8 +1060,7 @@ def _execute_cli_with_boundary(
 
     if res.status == "auth_error":
         if readiness_path:
-            selector.update_readiness(
-                config,
+            record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="auth_error",
                 profile_id=cand["id"],
@@ -1335,8 +1338,7 @@ def _execute_aci_repair_step(
         )
         reset_ts = finished_at + cooldown
         if readiness_path:
-            selector.update_readiness(
-                config,
+            record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="quota_429",
                 quota_group=cand["quota_group"],
@@ -1351,8 +1353,7 @@ def _execute_aci_repair_step(
         reset_ts = min(ctx["quota_resets"], default=None)
     elif boundary.ok and res.status == "auth_error":
         if readiness_path:
-            selector.update_readiness(
-                config,
+            record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="auth_error",
                 profile_id=cand["id"],
@@ -2756,6 +2757,7 @@ def build_summary(
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        "readiness_write_failures": ctx.get("readiness_write_failures", []),
         "retry_count": run["retry_count"],
         "max_retries": run["max_retries"],
         "completed_subsections": ctx.get("completed_subsections") or [],

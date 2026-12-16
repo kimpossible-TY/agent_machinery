@@ -13,6 +13,7 @@ from ..adapters import CliRequest
 from ..config import RunnerConfig
 from ..catalog_schema import write_bytes_atomic
 from .. import store
+from ..readiness_schema import record_readiness_event
 
 def review_fingerprint(run, run_dir, config):
     return _pkg().integrations.policy_snapshot(
@@ -328,8 +329,7 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
         cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
         reset_ts = finished_at + cooldown
         if ctx.get("readiness_path"):
-            _pkg().integrations.update_readiness(
-                config,
+            record_readiness_event(ctx, _pkg().integrations.update_readiness, config,
                 readiness_path=ctx["readiness_path"],
                 event="quota_429",
                 quota_group=cand["quota_group"],
@@ -348,8 +348,7 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
         ctx["quota_resets"] = resets
     elif res.status == "auth_error":
         if ctx.get("readiness_path"):
-            _pkg().integrations.update_readiness(
-                config,
+            record_readiness_event(ctx, _pkg().integrations.update_readiness, config,
                 readiness_path=ctx["readiness_path"],
                 event="auth_error",
                 profile_id=cand["id"],

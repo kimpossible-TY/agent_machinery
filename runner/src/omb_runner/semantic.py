@@ -48,16 +48,23 @@ def question(instructions, criteria):
     return {"type": "choice", "instructions": GUARD + instructions, "criteria": criteria}
 
 
+class AdvisoryVersionError(ValueError):
+    pass
+
+
 def _invoke(config, packet, live):
     # Keep the user's checkout out of the module search path and never put keys,
     # source text or fixtures on the command line. The selector owns transport.
     root = config.model_selector_root.resolve()
     proc = subprocess.run(
-        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture"],
+        [config.python_bin, "-B", "-P", "-m", "model_selector.advisory", "--live" if live else "--fixture",
+         "--expected-model", DECISION_MODEL],
         cwd=root, input=json.dumps(packet, ensure_ascii=False, allow_nan=False).encode(),
         env={**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONNOUSERSITE": "1"},
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=16, check=False,
     )
+    if proc.returncode == 2:
+        raise AdvisoryVersionError("incompatible selector")
     if proc.returncode:
         raise ValueError("advisory unavailable")
     return load_json(proc.stdout)
@@ -130,6 +137,8 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
                 "decision_usage": meta.get("decision_usage", {}),
             })
         return {**meta, "status": "evaluated", "model": result["model"]}, answers
+    except AdvisoryVersionError:
+        return {**meta, "status": "unavailable", "reason": "incompatible_selector"}, {}
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.TimeoutExpired):
         if cache is not None and not reused:
             cache.clear()

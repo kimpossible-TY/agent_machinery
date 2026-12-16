@@ -103,11 +103,17 @@ class VerifiersPackageTest(unittest.TestCase):
             cand = {"id": "p1", "quota_group": "codex:default"}
             res = SimpleNamespace(status="quota_429", retry_after_sec=60)
 
-            with mock.patch.object(verifiers.integrations, "update_readiness") as patched_upd:
+            with mock.patch.object(verifiers.integrations, "update_readiness", return_value=(0, {}, "")) as patched_upd:
                 verifiers._record_quota_or_auth(cfg, "run-1", ctx, cand, res, 1000)
                 patched_upd.assert_called_once()
                 self.assertIn("codex:default", ctx["blocked_quota_groups"])
                 self.assertEqual(ctx["quota_resets"], [1060])
+                patched_upd.reset_mock()
+                patched_upd.return_value = (1, None, "readiness_lock_timeout")
+                verifiers._record_quota_or_auth(cfg, "run-1", ctx, cand, res, 1001)
+                self.assertEqual(patched_upd.call_count, 2)
+                self.assertEqual(ctx["readiness_write_failures"][0]["blocked_until"], 1061)
+                self.assertEqual(ctx["runtime_cooldowns"]["codex:default"], 1061)
 
 
 if __name__ == "__main__":
