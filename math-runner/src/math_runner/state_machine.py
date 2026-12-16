@@ -161,6 +161,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     allowed.sort(key=lambda c: rank.get(c["id"], len(rank)))
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
+        preferred=ctx.get("question_worker"),
     )
     if deferred or ctx.get("candidate_order"):
         candidates = [*candidates, *(c for c in deferred if c in current)]
@@ -175,7 +176,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     ctx["runtime_cooldowns"] = {g: t for g, t in timers.items() if t > now}
     ctx["quota_resets"] = resets
     positions = {c["id"]: i for i, c in enumerate(candidates)}
-    for candidate in sorted(current, key=lambda c: c["id"] != ctx.get("question_worker")):
+    for candidate in current:
         if candidate["id"] in positions and candidate["quota_group"] not in ctx.get("blocked_quota_groups", []):
             ctx["active_candidate_idx"] = positions[candidate["id"]]
             return ctx["active_candidate_idx"], candidate

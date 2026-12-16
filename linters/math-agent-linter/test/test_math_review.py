@@ -70,6 +70,14 @@ def test_blind_comparison_preview_and_replay(tmp_path, passages):
     for x in (a, b):
         votes += ["a" if x["A"] == "Revised proof" else "b", "different"]
     votes += ["lost", "preserved", "changed", "not_applicable"]
+    assert p["model"] == "gemini-decision-2"
+    legacy = compare(*passages, **opts, preview_model="gemini-decision-1")
+    assert legacy["request_sha256"] != p["request_sha256"]
+    saved = fixture(tmp_path, legacy, votes)
+    write(saved, dict(json.loads(saved.read_text()), model=legacy["model"]))
+    assert compare(*passages, **opts, decision_file=saved)["model"] == legacy["model"]
+    with pytest.raises(ReviewError):
+        compare(*passages, **opts, live=True, preview_model=legacy["model"], resource=Fake())
     f = fixture(tmp_path, p, votes)
     r = compare(*passages, **opts, decision_file=f)
     assert r["style"]["choice"] == "revised" and r["strategy"]["choice"] == "different"

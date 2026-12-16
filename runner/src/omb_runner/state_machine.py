@@ -1586,6 +1586,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                  and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
         try:
             write_json_atomic(packet_path, {
+                "preferred_worker": ctx.get("question_worker") or ctx.get("retry_worker"),
                 "task": dispatch_task, "candidates": local, "assessment": dispatch_assessment,
                 "include_quota_resets": True, "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),
                 "runtime_cooldowns": ctx.get("runtime_cooldowns", {}),
@@ -1600,10 +1601,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
         # A higher priority profile can recover between attempts.
         positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
-        preferred = ctx.get("question_worker") or ctx.get("retry_worker")
-        paid = _fallback_only_ids(ctx) if preferred else set()
-        ordered = sorted(current["candidates"], key=lambda c: (c["id"] in paid, c["id"] != preferred))
-        idx = next((positions[c["id"]] for c in ordered
+        idx = next((positions[c["id"]] for c in current["candidates"]
                     if c["id"] in positions and c["id"] in eligible_ids
                     and c["id"] not in ctx.get("exhausted_workers", [])
                     and c["id"] not in ctx.get("disabled_profiles", [])

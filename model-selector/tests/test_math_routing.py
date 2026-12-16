@@ -15,6 +15,14 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class MathRoutingTests(unittest.TestCase):
+    def test_worker_continuity_respects_pin_and_billing_class(self):
+        paid = {"id": "api", "fallback_only": True}
+        local, other = {"id": "local"}, {"id": "other"}
+        pool = [paid, local, other]
+        self.assertEqual(cli.dispatch_order(pool, pool, "api", "local")[0], paid)
+        self.assertEqual(cli.dispatch_order(pool, pool, None, "api")[0], local)
+        self.assertEqual(cli.dispatch_order(pool, pool, None, "other")[0], other)
+
     def test_explicit_clock_keeps_implicit_pricing_cache(self):
         with patch.object(cli, "collect_tracked_model_ids", return_value=["one", "two"]), \
                 patch.object(cli, "load_pricing_cache") as load:
