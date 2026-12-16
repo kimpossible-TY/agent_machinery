@@ -173,11 +173,21 @@ class Plan:
                  else preview_model or DEFAULT_DECISION_MODEL)
         if model not in ("gemini-decision-1", DEFAULT_DECISION_MODEL):
             raise ReviewError("Unsupported offline review model")
-        payloads = self.payloads(model)
-        if any(len(json.dumps(p, ensure_ascii=False).encode()) > MAX_INPUT_BYTES for p in payloads):
-            raise ReviewError("Review packet too large. Narrow the line range")
-        binding = {"kind": self.kind, "sources": self.binding, "version": 2,
-                   "requests": [review_packet_digest(packet) for packet in payloads]}
+
+        def build_packets(version):
+            packets = self.payloads(version)
+            if any(len(json.dumps(p, ensure_ascii=False).encode()) > MAX_INPUT_BYTES for p in packets):
+                raise ReviewError("Review packet too large. Narrow the line range")
+            return packets, digest({"kind": self.kind, "sources": self.binding, "version": 2,
+                                    "requests": [review_packet_digest(packet) for packet in packets]})
+
+        payloads, request_hash = build_packets(model)
+        # Early offline fixtures stored only a digest and answers. Match the
+        # exact original request before accepting the legacy model identity.
+        if isinstance(data, dict) and "model" not in data and data.get("request_sha256") != request_hash:
+            legacy, legacy_hash = build_packets("gemini-decision-1")
+            if data.get("request_sha256") == legacy_hash:
+                payloads, request_hash, model = legacy, legacy_hash, "gemini-decision-1"
         source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
         if live and resource is not None:
             source = "injected"
@@ -188,7 +198,7 @@ class Plan:
             else:
                 cache_dir = Path(cache_dir) / "review-testing"
         stats = {
-            "schema_version": 1, "review": self.kind, "request_sha256": digest(binding),
+            "schema_version": 1, "review": self.kind, "request_sha256": request_hash,
             "model": model, "advisory_only": True, "execution_authorized": False,
             "proof_verified": False, "gate_changed": False, "simulation": source != "gemini_api",
             "decision_source": source, "call_count": 0, "max_calls": max_calls,

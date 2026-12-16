@@ -153,6 +153,7 @@ def recommend_model(
         "recommend",
         "--task",
         task_path,
+        "--resolved-output", str(Path(task_path).parent / "selector-resolved-catalog.json"),
         "--catalog",
         catalog_path,
         "--state",
@@ -698,6 +699,7 @@ def resolve_routing_candidates(
         )
         sel_input_path = run_dir / "selector-input.json"
         try:
+            (run_dir / "selector-resolved-catalog.json").unlink(missing_ok=True)
             write_json_atomic(sel_input_path, sel_input)
         except (ValueError, OSError):
             return {"status": "error", "error": "selector_input_write_failed"}
@@ -721,6 +723,13 @@ def resolve_routing_candidates(
                 "error": f"selector_failed:{(err or '')[:300]}",
                 "exit_code": rc,
             }
+        if sel_out.get("status") in ("assigned", "unavailable"):
+            try:
+                snapshot = run_dir / "selector-resolved-catalog.json"
+                resolved_catalog_sha = sha256_file(snapshot)
+                snapshot.replace(run_dir / "resolved-catalog.json")
+            except OSError:
+                return {"status": "error", "error": "selector_snapshot_unavailable"}
         s_status = sel_out.get("status")
         if s_status == "error":
             return {"status": "error", "error": "selector_error", "selector_raw": sel_out}

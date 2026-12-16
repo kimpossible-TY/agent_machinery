@@ -3,7 +3,7 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import supports_step, preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
+from .catalog_schema import reviewer_order, supports_step, preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 
 POLICY_VERSION = "4"
@@ -211,7 +211,12 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     authorized = [p for p in eligible(task, catalog)
                   if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
     routes = catalog.get("verifier_routes", {}).get(role, {})
-    worker_family = next((p.get("family") for p in catalog["profiles"] if p["id"] == worker_profile), None)
+    worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
+    same_family = set()
+    if worker:
+        same_family = {p["id"] for p in authorized if not p.get("family")
+                       or p.get("family") == worker.get("family")
+                       or p["model"].split("/")[-1] == worker["model"].split("/")[-1]}
 
     def ordered(step):
         choices = routes.get(step, {})
@@ -220,12 +225,8 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
         sort_candidates(ranked, dict(task, routing_intent=order), catalog)
         # Do not downgrade a specialist verdict or advance a paid fallback
         # solely for family diversity. Finders and lenses keep their specialties.
-        if ranked and choices and worker_family and ("." not in step or step.endswith(".synth")):
-            tier = ranked[0]["capability_tier"]
-            ranked.sort(key=lambda p: (
-                bool(p.get("fallback_only", False)),
-                p.get("family") == worker_family or p["capability_tier"] < tier,
-            ))
+        if choices and same_family and ("." not in step or step.endswith(".synth")):
+            return reviewer_order(ranked, same_family)
         return ranked
 
     steps = [step for step in routes if step.startswith(strategy + ".")]
@@ -239,8 +240,8 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     fields = ("id", "model", "executor", "quota_group", "capability_tier", "effort", "environment")
     return {"candidates": [{**{k: p[k] for k in fields},
                             **({"fallback_only": True} if p.get("fallback_only") else {})} for p in candidates],
-            **({"same_worker_family": [p["id"] for p in candidates if p.get("family") == worker_family]}
-               if worker_family else {}),
+            **({"same_worker_family": [p["id"] for p in candidates if p["id"] in same_family]}
+               if same_family else {}),
             **({"substeps": substeps} if substeps else {}),
             **({"routing_intent": routing_intent} if routing_intent else {}),
             "catalog_version": catalog.get("version"),
