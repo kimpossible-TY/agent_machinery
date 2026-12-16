@@ -429,7 +429,8 @@ def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
             if full.is_symlink():
                 snap[rel] = "symlink:" + os.readlink(full)
             elif full.is_file():
-                snap[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+                mode = "100755" if full.stat().st_mode & 0o100 else "100644"
+                snap[rel] = mode + ":" + hashlib.sha256(full.read_bytes()).hexdigest()
     return snap
 
 def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:

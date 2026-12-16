@@ -46,6 +46,11 @@ class CliRunnerTests(unittest.TestCase):
             self.assertIn("429", progress.provider_error)
             self.assertIsNone(progress.session_id)
             self.assertIsNone(progress.report)
+            path.write_text("banner\n" + path.read_text())
+            progress = read_review_progress(path, final=True)
+            self.assertIn("429", progress.provider_error)
+            self.assertIsNone(progress.session_id)
+            self.assertIsNone(progress.report)
             for limit in ("EGM_LOG_LIMIT", "EGM_RECORD_LIMIT"):
                 with patch("omb_runner.adapters.opencode." + limit, 1):
                     progress = read_review_progress(path, final=True)

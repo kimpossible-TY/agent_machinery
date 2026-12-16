@@ -67,6 +67,23 @@ class CodeTestIsolatedTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_patch_roundtrip_detects_executable_bit(self):
+        from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "test.sh"
+            script.write_bytes(b"exit 0")
+            script.chmod(0o644)
+            before = {"test.sh": _test_entry(script)}
+            snap = _snapshot_worktree_files(root)
+            script.chmod(0o755)
+            self.assertNotEqual(snap, _snapshot_worktree_files(root))
+            patch_file = root / "mode.patch"
+            self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            script.chmod(0o644)
+            subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
+            self.assertTrue(script.stat().st_mode & 0o100)
+
     def test_patch_roundtrip_preserves_link_targets(self):
         from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
         with tempfile.TemporaryDirectory() as directory:

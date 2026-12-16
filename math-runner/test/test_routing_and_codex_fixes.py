@@ -399,6 +399,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ctx["disabled_profiles"] = [c["id"] for c in ctx["candidates"]]
         self.assertIsNone(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1499)[1])
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
+
         sample = _sample_catalog()
         sample["profiles"] = [dict(sample["profiles"][0], id="replacement")]
         path.write_text(json.dumps(sample))
@@ -467,6 +468,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual((decision.next_state, decision.resume_after), ("PAUSED_QUOTA", 1500))
         ctx["disabled_profiles"] = []
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
+        ctx["disabled_profiles"] = ["codex-sol"]
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
 
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()

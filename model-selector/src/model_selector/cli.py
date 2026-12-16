@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import dispatch_order
+from .catalog_schema import dispatch_order, math_retry_pool
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -189,8 +189,8 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     elif selected not in peers:
                         # An auth outage can restore a regular authorized peer, never initiate paid failover.
                         state = readiness["profiles"].get(selected["id"], {})
-                        regular = {p["id"] for p in catalog["profiles"] if not p.get("fallback_only")}
-                        peers = [c for c in peers if c["id"] in regular and state.get("availability") == "unavailable"]
+                        peers = (math_retry_pool(peers, catalog["profiles"], [selected["id"]])
+                                 if state.get("availability") == "unavailable" else [])
                     ready = [c for c in current if c in peers]
                     if ready:
                         primary = ready[0]
@@ -402,6 +402,13 @@ def main(argv=None):
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
             catalog = resolve_catalog(raw_cat, readiness, now=now)
+            disabled = set(packet.get("disabled_profiles", []))
+            disabled.update(c["id"] for c in packet["candidates"]
+                            if (readiness or {}).get("profiles", {}).get(c["id"], {}).get("availability") == "unavailable")
+            if disabled and assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
+                packet["candidates"] = math_retry_pool(
+                    [c for c in packet["candidates"] if c["id"] not in disabled],
+                    catalog["profiles"], disabled, packet["task"].get("requested_profile"))
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []),
                                          preferred=packet.get("preferred_worker"))

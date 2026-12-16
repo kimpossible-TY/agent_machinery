@@ -151,7 +151,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     allowed.sort(key=lambda c: rank.get(c["id"], len(rank)))
     current, resets = selector.checked_math_candidates(
         config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
-        preferred=ctx.get("question_worker"),
+        preferred=ctx.get("question_worker"), disabled_profiles=ctx.get("disabled_profiles", []),
     )
     if deferred or ctx.get("candidate_order"):
         candidates = [*candidates, *(c for c in deferred if c in current)]

@@ -144,6 +144,14 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
         raise
 
 
+def math_retry_pool(candidates, profiles, disabled, pin=None):
+    """An unavailable assigned worker cannot promote a paid math fallback."""
+    if not disabled or pin:
+        return candidates
+    paid = {p["id"] for p in profiles if p.get("fallback_only")}
+    return [c for c in candidates if c["id"] not in paid]
+
+
 def dispatch_order(candidates, profiles, pin, preferred):
     """Rank eligible workers by explicit pin, billing class and session continuity."""
     paid = {p["id"] for p in profiles if p.get("fallback_only")}

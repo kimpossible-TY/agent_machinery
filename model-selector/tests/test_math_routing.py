@@ -186,6 +186,14 @@ class MathRoutingTests(unittest.TestCase):
         held = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1200)
         self.assertEqual(held["status"], "needs_review")
 
+        packet = {"task": self.task, "assessment": first["assessment"],
+                  "candidates": [first["selection"], *first["fallbacks"]], "include_quota_resets": True}
+        with (patch.object(cli, "load", side_effect=[packet, self.catalog]),
+              patch.object(cli, "load_readiness", return_value=readiness), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
+                                       "--readiness", "snapshot", "--now", "1200"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
     def test_cached_math_uses_active_peer_until_primary_recovers(self):
         self.task.update(routing_intent="math")
         def assign(now, profiles):
