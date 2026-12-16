@@ -831,10 +831,10 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     resolved_sha = None
     if ctx.get("readiness_path") and not _roles_already_assigned(ctx):
         resolved_out_path = rdir / "resolved-catalog.json"
-        if not ctx.get("review_only") and (
-            ctx["selector_input"].get("routing_intent") == "math" or ctx["selector_input"].get("requested_profile")
-            or _load_catalog_dict({"catalog_path": effective_catalog_path}).get("infer_intent")
-        ):
+        if not Path(effective_catalog_path).is_file():
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="resolve_catalog_failed",
+                                     context=ctx, now=now)
+        if not ctx.get("review_only"):
             # Planner feasibility must not consume a transient quota denial.
             # Selection and dispatch still use current readiness.
             planning_path = str(rdir / "planning-catalog.json")
@@ -859,6 +859,10 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 ),
                 now=now,
             )
+        # Use the Selector subprocess snapshot instead of reopening raw input.
+        if planning_path and not (res_cat.get("infer_intent") or ctx["selector_input"].get("requested_profile")
+                                  or ctx["selector_input"].get("routing_intent") == "math"):
+            planning_path = None
         effective_catalog_path = str(resolved_out_path)
         ctx["resolved_catalog_path"] = effective_catalog_path
         resolved_sha = integrations.sha256_file(resolved_out_path)
@@ -1276,7 +1280,7 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
 def _load_catalog_dict(ctx: dict) -> dict:
     cat_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
     try:
-        catalog = json.loads(Path(cat_path).read_text(encoding="utf-8")) if cat_path else {}
+        catalog = json.loads(Path(cat_path).read_text(encoding="utf-8")) if cat_path and Path(cat_path).is_file() else {}
     except (OSError, ValueError):
         return {}
     return catalog if isinstance(catalog, dict) else {}

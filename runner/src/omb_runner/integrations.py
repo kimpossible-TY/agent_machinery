@@ -301,9 +301,6 @@ def verifier_candidates(config, ctx, spec, *, now=None):
         argv.extend(["--disabled-profile", profile])
     if ctx.get("readiness_path"):
         argv.extend(["--readiness", ctx["readiness_path"]])
-        if now is not None:
-            # A supplied cooldown clock disables implicit pricing cache discovery.
-            argv.extend(["--pricing-cache", str(Path(ctx["readiness_path"]).with_name("opengateway_pricing.local.json"))])
     try:
         return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config), input_text=goal)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:

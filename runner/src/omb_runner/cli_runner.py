@@ -542,8 +542,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 and req.executor == "opencode" and req.read_only and not req.resume_session_id
             )
 
+            last_snapshot = None
+
             def capture_egm_failure() -> bool:
-                nonlocal review_deadline_report
+                nonlocal review_deadline_report, last_snapshot
+                try:
+                    info = stdout_path.stat()
+                except OSError:
+                    return False
+                stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+                if stamp == last_snapshot:
+                    return False
+                last_snapshot = stamp
                 review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                 return review_deadline_report is not None
 
@@ -602,8 +612,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None
-    if (req.egm_required_jobs and req.executor == "opencode"
-            and not timed_out and not review_deadline_detail):
+    if watch_egm and not timed_out and not review_deadline_detail:
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None

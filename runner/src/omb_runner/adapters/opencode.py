@@ -36,6 +36,8 @@ def _object(value) -> dict:
 
 
 EGM_EVENT_LIMIT = 8 * 1024 * 1024
+EGM_LOG_LIMIT = 64 * 1024 * 1024
+EGM_RECORD_LIMIT = 100_000
 
 
 def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
@@ -46,8 +48,13 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
     message_id = None
     with path.open("rb") as stream:
         remaining = os.fstat(stream.fileno()).st_size
-        # Bound individual records and retained evidence, not the whole log.
+        if remaining > EGM_LOG_LIMIT:
+            return progress
+        records = 0
         while remaining > 0:
+            records += 1
+            if records > EGM_RECORD_LIMIT:
+                return OpenCodeReviewProgress()
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
             if len(line) > EGM_EVENT_LIMIT:
                 return OpenCodeReviewProgress()

@@ -223,24 +223,28 @@ def _capture_diff_bundle(
 
     jscpd_summary = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
-        jscpd_out = Path(tempfile.mkdtemp(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir))
-        candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
-        targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
-        if not targets:
-            targets = [str(repo)]
-        subprocess.run(
-            [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-        rep = jscpd_out / "jscpd-report.json"
-        if rep.is_file():
-            try:
-                data = json.loads(rep.read_text(encoding="utf-8"))
-                stats = data.get("statistics", {}).get("total", {})
-                dups = data.get("duplicates", [])[:10]
-                jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
-            except ValueError:
-                jscpd_summary = None
+        try:
+            jscpd_out = Path(tempfile.mkdtemp(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir))
+            candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
+            targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
+            if not targets:
+                targets = [str(repo)]
+            subprocess.run(
+                [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+            )
+            rep = jscpd_out / "jscpd-report.json"
+            if rep.is_file():
+                try:
+                    data = json.loads(rep.read_text(encoding="utf-8"))
+                    stats = data.get("statistics", {}).get("total", {})
+                    dups = data.get("duplicates", [])[:10]
+                    jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
+                except ValueError:
+                    jscpd_summary = None
+        except (OSError, subprocess.SubprocessError, AttributeError, TypeError):
+            # Advisory analysis must not invalidate an already captured patch.
+            jscpd_summary = None
 
     return {
         "diff_base_sha": effective_base,

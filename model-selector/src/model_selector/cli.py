@@ -27,7 +27,7 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
         return None  # A single provider model cannot change relative price order.
     if pricing_cache_arg:
         cache_path = Path(pricing_cache_arg)
-    elif readiness_path and now is None:
+    elif readiness_path:
         cache_path = Path(readiness_path).parent / "opengateway_pricing.local.json"
     else:
         return None

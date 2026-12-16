@@ -312,7 +312,7 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("cannot_mix_requested_profile_and_verifier_selection", stdout.getvalue())
 
-    def test_verifier_clock_preserves_readiness_pricing_cache(self):
+    def test_verifier_passes_readiness_clock_and_role_exclusions(self):
         ctx = {"catalog_path": str(self.catalog), "readiness_path": str(self.root / "ready.json")}
         spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2], "required_tools": ["shell"]}}
         ctx["verifier_exclusions"] = {"code-reviewer": ["timed-out"], "other": ["eligible"]}
@@ -321,7 +321,8 @@ class PolicyPreflightTests(unittest.TestCase):
         args = tool.call_args.args[0]
         self.assertEqual(args[args.index("--disabled-profile") + 1], "timed-out")
         self.assertNotIn("eligible", args)
-        self.assertEqual(args[args.index("--pricing-cache") + 1], str(self.root / "opengateway_pricing.local.json"))
+        self.assertEqual(args[args.index("--readiness") + 1], ctx["readiness_path"])
+        self.assertEqual(args[args.index("--now") + 1], "1000")
 
     def test_review_artifacts_match_through_directory_alias(self):
         alias = self.root / "alias"

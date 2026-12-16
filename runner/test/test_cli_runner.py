@@ -47,6 +47,10 @@ class CliRunnerTests(unittest.TestCase):
             progress = read_review_progress(path, final=True)
             self.assertEqual(progress.report, report)
             self.assertEqual(progress.waiting_jobs, {"child": "review"})
+            with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", len(events) - 1):
+                self.assertIsNone(read_review_progress(path, final=True).report)
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", path.stat().st_size - 1):
+                self.assertIsNone(read_review_progress(path, final=True).report)
 
     def test_egm_completion_requires_matching_header_before_report(self):
         from omb_runner.adapters.opencode import OpenCodeReviewProgress, completed_review_jobs
@@ -191,6 +195,9 @@ class CliRunnerTests(unittest.TestCase):
             result, _ = run_case(root, [start, event("retry", message="429 Retry-After: 30")],
                                  ("check docs",), exit_code=1)
             self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))
+            long_report = dict(report, evidence=["large evidence " * 5000])
+            result, _ = run_case(root, [start, *reply(long_report)], stop=False, early=True)
+            self.assertEqual(result.structured_output, long_report)
             quoted = dict(report, findings=["Unauthorized 429"])
             result, _ = run_case(root, [start, *reply(quoted)], ("check docs",), exit_code=1)
             self.assertEqual(result.status, "nonzero_exit")
