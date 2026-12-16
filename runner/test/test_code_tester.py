@@ -1059,7 +1059,7 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
             self.assertEqual(sorted(snap.keys()), sorted(tracked_files))
 
     def test_code_test_isolated_ignores_ephemeral_caches_but_blocks_product_edits(self):
-        for tamper in (False, True):
+        for tamper in ("", "product", "tester-head", "command-head"):
             with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 repo = root / "repo"
@@ -1119,7 +1119,10 @@ if "독립 코드 테스터" in prompt:
         "    def test_sum(self):\\n        self.assertEqual(add(2, 3), 5)\\n",
         encoding="utf-8",
     )
-    if {tamper!r}:
+    if {tamper!r} == "tester-head":
+        import subprocess
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "move HEAD"], check=True)
+    if {tamper!r} == "product":
         Path("package.json").write_text('{{"name": "tampered"}}\\n', encoding="utf-8")
     out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
 else:
@@ -1130,16 +1133,25 @@ print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
                 )
                 sdir = root / "rstate"
                 run_id = f"run-ct-cache-{'tamper' if tamper else 'clean'}"
+                # An unmatched glob expands literally in /bin/sh but fails under default zsh.
+                command = "printf '%s' missing-*.zzz >/dev/null && PYTHONPATH=src python3 -B -m unittest discover -s test -v"
+                if tamper == "command-head":
+                    command = "git commit -q --allow-empty -m moved && " + command
                 with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
                     code, res = self._run_cli([
                         "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                         "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                         "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", run_id,
+                        "--verify-code-test", "--test-cmd", command, "--authorize", "--max-retries", "0", "--run-id", run_id,
                     ])
                 report_text = (sdir / "runs" / run_id / "reports" / "code-test-report.md").read_text(encoding="utf-8")
                 vr = res["verification_results"]["code-tester"]
-                if tamper:
+                if tamper.endswith("-head"):
+                    self.assertEqual(code, 1, msg=res)
+                    self.assertEqual(res["state"], "BLOCKED")
+                    self.assertEqual(vr["verdict"], "unverified")
+                    self.assertIn("checkout_changed_or_unavailable", vr["findings"])
+                elif tamper:
                     self.assertEqual(code, 1, msg=res)
                     self.assertEqual(res["state"], "BLOCKED")
                     self.assertEqual(vr["verdict"], "unverified")
