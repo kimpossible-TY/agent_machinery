@@ -227,6 +227,14 @@ class MathRoutingTests(unittest.TestCase):
                                            "--readiness", "snapshot", "--now", "1200"]), 0)
             self.assertEqual(json.loads(output.getvalue())["candidates"], [])
 
+        packet["assigned_workers"] = [first["selection"]]
+        changed = {**self.catalog, "profiles": [
+            dict(p, model="replacement") if p["id"] == "standard" else p
+            for p in self.catalog["profiles"]]}
+        with patch.object(cli, "load", side_effect=[packet, changed]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
         packet = {"task": self.task, "assessment": first["assessment"], "candidates": first["fallbacks"],
                   "disabled_profiles": ["unassigned-reviewer"]}
         with (patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output):
@@ -247,6 +255,14 @@ class MathRoutingTests(unittest.TestCase):
         timers[active["selection"]["id"]] = {"blocked_until": 1300}
         self.assertEqual(assign(1100, timers)["quota_resets"], [1300, 1500])
         self.assertEqual(assign(1500, timers)["selection"], primary)
+
+    def test_cached_math_can_rotate_without_a_readiness_file(self):
+        self.task.update(routing_intent="math")
+        first = cli.recommend(self.task, self.catalog, self.response, self.state)
+        primary = next(p for p in self.catalog["profiles"] if p["id"] == first["selection"]["id"])
+        primary["availability"] = "unavailable"
+        result = cli.recommend(self.task, self.catalog, None, self.state)
+        self.assertIn(result["selection"], first["fallbacks"])
 
     def test_cached_math_order_survives_priority_change(self):
         self.task.update(routing_intent="math")

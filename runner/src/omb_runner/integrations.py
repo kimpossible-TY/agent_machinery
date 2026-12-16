@@ -394,7 +394,7 @@ def _resolve_shell_command(command: str, *, login=True) -> list[str]:
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str] | None = None, login: bool = True,
+    env_overrides: dict[str, str] | None = None, login: bool = True, posix_shell: bool = False,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -402,7 +402,7 @@ def run_verification_command(
     env = {**repo_profile.clean_git_env(), "NO_COLOR": "1", **(env_overrides or {})}
     with log_path.open("wb") as out_f:
         proc = subprocess.Popen(
-            _resolve_shell_command(command, login=login),
+            ["/bin/sh", "-c", command] if posix_shell else _resolve_shell_command(command, login=login),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,

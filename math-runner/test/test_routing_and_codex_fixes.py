@@ -490,6 +490,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         sample["profiles"][0]["availability"] = "unknown"
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1505), (None, None))
+        primary.update(availability="available", model="replacement")
+        path.write_text(json.dumps(sample))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1506), (None, None))
 
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()

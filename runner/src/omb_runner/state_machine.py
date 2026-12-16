@@ -1590,6 +1590,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             write_json_atomic(packet_path, {
                 "preferred_worker": ctx.get("question_worker") or ctx.get("retry_worker"),
                 "task": dispatch_task, "candidates": local, "assessment": dispatch_assessment,
+                "assigned_workers": [c for c in ctx["candidates"] if c["environment"] == "local"],
                 "assigned_worker_ids": [c["id"] for c in ctx["candidates"] if c["environment"] == "local"],
                 "disabled_profiles": ctx.get("disabled_profiles", []),
                 "include_quota_resets": True, "assigned_fallback_ids": ctx.get("assigned_fallback_ids", []),

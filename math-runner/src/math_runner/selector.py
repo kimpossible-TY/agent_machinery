@@ -364,7 +364,7 @@ def _local_pin_pool(catalog, pin, floor, blocked):
     return [_normalize_profile_entry(p) for p in profiles]
 
 
-def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None, disabled_profiles=(), assigned_worker_ids=()):
+def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None, disabled_profiles=(), assigned_worker_ids=(), assigned_workers=()):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
     runtime = {g: t for g, t in (runtime or {}).items() if t > now}
@@ -407,6 +407,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
             outages = (set(disabled_profiles) | disabled) & assigned_ids
             verified = {p["id"] for p in catalog["profiles"] if p.get("availability") == "available"}
             outages.update(assigned_ids - verified)
+            profiles = {p["id"]: _normalize_profile_entry(p) for p in catalog["profiles"]}
+            outages.update(c["id"] for c in (*assigned_workers, *candidates) if profiles.get(c["id"]) != c)
             recovered = math_retry_pool(recovered, catalog["profiles"], outages, pin)
             recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
@@ -421,6 +423,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                      "required_tools": ["repository", "shell"], "routing_intent": "math"},
             "assessment": {}, **(assignment or {}), "preferred_worker": preferred,
             "candidates": candidates, "include_quota_resets": True, "runtime_cooldowns": runtime,
+            "assigned_workers": list(assigned_workers),
             "disabled_profiles": list(disabled_profiles), "assigned_worker_ids": list(assigned_worker_ids),
         })
         argv = [config.python_bin, "-B", "-m", "model_selector.cli", "check-candidates",
