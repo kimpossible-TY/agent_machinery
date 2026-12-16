@@ -1,127 +1,206 @@
 {
-  "version": "local-candidates-2026-12-12-v7",
-  "readiness_note": "Meta Muse Ember 1.1 verified via OpenCode on 2026-12-12. Registry IDs observed on 2026-11-20 for Gemini Hydrogen/Neon, 2026-12-06 for Amazon Ergo 1.0 on Bedrock via OpenCode, 2026-12-08 for DeepSeek V4.1 Flash UltraFast via OpenGateway on OpenCode, and 2026-12-09 for Amazon Ergo 1.0 UltraFast via OpenGateway on OpenCode; capability tiers, usage/latency ranks, priorities, and routing_preferences are provisional operator policy (same-tier OpenGateway candidates may be dynamically ordered by live effective cost during resolve-catalog). Execution readiness remains unknown on all profiles in the static catalog (see .state/readiness.local.json for verified runtime readiness).",
+  "version": "local-candidates-2026-12-15-v9",
+  "infer_intent": true,
+  "require_verified_math_profiles": true,
+  "readiness_note": "Registry IDs do not establish execution readiness. Verify each route separately in the local overlay. Eco is a rolling alias. OpenCode Sol on openai-api is fallback-only.",
   "routing_preferences": {
     "routine": [
-      "codex-luna",
-      "agy-hydrogen-low",
-      "opencode-deepseek",
-      "opencode-hydrogen-low",
-      "agy-hydrogen-medium",
-      "opencode-hydrogen-medium"
+      "opencode-ember",
+      "opencode-deepseek-eco",
+      "codex-sol-62",
+      "agy-neon-high",
+      "opencode-neon-high"
     ],
     "implementation": [
+      "opencode-deepseek-eco",
       "opencode-ember",
-      "opencode-deepseek-ultrafast",
-      "opencode-ergo-ultrafast",
-      "codex-terra",
-      "agy-hydrogen-high",
-      "opencode-deepseek",
-      "opencode-hydrogen-high",
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
       "opencode-neon-high",
-      "opencode-ergo"
+      "opencode-openai-sol"
+    ],
+    "debugging": [
+      "opencode-deepseek-eco",
+      "codex-sol-62",
+      "agy-neon-high",
+      "opencode-neon-high",
+      "opencode-ember",
+      "opencode-openai-sol"
+    ],
+    "refactoring": [
+      "opencode-deepseek-eco",
+      "agy-neon-high",
+      "opencode-neon-high",
+      "codex-sol-62",
+      "opencode-ember",
+      "opencode-openai-sol"
     ],
     "deep_reasoning": [
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
       "opencode-neon-xhigh",
       "agy-neon-high",
-      "opencode-neon-high"
+      "opencode-neon-high",
+      "opencode-openai-sol"
     ],
     "analysis": [
       "agy-neon-high",
       "opencode-neon-high",
-      "codex-terra",
       "agy-neon-xhigh",
-      "opencode-neon-xhigh"
+      "opencode-neon-xhigh",
+      "codex-sol-62",
+      "codex-sol-62-deep",
+      "opencode-openai-sol"
     ],
     "review": [
-      "codex-sol",
+      "opencode-deepseek-eco",
+      "codex-sol-62",
       "agy-neon-high",
-      "opencode-neon-high"
+      "opencode-neon-high",
+      "opencode-ember",
+      "opencode-openai-sol"
     ],
     "gui_verification": [
-      "codex-terra",
       "agy-neon-high",
-      "codex-sol",
-      "agy-hydrogen-high",
-      "opencode-neon-high"
+      "opencode-neon-high",
+      "agy-neon-xhigh",
+      "opencode-neon-xhigh",
+      "opencode-deepseek-eco",
+      "codex-sol-62",
+      "opencode-openai-sol"
     ],
     "math": [
-      "codex-sol",
+      "codex-sol-62",
       "agy-neon-high",
-      "agy-hydrogen-low"
+      "opencode-neon-high",
+      "codex-sol-62-deep",
+      "agy-neon-xhigh",
+      "opencode-neon-xhigh",
+      "opencode-deepseek-eco",
+      "opencode-ember",
+      "opencode-openai-sol"
     ],
     "documentation": [
-      "opencode-deepseek",
-      "agy-hydrogen-low",
-      "codex-luna"
+      "opencode-ember",
+      "opencode-deepseek-eco",
+      "agy-neon-high",
+      "opencode-neon-high",
+      "codex-sol-62"
+    ],
+    "structure": [
+      "agy-neon-xhigh",
+      "opencode-neon-xhigh",
+      "agy-neon-high",
+      "opencode-neon-high",
+      "codex-sol-62-deep",
+      "codex-sol-62",
+      "opencode-openai-sol"
     ],
     "code-tester": [
-      "opencode-deepseek-ultrafast",
-      "opencode-ergo-ultrafast",
+      "opencode-deepseek-eco",
+      "opencode-ember",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
-      "codex-sol-deep",
+      "opencode-neon-xhigh",
       "agy-neon-high",
-      "codex-sol"
+      "opencode-neon-high",
+      "opencode-openai-sol"
     ],
     "code-reviewer": [
-      "opencode-deepseek-ultrafast",
-      "opencode-ergo-ultrafast",
+      "opencode-deepseek-eco",
+      "codex-sol-62-deep",
+      "codex-sol-62",
       "agy-neon-xhigh",
-      "codex-sol-deep",
+      "opencode-neon-xhigh",
       "agy-neon-high",
-      "codex-sol"
+      "opencode-neon-high",
+      "opencode-ember",
+      "opencode-openai-sol"
     ],
     "docs-auditor": [
-      "opencode-deepseek-ultrafast",
-      "opencode-ergo-ultrafast",
+      "opencode-ember",
+      "opencode-deepseek-eco",
       "agy-neon-xhigh",
-      "codex-sol-deep",
+      "opencode-neon-xhigh",
       "agy-neon-high",
-      "codex-sol"
+      "opencode-neon-high",
+      "codex-sol-62-deep",
+      "codex-sol-62",
+      "opencode-openai-sol"
     ]
+  },
+  "verifier_routes": {
+    "code-tester": {
+      "standard": {
+        "default": "routine",
+        "math": "math"
+      },
+      "code-test-isolated": {
+        "default": "debugging",
+        "math": "math"
+      }
+    },
+    "code-reviewer": {
+      "standard": {
+        "default": "code-reviewer",
+        "math": "math",
+        "analysis": "analysis",
+        "gui_verification": "gui_verification"
+      },
+      "code-review-deep.finder1": {
+        "default": "deep_reasoning"
+      },
+      "code-review-deep.finder2": {
+        "default": "structure"
+      },
+      "code-review-deep.synth": {
+        "default": "deep_reasoning",
+        "analysis": "structure",
+        "gui_verification": "structure"
+      }
+    },
+    "docs-auditor": {
+      "standard": {
+        "default": "docs-auditor",
+        "math": "math"
+      },
+      "egm-docs.zoom-out": {
+        "default": "analysis"
+      },
+      "egm-docs.comprehension": {
+        "default": "documentation"
+      },
+      "egm-docs.design": {
+        "default": "math"
+      },
+      "egm-docs.structural": {
+        "default": "analysis"
+      },
+      "egm-docs.style": {
+        "default": "documentation"
+      },
+      "egm-docs.implementation-readiness": {
+        "default": "debugging",
+        "math": "math"
+      },
+      "egm-docs.codebase-details": {
+        "default": "debugging",
+        "math": "math"
+      },
+      "egm-docs.synth": {
+        "default": "deep_reasoning",
+        "analysis": "structure",
+        "gui_verification": "structure"
+      }
+    }
   },
   "profiles": [
     {
-      "id": "codex-luna",
+      "id": "codex-sol-62",
       "executor": "codex",
-      "model": "gpt-6-luna",
-      "effort": "high",
-      "quota_group": "chatgpt-primary",
-      "capability_tier": 1,
-      "usage_rank": 1,
-      "latency_rank": 1,
-      "priority": 3,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "codex-terra",
-      "executor": "codex",
-      "model": "gpt-6.1-terra",
-      "effort": "high",
-      "quota_group": "chatgpt-primary",
-      "capability_tier": 2,
-      "usage_rank": 2,
-      "latency_rank": 2,
-      "priority": 2,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "codex-sol",
-      "executor": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "effort": "high",
       "quota_group": "chatgpt-primary",
       "capability_tier": 3,
@@ -133,12 +212,13 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "sol"
     },
     {
-      "id": "codex-sol-deep",
+      "id": "codex-sol-62-deep",
       "executor": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "effort": "xhigh",
       "quota_group": "chatgpt-primary",
       "capability_tier": 3,
@@ -150,7 +230,27 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "sol"
+    },
+    {
+      "id": "opencode-openai-sol",
+      "executor": "opencode",
+      "model": "openai/gpt-6.2-sol",
+      "effort": "default",
+      "quota_group": "openai-api",
+      "capability_tier": 3,
+      "usage_rank": 3,
+      "latency_rank": 3,
+      "priority": 22,
+      "fallback_only": true,
+      "environment": "local",
+      "tools": [
+        "repository",
+        "shell"
+      ],
+      "availability": "unknown",
+      "family": "sol"
     },
     {
       "id": "opencode-ember",
@@ -159,7 +259,7 @@
       "effort": "default",
       "quota_group": "meta-api",
       "capability_tier": 2,
-      "usage_rank": 2,
+      "usage_rank": 1,
       "latency_rank": 1,
       "priority": 7,
       "environment": "local",
@@ -167,178 +267,26 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "ember"
     },
     {
-      "id": "opencode-deepseek-ultrafast",
+      "id": "opencode-deepseek-eco",
       "executor": "opencode",
-      "model": "opengateway/deepseek/deepseek-v4.1-flash-ultrafast",
+      "model": "opengateway/deepseek/deepseek-v4.1-flash-eco",
       "effort": "default",
       "quota_group": "opengateway",
       "capability_tier": 2,
       "usage_rank": 2,
-      "latency_rank": 1,
+      "latency_rank": 2,
       "priority": 5,
       "environment": "local",
       "tools": [
         "repository",
         "shell"
       ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-ergo-ultrafast",
-      "executor": "opencode",
-      "model": "opengateway/amazon/ergo-1.0-ultrafast",
-      "effort": "default",
-      "quota_group": "opengateway",
-      "capability_tier": 2,
-      "usage_rank": 2,
-      "latency_rank": 1,
-      "priority": 6,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-ergo",
-      "executor": "opencode",
-      "model": "amazon-bedrock/global.amazon.ergo-1.0",
-      "effort": "default",
-      "quota_group": "aws-bedrock",
-      "capability_tier": 3,
-      "usage_rank": 2,
-      "latency_rank": 1,
-      "priority": 19,
-      "fallback_only": true,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-deepseek",
-      "executor": "opencode",
-      "model": "opencode/deepseek-v4.1-flash-free",
-      "effort": "default",
-      "quota_group": "opencode-free",
-      "capability_tier": 1,
-      "usage_rank": 0,
-      "latency_rank": 2,
-      "priority": 8,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "agy-hydrogen-low",
-      "executor": "agy",
-      "model": "gemini-4-hydrogen-low",
-      "effort": "low",
-      "quota_group": "google-primary",
-      "capability_tier": 1,
-      "usage_rank": 1,
-      "latency_rank": 1,
-      "priority": 9,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-hydrogen-low",
-      "executor": "opencode",
-      "model": "google/antigravity-gemini-4-hydrogen-low",
-      "effort": "model-defined",
-      "quota_group": "google-primary",
-      "capability_tier": 1,
-      "usage_rank": 1,
-      "latency_rank": 1,
-      "priority": 10,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "agy-hydrogen-medium",
-      "executor": "agy",
-      "model": "gemini-4-hydrogen-medium",
-      "effort": "medium",
-      "quota_group": "google-primary",
-      "capability_tier": 1,
-      "usage_rank": 1,
-      "latency_rank": 2,
-      "priority": 11,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-hydrogen-medium",
-      "executor": "opencode",
-      "model": "google/antigravity-gemini-4-hydrogen-medium",
-      "effort": "model-defined",
-      "quota_group": "google-primary",
-      "capability_tier": 1,
-      "usage_rank": 1,
-      "latency_rank": 2,
-      "priority": 12,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "agy-hydrogen-high",
-      "executor": "agy",
-      "model": "gemini-4-hydrogen-high",
-      "effort": "high",
-      "quota_group": "google-primary",
-      "capability_tier": 2,
-      "usage_rank": 2,
-      "latency_rank": 2,
-      "priority": 13,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
-    },
-    {
-      "id": "opencode-hydrogen-high",
-      "executor": "opencode",
-      "model": "google/antigravity-gemini-4-hydrogen-high",
-      "effort": "model-defined",
-      "quota_group": "google-primary",
-      "capability_tier": 2,
-      "usage_rank": 2,
-      "latency_rank": 2,
-      "priority": 14,
-      "environment": "local",
-      "tools": [
-        "repository",
-        "shell"
-      ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "deepseek"
     },
     {
       "id": "agy-neon-high",
@@ -355,7 +303,8 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "neon"
     },
     {
       "id": "opencode-neon-high",
@@ -372,7 +321,8 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "neon"
     },
     {
       "id": "agy-neon-xhigh",
@@ -389,7 +339,8 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "neon"
     },
     {
       "id": "opencode-neon-xhigh",
@@ -406,7 +357,8 @@
         "repository",
         "shell"
       ],
-      "availability": "unknown"
+      "availability": "unknown",
+      "family": "neon"
     }
   ]
 }

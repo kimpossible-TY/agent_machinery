@@ -1,4 +1,4 @@
-"""Salsa/Bazel-style Content-Addressed Incremental Evaluation Cache for gemini-decision-1."""
+"""Salsa/Bazel-style Content-Addressed Incremental Evaluation Cache for gemini-decision-2."""
 
 from __future__ import annotations
 
@@ -635,7 +635,7 @@ def compute_question_cache_key(
     doc: ParsedDocument,
     spec: QuestionSpec,
     *,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     glossary_text: str | None = None,
     rendered: Any | None = None,
     media_blocks: Sequence[Mapping[str, Any]] | None = None,
@@ -668,7 +668,7 @@ def compute_document_cache_keys(
     doc: ParsedDocument,
     questions: Sequence[QuestionSpec],
     *,
-    model: str = "gemini-decision-1",
+    model: str = "gemini-decision-2",
     glossary_text: str | None = None,
     rendered: Any | None = None,
     media_blocks: Sequence[Mapping[str, Any]] | None = None,

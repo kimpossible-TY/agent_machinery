@@ -1,4 +1,4 @@
-"""Gemini Decisions API (`gemini-decision-1`) client wrapper and offline mock."""
+"""Gemini Decisions API (`gemini-decision-2`) client wrapper and offline mock."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from math_agent_linter.engine.cache import (
 )
 from math_agent_linter.models import DecisionAnswer, ParsedDocument, QuestionSpec
 
-DEFAULT_DECISION_MODEL = "gemini-decision-1"
+DEFAULT_DECISION_MODEL = "gemini-decision-2"
 DECISIONS_API_VERSION = "v1beta"
 DEFAULT_MAX_BATCH_CONCURRENCY = 3
 ENV_BATCH_CONCURRENCY = "MATH_AGENT_LINTER_BATCH_CONCURRENCY"

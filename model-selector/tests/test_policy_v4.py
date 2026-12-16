@@ -199,7 +199,7 @@ class AdvisoryTests(unittest.TestCase):
             self.assertNotIn("secret", str(result))
             self.assertFalse(result["simulation"])
             self.assertFalse(result["execution_authorized"])
-            self.assertEqual(send.call_args.args[0], {"model": "gemini-decision-1", **self.packet["request"]})
+            self.assertEqual(send.call_args.args[0], {"model": "gemini-decision-2", **self.packet["request"]})
 
     def test_invalid_response_not_accepted(self):
         for patch_data in ({"choice": "fake"}, {"choice": "unclear"}, {"confidence": True},

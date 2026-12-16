@@ -9,7 +9,7 @@ Covers:
    `reader_discourse_candidate=True` gated by attached `[E]` `E_role` weight >= 0.50.
 4. Fix #4: Local block defect concentration gate (`local_block_concentration_passed` and
    `concentrated_defect_blocks`) grouping `[P]` + attached `[E]` and `[B]` non-minor defects.
-5. Zero held-out leakage (`assert_zero_held_out_leakage()`) and live `gemini-decision-1`
+5. Zero held-out leakage (`assert_zero_held_out_leakage()`) and live `gemini-decision-2`
    detection on synthetic unmotivated/compressed post-proof prose vs clean motivated prose.
 """
 
@@ -751,7 +751,7 @@ def test_local_block_concentration_gate_catches_clustered_moderate_defects_and_r
 
 
 # ---------------------------------------------------------------------------
-# 5. Live `gemini-decision-1` Verification on Synthetic Post-Proof Prose
+# 5. Live `gemini-decision-2` Verification on Synthetic Post-Proof Prose
 # ---------------------------------------------------------------------------
 
 LIVE_BLINDSPOT_BAD_TYP = """\

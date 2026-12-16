@@ -107,8 +107,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(repair_task["preference"], "quality")
         self.assertEqual(repair_task["environment"], "local")
         self.assertEqual(repair_task["required_tools"], ["repository", "shell"])
-        # Ensure provisional routing_intent override is absent so catalog priority (codex-sol #1) holds
-        self.assertNotIn("routing_intent", repair_task)
+        self.assertEqual(repair_task["routing_intent"], "math")
 
         joined_acc = "\n".join(repair_task["acceptance"])
         for marker in ("SHA-256", "Stage 1", "Stage 2", "Stage 3", "Stage 4", target):
@@ -141,6 +140,526 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         )
         self.assertEqual(repair_task["task_id"], repair_task_again["task_id"])
 
+    def test_local_math_catalog_requires_current_readiness(self):
+        path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), now=1000,
+        )
+        self.assertEqual(result.get("error"), "no_available_profiles")
+
+    def test_live_selector_respects_stored_review(self):
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        for code in ("stored_assignment_no_longer_available", "stored_assignment_metadata_mismatch"):
+            response = {"status": "needs_review", "reason_codes": [code]}
+            with mock.patch("math_runner.selector.recommend_model", return_value=(2, response, "")):
+                result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                    scope={}, has_authoring_prompt=False, catalog_path=str(path),
+                                                    live_selector=True, now=1000)
+            self.assertEqual(result["status"], "paused_approval")
+            self.assertNotIn("candidates", result)
+
+    def test_legacy_sorted_groups_use_readiness(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        readiness = self.case_dir / "readiness.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500},
+                                                          "google-primary": {"blocked_until": 1200}}}))
+        readiness.chmod(0o600)
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness)}
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                         has_authoring_prompt=False, now=1500, **request)
+        ctx.update(routing_request=request, blocked_quota_groups=["chatgpt-primary", "google-primary"],
+                   quota_resets=[1200, 1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1201)[1]["id"], "agy-neon-high")
+
+    def test_legacy_dispatch_rechecks_expired_group(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        candidate = {"id": "local", "quota_group": "g"}
+        ctx = {"candidates": [candidate], "blocked_quota_groups": ["g"], "quota_resets": [1200]}
+        self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(_pick_dispatch_candidate(None, self.run_dir, ctx, 1201), (0, candidate))
+
+    def test_pin_timeout_is_a_routing_error(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        with mock.patch("math_runner.selector.subprocess.run", side_effect=subprocess.TimeoutExpired("selector", 60)):
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                                has_authoring_prompt=False, now=1000, catalog_path=str(path),
+                                                profile_id="codex-sol")
+        self.assertEqual((result["status"], result["exit_code"]), ("error", 124))
+
+    def test_standalone_catalog_schema_matches_selector(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
+        for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+            self.assertEqual((root / package / "readiness_schema.py").read_bytes(),
+                             (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
+            self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
+
+    def test_direct_profiles_separate_auth_but_share_quota(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        def choose(**options):
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=1000,
+                                              catalog_path=str(self.case_dir / "missing"), **options)["candidates"][0]
+        profiles = [choose(), choose(cli="codex", model="custom"), choose(cli="codex", effort="low")]
+        self.assertEqual(len({p["id"] for p in profiles}), 3)
+        self.assertEqual({p["quota_group"] for p in profiles}, {"chatgpt-primary"})
+
+    def test_catalogless_worker_observes_cooldowns_before_dry_run(self):
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            catalog_path=str(self.case_dir / "absent.json"),
+                                            runtime_cooldowns={"chatgpt-primary": 1500})
+        self.assertEqual((result["status"], result["resume_after"]), ("paused_quota", 1500))
+
+    def test_standalone_feedback_persists_between_calls(self):
+        from math_runner.selector import update_readiness
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
+                               model_selector_root=self.case_dir / "absent")
+        path = self.case_dir / "feedback.json"
+        for event in ("quota_429", "auth_error"):
+            rc, _, error = update_readiness(cfg, readiness_path=str(path), event=event,
+                                            profile_id="peer", quota_group="shared",
+                                            blocked_until=1500, now=1000)
+            self.assertEqual(rc, 0, error)
+        data = json.loads(path.read_text())
+        self.assertEqual(data["quota_groups"]["shared"]["blocked_until"], 1500)
+        self.assertEqual(data["profiles"]["peer"]["availability"], "unavailable")
+
+    def test_standalone_catalog_without_selector_rejects_devices(self):
+        from math_runner.selector import checked_math_candidates
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
+                               model_selector_root=self.case_dir / "absent")
+        readiness = self.case_dir / "standalone.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {}, "quota_groups": {}}))
+        readiness.chmod(0o600)
+        default = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                             has_authoring_prompt=False, readiness_path=str(readiness), now=1000)
+        self.assertEqual(default["status"], "assigned")
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        def assign(source):
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, catalog_path=source, now=1000)
+        path.write_text(json.dumps(dict(_sample_catalog(), require_verified_math_profiles=True,
+                                        routing_preferences=None)))
+        candidates = assign(str(path))["candidates"]
+        request = {"catalog_path": str(path), "profile_id": "codex-sol"}
+        pinned = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                             has_authoring_prompt=False, now=1000, **request)
+        active, _ = checked_math_candidates(cfg, self.run_dir, request, pinned["candidates"], 1000,
+                                            assignment=pinned["dispatch_assignment"])
+        self.assertEqual(active[0]["id"], "codex-sol")
+        for source, expected in ((str(path), candidates), ("/dev/null", [])):
+            self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": source},
+                                                     candidates, 1000), (expected, []))
+        self.assertEqual(assign("/dev/null")["status"], "error")
+        snapshot = self.run_dir / "normalized-math-catalog.json"
+        snapshot.unlink(missing_ok=True)
+        path.write_text(json.dumps(_sample_catalog()))
+        original = path.read_bytes()
+        snapshot.symlink_to(path)
+        self.assertEqual(assign(str(path))["status"], "error")
+        self.assertEqual(path.read_bytes(), original)
+        snapshot.unlink()
+        for key in ("availability", "quota_group", "environment", "effort", "priority", "capability_tier"):
+            ranked = _sample_catalog()
+            ranked["profiles"][0].pop(key)
+            path.write_text(json.dumps(ranked))
+            self.assertEqual(assign(str(path))["status"], "error", key)
+        ranked = _sample_catalog()
+        ranked["profiles"][0].pop("tools")
+        path.write_text(json.dumps(ranked))
+        self.assertEqual(assign(str(path))["status"], "error")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": str(path)},
+                                                 candidates, 1000), ([], []))
+        path.write_text(json.dumps(dict(_sample_catalog(), require_verified_math_profiles=None)))
+        self.assertEqual(assign(str(path))["status"], "error")
+        path.write_text(json.dumps(dict(_sample_catalog(), routing_preferences={"math": "bad"})))
+        self.assertEqual(assign(str(path))["status"], "error")
+        for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
+            sample = _sample_catalog()
+            sample["profiles"][0][key] = -1
+            path.write_text(json.dumps(sample))
+            self.assertEqual(assign(str(path))["status"], "error")
+            self.assertEqual(checked_math_candidates(cfg, self.run_dir, {"catalog_path": str(path)},
+                                                     candidates, 1000), ([], []))
+
+    def test_dispatch_rechecks_stored_profile_and_shell_access(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True,
+                                         tools=["repository"]))
+        path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), now=1000,
+        )
+        self.assertNotIn("paid", [c["id"] for c in result["candidates"]])
+        ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        ctx.update(routing_mode="selector_fallback")
+        ctx["routing_request"]["live_selector"] = True
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        self.assertEqual(ctx["dispatch_assignment"]["standalone_minimum_tier"], 0)
+        ctx["question_worker"] = ctx["candidates"][1]["id"]
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 1)
+        ctx["question_worker"] = ctx["candidates"][0]["id"]
+        catalog["profiles"][0]["availability"] = "unavailable"
+        path.write_text(json.dumps(catalog))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
+
+    def test_dispatch_refreshes_quota_and_accepts_initially_missing_optional_files(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        catalog = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(catalog), "readiness_path": str(readiness)}
+        def assign():
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000, **request)
+            return {"routing_request": request, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, assign(), 1000)[0], 0)
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        catalog.write_text(json.dumps(sample))
+        ctx = assign()
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(ctx["quota_resets"], [1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[0], 0)
+
+    def test_profile_cooldown_and_original_selector_floor(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness)}
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                                         "profiles": {"codex-sol": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        def assign(now):
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=now, **request)
+        self.assertEqual(assign(1100)["resume_after"], 1500)
+        snapshot = self.run_dir / "resolved-catalog.json"
+        self.assertEqual(json.loads(snapshot.read_text())["profiles"][0]["availability"], "unavailable")
+        ctx = {"routing_request": request, "candidates": assign(1501)["candidates"],
+               "dispatch_assignment": {"task": {"task_id": "math", "goal": "PDE", "required_tools": ["shell"]},
+                                       "assessment": {"minimum_tier": 3}}}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501)[0], 0)
+        sample["profiles"][0]["capability_tier"] = 2
+        path.write_text(json.dumps(sample))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
+
+    def test_resume_refreshes_recovered_default_and_migrates_catalogless_sol(self):
+        from math_runner.state_machine import _refresh_default_candidates
+        from math_runner.selector import DIRECT_CLI_DEFAULTS
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        ctx = {"routing_request": {"catalog_path": str(path)}, "resume_sessions": {"codex-sol": "old"},
+               "candidates": [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol", model="gpt-6.1-sol")]}
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1000)
+        self.assertEqual(ctx["candidates"], [DIRECT_CLI_DEFAULTS["codex"]])
+        self.assertEqual(ctx["resume_sessions"], {})
+        path.write_text(json.dumps(_sample_catalog()))
+        readiness = self.case_dir / "readiness.json"
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 999)
+        ctx["resume_sessions"] = {"codex-sol": "author"}
+        ctx["routing_request"]["readiness_path"] = str(readiness)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1000)
+        self.assertNotIn("codex-sol", [c["id"] for c in ctx["candidates"]])
+        self.assertEqual(ctx["resume_sessions"], {"codex-sol": "author"})
+        from math_runner.state_machine import _pick_dispatch_candidate
+        ctx["routing_mode"] = "catalog_default"
+        ctx["disabled_profiles"] = [c["id"] for c in ctx["candidates"]]
+        self.assertIsNone(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1499)[1])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
+        sample = _sample_catalog()
+        sample["profiles"] = [dict(sample["profiles"][0], id="replacement")]
+        path.write_text(json.dumps(sample))
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1100)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        self.assertEqual(ctx["quota_resets"], [1500])
+        ctx["routing_mode"] = "selector"
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500), (None, None))
+
+    def test_standalone_pin_retains_original_floor(self):
+        from math_runner.selector import checked_math_candidates
+        sample = _sample_catalog()
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "profile_id": "codex-sol"}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000, **request)
+        sample["profiles"][0].update(availability="unavailable", capability_tier=2)
+        sample["profiles"][1]["capability_tier"] = 2
+        path.write_text(json.dumps(sample))
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, result["candidates"], 1001,
+                                                assignment=result["dispatch_assignment"]), ([], []))
+
+    def test_runtime_cooldown_expires_during_auth_failure(self):
+        from math_runner.state_machine import _pick_dispatch_candidate, _record_math_cooldown
+        candidates = _sample_catalog()["profiles"][:2]
+        ctx = {"candidates": candidates}
+        _record_math_cooldown(ctx, candidates[0]["quota_group"], 1100)
+        self.assertEqual(_pick_dispatch_candidate(None, None, ctx, 1000)[0], 1)
+        ctx["disabled_profiles"] = [candidates[1]["id"]]
+        self.assertEqual(_pick_dispatch_candidate(None, None, ctx, 1100)[0], 0)
+        self.assertEqual(ctx["quota_resets"], [])
+
+    def test_recovered_default_precedes_paid_and_auth_failure_waits(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+        from math_runner.reducer import reduce_repair_outcome
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        primary = sample["profiles"][0]
+        sample["profiles"] = [primary, dict(primary, id="paid", quota_group="api", fallback_only=True)]
+        path.write_text(json.dumps(sample))
+        ready = self.case_dir / "readiness.json"
+        ready.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                     "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        ready.chmod(0o600)
+        request = {"catalog_path": str(path), "readiness_path": str(ready)}
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                         scope={}, has_authoring_prompt=False, now=1000, **request)
+        ctx["routing_request"] = request
+        self.assertEqual(ctx["candidates"][0]["id"], "paid")
+        ctx["disabled_profiles"] = ["paid"]
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1100), (None, None))
+        decision = reduce_repair_outcome(current_state="SCOPED_FIX_LOOP", cli_status="auth_error",
+                                         resume_after=min(ctx["quota_resets"]))
+        self.assertEqual((decision.next_state, decision.resume_after), ("PAUSED_QUOTA", 1500))
+        ctx["disabled_profiles"] = []
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1500)[1]["id"], "codex-sol")
+
+    def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
+        sample = _sample_catalog()
+        sample["require_verified_math_profiles"] = True
+        sample["profiles"].append(dict(sample["profiles"][0], id="paid", fallback_only=True))
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            catalog_path=str(path), profile_id="codex-sol")
+        self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
+        self.assertEqual(result["dispatch_assignment"]["assessment"]["minimum_tier"], 3)
+        for strict in (False, True):
+            sample["require_verified_math_profiles"] = strict
+            path.write_text(json.dumps(sample))
+            paused = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000,
+                                                catalog_path=str(path), profile_id="codex-sol",
+                                                runtime_cooldowns={"chatgpt-primary": 1500})
+            self.assertEqual(paused["resume_after"], 1500, paused)
+            snapshot = json.loads((self.run_dir / "resolved-catalog.json").read_text())
+            self.assertEqual(snapshot["profiles"][0]["availability"], "unavailable")
+
+    def test_ineligible_cooling_profile_cannot_trigger_quota_wait(self):
+        from math_runner.selector import checked_math_candidates
+        path = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        sample["require_verified_math_profiles"] = True
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness)}
+        def assign():
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=1000, **request)
+        candidates = assign()["candidates"]
+        tools = sample["profiles"][0].pop("tools")
+        path.write_text(json.dumps(sample))
+        self.assertEqual(assign()["status"], "error")
+        sample["profiles"][0]["tools"] = tools
+        path.write_text(json.dumps(sample))
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                                         "profiles": {"codex-sol": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(assign()["resume_after"], 1500)
+        runtime = {"chatgpt-primary": 1200}
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000,
+                                                runtime=runtime), ([], [1500]))
+        blocked = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                              has_authoring_prompt=False, now=1000,
+                                              blocked_quota_groups=list(runtime), **request)
+        self.assertEqual(blocked["status"], "error")
+        sample["profiles"][0]["tools"] = ["repository"]
+        path.write_text(json.dumps(sample))
+        self.assertEqual(assign()["status"], "error")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000), ([], []))
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": 1500}}))
+        self.assertEqual(assign()["error"], "invalid_readiness_or_catalog")
+        sample["profiles"][0]["tools"] = tools
+        path.write_text(json.dumps(sample))
+        readiness.unlink()
+        readiness.symlink_to(self.case_dir / "missing-readiness")
+        self.assertEqual(assign()["error"], "invalid_readiness_or_catalog")
+        self.assertEqual(checked_math_candidates(cfg, self.run_dir, request, candidates, 1000), ([], []))
+        readiness.unlink()
+        for verified in (True, False):
+            sample["require_verified_math_profiles"] = verified
+            path.write_text(json.dumps(sample))
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False, now=1000,
+                                                runtime_cooldowns=runtime, profile_id="codex-sol", **request)
+            self.assertEqual(result["resume_after"], 1200, result)
+
+    def test_live_pinned_math_rechecks_only_assigned_fallbacks(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        readiness = self.case_dir / "readiness.json"
+        sample = _sample_catalog()
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        request = {"catalog_path": str(path), "readiness_path": str(readiness),
+                   "live_selector": True, "profile_id": "codex-sol",
+                   "selector_state_path": str(self.case_dir / "pinned.db")}
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000, **request)
+        self.assertEqual([c["id"] for c in result["candidates"]], ["codex-sol", "agy-neon-high"])
+        ctx = {"routing_request": request, "candidates": result["candidates"],
+               "dispatch_assignment": result["dispatch_assignment"]}
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                                         "profiles": {"codex-sol": {"availability": "unavailable"}}}))
+        readiness.chmod(0o600)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        cooling = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                             scope={}, has_authoring_prompt=False, now=1001, **request)
+        self.assertEqual(cooling["resume_after"], 1500)
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"google-primary": {"blocked_until": 1500}}}))
+        reused = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1001, **request)
+        fresh = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="different.typ",
+                                           scope={}, has_authoring_prompt=False, now=1001, **request)
+        self.assertEqual(fresh["deferred_candidates"], reused["deferred_candidates"])
+        self.assertEqual(fresh["quota_resets"], [1500])
+        reused.update(routing_request=request, disabled_profiles=["codex-sol"])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, reused, 1001), (None, None))
+        self.assertEqual(reused["quota_resets"], [1500])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, reused, 1500)[1]["id"], "agy-neon-high")
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"chatgpt-primary": {"blocked_until": 1500}}}))
+        sample["profiles"][1]["capability_tier"] = 2
+        path.write_text(json.dumps(sample))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))
+
+    def test_standalone_unknown_primary_remains_eligible(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        sample["profiles"][0]["availability"] = "unknown"
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False,
+                                            catalog_path=str(path), now=1000)
+        ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+
+    def test_partial_legacy_profiles_are_rechecked_against_current_catalog(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "partial-catalog.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        for tier in ({}, {"capability_tier": 3}):
+            profile = dict(id="legacy", model="test", executor="codex", **tier)
+            path.write_text(json.dumps({"profiles": [profile]}))
+            result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                                scope={}, has_authoring_prompt=False,
+                                                catalog_path=str(path), now=1000)
+            ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
+            self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+            for change in ({"model": "other"}, {"tools": ["repository"]}, {"availability": "unavailable"}):
+                path.write_text(json.dumps({"profiles": [dict(profile, **change)]}))
+                self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))
+
+    def test_empty_and_legacy_catalogs(self):
+        path = self.case_dir / "legacy.json"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        def resolve(catalog):
+            path.write_text(json.dumps(catalog))
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False,
+                                              catalog_path=str(path), now=1000)
+        self.assertEqual(resolve({"profiles": [], "require_verified_math_profiles": True})["status"], "error")
+        sample = _sample_catalog()["profiles"][0]
+        for tools in (None, {"repository": False, "shell": False}, ["shell", "repository", {}]):
+            self.assertEqual(resolve({"profiles": [dict(sample, tools=tools)]})["status"], "error")
+        legacy = {"profiles": [dict(sample, id=pid) for pid in ("opencode-deepseek", "agy-hydrogen-high")]}
+        self.assertEqual(resolve(legacy)["candidates"][0]["id"], "agy-hydrogen-high")
+
+    def test_pinned_paid_profile_requires_verified_availability(self):
+        path = self.case_dir / "catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True,
+                                        availability="unknown"))
+        path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(path), profile_id="paid", now=1000,
+        )
+        self.assertEqual(result.get("error"), "profile_not_verified:paid")
+
+    def test_math_order_uses_catalog_and_keeps_paid_fallback_last(self):
+        cat_path = self.case_dir / "math-catalog.json"
+        catalog = _sample_catalog()
+        catalog["profiles"].append(dict(catalog["profiles"][0], id="paid", fallback_only=True))
+        catalog["routing_preferences"] = {"math": ["paid", "agy-neon-high", "codex-sol"]}
+        cat_path.write_text(json.dumps(catalog))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(cat_path), now=1000,
+        )
+        self.assertEqual([c["id"] for c in result["candidates"]],
+                         ["agy-neon-high", "codex-sol", "opencode-deepseek", "paid"])
+
+    def test_selector_error_does_not_reparse_invalid_catalog(self):
+        cat_path = self.case_dir / "catalog.json"
+        cat_path.write_text("{}")
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        with mock.patch("math_runner.selector.recommend_model", return_value=(2, {"status": "error"}, "")):
+            result = resolve_routing_candidates(
+                cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+                catalog_path=str(cat_path), now=1000, live_selector=True)
+        self.assertEqual(result["status"], "error")
+
     def test_live_selector_defense_in_depth_falls_back_to_catalog_chain_instead_of_stranding(self) -> None:
         cat_path = self.case_dir / "catalog.json"
         cat_path.write_text(json.dumps(_sample_catalog()), encoding="utf-8")
@@ -150,11 +669,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                 {
                     "schema_version": 1,
                     "updated_at": 1_700_000_000,
-                    "profiles": {
-                        "codex-sol": {"availability": "available"},
-                        "agy-neon-high": {"availability": "available"},
-                        "opencode-deepseek": {"availability": "available"},
-                    },
+                    "profiles": {},
                     "quota_groups": {
                         "chatgpt-primary": {"blocked_until": 1_700_000_600, "reason": "quota_429"},
                     },
@@ -163,6 +678,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             encoding="utf-8",
         )
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        readiness_path.chmod(0o600)
         scope = {"mode": "lines", "subsection_ids": ["S01"], "lines": [86, 96], "document_stage": False}
         fake_sel_out = {
             "task_id": "math-runner:4.1:test",

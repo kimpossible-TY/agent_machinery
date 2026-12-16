@@ -155,7 +155,7 @@ class SpecPromptTests(unittest.TestCase):
     def test_other_questions_model_and_endpoint_unchanged(self):
         body = request_body(self._base_task())
         self.assertEqual(ENDPOINT, "https://generativelanguage.googleapis.com/v1beta/decisions")
-        self.assertEqual(body["model"], "gemini-decision-1")
+        self.assertEqual(body["model"], "gemini-decision-2")
         self.assertEqual(
             list(body["questions"].keys()),
             ["spec_sufficient", "complexity", "impact", "needs_visual",

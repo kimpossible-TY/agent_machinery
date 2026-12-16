@@ -9,12 +9,51 @@ import unittest
 from unittest.mock import patch
 
 from model_selector import cli, core, routing
-from model_selector.review_queue import review_queue
+from model_selector.review_queue import review_queue, valid_assignment
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class MathRoutingTests(unittest.TestCase):
+    def test_explicit_clock_keeps_implicit_pricing_cache(self):
+        with patch.object(cli, "collect_tracked_model_ids", return_value=["one", "two"]), \
+                patch.object(cli, "load_pricing_cache") as load:
+            load.return_value = {"schema_version": 1, "fetched_at": 950, "ttl_sec": 100,
+                                 "models": {"one": {"until_epoch": 1000}}}
+            self.assertIsNotNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=999))
+            self.assertIsNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=1000))
+        self.assertEqual(load.call_args.args[0], self.state.with_name("opengateway_pricing.local.json"))
+
+
+    def test_snapshot_options_require_each_other(self):
+        for option in ("--catalog", "--output"):
+            with self.subTest(option=option), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                cli.main(["math-readiness", "--now", "1", option, "unused"])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_cli_cooldown_rejects_invalid_timestamps(self):
+        for value in ("-5", "1.5", "true"):
+            with self.assertRaises(core.InvalidInput):
+                cli._with_cooldowns(None, [("shared", value)], 1000)
+
+    def test_packet_timers_require_nonnegative_integers(self):
+        for value in (1500.9, True, -5, "1500", None):
+            with self.assertRaises(core.InvalidInput):
+                cli._packet_cooldowns({"runtime_cooldowns": {"shared": value}})
+
+    def test_default_clock_reports_candidate_reset(self):
+        candidate = {"id": "worker", "quota_group": "shared"}
+        packet = {"candidates": [candidate], "task": {}, "assessment": {},
+                  "runtime_cooldowns": {"shared": 1500}, "include_quota_resets": True}
+        with (patch.object(cli.time, "time", return_value=1000),
+              patch.object(cli, "load", side_effect=[packet, self.catalog]),
+              patch.object(cli, "current_candidates", side_effect=[[], [candidate]]),
+              patch.object(cli, "_resolve_pricing_overlay", side_effect=AssertionError("dispatch pricing")),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
+                                       "--no-opengateway-pricing"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["quota_resets"], [1500])
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, MODEL_SELECTOR_DECISION_ENGINE="1"))
         self.task, self.catalog, self.response = [
@@ -24,6 +63,128 @@ class MathRoutingTests(unittest.TestCase):
 
     def route(self):
         return core.route(self.task, self.catalog, self.response)
+
+    def test_wait_for_math_candidate_meeting_risk_floor(self):
+        self.task.update(routing_intent="math", goal="Recover saved data after a database rollback")
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {c["id"]: {"blocked_until": 1300 if c["capability_tier"] == 3 else 1200}
+                                  for c in self.catalog["profiles"]}}
+        result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1000)
+        self.assertEqual(result["quota_resets"], [1300])
+
+    def test_gui_assignment_keeps_recovering_gui_peer(self):
+        self.task.update(routing_intent="math")
+        self.answers["needs_visual"]["noul"] = 0.5
+        _, standard, deep = self.catalog["profiles"][:3]
+        standard["tools"].append("gui")
+        self.catalog["profiles"].append(dict(standard, id="peer"))
+        self.catalog["profiles"] = [standard, self.catalog["profiles"][-1], deep]
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"peer": {"blocked_until": 1200}, "deep": {"blocked_until": 1300}}}
+        result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness, now=1000)
+        self.assertEqual(result["quota_resets"], [1200])
+        self.assertEqual([c["id"] for c in result["deferred_fallbacks"]], ["peer"])
+
+    def test_assignment_retains_inferred_domain_after_catalog_change(self):
+        self.task.update(goal="Prove convergence for this PDE", requested_profile="fast")
+        self.catalog["infer_intent"] = True
+        first = cli.recommend(self.task, self.catalog, None, self.state)
+        self.catalog["infer_intent"] = False
+        second = cli.recommend(self.task, self.catalog, None, self.state)
+        self.assertTrue(first["fallbacks"])
+        self.assertEqual(second["fallbacks"], first["fallbacks"])
+
+    def test_job_requirement_filters_only_the_codebase_lens(self):
+        self.catalog["profiles"][1]["executor"] = "opencode"
+        self.catalog["routing_preferences"] = {"docs-auditor": ["fast", "standard"]}
+        result = core.verifier_candidates(self.catalog, "docs-auditor", ["shell"], [1, 2],
+                                          strategy="egm-docs", required_jobs=True)
+        self.assertEqual(result["substeps"]["codebase-details"], ["standard"])
+        self.assertEqual(len(result["candidates"]), 2)
+
+    def test_cooling_primary_precedes_temporary_paid_selection_in_dispatch_order(self):
+        self.task.update(goal="Prove convergence for this PDE")
+        self.catalog["infer_intent"] = True
+        self.catalog["profiles"][2]["fallback_only"] = True
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"standard": {"blocked_until": 1500}}}
+        for now in (1000, 1500):
+            with patch.object(cli.time, "time", side_effect=[now, 1800, 1800, 1800]):
+                result = cli.recommend(self.task, self.catalog, self.response, self.state, readiness=readiness)
+            with closing(sqlite3.connect(self.state)) as db:
+                digest, row = db.execute("SELECT digest, result FROM assignments").fetchone()
+            self.assertTrue(valid_assignment(self.task["task_id"], digest, result))
+            self.assertTrue(valid_assignment(self.task["task_id"], digest, json.loads(row)))
+            swapped = json.loads(row)
+            swapped["fallback_order"] = swapped.pop("candidate_order")
+            self.assertFalse(valid_assignment(self.task["task_id"], digest, swapped))
+            self.assertEqual(json.loads(row)["selection"]["id"], "deep")
+            self.assertEqual(result["selection"]["id"], "deep" if now == 1000 else "standard")
+            self.assertEqual(result["candidate_order"], ["standard", "deep"])
+            key = "deferred_fallbacks" if now == 1000 else "fallbacks"
+            self.assertEqual(result[key][0]["id"], "standard" if now == 1000 else "deep")
+
+    def test_dispatch_demotes_newly_paid_route(self):
+        self.task.update(routing_intent="math")
+        result = self.route()
+        candidates = [result["selection"], *result["fallbacks"]]
+        self.assertGreater(len(candidates), 1)
+        for profile in self.catalog["profiles"]:
+            profile["fallback_only"] = profile["id"] == candidates[0]["id"]
+        self.assertEqual(cli.current_candidates(self.task, self.catalog, candidates, result["assessment"]),
+                         candidates[1:] + candidates[:1])
+
+    def test_review_pin_waits_without_math_intent(self):
+        self.task.update(requested_profile="standard", routing_intent="review")
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {"standard": {"blocked_until": 1500}}}
+        for now in (1000, 1500, 1200):
+            result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=now)
+            if now < 1500:
+                self.assertEqual(result["quota_resets"], [1500])
+            else:
+                self.assertEqual(result["selection"]["id"], "standard")
+
+    def test_cached_math_uses_active_peer_until_primary_recovers(self):
+        self.task.update(routing_intent="math")
+        def assign(now, profiles):
+            return cli.recommend(self.task, self.catalog, self.response, self.state, now=now,
+                                 readiness={"schema_version": 1, "updated_at": 1000,
+                                            "profiles": profiles, "quota_groups": {}})
+        primary = assign(1000, {})["selection"]
+        timers = {primary["id"]: {"blocked_until": 1500}}
+        active = assign(1100, timers)
+        self.assertNotEqual(active["selection"], primary)
+        self.assertEqual(active["deferred_fallbacks"], [primary])
+        timers[active["selection"]["id"]] = {"blocked_until": 1300}
+        self.assertEqual(assign(1100, timers)["quota_resets"], [1300, 1500])
+        self.assertEqual(assign(1500, timers)["selection"], primary)
+
+    def test_cached_math_order_survives_priority_change(self):
+        self.task.update(routing_intent="math")
+        self.catalog["routing_preferences"] = {"math": ["standard", "deep"]}
+        first = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.catalog["routing_preferences"]["math"].reverse()
+        cached = cli.recommend(self.task, self.catalog, self.response, self.state)
+        self.assertTrue(cached["reused"])
+        self.assertEqual(cached["candidate_order"][0], first["selection"]["id"])
+        with patch.object(cli.time, "time", return_value=1234):
+            state = cli._with_cooldowns(None, [("g", "1500")], None)
+        self.assertEqual(state["updated_at"], 1234)
+
+    def test_explicit_tier_zero_math_keeps_assigned_fallback(self):
+        self.task.update(requested_profile="fast", routing_intent="math")
+        self.catalog["profiles"][0]["capability_tier"] = 0
+        assignment = self.route()
+        peers = assignment["fallbacks"]
+        self.assertEqual(cli.current_candidates(
+            self.task, self.catalog, [*peers, assignment["selection"]], assignment["assessment"],
+            fallback_ids=[p["id"] for p in peers])[0], assignment["selection"])
+        self.catalog["profiles"][0]["availability"] = "unavailable"
+        self.assertTrue(peers)
+        self.assertEqual(cli.current_candidates(
+            self.task, self.catalog, [assignment["selection"], *peers], assignment["assessment"],
+            fallback_ids=[p["id"] for p in peers]), peers)
 
     def test_default_decision_is_in_the_automatic_route(self):
         with patch.object(routing, "_decide", wraps=routing._decide) as decide:

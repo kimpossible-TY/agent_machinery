@@ -460,7 +460,8 @@ def commit_step(
 
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
         new_base_sha = row["base_sha256"] if base_sha256 is _UNSET else base_sha256
-        new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
+        new_resolved_sha = (context.get("resolved_catalog_sha", row["resolved_catalog_sha"])
+                            if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
         new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
         new_pause_reason = (
             (None if next_state not in PAUSED_STATES else row["pause_reason"])

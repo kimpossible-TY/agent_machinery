@@ -99,7 +99,7 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     try:
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
-                or result.get("model") != "gemini-decision-1"
+                or result.get("model") != "gemini-decision-2"
                 or result.get("execution_authorized") is not False
                 or not isinstance(result.get("answers"), dict) or result["answers"].keys() != questions.keys()):
             raise ValueError("invalid advisory response")
