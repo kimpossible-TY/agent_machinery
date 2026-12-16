@@ -1600,7 +1600,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
         # A higher priority profile can recover between attempts.
         positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
-        ordered = sorted(current["candidates"], key=lambda c: c["id"] != ctx.get("question_worker"))
+        ordered = sorted(current["candidates"], key=lambda c: c["id"] != (ctx.get("question_worker") or ctx.get("retry_worker")))
         idx = next((positions[c["id"]] for c in ordered
                     if c["id"] in positions and c["id"] in eligible_ids
                     and c["id"] not in ctx.get("exhausted_workers", [])
@@ -1637,6 +1637,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
 
+    ctx.pop("retry_worker", None)
     ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, "exec")
     try:
@@ -1766,6 +1767,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if prev_retries < 1:
             transient_retries[cand["id"]] = prev_retries + 1
             ctx["transient_retries"] = transient_retries
+            ctx["retry_worker"] = cand["id"]
             return store.commit_step(
                 conn,
                 run_id,

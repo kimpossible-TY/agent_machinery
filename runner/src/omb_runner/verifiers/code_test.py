@@ -294,6 +294,19 @@ def _run_code_test_isolated(
 
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
+            links = [path for path in tester_test_changes
+                     if any(snap.get(path, "").startswith("symlink:") for snap in (before_snap, after_snap))]
+            if links:
+                patch_path.unlink(missing_ok=True)
+                reason = f"Cannot export symlink changes in test patch: {links}"
+                report_path.write_text(reason + "\n", encoding="utf-8")
+                results[role] = {
+                    "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                    "findings": [reason], "evidence": [str(report_path)],
+                    "unverified_items": [f"{role}:test_patch"], "next_action": "retry with regular test files",
+                }
+                ctx["verification_results"] = results
+                return attempt_records, "done", None
             patch_written = _pkg()._export_unified_test_patch(before_test_texts, worktree_dir, tester_test_changes, patch_path)
         if not patch_written:
             patch_path.unlink(missing_ok=True)

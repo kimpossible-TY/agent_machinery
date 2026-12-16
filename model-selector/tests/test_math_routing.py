@@ -18,7 +18,10 @@ class MathRoutingTests(unittest.TestCase):
     def test_explicit_clock_keeps_implicit_pricing_cache(self):
         with patch.object(cli, "collect_tracked_model_ids", return_value=["one", "two"]), \
                 patch.object(cli, "load_pricing_cache") as load:
-            cli._resolve_pricing_overlay(self.catalog, self.state, now=1000)
+            load.return_value = {"schema_version": 1, "fetched_at": 950, "ttl_sec": 100,
+                                 "models": {"one": {"until_epoch": 1000}}}
+            self.assertIsNotNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=999))
+            self.assertIsNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=1000))
         self.assertEqual(load.call_args.args[0], self.state.with_name("opengateway_pricing.local.json"))
 
 

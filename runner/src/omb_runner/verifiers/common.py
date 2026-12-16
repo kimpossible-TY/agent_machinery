@@ -143,20 +143,37 @@ def _capture_diff_bundle(
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     git_env = _pkg().repo_profile.clean_git_env()
 
-    def diff(*options):
-        raw = subprocess.check_output(
+    def diff_command(*options):
+        return (
             ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo),
-             "diff", "--no-ext-diff", "--no-textconv", *options, effective_base, "--"],
-            env=git_env, timeout=30,
+             "diff", "--no-ext-diff", "--no-textconv", *options, effective_base, "--"]
         )
+
+    def diff(*options):
+        raw = subprocess.check_output(diff_command(*options), env=git_env, timeout=30)
         return raw.decode("utf-8")
 
     diff_stat = diff("--stat").strip()
     changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
-    diff_text = diff("--full-index")
+    digest = hashlib.sha256()
+    prefix = bytearray()
+    total_chars = 0
+    capacity = max(_pkg().MAX_INLINE_DIFF_BYTES, _pkg().MAX_FULL_DIFF_BYTES) + 1
+
+    def append(text):
+        nonlocal total_chars
+        raw = text.encode("utf-8")
+        digest.update(raw)
+        total_chars += len(text)
+        prefix.extend(raw[:capacity - len(prefix)])
+
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as patch:
+        subprocess.run(diff_command("--full-index"), env=git_env, timeout=30, stdout=patch, stderr=subprocess.PIPE, check=True)
+        patch.seek(0)
+        while chunk := patch.read(65536):
+            append(chunk)
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
-    untracked_parts: list[str] = []
     source_truncated = False
     repo_resolved = repo.resolve()
     seen_files = set(changed_files)
@@ -170,9 +187,11 @@ def _capture_diff_bundle(
         if rel not in seen_files:
             changed_files.append(rel)
             seen_files.add(rel)
+        if total_chars:
+            append("\n\n")
         if fp.is_symlink():
             target = json.dumps(os.readlink(fp))
-            untracked_parts.append(f"=== NEW UNTRACKED SYMLINK: {rel} ===\n{target}")
+            append(f"=== NEW UNTRACKED SYMLINK: {rel} ===\n{target}")
             continue
         if not fp.is_file() or not fp.resolve().is_relative_to(repo_resolved):
             raise ValueError("untracked_input_unreadable")
@@ -182,13 +201,9 @@ def _capture_diff_bundle(
         body = ("[binary file]" if b"\0" in raw else
                 raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
         trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
-        untracked_parts.append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
+        append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
 
-    if untracked_parts:
-        prefix = diff_text + ("\n\n" if diff_text.strip() else "")
-        diff_text = prefix + "\n\n".join(untracked_parts)
-    elif not diff_text.strip():
-        parts = []
+    if not total_chars:
         for rel in run["context"]["task_snapshot"].get("write_paths", []):
             fp = repo / rel
             if not fp.is_symlink() and fp.is_file() and fp.resolve().is_relative_to(repo_resolved):
@@ -198,11 +213,11 @@ def _capture_diff_bundle(
                 with fp.open("rb") as stream:
                     raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
                 source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
-                parts.append(f"=== {rel} ===\n" + raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", "replace"))
-        diff_text = "\n".join(parts)
+                if total_chars:
+                    append("\n")
+                append(f"=== {rel} ===\n" + raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", "replace"))
 
-    total_chars = len(diff_text)
-    encoded = diff_text.encode("utf-8")
+    encoded = bytes(prefix)
     file_truncated = source_truncated or len(encoded) > _pkg().MAX_FULL_DIFF_BYTES
     patch_bytes = encoded
     if file_truncated:
@@ -263,7 +278,7 @@ def _capture_diff_bundle(
     return {
         "diff_base_sha": effective_base,
         "patch_sha256": patch_digest,
-        "diff_sha256": hashlib.sha256(encoded).hexdigest(),
+        "diff_sha256": digest.hexdigest(),
         "diff_path": diff_path,
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
@@ -455,11 +470,17 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
                 dst.unlink()
             continue
         if not os.path.lexists(src):
-            dst.unlink(missing_ok=True)
+            # A parent may already have been replaced by a file or link.
+            if not any(parent.is_symlink() or parent.is_file()
+                       for parent in dst.parents if parent.is_relative_to(worktree_dir)):
+                dst.unlink(missing_ok=True)
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_symlink():
             dst.unlink()
+        elif dst.is_dir():
+            # Only the disposable checkout is modified here.
+            shutil.rmtree(dst)
         if src.is_symlink():
             target = os.readlink(src)
             if Path(target).is_absolute():

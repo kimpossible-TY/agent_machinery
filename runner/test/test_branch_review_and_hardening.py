@@ -82,6 +82,18 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             verifiers._mirror_dirty_working_tree(repo, mirror)
             self.assertEqual((mirror / "src/app.py/child").read_text(), "new")
 
+    def test_mirror_directory_replaced_with_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            _init_git_repo(mirror)
+            (repo / "src/app.py").unlink()
+            (repo / "src").rmdir()
+            (repo / "src").write_text("replacement")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "src").read_text(), "replacement")
+
     def test_mirror_relative_link_without_following_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
