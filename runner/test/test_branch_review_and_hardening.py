@@ -69,6 +69,27 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_diff_preserves_link_and_bounds_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            (root / "external").write_text("not included")
+            (repo / "link").symlink_to("../external")
+            run = {"repo_root": str(repo), "base_sha": sha, "context": {"task_snapshot": {}}}
+            def capture():
+                return verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            link = capture()
+            self.assertEqual(link["changed_files"], ["link"])
+            self.assertIn("../external", link["inline_excerpt"])
+            self.assertNotIn("not included", link["inline_excerpt"])
+            (repo / "doc").write_text("한글" * 400)
+            with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 1500), patch.object(verifiers, "MAX_INLINE_DIFF_BYTES", 201):
+                bundle = capture()
+            self.assertTrue(bundle["file_truncated"] and bundle["inline_truncated"])
+            self.assertLessEqual(bundle["diff_path"].stat().st_size, 1500)
+            self.assertLessEqual(len(bundle["inline_excerpt"].encode()), 201)
+
     def test_diff_command_failure_is_unverified(self):
         from omb_runner.verifiers.common import capture_review_diff
         with tempfile.TemporaryDirectory() as directory:

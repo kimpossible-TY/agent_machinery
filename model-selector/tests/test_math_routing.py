@@ -45,6 +45,7 @@ class MathRoutingTests(unittest.TestCase):
         with (patch.object(cli.time, "time", return_value=1000),
               patch.object(cli, "load", side_effect=[packet, self.catalog]),
               patch.object(cli, "current_candidates", side_effect=[[], [candidate]]),
+              patch.object(cli, "_resolve_pricing_overlay", side_effect=AssertionError("dispatch pricing")),
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
                                        "--no-opengateway-pricing"]), 0)

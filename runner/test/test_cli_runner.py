@@ -190,8 +190,11 @@ class CliRunnerTests(unittest.TestCase):
             self.assertEqual(log.count("egm_grace_granted"), 1)
 
             for error, status in (("429 Retry-After: 30", "quota_429"), ("authentication failed", "auth_error")):
-                result, _ = run_case(root, [], ("check docs",), exit_code=1, startup_error=error)
-                self.assertEqual(result.status, status)
+                for events in ([], [start]):
+                    result, _ = run_case(root, events, ("check docs",), exit_code=1, startup_error=error)
+                    self.assertEqual(result.status, status)
+                    if status == "quota_429":
+                        self.assertEqual(result.retry_after_sec, 30)
             result, _ = run_case(root, [start, event("retry", message="429 Retry-After: 30")],
                                  ("check docs",), exit_code=1)
             self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))

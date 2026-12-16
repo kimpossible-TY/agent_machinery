@@ -371,10 +371,10 @@ def main(argv=None):
             now = int(time.time()) if args.now is None else args.now
             packet = load(args.packet)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, now)
+            # Dispatch rechecks eligibility in the assigned order without pricing I/O.
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
-            catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
+            catalog = resolve_catalog(raw_cat, readiness, now=now)
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []))
             result = {"candidates": current, "execution_authorized": False}

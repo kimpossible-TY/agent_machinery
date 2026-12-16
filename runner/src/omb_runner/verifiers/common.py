@@ -157,6 +157,7 @@ def _capture_diff_bundle(
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
+    source_truncated = False
     repo_resolved = repo.resolve()
     seen_files = set(changed_files)
     for rel in untracked_rels:
@@ -166,18 +167,18 @@ def _capture_diff_bundle(
         fp = repo / rel_posix
         if _pkg().integrations.generated_review_path(fp, run_dir, config.db_path):
             continue
-        if fp.is_symlink() or not fp.is_file():
-            continue
-        try:
-            if not fp.resolve().is_relative_to(repo_resolved):
-                continue
-            with fp.open("rb") as stream:
-                raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
-        except OSError as exc:
-            raise ValueError("untracked_input_unreadable") from exc
         if rel not in seen_files:
             changed_files.append(rel)
             seen_files.add(rel)
+        if fp.is_symlink():
+            target = json.dumps(os.readlink(fp))
+            untracked_parts.append(f"=== NEW UNTRACKED SYMLINK: {rel} ===\n{target}")
+            continue
+        if not fp.is_file() or not fp.resolve().is_relative_to(repo_resolved):
+            raise ValueError("untracked_input_unreadable")
+        with fp.open("rb") as stream:
+            raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
+        source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
         body = ("[binary file]" if b"\0" in raw else
                 raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
         trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
@@ -190,26 +191,31 @@ def _capture_diff_bundle(
         parts = []
         for rel in run["context"]["task_snapshot"].get("write_paths", []):
             fp = repo / rel
-            if fp.is_file() and not fp.is_symlink():
+            if not fp.is_symlink() and fp.is_file() and fp.resolve().is_relative_to(repo_resolved):
                 if rel not in seen_files:
                     changed_files.append(rel)
                     seen_files.add(rel)
-                parts.append(f"=== {rel} ===\n" + fp.read_text(encoding="utf-8", errors="replace")[:_pkg().MAX_UNTRACKED_FILE_BYTES])
+                with fp.open("rb") as stream:
+                    raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
+                source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
+                parts.append(f"=== {rel} ===\n" + raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", "replace"))
         diff_text = "\n".join(parts)
 
     total_chars = len(diff_text)
-    file_truncated = total_chars > _pkg().MAX_FULL_DIFF_BYTES
-    written_text = diff_text[:_pkg().MAX_FULL_DIFF_BYTES]
+    encoded = diff_text.encode("utf-8")
+    file_truncated = source_truncated or len(encoded) > _pkg().MAX_FULL_DIFF_BYTES
+    patch_bytes = encoded
     if file_truncated:
-        written_text += f"\n\n... [DIFF FILE TRUNCATED AT {_pkg().MAX_FULL_DIFF_BYTES} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
-    patch_bytes = written_text.encode("utf-8")
+        note = b"\n\n... [DIFF FILE TRUNCATED; inspect changed files directly]"[:_pkg().MAX_FULL_DIFF_BYTES]
+        limit = _pkg().MAX_FULL_DIFF_BYTES - len(note)
+        patch_bytes = encoded[:limit].decode("utf-8", "ignore").encode("utf-8") + note
     patch_digest = hashlib.sha256(patch_bytes).hexdigest()
     scope = _pkg().integrations.canonical_digest([spec.get("role"), effective_base])
     diff_path = log_dir / f"code-review-diff-{scope}-{patch_digest}.patch"
     write_bytes_atomic(diff_path, patch_bytes)
 
-    inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
-    inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]
+    inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
+    inline_excerpt = encoded[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", "ignore")
     changed_files = sorted(set(changed_files))
 
     if inline_truncated:
@@ -249,7 +255,7 @@ def _capture_diff_bundle(
     return {
         "diff_base_sha": effective_base,
         "patch_sha256": patch_digest,
-        "diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
+        "diff_sha256": hashlib.sha256(encoded).hexdigest(),
         "diff_path": diff_path,
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
