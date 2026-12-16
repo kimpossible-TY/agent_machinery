@@ -434,6 +434,19 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
     wt_resolved = worktree_dir.resolve()
     entries = proc.stdout.split("\0")
     idx = 0
+    def remove_entry(rel):
+        # A parent may have been replaced earlier in the porcelain stream.
+        # Never apply a stale deletion through the replacement.
+        if rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts:
+            return
+        dst = worktree_dir / rel
+        if any(parent.is_symlink() or parent.is_file()
+               for parent in dst.parents if parent != worktree_dir and parent.is_relative_to(worktree_dir)):
+            return
+        dst.parent.resolve().relative_to(wt_resolved)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+
     while idx < len(entries):
         entry = entries[idx]
         if not entry or len(entry) < 4:
@@ -450,34 +463,15 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
             idx += 1
 
         if orig_rel and "R" in xy and orig_rel != rel:
-            orig_posix = PurePosixPath(orig_rel)
-            if not orig_posix.is_absolute() and ".." not in orig_posix.parts:
-                orig_dst = worktree_dir / orig_posix
-                orig_dst.parent.resolve().relative_to(wt_resolved)
-                if orig_dst.is_symlink() or orig_dst.is_file():
-                    orig_dst.unlink()
+            remove_entry(PurePosixPath(orig_rel))
 
         rel_posix = PurePosixPath(rel)
         if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
             continue
         src = repo_root / rel_posix
         dst = worktree_dir / rel_posix
-        src.parent.resolve().relative_to(repo_resolved)
-        dst.parent.resolve().relative_to(wt_resolved)
-        if "D" in xy:
-            # A replacement reported separately as ?? will be copied in its own entry.
-            if dst.is_symlink() or dst.is_file():
-                dst.unlink()
-            continue
-        if src.is_dir() and not src.is_symlink():
-            if dst.is_symlink() or dst.is_file():
-                dst.unlink()
-            continue
-        if not os.path.lexists(src):
-            # A parent may already have been replaced by a file or link.
-            if not any(parent.is_symlink() or parent.is_file()
-                       for parent in dst.parents if parent.is_relative_to(worktree_dir)):
-                dst.unlink(missing_ok=True)
+        if "D" in xy or not os.path.lexists(src) or (not src.is_symlink() and src.is_dir()):
+            remove_entry(rel_posix)
             continue
         _copy_isolated_entry(src, dst, repo_resolved, wt_resolved)
 

@@ -569,8 +569,10 @@ def resolve_routing_candidates(
         chosen_model = model or base["model"]
         chosen_effort = explicit_effort or base["effort"]
         chosen_group = base["quota_group"]
-        if cli == "opencode" and chosen_model.startswith("openai/"):
-            chosen_group = "openai-api"
+        if cli == "opencode":
+            provider = chosen_model.partition("/")[0]
+            chosen_group = {"openai": "openai-api", "meta": "meta-api", "opengateway": "opengateway",
+                            "google": "google-primary", "opencode": "opencode-free"}.get(provider, chosen_group)
         chosen_id = base["id"]
         if (chosen_model, chosen_effort) != (base["model"], base["effort"]):
             identity = json.dumps([cli, chosen_model, chosen_effort]).encode()
@@ -593,8 +595,6 @@ def resolve_routing_candidates(
                         break
             except (OSError, ValueError):
                 pass
-        if cli == "opencode" and chosen_model.startswith("opencode/"):
-            chosen_group = "opencode-free"
 
         candidate = {
             "id": chosen_id,

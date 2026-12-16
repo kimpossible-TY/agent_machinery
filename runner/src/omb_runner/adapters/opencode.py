@@ -92,14 +92,14 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 return _overflow_progress(stream, size, progress.session_id, final)
             if not line.endswith(b"\n"):
                 if final:
-                    return OpenCodeReviewProgress()
+                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
                 break
             remaining -= len(line)
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError, RecursionError):
                 if final:
-                    return OpenCodeReviewProgress()
+                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
                 continue
             if not isinstance(event, dict):
                 continue
@@ -126,7 +126,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 for child in progress.waiting_jobs.keys() - progress.pending_at_report:
                     job_size += len(child) + 1
                 if job_size > EGM_EVENT_LIMIT:
-                    return OpenCodeReviewProgress()
+                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
@@ -146,7 +146,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                     if child not in progress.launched_jobs:
                         job_size += len(child) + len(title) + 1
                         if job_size > EGM_EVENT_LIMIT:
-                            return OpenCodeReviewProgress()
+                            return OpenCodeReviewProgress(provider_error=progress.provider_error)
                         progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
@@ -155,7 +155,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                     message_id = part.get("messageID")
                 message_size = (message_size if chunks else 0) + len(part["text"]) + 1
                 if message_size > EGM_EVENT_LIMIT:
-                    return OpenCodeReviewProgress()
+                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
