@@ -256,3 +256,6 @@ when checking a specific line window.
 기본 동작은 미리보기다. 오프라인 미리보기에서만 `--preview-model`로 과거 모델의 요청을 재구성할 수 있다. `--decision-file`에 모델이 없으면 현재 모델부터 과거 모델까지 요청 해시가 일치하는 버전을 찾는다. 일치하는 버전이 없으면 재생을 거부한다. `--show-input`에서 선택된 발췌문과 질문을 먼저 확인할 수 있다. `--live`를 명시한 경우만 Gemini를 호출한다. `--decision-file`은 요청 해시와 선택지 분포를 검증하고 오프라인에서 재생한다. 결과의 `advisory_only`는 항상 참이다. `proof_verified`, `gate_changed`, `execution_authorized`는 모두 거짓이다.
 
 [실행 예제](../../math-runner/examples/review/README.md) · [실평가와 한계](../../math-runner/validation/2026-12-13-math-review/README.md)
+
+`review` 하위 명령의 선택형 응답 검증과 일반 검사의 차이는
+[용도별 확률 합 허용 오차](../../runner/SEMANTIC_REVIEWS.md#선택형-응답의-확률-합-허용-오차)를 참조한다.
