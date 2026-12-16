@@ -10,7 +10,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import report_directory
+from .common import _matches_revision, capture_review_diff, report_directory
 from .. import store
 
 def _pkg():
@@ -155,7 +155,9 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return [], "done", None
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    if diff_bundle is None:
+        return [], "done", None
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]
@@ -254,9 +256,9 @@ def _run_code_test_isolated(
             ctx["verification_results"] = results
             return attempt_records, "done", None
 
-        if res.status != "ok":
+        if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
             patch_path.unlink(missing_ok=True)
-            err = res.error_detail or res.status
+            err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
             report_path.write_text(
                 "\n".join([
                     "# Code Test Isolated Report",

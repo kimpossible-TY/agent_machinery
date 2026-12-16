@@ -109,33 +109,25 @@ def _resolve_effective_review_base(
     return resolved, explicit_ref, None
 
 def _collect_untracked_files(repo: Path) -> list[str]:
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "status", "--porcelain=v1", "-z", "-uall"],
-        capture_output=True,
-        text=True,
-        env=_pkg().repo_profile.clean_git_env(),
-        timeout=30,
-        check=False,
+    raw = subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "-z"],
+        env=_pkg().repo_profile.clean_git_env(), timeout=30,
     )
-    if proc.returncode != 0 or not proc.stdout:
-        return []
-    out: list[str] = []
-    entries = proc.stdout.split("\0")
-    idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
-        if not entry or len(entry) < 4:
-            idx += 1
-            continue
-        xy = entry[:2]
-        rel = entry[3:]
-        if "R" in xy or "C" in xy:
-            idx += 2
-            continue
-        idx += 1
-        if xy == "??":
-            out.append(rel)
-    return out
+    return [path for path in raw.decode("utf-8").split("\0") if path]
+
+
+def capture_review_diff(config, run, ctx, spec, run_dir, **kwargs):
+    try:
+        return _pkg()._capture_diff_bundle(config, run, spec, run_dir, **kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        role = spec["role"]
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": [f"diff_capture_failed: {exc}"], "evidence": [],
+            "unverified_items": [role], "next_action": "check Git checkout and retry",
+        }
+        return None
+
 
 def _capture_diff_bundle(
     config: RunnerConfig,
@@ -151,39 +143,17 @@ def _capture_diff_bundle(
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     git_env = _pkg().repo_profile.clean_git_env()
 
-    stat_proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--stat", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    diff_stat = (stat_proc.stdout or "").strip()
+    def diff(*options):
+        raw = subprocess.check_output(
+            ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo),
+             "diff", "--no-ext-diff", "--no-textconv", *options, effective_base, "--"],
+            env=git_env, timeout=30,
+        )
+        return raw.decode("utf-8")
 
-    names_proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--name-only", "-z", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    changed_files: list[str] = (
-        [p for p in (names_proc.stdout or "").split("\0") if p]
-        if names_proc.returncode == 0 and names_proc.stdout
-        else []
-    )
-
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo), "diff", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    diff_text = proc.stdout or ""
+    diff_stat = diff("--stat").strip()
+    changed_files = [p for p in diff("--name-only", "-z").split("\0") if p]
+    diff_text = diff("--binary")
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
@@ -202,8 +172,8 @@ def _capture_diff_bundle(
             if not fp.resolve().is_relative_to(repo_resolved):
                 continue
             raw_text = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        except OSError as exc:
+            raise ValueError("untracked_input_unreadable") from exc
         if rel not in seen_files:
             changed_files.append(rel)
             seen_files.add(rel)

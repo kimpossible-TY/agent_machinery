@@ -69,6 +69,17 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_diff_command_failure_is_unverified(self):
+        from omb_runner.verifiers.common import capture_review_diff
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = {"repo_root": str(root), "base_sha": "base", "current_sha": "candidate"}
+            ctx = {}
+            with patch.object(subprocess, "check_output", side_effect=[b"stat", b"file", subprocess.CalledProcessError(1, "git")]):
+                self.assertIsNone(capture_review_diff(RunnerConfig(), run, ctx, {"role": "review"}, root))
+            self.assertEqual(ctx["verification_results"]["review"]["verdict"], "unverified")
+            self.assertFalse(list((root / "logs").glob("*.patch")))
+
     def test_diff_bundle_preserves_over_64kib_includes_untracked_and_emits_truncation_banner(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

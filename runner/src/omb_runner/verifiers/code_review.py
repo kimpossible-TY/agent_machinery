@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from ..config import RunnerConfig
-from .common import _matches_revision, report_directory, review_fingerprint
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint
 from ..preflight import review_evidence_lines
 from .. import store
 
@@ -89,7 +89,9 @@ def _run_code_review_deep(
     fingerprint = review_fingerprint(run, run_dir, config)
     if fingerprint is None:
         return changed_checkout([])
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
+    diff_bundle = capture_review_diff(config, run, ctx, spec, run_dir, diff_base_sha=effective_base_sha)
+    if diff_bundle is None:
+        return [], "done", None
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     jscpd_summary = diff_bundle["jscpd_summary"]

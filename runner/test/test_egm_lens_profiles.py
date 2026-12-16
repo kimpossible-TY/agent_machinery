@@ -275,6 +275,10 @@ class EgmLensProfilesTest(unittest.TestCase):
             (Path(self.run_row["repo_root"]) / "guide.md").write_text("Revised")
             self.assertEqual(self._run_egm()[1], "retry")
             self.assertEqual(self.attempts["verify:docs-auditor:egm:comprehension"], 2)
+            standard = self.config.egm_plugin_root / EGM_LENS_MAP["codebase-details"][1]
+            standard.write_text("Updated standard")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:codebase-details"], 3)
             self.assertEqual(self._run_egm()[1], "done")
 
     def test_required_jobs_only_run_on_eligible_opencode_profiles(self):

@@ -7,6 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .common import capture_review_diff, _matches_revision
 from .. import gui_backends, store
 
 def _pkg():
@@ -608,6 +609,10 @@ def _run_gui_verify(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
+    if diff_bundle is None:
+        return [], "done", None
+    changed_files = diff_bundle["changed_files"]
     session = backend.prepare_session(
         config,
         run_id=run_id,
@@ -634,8 +639,6 @@ def _run_gui_verify(
         else:
             target_case_ids = all_case_ids
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"role": role, "use_jscpd": False}, run_dir)
-    changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
     prompt = _pkg()._build_gui_verifier_prompt(
@@ -703,12 +706,12 @@ def _run_gui_verify(
             ctx["disabled_profiles"] = disabled
         return attempt_records, "retry", None
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
             "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
+            "findings": [(res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"],
             "checked_sha": run["current_sha"],
             "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path, str(session.audit_log_path)) if p],
             "unverified_items": [role],

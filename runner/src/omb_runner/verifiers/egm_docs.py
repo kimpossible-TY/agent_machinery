@@ -126,22 +126,27 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return [], "done", None
 
+    lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
+    template_names = {name for lens in lenses for name in EGM_LENS_MAP[lens] if name}
+    template_names.add("agents/synthesizer.md")
+
     def read_inputs():
-        # Only the declared documents and discovered context are EGM inputs.
-        # Runner logs may live inside the checkout.
         targets = [_pkg()._resolve_repo_relative_file(repo, rel) for rel in spec["target_files"]]
         if None in targets:
-            return None, [], []
+            return None, [], [], {}
         try:
             context = _pkg()._discover_egm_context(
                 repo, targets, spec.get("goldfish_context", []), ctx["task_snapshot"].get("read_paths", []))
             files = [(str(path), _pkg().integrations.sha256_file(path)) for path in [*targets, *context]]
             tree = review_fingerprint(run, run_dir, config)
             if tree is None:
-                return None, [], []
-            return _pkg().integrations.canonical_digest([run["current_sha"], spec, files, tree]), targets, context
+                return None, [], [], {}
+            templates = {name: (egm_root / name).read_text(encoding="utf-8", errors="replace")
+                         for name in template_names}
+            identity = [run["current_sha"], spec, files, tree, templates]
+            return _pkg().integrations.canonical_digest(identity), targets, context, templates
         except (OSError, UnicodeError):
-            return None, [], []
+            return None, [], [], {}
 
     def invalid_inputs(records):
         ctx.setdefault("verification_results", {})[role] = {
@@ -152,10 +157,9 @@ def _run_egm_docs(
         }
         return records, "done", None
 
-    digest, target_paths, goldfish_ctx_paths = read_inputs()
+    digest, target_paths, goldfish_ctx_paths, templates = read_inputs()
     if digest is None:
         return invalid_inputs([])
-    lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {})
     if sub.get("input_digest") != digest:
@@ -201,7 +205,7 @@ def _run_egm_docs(
         for lens in uncompleted:
             cand = candidates[lens]
             persona_rel, std_rel = EGM_LENS_MAP[lens]
-            persona_text = (egm_root / persona_rel).read_text(encoding="utf-8", errors="replace")
+            persona_text = templates[persona_rel]
             if lens == "comprehension":
                 # Strict isolation: NO document standard, NO goldfish_context, NO task.goal!
                 prompt = "\n\n".join([
@@ -213,7 +217,7 @@ def _run_egm_docs(
                     f"Output ONLY a raw JSON object matching: {_pkg()._verifier_schema_hint()}",
                 ])
             else:
-                std_text = (egm_root / std_rel).read_text(encoding="utf-8", errors="replace") if std_rel else "(No extra standard)"
+                std_text = templates[std_rel] if std_rel else "(No extra standard)"
                 required_jobs = spec.get("codebase_required_jobs", []) if lens == "codebase-details" else []
                 job_instructions = []
                 if lens == "codebase-details" and spec.get("codebase_search", True):

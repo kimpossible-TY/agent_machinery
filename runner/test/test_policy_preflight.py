@@ -368,6 +368,8 @@ class PolicyPreflightTests(unittest.TestCase):
         plugin = self.root / "egm"
         (plugin / "agents").mkdir(parents=True)
         (plugin / "resources/document_standards").mkdir(parents=True)
+        for template in (*verifiers.EGM_LENS_MAP["codebase-details"], "agents/synthesizer.md"):
+            (plugin / template).write_text(template)
         spec = self.root / "required.json"
         spec.write_text(json.dumps([{
             "role": "docs-auditor", "strategy": "egm-docs", "target_files": ["code.py"],

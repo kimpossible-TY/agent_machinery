@@ -7,6 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .common import capture_review_diff, _matches_revision
 from .. import store
 
 def _pkg():
@@ -204,7 +205,9 @@ def _run_gui_design(
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"role": role, "use_jscpd": False}, run_dir)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
+    if diff_bundle is None:
+        return [], "done", None
     changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
@@ -306,12 +309,12 @@ def _run_gui_design(
             ctx["disabled_profiles"] = disabled
         return attempt_records, "retry", None
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
             "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
+            "findings": [(res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"],
             "checked_sha": run["current_sha"],
             "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
             "unverified_items": [role],
