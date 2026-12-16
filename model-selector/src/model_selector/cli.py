@@ -409,7 +409,8 @@ def main(argv=None):
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
             catalog = resolve_catalog(raw_cat, readiness, now=now)
-            disabled = set(packet.get("disabled_profiles", []))
+            assigned = set(packet.get("assigned_worker_ids", [])) | {c["id"] for c in packet["candidates"]}
+            disabled = set(packet.get("disabled_profiles", [])) & assigned
             disabled.update(c["id"] for c in packet["candidates"]
                             if (readiness or {}).get("profiles", {}).get(c["id"], {}).get("availability") == "unavailable")
             if disabled and assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":

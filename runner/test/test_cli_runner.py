@@ -40,6 +40,11 @@ class CliRunnerTests(unittest.TestCase):
                       {"type": "error", "sessionID": "parent", "message": "429"},
                       {"type": "error", "sessionID": "child", "message": "401"}]
             path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            complete = path.read_bytes()
+            path.write_bytes(complete.splitlines(keepends=True)[0] + complete.splitlines()[1])
+            self.assertIn("429", read_review_progress(path, final=True).provider_error)
+            self.assertIsNone(read_review_progress(path).provider_error)
+            path.write_bytes(complete)
             with path.open("a") as stream:
                 stream.write('{"type":')
             progress = read_review_progress(path, final=True)

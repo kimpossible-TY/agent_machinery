@@ -91,9 +91,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
             if len(line) > EGM_EVENT_LIMIT:
                 return _overflow_progress(stream, size, progress.session_id, final)
-            if not line.endswith(b"\n"):
-                if final:
-                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
+            if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
             try:

@@ -201,7 +201,8 @@ def _capture_diff_bundle(
         body = ("[binary file]" if b"\0" in raw else
                 raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
         trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
-        append(f"=== NEW UNTRACKED FILE: {rel} ===\n{body}{trunc_note}")
+        mode = "100755" if fp.stat().st_mode & 0o100 else "100644"
+        append(f"=== NEW UNTRACKED FILE: {rel} ===\nnew file mode {mode}\n{body}{trunc_note}")
 
     if not total_chars:
         for rel in run["context"]["task_snapshot"].get("write_paths", []):

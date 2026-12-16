@@ -82,6 +82,9 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
                 content = sha256_file(path).encode("ascii")
             else:
                 return None
+            if generated:
+                mode = "120000" if path.is_symlink() else ("100755" if path.stat().st_mode & 0o100 else "100644")
+                digest.update(mode.encode("ascii") + b"\0")
             digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
         return digest.hexdigest()
     except (OSError, subprocess.SubprocessError):
