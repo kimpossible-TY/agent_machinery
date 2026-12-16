@@ -13,7 +13,7 @@ from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import collect_tracked_model_ids, load_or_refresh_pricing, ranking_summary
+from .opengateway import collect_tracked_model_ids, load_pricing_cache, load_or_refresh_pricing, ranking_summary
 from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
@@ -31,7 +31,7 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
         cache_path = Path(readiness_path).parent / "opengateway_pricing.local.json"
     else:
         return None
-    return load_or_refresh_pricing(cache_path, catalog=catalog, now=now, write_atomic=write_json_atomic)
+    return load_pricing_cache(cache_path)
 
 
 def load(path):
@@ -211,7 +211,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
                 # Replay the same local decision, without another API call or assignment.
-                if route(task, recovered, response)["status"] in ("assigned", "needs_decision"):
+                status = route(task, recovered, response)["status"]
+                if status == "needs_decision":
+                    risk = floors.assess(task)
+                    minimum = max(risk["impact"], risk["complexity"])
+                    if not any(c["capability_tier"] >= minimum for c in eligible(task, recovered)):
+                        continue
+                if status in ("assigned", "needs_decision"):
                     result["quota_resets"] = [deadline]
                     break
         if result["status"] == "assigned":

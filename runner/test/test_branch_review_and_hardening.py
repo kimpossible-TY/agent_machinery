@@ -69,6 +69,19 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_mirror_file_replaced_with_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            _init_git_repo(mirror)
+            path = repo / "src/app.py"
+            path.unlink()
+            path.mkdir()
+            (path / "child").write_text("new")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "src/app.py/child").read_text(), "new")
+
     def test_mirror_relative_link_without_following_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -77,6 +90,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             mirror.mkdir()
             (repo / "link").symlink_to("a.txt")
             (mirror / "link").symlink_to("old")
+            (repo / "dirlink").symlink_to("src")
+            self.assertEqual(verifiers._snapshot_worktree_files(repo)["dirlink"], "symlink:src")
             verifiers._mirror_dirty_working_tree(repo, mirror)
             self.assertEqual((mirror / "link").readlink(), Path("a.txt"))
             (repo / "link").unlink()

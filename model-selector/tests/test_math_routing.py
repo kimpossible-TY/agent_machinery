@@ -17,10 +17,10 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 class MathRoutingTests(unittest.TestCase):
     def test_explicit_clock_keeps_implicit_pricing_cache(self):
         with patch.object(cli, "collect_tracked_model_ids", return_value=["one", "two"]), \
-                patch.object(cli, "load_or_refresh_pricing") as load:
+                patch.object(cli, "load_pricing_cache") as load:
             cli._resolve_pricing_overlay(self.catalog, self.state, now=1000)
         self.assertEqual(load.call_args.args[0], self.state.with_name("opengateway_pricing.local.json"))
-        self.assertEqual(load.call_args.kwargs["now"], 1000)
+
 
     def test_snapshot_options_require_each_other(self):
         for option in ("--catalog", "--output"):
@@ -60,6 +60,14 @@ class MathRoutingTests(unittest.TestCase):
 
     def route(self):
         return core.route(self.task, self.catalog, self.response)
+
+    def test_wait_for_math_candidate_meeting_risk_floor(self):
+        self.task.update(routing_intent="math", goal="Recover saved data after a database rollback")
+        readiness = {"schema_version": 1, "updated_at": 1000, "quota_groups": {},
+                     "profiles": {c["id"]: {"blocked_until": 1300 if c["capability_tier"] == 3 else 1200}
+                                  for c in self.catalog["profiles"]}}
+        result = cli.recommend(self.task, self.catalog, None, self.state, readiness=readiness, now=1000)
+        self.assertEqual(result["quota_resets"], [1300])
 
     def test_gui_assignment_keeps_recovering_gui_peer(self):
         self.task.update(routing_intent="math")

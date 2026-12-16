@@ -152,7 +152,7 @@ def _capture_diff_bundle(
         return raw.decode("utf-8")
 
     diff_stat = diff("--stat").strip()
-    changed_files = [p for p in diff("--name-only", "-z").split("\0") if p]
+    changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
     diff_text = diff("--full-index")
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
@@ -391,6 +391,10 @@ def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
     root_str = str(worktree_dir)
     for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in WORKTREE_IGNORED_DIR_NAMES]
+        for name in dirnames:
+            link = Path(dirpath) / name
+            if link.is_symlink():
+                snap[link.relative_to(worktree_dir).as_posix()] = "symlink:" + os.readlink(link)
         for fname in filenames:
             if _pkg()._is_ignored_worktree_file(fname):
                 continue
@@ -446,6 +450,10 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         dst = worktree_dir / rel_posix
         src.parent.resolve().relative_to(repo_resolved)
         dst.parent.resolve().relative_to(wt_resolved)
+        if src.is_dir() and not src.is_symlink():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            continue
         if not os.path.lexists(src):
             dst.unlink(missing_ok=True)
             continue

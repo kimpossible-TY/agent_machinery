@@ -1600,7 +1600,8 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
         # A higher priority profile can recover between attempts.
         positions = {c["id"]: i for i, c in enumerate(ctx["candidates"])}
-        idx = next((positions[c["id"]] for c in current["candidates"]
+        ordered = sorted(current["candidates"], key=lambda c: c["id"] != ctx.get("question_worker"))
+        idx = next((positions[c["id"]] for c in ordered
                     if c["id"] in positions and c["id"] in eligible_ids
                     and c["id"] not in ctx.get("exhausted_workers", [])
                     and c["id"] not in ctx.get("disabled_profiles", [])
@@ -1636,6 +1637,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
 
+    ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, "exec")
     try:
         exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
@@ -1808,6 +1810,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if res.status == "needs_input":
         ctx["pending_approval_step"] = "EXECUTING"
+        ctx["question_worker"] = cand["id"]
         ctx["question"] = (res.structured_output or {}).get("question")
         return store.commit_step(
             conn,
@@ -3545,6 +3548,8 @@ def approve_run(
     ctx = dict(run["context"])
     if note:
         ctx["human_note"] = note
+        if ctx.get("question_worker") and ctx.get("question"):
+            ctx["human_note"] = f"Worker question: {ctx['question']}\nOperator answer: {note}"
     if acceptance_plan_path:
         ctx["acceptance_plan_path"] = str(Path(acceptance_plan_path).resolve())
     if acceptance_results_path:

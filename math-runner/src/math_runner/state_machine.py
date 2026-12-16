@@ -171,7 +171,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now):
     ctx["runtime_cooldowns"] = {g: t for g, t in timers.items() if t > now}
     ctx["quota_resets"] = resets
     positions = {c["id"]: i for i, c in enumerate(candidates)}
-    for candidate in current:
+    for candidate in sorted(current, key=lambda c: c["id"] != ctx.get("question_worker")):
         if candidate["id"] in positions and candidate["quota_group"] not in ctx.get("blocked_quota_groups", []):
             ctx["active_candidate_idx"] = positions[candidate["id"]]
             return ctx["active_candidate_idx"], candidate
@@ -905,6 +905,7 @@ def _execute_cli_with_boundary(
         )
         return "committed", committed
 
+    ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, step_name)
     resume_sid = (
         (ctx.get("resume_sessions") or {}).get(cand["id"])
@@ -1095,6 +1096,7 @@ def _execute_cli_with_boundary(
 
     if res.status == "needs_input":
         ctx["pending_approval_step"] = state_name
+        ctx["question_worker"] = cand["id"]
         ctx["question"] = (res.structured_output or {}).get("question")
         committed = store.commit_step(
             conn,
@@ -1247,6 +1249,7 @@ def _execute_aci_repair_step(
 
     step_sub = ctx.get("active_repair_subsection") or "scope"
     step_name = f"{step_prefix}:{step_sub}"
+    ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, step_name)
 
     old_text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
@@ -1485,6 +1488,7 @@ def _execute_aci_repair_step(
             ctx["paused_from_state"] = state_name
         elif decision.next_state == "PAUSED_APPROVAL":
             ctx["pending_approval_step"] = state_name
+            ctx["question_worker"] = cand["id"]
             ctx["question"] = (res.structured_output or {}).get("question")
         cur_sha = boundary.target_sha256_after or run["current_sha256"]
         return store.commit_step(
@@ -2532,6 +2536,8 @@ def approve_run(
     ctx["dry_run"] = False
     if note is not None:
         ctx["human_note"] = note
+        if ctx.get("question_worker") and ctx.get("question"):
+            ctx["human_note"] = f"Worker question: {ctx['question']}\nOperator answer: {note}"
     ctx["question"] = None
     target_step = ctx.get("pending_approval_step") or "MODEL_SELECTED"
     if target_step not in (

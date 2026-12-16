@@ -311,6 +311,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertNotIn("paid", [c["id"] for c in result["candidates"]])
         ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        ctx["question_worker"] = ctx["candidates"][1]["id"]
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 1)
+        ctx["question_worker"] = ctx["candidates"][0]["id"]
         catalog["profiles"][0]["availability"] = "unavailable"
         path.write_text(json.dumps(catalog))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
