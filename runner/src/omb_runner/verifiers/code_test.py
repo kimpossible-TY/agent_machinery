@@ -161,6 +161,13 @@ def _run_code_test_isolated(
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]
+    if any((repo_root / rel).is_symlink() for rel in changed_files):
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["isolated_checkout_unsupported_link"], "evidence": [],
+            "unverified_items": [role], "next_action": "verify changed links in a matching checkout",
+        }
+        return [], "done", None
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"

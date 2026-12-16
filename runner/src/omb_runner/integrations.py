@@ -266,7 +266,11 @@ def verifier_candidates(config, ctx, spec, *, now=None):
         argv.append(f"--routing-intent={intent}")
     elif goal:
         argv.append("--goal-stdin")
-    if ctx.get("last_exec_profile_id"):
+    if ctx.get("last_exec_model"):
+        argv.append(f"--worker-model={ctx['last_exec_model']}")
+        if ctx.get("last_exec_family"):
+            argv.append(f"--worker-family={ctx['last_exec_family']}")
+    elif ctx.get("last_exec_profile_id"):
         argv.append(f"--worker-profile={ctx['last_exec_profile_id']}")
     for tool in selection["required_tools"]:
         argv.extend(["--tool", tool])

@@ -694,8 +694,12 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx.update(fixed_review_profiles={"fixed": fixed}, fixed_lens_eligible={"docs-auditor": []},
                    fixed_review_catalog=str(path))
         self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
+        style["selection"] = {"required_tools": ["repository"], "allowed_tiers": [2]}
+        ctx["fixed_review_missing_defaults"] = ["fixed"]
         ctx["fixed_lens_eligible"]["docs-auditor"].append("fixed")
         self.assertEqual(state_machine._pick_verifier_candidate(ctx, style), fixed)
+        ctx["fixed_review_ineligible"] = ["fixed"]
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
 
     def test_wrong_executor_pin_cannot_wait_on_other_lens(self):
         spec = {"role": "docs", "strategy": "egm-docs", "lenses": ["style", "codebase-details"],
