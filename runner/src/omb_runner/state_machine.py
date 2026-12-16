@@ -1120,7 +1120,9 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
                 now=now,
             )
         candidates = [sel_out["selection"], *sel_out.get("fallbacks", []), *sel_out.get("deferred_fallbacks", [])]
-        if (sel_input.get("routing_intent") or sel_out.get("assessment", {}).get("routing_intent")) == "math":
+        # Older math assignments may only carry the recovery order.
+        if (sel_out.get("candidate_order") or
+                (sel_input.get("routing_intent") or sel_out.get("assessment", {}).get("routing_intent")) == "math"):
             if sel_input.get("requested_profile"):
                 ctx["assigned_fallback_ids"] = [c["id"] for c in candidates[1:]]
             order = {pid: i for i, pid in enumerate(sel_out.get("candidate_order", []))}

@@ -23,10 +23,11 @@ VERIFIER_STRATEGIES = frozenset({
     "standard", "code-review-deep", "code-test-isolated", "egm-docs",
     "gui-external", "gui-background", "gui-live", "gui-design",
 })
+EGM_LENSES = ("zoom-out", "comprehension", "design", "structural", "style",
+              "implementation-readiness", "codebase-details")
 VERIFIER_STEPS = VERIFIER_STRATEGIES | {
     "code-review-deep.finder1", "code-review-deep.finder2", "code-review-deep.synth",
-    "egm-docs.zoom-out", "egm-docs.comprehension", "egm-docs.design", "egm-docs.structural",
-    "egm-docs.style", "egm-docs.implementation-readiness", "egm-docs.codebase-details", "egm-docs.synth",
+    "egm-docs.synth", *(f"egm-docs.{lens}" for lens in EGM_LENSES),
 }
 
 

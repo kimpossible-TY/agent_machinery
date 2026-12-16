@@ -90,13 +90,6 @@ def _run_code_review_deep(
     if fingerprint is None:
         return changed_checkout([])
     diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
-    identity = [effective_base_sha, run["current_sha"], fingerprint,
-                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
-    if sub.get("review_identity") != identity:
-        finders_done = {}
-        sub = {"review_identity": identity, "finders": finders_done}
-        substeps[role] = sub
-        ctx["verifier_substeps"] = substeps
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     jscpd_summary = diff_bundle["jscpd_summary"]
@@ -105,18 +98,32 @@ def _run_code_review_deep(
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
 
-    review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
+    def contract_excerpts():
+        repo = Path(run["repo_root"])
+        return (_pkg().repo_profile.load_review_context_excerpt(repo, profile),
+                _pkg().repo_profile.load_review_spec_context_excerpt(repo, profile, changed_files))
+
+    review_context, review_spec_context = contract_excerpts()
+
+    def inputs_changed():
+        return (review_fingerprint(run, run_dir, config) != fingerprint
+                or contract_excerpts() != (review_context, review_spec_context))
+
+    identity = [effective_base_sha, run["current_sha"], fingerprint,
+                _pkg().integrations.canonical_digest([review_context, review_spec_context]),
+                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
+    if sub.get("review_identity") != identity:
+        finders_done = {}
+        sub = {"review_identity": identity, "finders": finders_done}
+        substeps[role] = sub
+        ctx["verifier_substeps"] = substeps
+
     review_context_block = (
         "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
         "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말고, 반대로 변경 사항이 이 문서의 필수 규칙(예: OpenSpec 변경, 계약/보안 경계)을 빠뜨렸는지는 반드시 점검할 것:\n"
         f"{review_context}"
     ) if review_context else None
 
-    review_spec_context = _pkg().repo_profile.load_review_spec_context_excerpt(
-        Path(run["repo_root"]),
-        profile,
-        changed_files,
-    )
     review_spec_context_block = (
         "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
         "승인된 명세 변경 없이 코드 변경이 아래 OpenSpec 계약이나 설계 철학을 위반·모순하는 경우, 단순 참고가 아닌 반드시 BLOCKER로 보고하고 해당 OpenSpec 파일·조항을 근거로 인용할 것:\n"
@@ -258,7 +265,7 @@ def _run_code_review_deep(
         and not (f2.get("unverified_items") or [])
     )
     if unanimous_clean_pass:
-        if review_fingerprint(run, run_dir, config) != fingerprint:
+        if inputs_changed():
             return changed_checkout(attempt_records)
         merged_ev: list[str] = []
         for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), str(report_path)]:
@@ -357,7 +364,7 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
-    if review_fingerprint(run, run_dir, config) != fingerprint:
+    if inputs_changed():
         return changed_checkout(attempt_records)
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"

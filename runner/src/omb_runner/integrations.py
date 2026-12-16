@@ -17,9 +17,10 @@ class IntegrationError(RuntimeError):
 
 
 def generated_review_path(path, run_dir, db_path):
-    absolute = path.absolute()
-    database = db_path.absolute()
-    return (absolute.is_relative_to(run_dir.absolute()) or
+    # Resolve parent aliases, preserving the identity of leaf symlinks.
+    absolute = path.parent.resolve() / path.name
+    database = db_path.parent.resolve() / db_path.name
+    return (absolute.is_relative_to(run_dir.resolve()) or
             (absolute.parent == database.parent and
              absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
 

@@ -11,7 +11,7 @@ from .common import _matches_revision, report_directory, review_fingerprint
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
-from ..catalog_schema import supports_step
+from ..catalog_schema import EGM_LENSES, supports_step
 
 def _pkg():
     return sys.modules[__package__]
@@ -20,15 +20,7 @@ EGM_PRESETS: dict[str, list[str]] = {
     "light": ["comprehension", "codebase-details"],
     "feature_spec": ["zoom-out", "comprehension", "design", "structural", "style"],
     "implementation": ["comprehension", "implementation-readiness", "codebase-details", "style"],
-    "full": [
-        "zoom-out",
-        "comprehension",
-        "design",
-        "structural",
-        "style",
-        "implementation-readiness",
-        "codebase-details",
-    ],
+    "full": list(EGM_LENSES),
 }
 
 EGM_LENS_MAP: dict[str, tuple[str, str | None]] = {
@@ -376,6 +368,9 @@ def _run_egm_docs(
         if needs_retry and deadline_failure is None:
             return attempt_records, "retry", None
 
+    if read_inputs()[0] != digest:
+        return invalid_inputs(attempt_records)
+
     unfinished = [lens for lens in lenses if lens not in lenses_done]
     status_rows = []
     for lens in lenses:
@@ -419,9 +414,6 @@ def _run_egm_docs(
         }
         ctx["verification_results"] = results
         return attempt_records, "done", None
-
-    if read_inputs()[0] != digest:
-        return invalid_inputs(attempt_records)
 
     # Persist completed work and refresh live routes before synthesis.
     if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):

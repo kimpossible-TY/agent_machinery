@@ -323,6 +323,16 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertNotIn("eligible", args)
         self.assertEqual(args[args.index("--pricing-cache") + 1], str(self.root / "opengateway_pricing.local.json"))
 
+    def test_review_artifacts_match_through_directory_alias(self):
+        alias = self.root / "alias"
+        real = self.root / "state-root"
+        real.mkdir()
+        alias.symlink_to(real, target_is_directory=True)
+        generated = state_machine.integrations.generated_review_path
+        self.assertTrue(generated(real / "runs/log", alias / "runs", alias / "db"))
+        self.assertTrue(generated(real / "db-wal", alias / "runs", alias / "db"))
+        self.assertFalse(generated(real / "source.py", alias / "runs", alias / "db"))
+
     def test_cached_assignment_without_intent_uses_original_planner_goal(self):
         self.use_local_routes()
         ctx = {"catalog_path": str(self.catalog), "selector_input": {"goal": "PDE solver"},
