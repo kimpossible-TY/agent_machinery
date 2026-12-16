@@ -99,6 +99,12 @@ runner/bin/omb-runner egm-search --repo "$repo" --revision "$rev" \
   `simulation=true`입니다. 모의 응답은 [예제](examples/semantic/fixture.json)처럼
   미리보기의 `request_sha256`과 각 질문의 모든 선택지에 대한 확률을 넣습니다.
   입력이나 질문, EGM의 커밋·후보가 바뀌면 다시 만듭니다.
+* `--live`와 `--live-egm`은 Runner와 Selector가 모두 `gemini-decision-2`를
+  지원해야 합니다. 모델 버전이 맞지 않으면 전송 전에 중단합니다. 새 Runner가
+  `incompatible_selector`를 반환하면 `OMB_MODEL_SELECTOR_ROOT`가 가리키는
+  Selector 버전을 확인하세요. 같은 요청의 실패도 체크포인트에 저장되므로
+  버전을 맞춘 뒤 새 실행으로 다시 확인하세요. 오프라인 재생은 기존 모델의
+  기록도 요청 해시와 응답 형식이 일치하면 허용합니다.
 * 실제 호출은 [Selector의 키 설정](../model-selector/README.md)을 사용합니다.
   Gemini Decisions에 한 묶음으로 보내며 비용이 발생할 수 있습니다.
   민감한 텍스트나 코드가 포함된 경우 외부 전송 권한과 발췌 범위를 먼저 검토하세요.

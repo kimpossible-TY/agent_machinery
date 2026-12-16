@@ -73,6 +73,18 @@ class AcceptanceTests(SemanticTests):
             self.assertEqual(meta["status"], "unavailable")
             self.assertFalse(answers)
 
+    def test_incompatible_live_selector_is_cached_per_request(self):
+        questions = {"plan_0": semantic.question("one", {"yes": "Yes", "no": "No"})}
+        cache = {}
+        with patch.object(semantic.subprocess, "run") as invoke:
+            invoke.return_value.returncode = 2
+            for reused in (False, True):
+                meta, answers = semantic.assess(self.config, {}, questions, binding={}, live=True, live_cache=cache)
+                self.assertEqual(meta["reason"], "incompatible_selector")
+                self.assertEqual(meta["reused"], reused)
+                self.assertFalse(answers)
+            invoke.assert_called_once()
+
     def test_order_changes_invalidate_both_fixture_and_checkpoint(self):
         questions = {key: semantic.question(key, {"yes": "Yes", "no": "No"}) for key in ("a", "b")}
         choices = dict.fromkeys(questions, "yes")

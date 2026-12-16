@@ -169,9 +169,7 @@ class Plan:
             raise ReviewError("Preview, live evaluation and fixture replay are separate operations")
         if preview_model is not None and (live or decision_file is not None):
             raise ReviewError("Model overrides are only available for offline previews")
-        data = load_json(read_bytes(decision_file)) if self.batches and decision_file is not None else None
-        model = (data.get("model", DEFAULT_DECISION_MODEL) if isinstance(data, dict)
-                 else preview_model or DEFAULT_DECISION_MODEL)
+        model = preview_model if preview_model is not None else DEFAULT_DECISION_MODEL
         if model not in OFFLINE_MODELS:
             raise ReviewError("Unsupported offline review model")
 
@@ -183,16 +181,23 @@ class Plan:
                                     "requests": [review_packet_digest(packet) for packet in packets]})
 
         payloads, request_hash = build_packets(model)
-        # Early offline fixtures stored only a digest and answers. Match the
-        # exact original request before accepting the legacy model identity.
-        if isinstance(data, dict) and "model" not in data and data.get("request_sha256") != request_hash:
+        data = None
+        if decision_file is not None and payloads:
+            # Validate input size and the requested preview before opening a replay file.
+            versions = {model: request_hash}
             for version in OFFLINE_MODELS:
-                if version == model:
-                    continue
-                legacy, legacy_hash = build_packets(version)
-                if data.get("request_sha256") == legacy_hash:
-                    payloads, request_hash, model = legacy, legacy_hash, version
-                    break
+                if version != model:
+                    versions[version] = build_packets(version)[1]
+            if expect_request_sha256 is not None and expect_request_sha256 not in versions.values():
+                raise ReviewError("Input no longer matches the reviewed preview")
+            data = load_json(read_bytes(decision_file))
+            if isinstance(data, dict):
+                model = data.get("model", next((v for v, h in versions.items()
+                                               if h == data.get("request_sha256")), DEFAULT_DECISION_MODEL))
+                if model not in OFFLINE_MODELS:
+                    raise ReviewError("Unsupported offline review model")
+                if model != DEFAULT_DECISION_MODEL:
+                    payloads, request_hash = build_packets(model)
         source = "gemini_api" if live else "fixture" if decision_file is not None else "preview"
         if live and resource is not None:
             source = "injected"

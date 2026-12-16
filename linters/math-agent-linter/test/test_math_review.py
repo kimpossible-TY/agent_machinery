@@ -56,6 +56,21 @@ def passages(tmp_path):
             write(tmp_path / "after.typ", "Revised proof"))
 
 
+@pytest.mark.parametrize("args", [["--live"], ["--decision-file", "missing.json"]])
+def test_conflicting_preview_options_precede_source_access(args, capsys):
+    assert cli.main(["review", "compare", "missing.typ", "gone.typ", "--preview-model",
+                     "gemini-decision-1", *args, "--json"]) == 2
+    assert "offline previews" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_packet_limit_precedes_fixture_access(monkeypatch, passages, tmp_path):
+    with pytest.raises(ReviewError, match="no longer matches"):
+        compare(*passages, decision_file=tmp_path / "missing.json", expect_request_sha256="bad")
+    monkeypatch.setattr("math_agent_linter.review.engine.MAX_INPUT_BYTES", 1)
+    with pytest.raises(ReviewError, match="packet too large"):
+        compare(*passages, decision_file=tmp_path / "missing.json")
+
+
 def test_archived_preview_shows_original_packets(passages, capsys):
     assert cli.main(["review", "compare", *map(str, passages), "--preview-model", "gemini-decision-1",
                      "--show-input"]) == 0

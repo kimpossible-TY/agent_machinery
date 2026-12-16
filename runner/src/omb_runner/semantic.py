@@ -108,6 +108,8 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
     if cache is not None:
         meta["reused"] = reused
     try:
+        if reused and cache.get("reason") == "incompatible_selector":
+            raise AdvisoryVersionError("incompatible selector")
         result = cache.get("response") if reused else _invoke(config, packet, live)
         if (not isinstance(result, dict) or result.get("simulation") is not meta["simulation"]
                 or result.get("model") not in ((DECISION_MODEL,) if live else (DECISION_MODEL, "gemini-decision-1"))
@@ -137,6 +139,9 @@ def assess(config, data, questions, *, binding, live=False, decision_file=None, 
             })
         return {**meta, "status": "evaluated", "model": result["model"]}, answers
     except AdvisoryVersionError:
+        if cache is not None and not reused:
+            cache.clear()
+            cache.update(request_sha256=digest, response=None, reason="incompatible_selector")
         return {**meta, "status": "unavailable", "reason": "incompatible_selector"}, {}
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.TimeoutExpired):
         if cache is not None and not reused:
