@@ -486,6 +486,10 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ready.write_text(json.dumps(state))
         _refresh_default_candidates(cfg, self.run_dir, ctx, 1504)
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1504)[1]["id"], "codex-sol")
+        sample["require_verified_math_profiles"] = True
+        sample["profiles"][0]["availability"] = "unknown"
+        path.write_text(json.dumps(sample))
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1505), (None, None))
 
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()

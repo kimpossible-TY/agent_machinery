@@ -71,6 +71,14 @@ def assignment_intent(task, catalog, assessment):
     return assessment.get("routing_intent") or task_intent(task, catalog)
 
 
+def _math_outages(assigned, raw_catalog, readiness):
+    # Apply verification overrides, but keep quota timers separate from outages.
+    rows = (readiness or {}).get("profiles", {})
+    verified = {p["id"] for p in raw_catalog["profiles"]
+                if (rows.get(p["id"], {}).get("availability") or p["availability"]) == "available"}
+    return set(assigned) - verified
+
+
 def _same_route(profile, candidate):
     return all(profile[key] == candidate.get(key) for key in
                ("id", "executor", "model", "effort", "environment", "quota_group"))
@@ -176,9 +184,8 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             fallback_ids = [p["id"] for p in result["fallbacks"]] if assignment_intent(task, catalog, assessment) == "math" else []
             pool = [selected, *result["fallbacks"]]
             outages = []
-            if readiness and not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
-                outages = [c["id"] for c in pool
-                           if readiness["profiles"].get(c["id"], {}).get("availability") in ("unavailable", "unknown")]
+            if not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
+                outages = _math_outages((c["id"] for c in pool), raw_catalog, readiness)
                 if outages:
                     pool = math_retry_pool(pool, catalog["profiles"], outages)
                     ids = {c["id"] for c in pool}
@@ -411,9 +418,8 @@ def main(argv=None):
             catalog = resolve_catalog(raw_cat, readiness, now=now)
             assigned = set(packet.get("assigned_worker_ids", [])) | {c["id"] for c in packet["candidates"]}
             disabled = set(packet.get("disabled_profiles", [])) & assigned
-            disabled.update(c["id"] for c in packet["candidates"]
-                            if (readiness or {}).get("profiles", {}).get(c["id"], {}).get("availability") in ("unavailable", "unknown"))
-            if disabled and assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
+            if assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
+                disabled.update(_math_outages(assigned, raw_cat, readiness))
                 packet["candidates"] = math_retry_pool(
                     [c for c in packet["candidates"] if c["id"] not in disabled],
                     catalog["profiles"], disabled, packet["task"].get("requested_profile"))

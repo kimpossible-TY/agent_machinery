@@ -180,6 +180,20 @@ class PolicyV4Tests(unittest.TestCase):
 
 
 class AdvisoryTests(unittest.TestCase):
+    def test_advisory_choice_sum_legacy_float_behavior(self):
+        from model_selector.choices import parse_choice
+
+        for other in (.06999, .07, .075, .07999, .08, .085, .095, .10, .10001, .105, .11, .11001):
+            with self.subTest(other=other):
+                probs = {"yes": .91, "no": other}
+                answer = {"type": "choice", "choice": "yes", "confidence": .91,
+                          "probabilities": probs}
+                if other in (.06999, .07, .11, .11001):
+                    with self.assertRaises(ValueError):
+                        parse_choice(answer, probs)
+                else:
+                    self.assertEqual(parse_choice(answer, probs)["choice"], "yes")
+
     def setUp(self):
         self.packet = {"request": {"input": "test", "questions": {"plan_0": SPEC_GAP}},
                        "fixture": {"answers": {"plan_0": choice("sufficient")}}}

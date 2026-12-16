@@ -415,18 +415,29 @@ def _is_ignored_worktree_file(fname: str) -> bool:
 
 def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
     snap: dict[str, str] = {}
-    root_str = str(worktree_dir)
-    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d not in WORKTREE_IGNORED_DIR_NAMES]
+    tracked = set()
+    if (worktree_dir / ".git").exists():
+        result = subprocess.run(["git", "ls-files", "--cached", "-z"], cwd=worktree_dir,
+                                env=_pkg().repo_profile.clean_git_env(), stdout=subprocess.PIPE,
+                                check=True, timeout=30)
+        tracked = {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
+    parents = {parent.as_posix() for rel in tracked for parent in Path(rel).parents}
+    for dirpath, dirnames, filenames in os.walk(worktree_dir, followlinks=False):
+        here = Path(dirpath)
+        relative = here.relative_to(worktree_dir)
+        ignored = not WORKTREE_IGNORED_DIR_NAMES.isdisjoint(relative.parts)
+        dirnames[:] = [d for d in dirnames if d != ".git" and (
+            (not ignored and d not in WORKTREE_IGNORED_DIR_NAMES)
+            or (relative / d).as_posix() in parents or (relative / d).as_posix() in tracked)]
         for name in dirnames:
-            link = Path(dirpath) / name
+            link = here / name
             if link.is_symlink():
                 snap[link.relative_to(worktree_dir).as_posix()] = "symlink:" + os.readlink(link)
         for fname in filenames:
-            if _pkg()._is_ignored_worktree_file(fname):
+            full = here / fname
+            rel = (relative / fname).as_posix()
+            if rel not in tracked and (ignored or _pkg()._is_ignored_worktree_file(fname)):
                 continue
-            full = Path(dirpath) / fname
-            rel = full.relative_to(worktree_dir).as_posix()
             if full.is_symlink():
                 snap[rel] = "symlink:" + os.readlink(full)
             elif full.is_file():

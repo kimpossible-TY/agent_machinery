@@ -77,12 +77,14 @@ def _export_unified_test_patch(before_entries, worktree_dir, touched_test_paths,
         diff = subprocess.run(
             ["git", "diff", "--no-index", "--no-color", "--no-prefix", "--no-ext-diff", "--no-textconv",
              "--binary", "--no-renames", "--", "a", "b"], cwd=root, capture_output=True,
+            env=_pkg().repo_profile.clean_git_env(), timeout=30,
         )
         if diff.returncode == 0:
             return False
         if diff.returncode != 1 or not diff.stdout:
             raise RuntimeError("test_patch_export_failed")
         subprocess.run(["git", "apply", "--check", "-"], cwd=root / "a", input=diff.stdout,
+                       env=_pkg().repo_profile.clean_git_env(), timeout=30,
                        capture_output=True, check=True)
         patch_path.write_bytes(diff.stdout)
         return True
@@ -418,7 +420,7 @@ def _run_code_test_isolated(
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
             c_code, timed_out = _pkg().integrations.run_verification_command(
                 cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, login=False,
-                timeout_sec=config.default_gate_timeout_sec, env_overrides={"PYTHONDONTWRITEBYTECODE": "1"},
+                timeout_sec=config.default_gate_timeout_sec, env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
             )
             rec: dict = {
                 "command": cmd,

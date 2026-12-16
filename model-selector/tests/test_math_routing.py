@@ -215,6 +215,18 @@ class MathRoutingTests(unittest.TestCase):
                                        "--readiness", "snapshot", "--now", "1200"]), 0)
         self.assertEqual(json.loads(output.getvalue())["candidates"], [])
 
+        packet.update(assigned_worker_ids=["standard"], candidates=first["fallbacks"])
+        for rows in ({"standard": {"availability": "unknown"}}, {}):
+            readiness["profiles"] = rows
+            catalog = {**self.catalog, "profiles": [
+                dict(p, availability="unknown") if p["id"] == "standard" else p
+                for p in self.catalog["profiles"]]}
+            with (patch.object(cli, "load", side_effect=[packet, catalog]),
+                  patch.object(cli, "load_readiness", return_value=readiness), redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog",
+                                           "--readiness", "snapshot", "--now", "1200"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
         packet = {"task": self.task, "assessment": first["assessment"], "candidates": first["fallbacks"],
                   "disabled_profiles": ["unassigned-reviewer"]}
         with (patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output):
