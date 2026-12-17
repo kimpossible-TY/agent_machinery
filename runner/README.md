@@ -642,3 +642,10 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 소급 반영에는 깨끗한 후보의 preflight, 실제 시도와 해당 SHA의 검증 결과가 필요합니다.
 각 역할의 검수 전후에 같은 커밋과 깨끗한 작업 트리를 확인합니다. 구버전 실행에
 저장소 확인 기록이 없으면 기존 preflight를 사용하며, 명시적인 확인 실패는 재연결해도 반영하지 않습니다.
+
+### 격리 테스트의 XML 출력
+
+`code-test-isolated` 명세에 `"report_paths": ["reports/junit.xml"]`처럼
+테스트 명령이 생성할 XML 파일의 상대 경로를 지정할 수 있습니다.
+Git이 무시하고 재실행 전까지 존재하지 않던 일반 파일만 허용합니다.
+테스트 경로, 기존 제품 파일, 복사한 입력, 실행 파일과 심볼릭 링크는 제외할 수 없습니다.

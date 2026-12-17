@@ -32,6 +32,18 @@ class CliRunnerTests(unittest.TestCase):
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 self.assertIsNone(read_review_progress(path).session_id)
 
+    def test_cumulative_output_limit_preserves_final_unterminated_quota_error(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        events = [{"type": "step_start"}, *[{"type": "text", "part": {"text": "x" * 150,
+                  "messageID": "m"}} for _ in range(4)], {"type": "error", "message": "429"}]
+        with tempfile.TemporaryDirectory() as root, patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 512):
+            path = Path(root) / "log"
+            path.write_text("\n".join(json.dumps(dict(e, sessionID="parent")) for e in events))
+            progress = read_review_progress(path, final=True)
+            self.assertIn("429", progress.provider_error)
+            self.assertIsNone(progress.report)
+            self.assertIsNone(read_review_progress(path).provider_error)
+
     def test_overflow_only_recovers_parent_provider_error(self):
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root:
