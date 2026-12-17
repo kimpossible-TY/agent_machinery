@@ -77,6 +77,10 @@ class OpencodeAdapter:
             session_id = parent
         text_by_msg: dict[str, list[str]] = {}
         for obj in objs:
+            if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
+                text_by_msg.clear()
+                structured = None
+                continue
             sid = extract_session_id_from_obj(obj)
             if sid:
                 session_id = sid
@@ -102,10 +106,23 @@ class OpencodeAdapter:
 
         if structured is None:
             for chunks in text_by_msg.values():
-                candidate = try_decode_json_dict("".join(chunks))
+                candidate = _last_response("".join(chunks))
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
         return session_id, structured
+
+
+def _last_response(text):
+    """Read successive complete objects in order, including split text events."""
+    decoder = json.JSONDecoder()
+    pos = 0
+    last = None
+    while (start := text.find("{", pos)) >= 0:
+        try:
+            last, pos = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return None
+    return last
 
 
 def worker_output(path, resume_id=None, *, failed=False):

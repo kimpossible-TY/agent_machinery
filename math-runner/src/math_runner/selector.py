@@ -644,7 +644,7 @@ def resolve_routing_candidates(
         inputs = [Path(value) for value in (catalog_path, readiness_path, decision_file,
                   selector_state_path or config.default_selector_state, target_file) if value]
         names = ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
-                 "normalized-math-catalog.json", "pinned-selector.sqlite3")
+                 "resolved-catalog.pool.json", "normalized-math-catalog.json", "pinned-selector.sqlite3")
         for name in names:
             output = run_dir / name
             if output.is_symlink() or any(output.resolve() == source.resolve() or

@@ -468,7 +468,7 @@ def _run_code_test_isolated(
             state = _report_state(worktree_dir, rel)
             if state == "unsafe" or state != initial_reports[rel]:
                 return reject_product_changes([rel])
-            if (rel in after_snap or (worktree_dir / rel).exists() or (repo_root / rel).exists()
+            if (rel in after_snap or (worktree_dir / rel).exists()
                     or _pkg()._is_allowed_test_path(rel, test_paths)):
                 continue
             ignored_report = subprocess.run(

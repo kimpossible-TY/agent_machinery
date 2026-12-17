@@ -449,6 +449,12 @@ print(json.dumps({{
                         for i, t in enumerate(chunks)]
             stream = "\n".join(json.dumps(event) for event in [events[0], *messages])
             self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+            same_message = dict(type="text", sessionID="parent", part=dict(messageID="1", text=json.dumps(direct)))
+            stream += "\n" + json.dumps(same_message)
+            self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], direct)
+            for kind in ("step_start", "tool_use"):
+                reset = json.dumps({"type": kind, "sessionID": "parent"})
+                self.assertIsNone(OpencodeAdapter().parse_output(req, stream + "\n" + reset, None)[1])
             for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
                              {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
                 stream = [events[0], events[3], terminal]

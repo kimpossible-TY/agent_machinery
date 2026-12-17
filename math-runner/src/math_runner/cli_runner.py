@@ -227,7 +227,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
 
     now_ts = int(now_fn())
     if req.executor == "opencode" and exit_code != 0:
-        plain = plain_diagnostics(raw_stdout)
+        plain = plain_diagnostics(raw_stdout) if stdout_path.stat().st_size <= TAIL_BYTES else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
     if exit_code == 0 and structured is not None:
         failure = None

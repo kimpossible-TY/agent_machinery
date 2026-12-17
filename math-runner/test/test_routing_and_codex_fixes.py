@@ -105,6 +105,12 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                         for i, t in enumerate(chunks)]
             stream = "\n".join(json.dumps(event) for event in [events[0], *messages])
             self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+            same_message = dict(type="text", sessionID="parent", part=dict(messageID="1", text=json.dumps(direct)))
+            stream += "\n" + json.dumps(same_message)
+            self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], direct)
+            for kind in ("step_start", "tool_use"):
+                reset = json.dumps({"type": kind, "sessionID": "parent"})
+                self.assertIsNone(OpencodeAdapter().parse_output(req, stream + "\n" + reset, None)[1])
             for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
                              {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
                 stream = [events[0], events[3], terminal]
@@ -943,7 +949,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
     def test_decision_input_is_protected_before_snapshot_write(self):
         from math_runner.selector import resolve_routing_candidates
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
-        for name in ("selector-resolved-catalog.json", "resolved-catalog.json", "selector-input.json"):
+        for name in ("resolved-catalog.pool.json", "selector-resolved-catalog.json", "resolved-catalog.json", "selector-input.json"):
             path = self.case_dir / name
             path.write_text("original")
             response = resolve_routing_candidates(cfg, run_dir=self.case_dir, target_file="doc.typ",

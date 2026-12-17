@@ -3022,6 +3022,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         res_st = st_out["result"]
         cur_sha = res_st["head"]
         status_changes = list(res_st.get("changes", []))
+        if (Path(run["repo_root"]) / ".git").exists():
+            tracked = _policy_paths(run["repo_root"], "HEAD")
+            if tracked is None:
+                failures.append({"gate": "repo_status", "reason": "tracked_paths_unavailable"})
+            else:
+                known = {entry.get("path") for entry in status_changes}
+                status_changes.extend({"path": path} for path in tracked if path not in known)
+                if tracked:
+                    res_st["dirty"] = True
         unexpected = []
         if not review_only:
             for entry in status_changes:
