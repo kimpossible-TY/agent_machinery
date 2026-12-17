@@ -507,7 +507,7 @@ def start_run(
     resolved_sel_state = (
         str(Path(selector_state_path).resolve())
         if selector_state_path
-        else str(config.default_selector_state)
+        else None
     )
 
     context: dict[str, Any] = {

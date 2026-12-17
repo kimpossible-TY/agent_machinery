@@ -166,6 +166,14 @@ class OpenGatewayPricingTests(unittest.TestCase):
         self.assertEqual(impl[2], "opencode-deepseek-ultrafast")
         self.assertEqual(impl[-1], "opencode-deepseek-eco")
 
+    def test_incomplete_price_requires_refresh_before_expiry(self):
+        snapshot = {"schema_version": 1, "fetched_at": 1000, "ttl_sec": 900,
+                    "models": {"a": {"prompt_per_1m": 1}}}
+        with patch("model_selector.opengateway.pricing.load_pricing_cache", return_value=snapshot), \
+                patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            load_or_refresh_pricing(Path("prices"), now=1001)
+            fetch.assert_called_once()
+
     def test_cache_invalidates_on_until_expiry_and_fails_safe_offline(self):
         snap = {
             "schema_version": 1,

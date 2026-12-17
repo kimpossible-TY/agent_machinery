@@ -690,7 +690,7 @@ def resolve_routing_candidates(
         except (ValueError, OSError):
             return {"status": "error", "error": "selector_input_write_failed"}
         sel_state = selector_state_path or str(config.default_selector_state)
-        if profile_id and not (live_selector or decision_file):
+        if profile_id and not (selector_state_path or live_selector or decision_file):
             sel_state = str(run_dir / "pinned-selector.sqlite3")
         rc, sel_out, err = recommend_model(
             config,

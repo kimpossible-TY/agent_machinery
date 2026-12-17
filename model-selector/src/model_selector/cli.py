@@ -14,7 +14,7 @@ from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import effective_agent_cost, collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
+from .opengateway import collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
 from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
@@ -40,8 +40,6 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
 
 def _usable_prices(snapshot, clock, tracked):
     if not is_cache_fresh(snapshot, clock, tracked):
-        return None
-    if any(effective_agent_cost(snapshot["models"].get(mid)) is None for mid in tracked):
         return None
     return snapshot
 

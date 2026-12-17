@@ -307,18 +307,19 @@ class BootstrapInitDoctorTests(unittest.TestCase):
             cua_bin = _write_exec(bin_dir / "cua-driver")
 
             catalog = root / "catalog.local.json"
-            catalog.write_text('{"profiles": []}\n', encoding="utf-8")
+            catalog.write_text(json.dumps({"profiles": [{
+                "id": "codex-a", "executor": "codex", "model": "test", "effort": "high",
+                "environment": "local", "quota_group": "primary", "tools": ["shell"],
+                "availability": "unknown", "capability_tier": 3, "usage_rank": 1,
+                "latency_rank": 1, "priority": 1,
+            }]}))
             readiness = root / "readiness.local.json"
-            readiness.write_text(
-                json.dumps({
-                    "schema_version": 1,
-                    "profiles": {
-                        "codex-a": {"availability": "available"},
-                        "codex-b": {"availability": "unavailable"},
-                    },
-                }),
-                encoding="utf-8",
-            )
+            state = {"schema_version": 1, "updated_at": 1, "quota_groups": {}, "profiles": {
+                "codex-a": {"availability": "available", "verified_by": "operator", "verified_at": 1},
+                "codex-b": {"availability": "unavailable"},
+            }}
+            readiness.write_text(json.dumps(state))
+            readiness.chmod(0o600)
 
             cfg_ok = RunnerConfig(
                 state_dir=root / "state",
@@ -340,6 +341,14 @@ class BootstrapInitDoctorTests(unittest.TestCase):
             self.assertEqual(diag_ok["readiness"]["available_profiles"], 1)
             self.assertEqual(diag_ok["readiness"]["available_profile_ids"], ["codex-a"])
             self.assertEqual(diag_ok["hints"], [])
+
+            state["quota_groups"]["primary"] = {"blocked_until": 9999999999}
+            readiness.write_text(json.dumps(state))
+            self.assertFalse(bootstrap.diagnose_environment(cfg_ok)["ready"])
+            state["quota_groups"].clear()
+            del state["profiles"]["codex-a"]["verified_by"]
+            readiness.write_text(json.dumps(state))
+            self.assertFalse(bootstrap.diagnose_environment(cfg_ok)["ready"])
 
             # Missing catalog + 0 available profiles + missing agent CLIs
             readiness_empty = root / "readiness-empty.json"

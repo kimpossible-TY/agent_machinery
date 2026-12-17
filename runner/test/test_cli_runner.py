@@ -524,6 +524,20 @@ time.sleep(60)
                     break
             self.assertFalse(alive, f"child process {child_pid} survived killpg")
 
+    def test_opencode_single_json_verifier_errors_preserve_retry_class(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for error, expected in (("429 Retry-After: 30", "quota_429"), ("unauthorized", "auth_error")):
+                payload = json.dumps({"error": {"message": error}})
+                binary = _write_exec(root / "mock-opencode", f"print({payload!r})\nraise SystemExit(1)")
+                cfg = RunnerConfig(state_dir=root / "state", db_path=root / "r.sqlite3", opencode_bin=binary)
+                result = run_cli(CliRequest(
+                    run_id="error", step_name="verify:code-reviewer:synth", repo_root=str(root),
+                    executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
+                    prompt="review", read_only=True, result_kind="verifier", require_final_report=True), cfg)
+                self.assertEqual(result.status, expected, result)
+                self.assertIsNone(result.structured_output)
+
     def test_merge_verifier_uses_only_completed_final_parent_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

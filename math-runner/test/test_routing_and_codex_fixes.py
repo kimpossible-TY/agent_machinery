@@ -617,6 +617,19 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                                 runtime_cooldowns=runtime, profile_id="codex-sol", **request)
             self.assertEqual(result["resume_after"], 1200, result)
 
+    def test_offline_pin_respects_explicit_selector_state(self):
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        db = self.case_dir / "explicit.sqlite3"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                            scope={}, has_authoring_prompt=False, now=1000,
+                                            catalog_path=str(path), profile_id="codex-sol",
+                                            selector_state_path=str(db))
+        self.assertEqual(result["status"], "assigned", result)
+        self.assertTrue(db.is_file())
+        self.assertFalse((self.run_dir / "pinned-selector.sqlite3").exists())
+
     def test_live_pinned_math_rechecks_only_assigned_fallbacks(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 
