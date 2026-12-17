@@ -139,8 +139,11 @@ def worker_output(path, resume_id=None, *, failed=False):
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
                 incomplete = True
-                stream.seek(max(stream.tell(), end - limit))
-                stream.readline(limit)
+                start = max(stream.tell(), end - limit)
+                if start:
+                    stream.seek(start - 1)
+                    if stream.read(1) != b"\n":
+                        stream.readline(limit)
                 deadline = float("inf")
             raw = stream.readline(limit)
             if not raw:

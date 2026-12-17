@@ -617,12 +617,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
-        if structured is None and stdout_path.stat().st_size <= TAIL_BYTES:
+        if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
+            stdout_tail = _read_tail(stdout_path, 1024 * 1024)
             # Non-streaming OpenCode versions return a single JSON envelope.
             try:
                 envelope = json.loads(stdout_tail)
             except (ValueError, RecursionError):
                 envelope = None
+                if exit_code != 0 and "{" not in stdout_tail:
+                    progress.provider_error = stdout_tail
             if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
                 if "error" in envelope or (exit_code != 0 and "message" in envelope):
                     progress.provider_error = json.dumps(envelope.get("error") or envelope.get("message"), ensure_ascii=False)

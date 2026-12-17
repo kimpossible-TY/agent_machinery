@@ -1,4 +1,5 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
+import stat
 import tempfile
 import uuid
 import os
@@ -19,6 +20,24 @@ def _pkg():
 
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return _pkg().repo_profile.match_posix_glob(rel_posix, patterns)
+
+def _report_state(root, rel):
+    """Inspect declared reports even in cache directories skipped by the broad scan."""
+    path = root
+    try:
+        for part in PurePosixPath(rel).parts:
+            path = path / part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                return "unsafe"
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_nlink != 1:
+            return "unsafe"
+        return _pkg().integrations.sha256_file(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unsafe"
+
 
 def _unsafe_test_links(root, repo, paths, snapshot):
     unsafe = []
@@ -279,6 +298,8 @@ def _run_code_test_isolated(
                 or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
             return changed_checkout(attempt_records)
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
+        declared = spec.get("report_paths", [])
+        initial_reports = {rel: _report_state(worktree_dir, rel) for rel in declared}
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_entries = {rel: _test_entry(worktree_dir / rel) for rel in before_snap
                           if _pkg()._is_allowed_test_path(rel, test_paths)}
@@ -443,7 +464,10 @@ def _run_code_test_isolated(
 
         # Only newly created, explicitly declared ignored XML reports may appear.
         reports = set()
-        for rel in spec.get("report_paths", []):
+        for rel in declared:
+            state = _report_state(worktree_dir, rel)
+            if state == "unsafe" or state != initial_reports[rel]:
+                return reject_product_changes([rel])
             if (rel in after_snap or (worktree_dir / rel).exists() or (repo_root / rel).exists()
                     or _pkg()._is_allowed_test_path(rel, test_paths)):
                 continue
@@ -496,6 +520,10 @@ def _run_code_test_isolated(
             modified = sorted(path for path in after_snap.keys() | current.keys()
                               if after_snap.get(path) != current.get(path)
                               and not (path in reports and current.get(path, "").startswith("100644:")))
+            for rel in declared:
+                state = _report_state(worktree_dir, rel)
+                if state == "unsafe" or (rel not in reports and state != initial_reports[rel]):
+                    return reject_product_changes([rel])
             if modified:
                 tests_changed = [path for path in modified if _pkg()._is_allowed_test_path(path, test_paths)]
                 if tests_changed:
