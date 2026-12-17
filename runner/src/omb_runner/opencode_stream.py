@@ -61,6 +61,82 @@ def classify_single_envelope(envelope, *, failed=False) -> str:
     return "legacy"
 
 
+ENVELOPE_KEYS = ("structured_output", "structuredOutput", "text", "content", "message", "result", "data")
+
+
+def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_session_id, try_decode, matches):
+    """Single owner for OpenCode JSON/JSONL envelope framing and part tracking.
+
+    Adapters supply only their result predicate (``matches``) and their
+    session-id/JSON-decode helpers; the framing, parent-session filtering,
+    step_start/tool_use/retry/error resets, (messageID, partId) replacement
+    tracking and ``_last_response`` fallback live here exactly once.
+    """
+    session_id = resume_session_id
+    structured = None
+    try:
+        whole = json.loads(stdout_tail.strip())
+    except (ValueError, RecursionError):
+        whole = None
+    objs = [whole] if isinstance(whole, dict) else []
+    if not objs:
+        for raw_line in stdout_tail.splitlines():
+            line = raw_line.strip()
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(obj, dict):
+                    objs.append(obj)
+    parent = resume_session_id or next(
+        (extract_session_id(obj) for obj in objs if obj.get("type") == "step_start"), None)
+    if parent and not (isinstance(whole, dict) and not extract_session_id(whole)
+                       and not whole.get("type") and "part" not in whole):
+        objs = [obj for obj in objs if extract_session_id(obj) == parent]
+        session_id = parent
+    text_by_msg: dict[tuple, list[str]] = {}
+    last_text_key = None
+    for obj in objs:
+        if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
+            text_by_msg.clear()
+            last_text_key = None
+            structured = None
+            continue
+        sid = extract_session_id(obj)
+        if sid:
+            session_id = sid
+        if matches(obj):
+            structured = obj
+            continue
+        part = obj.get("part")
+        if isinstance(part, dict):
+            ptext = part.get("text")
+            if isinstance(ptext, str):
+                mid = str(part.get("messageID") or obj.get("messageID") or "_default")
+                # Only fragments of the same part join; validate the
+                # last part instead of merging distinct parts.
+                pid = part.get("id") if isinstance(part.get("id"), str) else None
+                key = (mid, pid)
+                if key not in text_by_msg:
+                    text_by_msg.clear()
+                structured = None
+                last_text_key = key
+                text_by_msg.setdefault(key, []).append(ptext)
+            candidate = try_decode(ptext) if not isinstance(ptext, str) else None
+            if candidate and matches(candidate):
+                structured = candidate
+        for key in ENVELOPE_KEYS:
+            candidate = try_decode(obj.get(key))
+            if candidate and matches(candidate):
+                structured = candidate
+    if structured is None and last_text_key in text_by_msg:
+        candidate = _last_response("".join(text_by_msg[last_text_key]))
+        if candidate and matches(candidate):
+            structured = candidate
+    return session_id, structured
+
+
 def _last_response(text):
     """Read successive complete objects in order, including split text events."""
     decoder = json.JSONDecoder()
@@ -164,6 +240,8 @@ def worker_output(path, resume_id=None, *, failed=False):
         current_pid = None
         finished = False
         pre_parent_errors: list[tuple] = []
+        failure_retry_only = True
+        text_since_failure = False
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
@@ -209,8 +287,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                     # them. At step_start only parent/unattributed
                     # entries survive; with no step_start at all, this
                     # ordered buffer is the preserved provider error.
-                    pre_parent_errors.append((sid, raw.decode("utf-8", "replace")))
-                    if sum(len(t) for _, t in pre_parent_errors) > limit:
+                    pre_parent_errors.append((sid, raw.decode("utf-8", "replace"), kind))
+                    if sum(len(t) for _, t, _ in pre_parent_errors) > limit:
                         pre_parent_errors = pre_parent_errors[-1:]
                 elif sid:
                     incomplete = True
@@ -229,16 +307,24 @@ def worker_output(path, resume_id=None, *, failed=False):
                     retained.clear()
                     size = 0
                 prior_failure = failure
+                prior_retry_only = failure_retry_only
                 failure = None
+                failure_retry_only = True
+                text_since_failure = False
                 if just_established:
-                    matching = [t for esid, t in pre_parent_errors if esid in (None, parent)]
+                    matching = [(t, k) for esid, t, k in pre_parent_errors if esid in (None, parent)]
                     pre_parent_errors = []
-                    parts = ([prior_failure] if prior_failure else []) + matching
+                    parts = ([prior_failure] if prior_failure else []) + [t for t, _ in matching]
+                    failure_retry_only = (prior_retry_only if prior_failure else True) and all(
+                        k == "retry" for _, k in matching)
                     if parts:
                         failure = "\n".join(parts)[-limit:]
             if diagnostic:
                 retained.clear()
                 size = 0
+                if kind != "retry":
+                    failure_retry_only = False
+                text_since_failure = False
                 failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
                 continue
             if not parent or kind == "step_start":
@@ -252,6 +338,14 @@ def worker_output(path, resume_id=None, *, failed=False):
                 finished = (finish.get("reason") == "stop"
                             and (current_mid is None
                                  or (finish.get("messageID") or event.get("messageID") or "_default") == current_mid))
+                if finished and failure and failure_retry_only and text_since_failure:
+                    # The provider recovered: this step emitted text after
+                    # the retry and completed cleanly, so the retry is not
+                    # a failure of the finished output. Terminal errors
+                    # (failure_retry_only False) and unrecovered retries
+                    # (no text since the diagnostic) are preserved.
+                    failure = None
+                    text_since_failure = False
                 continue
             if kind == "tool_use":
                 retained.clear()
@@ -262,6 +356,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
+                text_since_failure = True
                 mid = part.get("messageID") or event.get("messageID") or "_default"
                 pid = part.get("id") if isinstance(part.get("id"), str) else None
                 if mid != current_mid or pid != current_pid:
@@ -280,7 +375,7 @@ def worker_output(path, resume_id=None, *, failed=False):
         # content, so preserve it instead of a generic incomplete marker.
         # Child events after a parent step_start are handled above and
         # remain excluded.
-        failure = "\n".join(t for _, t in pre_parent_errors)[-limit:]
+        failure = "\n".join(t for _, t, _ in pre_parent_errors)[-limit:]
     if incomplete or size > limit or (stream_started and not finished) or (current_mid is not None and not finished):
         return parent, "", failure or INCOMPLETE_LOG
     return parent, b"".join(retained).decode("utf-8", "replace"), failure
@@ -303,6 +398,8 @@ def read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
 
 
 def diagnostic_tail(path, tail_bytes: int = TAIL_BYTES) -> str:
+    if not path.is_file():
+        return ""
     data = read_tail(path, tail_bytes + 1)
     if path.stat().st_size > tail_bytes:
         data = data.partition("\n")[2]

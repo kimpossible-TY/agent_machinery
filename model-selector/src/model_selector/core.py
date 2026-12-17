@@ -214,18 +214,19 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     if not worker_model:
         worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
         if worker:
-            worker_model, worker_family = worker["model"], worker.get("family")
+            worker_model = worker["model"]
+            worker_family = worker_family or worker.get("family")
     same_family = set()
-    if worker_model:
+    if worker_model or worker_family:
         def model_name(model):
             return model.split("/")[-1].removeprefix("antigravity-")
         aliases = {p.get("family") for p in catalog["profiles"]
-                   if model_name(p["model"]) == model_name(worker_model) and isinstance(p.get("family"), str)}
+                   if worker_model and model_name(p["model"]) == model_name(worker_model) and isinstance(p.get("family"), str)}
         if not worker_family and len(aliases) == 1:
             worker_family = next(iter(aliases))
         same_family = {p["id"] for p in authorized if not p.get("family")
                        or p.get("family") == worker_family
-                       or model_name(p["model"]) == model_name(worker_model)}
+                       or (worker_model and model_name(p["model"]) == model_name(worker_model))}
 
     def ordered(step):
         choices = routes.get(step, {})

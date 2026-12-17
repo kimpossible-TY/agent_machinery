@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 from model_selector.core import verifier_candidates
@@ -61,6 +62,14 @@ class SpecialtyRoutesTests(unittest.TestCase):
         result = self.select("code-reviewer", intent="math", worker_profile="codex-sol-62-deep")
         self.assertIn(sol["id"], result["same_worker_family"])
         self.assertNotEqual(result["candidates"][0]["id"], sol["id"])
+
+    def test_worker_family_without_model_or_profile_still_constrains(self):
+        sol = next(p for p in self.catalog["profiles"] if p["id"] == "codex-sol-62")
+        family = sol.get("family")
+        self.assertTrue(family)
+        result = self.select("code-reviewer", intent="math", worker_family=family)
+        self.assertIn("same_worker_family", result)
+        self.assertIn(sol["id"], result["same_worker_family"])
 
     def test_worker_model_survives_id_reuse_and_missing_family(self):
         neon = next(p for p in self.catalog["profiles"] if p["id"] == "agy-neon-high")
@@ -126,3 +135,10 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.catalog["verifier_routes"]["docs-auditor"]["egm-docs.style"]["default"] = "missing"
         with self.assertRaisesRegex(ValueError, "verifier_routes"):
             resolve_catalog(self.catalog, None)
+
+
+class DiagnosticTailTests(unittest.TestCase):
+    def test_missing_file_returns_empty_instead_of_raising(self):
+        from model_selector.opencode_stream import diagnostic_tail
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(diagnostic_tail(Path(root) / "missing.log"), "")

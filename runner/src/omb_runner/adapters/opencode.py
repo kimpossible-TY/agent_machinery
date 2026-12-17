@@ -6,11 +6,10 @@ from pathlib import Path
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
-    _child_prefix,
     _is_diagnostic_event,
-    _last_response,
     _object,
     classify_single_envelope,
+    parse_envelope_output,
     worker_output,
 )
 from .base import (
@@ -50,6 +49,8 @@ def _overflow_progress(stream, size, parent, final, failed=False):
     if not final:
         return result
     window = 256 * 1024
+    retry_only = True
+    text_since_failure = False
     stream.seek(0)
     if not parent:
         pre_start = []
@@ -61,19 +62,21 @@ def _overflow_progress(stream, size, parent, final, failed=False):
             sid = extract_session_id_from_obj(event)
             if event.get("type") == "step_start" and sid:
                 parent = sid
-                for esid, text in pre_start:
+                for esid, text, ekind in pre_start:
                     if esid in (None, parent):
+                        if ekind != "retry":
+                            retry_only = False
                         result.provider_error = ((result.provider_error or "") + "\n" + text)[-65536:]
                 break
             if _is_diagnostic_event(event, failed=failed):
-                pre_start.append((sid, json.dumps(event, ensure_ascii=False)))
+                pre_start.append((sid, json.dumps(event, ensure_ascii=False), event.get("type")))
     if not parent:
         # No step_start in the opening window: startup diagnostics are
         # preserved like worker_output does (shared attribution rule).
         # Events carrying another session id are still never promoted
         # once a parent is known; here none was ever established.
         if pre_start:
-            result.provider_error = "\n".join(text for _, text in pre_start)[-65536:]
+            result.provider_error = "\n".join(text for _, text, _ in pre_start)[-65536:]
         return result
     start = max(0, size - window)
     stream.seek(start)
@@ -85,9 +88,20 @@ def _overflow_progress(stream, size, parent, final, failed=False):
         if parent and extract_session_id_from_obj(event) not in (None, parent):
             continue
         if _is_diagnostic_event(event, failed=failed):
+            if event.get("type") != "retry":
+                retry_only = False
+            text_since_failure = False
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
         elif event.get("type") == "step_start":
             result.provider_error = None
+            retry_only = True
+            text_since_failure = False
+        elif event.get("type") == "text" and isinstance(_object(event.get("part")).get("text"), str):
+            text_since_failure = True
+        elif event.get("type") == "step_finish":
+            finish = event.get("part") if isinstance(event.get("part"), dict) else event
+            if finish.get("reason") == "stop" and retry_only and text_since_failure:
+                result.provider_error = None
     return result
 
 
@@ -100,6 +114,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
     message_id = None
     part_id = None
     pre_parent_errors: list[tuple] = []
+    provider_retry_only = True
+    text_since_failure = False
     with path.open("rb") as stream:
         remaining = size = os.fstat(stream.fileno()).st_size
         if remaining > EGM_LOG_LIMIT:
@@ -134,13 +150,14 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 # those belonging to this parent (or unattributed), but
                 # never let a child session's error authorize a quota pause
                 # or establish the parent identity.
-                matching = [text for esid, text in pre_parent_errors if esid in (None, sid)]
+                matching = [(text, ekind) for esid, text, ekind in pre_parent_errors if esid in (None, sid)]
                 pre_parent_errors = []
                 if matching:
-                    progress.provider_error = ("\n".join(matching))[-65536:]
+                    provider_retry_only = all(ekind == "retry" for _, ekind in matching)
+                    progress.provider_error = ("\n".join(text for text, _ in matching))[-65536:]
             elif not established and diagnostic:
-                pre_parent_errors.append((sid, json.dumps(event, ensure_ascii=False)))
-                if sum(len(text) for _, text in pre_parent_errors) > 65536:
+                pre_parent_errors.append((sid, json.dumps(event, ensure_ascii=False), kind))
+                if sum(len(text) for _, text, _ in pre_parent_errors) > 65536:
                     pre_parent_errors = pre_parent_errors[-1:]
                 continue
             if sid and not progress.session_id:
@@ -150,9 +167,14 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
             if diagnostic and not kind:
                 kind = "error"
             if kind in ("error", "retry"):
+                if kind != "retry":
+                    provider_retry_only = False
+                text_since_failure = False
                 progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
             elif kind == "step_start" and established:
                 progress.provider_error = None
+                provider_retry_only = True
+                text_since_failure = False
             if invalid_stream or not progress.session_id:
                 continue
             if kind == "background_wait":
@@ -192,6 +214,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                             return _overflow_progress(stream, size, progress.session_id, final, failed)
                         progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
+                text_since_failure = True
                 progress.report_is_current = False
                 # Fragments join only within the same part; a new part in
                 # the same message replaces, never extends, the prior part.
@@ -206,6 +229,12 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
+                    if provider_retry_only and text_since_failure and "".join(chunks).strip():
+                        # Recovered retry: text was emitted after it and
+                        # the step completed, so it must not poison quota
+                        # classification even if the text is not valid JSON.
+                        progress.provider_error = None
+                        text_since_failure = False
                     try:
                         text = "".join(chunks).strip()
                         report = try_decode_json_dict(text, single_object=not legacy)
@@ -228,7 +257,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
         # failures are the provider error. Once a parent is established,
         # child-session diagnostics are excluded by exact id above.
         if pre_parent_errors:
-            progress.provider_error = "\n".join(text for _, text in pre_parent_errors)[-65536:]
+            progress.provider_error = "\n".join(text for _, text, _ in pre_parent_errors)[-65536:]
     if invalid_stream:
         return OpenCodeReviewProgress(provider_error=progress.provider_error)
     return progress
@@ -454,70 +483,10 @@ class OpencodeAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        session_id = req.resume_session_id
-        structured = None
-
-        try:
-            whole = json.loads(stdout_tail.strip())
-        except ValueError:
-            whole = None
-        objs = [whole] if isinstance(whole, dict) else []
-        if not objs:
-            for raw_line in stdout_tail.splitlines():
-                line = raw_line.strip()
-                if line.startswith("{"):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        objs.append(obj)
-
-        parent = req.resume_session_id or next(
-            (extract_session_id_from_obj(obj) for obj in objs if obj.get("type") == "step_start"), None)
-        if parent and not (isinstance(whole, dict) and not extract_session_id_from_obj(whole)
-                           and not whole.get("type") and "part" not in whole):
-            objs = [obj for obj in objs if extract_session_id_from_obj(obj) == parent]
-            session_id = parent
-        text_by_msg: dict[tuple, list[str]] = {}
-        last_text_key = None
-        for obj in objs:
-            if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
-                text_by_msg.clear()
-                last_text_key = None
-                structured = None
-                continue
-            sid = extract_session_id_from_obj(obj)
-            if sid:
-                session_id = sid
-            if looks_like_expected_result(obj, req.result_kind):
-                structured = obj
-                continue
-            part = obj.get("part")
-            if isinstance(part, dict):
-                ptext = part.get("text")
-                if isinstance(ptext, str):
-                    mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    # Only fragments of the same part join; validate the
-                    # last part instead of merging distinct parts.
-                    pid = part.get("id") if isinstance(part.get("id"), str) else None
-                    key = (mid, pid)
-                    if key not in text_by_msg:
-                        text_by_msg.clear()
-                    structured = None
-                    last_text_key = key
-                    text_by_msg.setdefault(key, []).append(ptext)
-                candidate = try_decode_json_dict(ptext) if not isinstance(ptext, str) else None
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-            for key in ("structured_output", "text", "content", "message", "result"):
-                candidate = try_decode_json_dict(obj.get(key))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-
-        if structured is None and last_text_key in text_by_msg:
-            for chunks in (text_by_msg[last_text_key],):
-                candidate = _last_response("".join(chunks))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-        return session_id, structured
+        return parse_envelope_output(
+            stdout_tail,
+            resume_session_id=req.resume_session_id,
+            extract_session_id=extract_session_id_from_obj,
+            try_decode=try_decode_json_dict,
+            matches=lambda obj: looks_like_expected_result(obj, req.result_kind),
+        )

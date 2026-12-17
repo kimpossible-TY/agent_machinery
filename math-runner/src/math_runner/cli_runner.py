@@ -11,12 +11,10 @@ import time
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
-from .opencode_stream import diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
+from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _read_tail
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
-
-TAIL_BYTES = 65536
 
 QUOTA_429_RE = re.compile(
     r"(?:\b429\b|rate[_ -]?limit|too many requests|quota(?: exceeded| exhausted)?|usage[_ ]limit|limit[_ ]reset)",

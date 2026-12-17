@@ -18,12 +18,11 @@ from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
-from .opencode_stream import diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
+from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 
-TAIL_BYTES = 65536
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -603,7 +602,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     progress.provider_error = json.dumps(envelope, ensure_ascii=False)
                 elif kind == "incomplete":
                     progress.provider_error = (
-                        (progress.provider_error or "") + "\nOpenCode log incomplete or over limit")[-65536:]
+                        (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":

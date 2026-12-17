@@ -67,7 +67,7 @@ def _compute_spec_change_fingerprint(
     root = Path(repo_root)
     git_env = _repo_profile.clean_git_env()
     for rel in sorted(paths):
-        h.update(rel.encode("utf-8") + b"\0")
+        h.update(rel.encode("utf-8", errors="surrogateescape") + b"\0")
         if commit_sha is None:
             p = root / rel
             if p.is_symlink():

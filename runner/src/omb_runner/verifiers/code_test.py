@@ -373,7 +373,7 @@ def _run_code_test_isolated(
         unsafe_links = _unsafe_test_links(worktree_dir, repo_root, tester_test_changes, after_snap)
         if unsafe_links:
             patch_path.unlink(missing_ok=True)
-            reason = f"unsafe_test_links: {unsafe_links}"
+            reason = f"unsafe_test_links: {', '.join(_pkg().escape_paths(unsafe_links))}"
             report_path.write_text(reason + "\n", encoding="utf-8")
             results[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],

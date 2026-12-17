@@ -92,6 +92,71 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 self.assertEqual(unsafe, [] if target == "local" else ["link"], target)
                 (root / "link").unlink()
 
+    def test_code_test_isolated_unsafe_nonutf8_link_report_is_utf8(self):
+        # Probe: some filesystems (APFS) reject non-UTF-8 names outright.
+        with tempfile.TemporaryDirectory() as probe:
+            try:
+                fd = os.open(os.path.join(os.fsencode(probe), b"link-\xff"), os.O_CREAT | os.O_WRONLY)
+                os.close(fd)
+            except OSError:
+                self.skipTest("filesystem rejects non-UTF-8 names")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            spec = root / "test-spec.json"
+            spec.write_text(json.dumps([{
+                "role": "code-tester", "strategy": "code-test-isolated",
+                "test_commands": ["true"],
+            }]))
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1, "plan_id": "ct-unsafe", "project_root": str(repo),
+                "goal": "Fix add",
+                "tasks": [{
+                    "task_id": "t1", "title": "Fix add", "goal": "Fix add",
+                    "acceptance": ["add works"], "verification": ["true"],
+                    "write_paths": ["src/app.py"], "read_paths": ["test/test_basic.py"],
+                    "resources": [], "required_tools": ["repository", "shell"],
+                    "environment": "local", "requested_profile": "agy-neon-high", "role": "worker",
+                }],
+            }), encoding="utf-8")
+            mock_agy = _write_exec(root / "mock-agy", """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "\\ub3c5\\ub9bd \\ucf54\\ub4dc \\ud14c\\uc2a4\\ud130" in prompt:
+    link = os.path.join(os.fsencode("test"), b"escape-\\xff")
+    os.symlink(os.fsencode("/etc/passwd"), link)
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None,
+           "evidence": [], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None,
+           "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
+""")
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-unsafe",
+                ])
+                self.assertEqual(res["verification_results"]["code-tester"]["verdict"], "unverified")
+                report = (sdir / "runs" / "run-ct-unsafe" / "reports" / "code-test-report.md").read_text(encoding="utf-8")
+                self.assertIn("unsafe_test_links", report)
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
     def test_patch_roundtrip_detects_executable_bit(self):
         from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
         with tempfile.TemporaryDirectory() as directory:

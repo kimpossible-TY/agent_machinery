@@ -2,7 +2,6 @@
 import argparse
 from contextlib import closing, nullcontext
 import fcntl
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -16,6 +15,7 @@ from .config import RunnerConfig
 from . import dashboard
 from .egm_search import RevisionSearch, prefetch_candidates
 from .egm_semantic import prioritize
+from .catalog_schema import json_text
 from . import acceptance_coverage, semantic
 from . import lifecycle
 from . import state_machine as sm
@@ -41,7 +41,7 @@ def _default_run_id(task_id: str) -> str:
 
 
 def _emit(payload: dict) -> None:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(json_text(payload, indent=2))
 
 
 def main(argv=None, *, now_fn=time.time) -> int:
@@ -269,7 +269,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
         except (OSError, ValueError, RecursionError) as exc:
             print(f"egm-search: {exc}", file=sys.stderr)
             return 2
-        print(json.dumps(result, indent=2))
+        print(json_text(result, indent=2))
         return 2 if review.get("status") in ("unavailable", "input_too_large") else 0
     config = RunnerConfig.from_env(
         state_dir=Path(args.state_dir) if args.state_dir else None,

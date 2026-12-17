@@ -107,12 +107,7 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     prior = ctx.get("prior_default_routes", {})
     active = [c for c in fresh.get("candidates", []) if prior.get(c["id"], c) == c]
     deferred = [c for c in fresh.get("deferred_candidates", []) if prior.get(c["id"], c) == c]
-    sessions = ctx.get("resume_sessions") or {}
-    ctx["resume_sessions"] = {c["id"]: sessions[c["id"]] for c in active + deferred
-                              if c in old and c["id"] in sessions}
-    routes = ctx.get("resume_session_routes") or {}
-    ctx["resume_session_routes"] = {c["id"]: routes[c["id"]] for c in active + deferred
-                                    if c in old and c["id"] in routes}
+    _retain_matching_sessions(ctx, old, active + deferred)
     ctx["candidate_order"] = fresh.get("candidate_order", [])
     ctx["candidates"] = active or deferred
     ctx["deferred_candidates"] = deferred if active else []
@@ -885,6 +880,52 @@ def _handle_model_selected(conn, config: MathRunnerConfig, run: dict[str, Any], 
     )
 
 
+def _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
+    """Record quota/auth readiness for a failed candidate and probe fallback.
+
+    Returns True when another dispatch candidate is available. Shared by
+    the authoring and ACI-repair paths so cooldown/auth bookkeeping and
+    fallback selection cannot drift between them.
+    """
+    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
+    if res.status == "quota_429":
+        cooldown = (
+            res.retry_after_sec
+            if (res.retry_after_sec and res.retry_after_sec > 0)
+            else config.default_quota_cooldown_sec
+        )
+        reset_ts = finished_at + cooldown
+        if readiness_path:
+            record_readiness_event(ctx, selector.update_readiness, config,
+                readiness_path=readiness_path,
+                event="quota_429",
+                quota_group=cand["quota_group"],
+                blocked_until=reset_ts,
+                source_run_id=run["run_id"],
+                now=finished_at,
+            )
+        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
+    elif res.status == "auth_error":
+        result = None
+        if readiness_path:
+            result = record_readiness_event(ctx, selector.update_readiness, config,
+                readiness_path=readiness_path,
+                event="auth_error",
+                profile_id=cand["id"],
+                now=finished_at,
+            )
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
+        disabled = list(ctx.get("disabled_profiles") or [])
+        if cand["id"] not in disabled:
+            disabled.append(cand["id"])
+        ctx["disabled_profiles"] = disabled
+    else:
+        return False
+    ctx["active_candidate_idx"] = 0
+    next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
+    return next_idx is not None
+
+
 def _execute_cli_with_boundary(
     conn,
     config: MathRunnerConfig,
@@ -1023,29 +1064,8 @@ def _execute_cli_with_boundary(
         finished_at=finished_at,
     )
 
-    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
-
     if res.status == "quota_429":
-        cooldown = (
-            res.retry_after_sec
-            if (res.retry_after_sec and res.retry_after_sec > 0)
-            else config.default_quota_cooldown_sec
-        )
-        reset_ts = finished_at + cooldown
-        if readiness_path:
-            record_readiness_event(ctx, selector.update_readiness, config,
-                readiness_path=readiness_path,
-                event="quota_429",
-                quota_group=cand["quota_group"],
-                blocked_until=reset_ts,
-                source_run_id=run_id,
-                now=finished_at,
-            )
-        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
-        ctx["active_candidate_idx"] = 0
-
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
-        if next_idx is not None:
+        if _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
             committed = store.commit_step(
                 conn,
                 run_id,
@@ -1074,23 +1094,7 @@ def _execute_cli_with_boundary(
         return "committed", committed
 
     if res.status == "auth_error":
-        result = None
-        if readiness_path:
-            result = record_readiness_event(ctx, selector.update_readiness, config,
-                readiness_path=readiness_path,
-                event="auth_error",
-                profile_id=cand["id"],
-                now=finished_at,
-            )
-        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
-        disabled = list(ctx.get("disabled_profiles") or [])
-        if cand["id"] not in disabled:
-            disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = 0
-
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
-        if next_idx is not None:
+        if _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
             committed = store.commit_step(
                 conn,
                 run_id,
@@ -1342,48 +1346,10 @@ def _execute_aci_repair_step(
 
     boundary = verify_and_rollback_if_violated(snapshot)
     res = outcome.cli_result
-    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
-
     has_fallback = False
     reset_ts: int | None = None
-    if boundary.ok and res.status == "quota_429":
-        cooldown = (
-            res.retry_after_sec
-            if (res.retry_after_sec and res.retry_after_sec > 0)
-            else config.default_quota_cooldown_sec
-        )
-        reset_ts = finished_at + cooldown
-        if readiness_path:
-            record_readiness_event(ctx, selector.update_readiness, config,
-                readiness_path=readiness_path,
-                event="quota_429",
-                quota_group=cand["quota_group"],
-                blocked_until=reset_ts,
-                source_run_id=run_id,
-                now=finished_at,
-            )
-        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
-        ctx["active_candidate_idx"] = 0
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
-        has_fallback = next_idx is not None
-        reset_ts = min(ctx["quota_resets"], default=None)
-    elif boundary.ok and res.status == "auth_error":
-        result = None
-        if readiness_path:
-            result = record_readiness_event(ctx, selector.update_readiness, config,
-                readiness_path=readiness_path,
-                event="auth_error",
-                profile_id=cand["id"],
-                now=finished_at,
-            )
-        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
-        disabled = list(ctx.get("disabled_profiles") or [])
-        if cand["id"] not in disabled:
-            disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = 0
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
-        has_fallback = next_idx is not None
+    if boundary.ok and res.status in ("quota_429", "auth_error"):
+        has_fallback = _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at)
         reset_ts = min(ctx["quota_resets"], default=None)
 
     structured = res.structured_output or {}
