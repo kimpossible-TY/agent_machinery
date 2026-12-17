@@ -2620,6 +2620,9 @@ def resume_run(
     if not override_routing and ctx.get("routing_mode") == "catalog_default":
         _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now)
 
+        if ctx.get("prior_default_routes") and not ctx.get("candidates"):
+            raise RunnerError("Assigned model identity changed. Restore the catalog or specify an explicit routing override.")
+
     if override_routing or not ctx.get("candidates"):
         next_state = "SCOPE_VALIDATED"
     else:

@@ -72,6 +72,23 @@ class MathRoutingTests(unittest.TestCase):
     def route(self):
         return core.route(self.task, self.catalog, self.response)
 
+    def test_resolved_output_cannot_replace_assignment_db(self):
+        cli.recommend(self.task, self.catalog, self.response, self.state)
+        original = self.state.read_bytes()
+        alias = self.state.with_name("alias")
+        alias.hardlink_to(self.state)
+        for path in (self.state, alias, Path(str(self.state) + "-wal")):
+            with self.assertRaisesRegex(cli.InvalidInput, "resolved_output_conflicts"):
+                cli.recommend(self.task, self.catalog, None, self.state, resolved_output=path)
+            self.assertEqual(self.state.read_bytes(), original)
+
+    def test_math_order_without_readiness_on_first_and_cached_response(self):
+        self.task.update(routing_intent="math")
+        for response in (self.response, None):
+            result = cli.recommend(self.task, self.catalog, response, self.state)
+            candidates = [result["selection"], *result["fallbacks"]]
+            self.assertEqual(result["candidate_order"], [c["id"] for c in candidates])
+
     def test_inferred_implementation_waits_for_recovery(self):
         self.catalog["infer_intent"] = True
         self.task.update(goal="Implement a new parser")

@@ -2625,7 +2625,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifying_fallback_retry",
                                      context=ctx, attempt_records=attempt_records, now=end_now)
 
-        next_state = "GATING" if not (serial_specs or specialized_specs or deferred) else "VERIFYING"
+        remaining = [s for s in specs if s["role"] not in ctx["verification_results"]]
+        next_state = "VERIFYING" if remaining else "GATING"
         return store.commit_step(
             conn,
             run_id,
