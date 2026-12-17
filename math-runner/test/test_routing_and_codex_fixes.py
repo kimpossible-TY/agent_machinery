@@ -133,6 +133,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             with path.open("a") as log:
                 log.write('\n{"sessionID":"parent","type":"error","message":')
             self.assertTrue(worker_output(path)[2])
+            path.write_text(json.dumps(events[-1]))
+            self.assertEqual(worker_output(path)[:2], (None, ""))
+            big_chunk = {"type": "text", "sessionID": "parent", "part": {"text": " " * 550000}}
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], big_chunk, big_chunk, events[3])))
+            self.assertEqual(worker_output(path)[:2], ("parent", ""))
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])

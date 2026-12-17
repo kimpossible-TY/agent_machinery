@@ -715,7 +715,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         combined_tail = progress.provider_error or ""
         # Missing required EGM evidence takes precedence over startup stderr noise.
         if exit_code != 0 or structured is None or not req.egm_required_jobs:
-            combined_tail += "\n" + stderr_tail
+            combined_tail += "\n" + _diagnostic_tail(stdout_path) + "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):

@@ -50,6 +50,10 @@ class CliRunnerTests(unittest.TestCase):
             path = Path(root) / "log"
             path.write_text(json.dumps({"type": "error", "sessionID": "child", "message": "429"}))
             self.assertIsNone(read_review_progress(path, final=True).provider_error)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            path.write_text(json.dumps({"type": "error", "sessionID": "child", "error": {"message": "429"}}))
+            self.assertIsNone(read_review_progress(path, final=True).provider_error)
 
     def test_overflow_only_recovers_parent_provider_error(self):
         from omb_runner.adapters.opencode import read_review_progress
@@ -276,7 +280,11 @@ class CliRunnerTests(unittest.TestCase):
             for message, expected, retry in (("429 Retry-After: 30", "quota_429", 30),
                                               ("unauthorized", "auth_error", None)):
                 for prefix in ([], [start]):
-                    result, _ = run_case(root, prefix + [event("error", error={"message": message})],
+                    diagnostic = event("error", error={"message": message})
+                    if not prefix:
+                        # Startup errors are process-level until the parent is established.
+                        diagnostic.pop("sessionID", None)
+                    result, _ = run_case(root, prefix + [diagnostic],
                                          ("check docs",), stop=False, early=True)
                     self.assertEqual((result.status, result.retry_after_sec), (expected, retry))
 
@@ -477,6 +485,11 @@ print(json.dumps({{
             with path.open("a") as log:
                 log.write('\n{"sessionID":"parent","type":"error","message":')
             self.assertTrue(worker_output(path)[2])
+            path.write_text(json.dumps(events[-1]))
+            self.assertEqual(worker_output(path)[:2], (None, ""))
+            big_chunk = {"type": "text", "sessionID": "parent", "part": {"text": " " * 550000}}
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], big_chunk, big_chunk, events[3])))
+            self.assertEqual(worker_output(path)[:2], ("parent", ""))
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
@@ -828,6 +841,7 @@ print(json.dumps({{"sessionID": "ses-env", "part": {{"text": json.dumps({{
                 root / "mock-opencode-auth",
                 """
 import json, sys
+print(json.dumps({"type": "step_start", "sessionID": "ses_expired"}))
 print(json.dumps({
     "type": "error",
     "sessionID": "ses_expired",

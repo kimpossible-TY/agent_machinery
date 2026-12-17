@@ -183,6 +183,10 @@ def worker_output(path, resume_id=None, *, failed=False):
                 envelope = None
             if isinstance(envelope, dict):
                 sid = extract_session_id_from_obj(envelope)
+                if not parent and envelope.get("type") and (sid or envelope.get("part")):
+                    if envelope.get("type") == "step_start":
+                        return sid, "", None
+                    return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
                     return parent, "", None
                 text = data.decode("utf-8", "replace")
@@ -193,6 +197,7 @@ def worker_output(path, resume_id=None, *, failed=False):
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
+        current_mid = None
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
@@ -224,11 +229,15 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not parent and kind == "step_start" and sid:
                 parent = sid
             diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
+            if not parent and sid:
+                incomplete = True
+                continue
             if parent and sid != parent and (sid or not diagnostic):
                 continue
             if kind == "step_start":
                 if parent and sid == parent:
                     incomplete = expired
+                    current_mid = None
                     retained.clear()
                     size = 0
                 failure = None
@@ -237,11 +246,26 @@ def worker_output(path, resume_id=None, *, failed=False):
                 size = 0
                 failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
                 continue
-            if parent:
-                retained.append(raw)
-                size += len(raw)
-                while size > limit:
-                    size -= len(retained.popleft())
-    if incomplete:
+            if not parent or kind in ("step_start", "step_finish"):
+                continue
+            part = event.get("part")
+            if kind == "tool_use":
+                retained.clear()
+                current_mid = None
+                size = 0
+                continue
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                mid = part.get("messageID") or event.get("messageID") or "_default"
+                if mid != current_mid:
+                    retained.clear()
+                    current_mid = mid
+                    size = 0
+            size += len(raw)
+            if size > limit:
+                # Never interpret a suffix of an oversized message in isolation.
+                retained.clear()
+                continue
+            retained.append(raw)
+    if incomplete or size > limit:
         return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

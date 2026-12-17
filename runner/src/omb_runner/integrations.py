@@ -488,5 +488,8 @@ def run_verification_command(
                 break
             if wait_group(time.monotonic() + 5):
                 break
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return -1, True
