@@ -18,7 +18,7 @@ import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
@@ -628,6 +628,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     progress.provider_error = json.dumps(envelope.get("error") or envelope.get("message"), ensure_ascii=False)
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    elif req.executor == "opencode" and req.result_kind == "worker":
+        parent, output, failure = worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
+        session_id = parent or session_id
+        plain = stdout_tail if not parent and "{" not in stdout_tail else ""
+        combined_tail = (failure or plain) + "\n" + stderr_tail
+        if failure:
+            structured = None
     else:
         session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
 

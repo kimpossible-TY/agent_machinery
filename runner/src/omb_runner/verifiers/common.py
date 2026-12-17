@@ -447,17 +447,14 @@ def _snapshot_worktree_files(worktree_dir: Path) -> dict[str, str]:
     return snap
 
 def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "-uall"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env=_pkg().repo_profile.clean_git_env(), check=True,
-    )
-    # Status omits local edits to entries marked assume-unchanged.
-    flagged = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo_root,
-                                      env=_pkg().repo_profile.clean_git_env(), timeout=30)
-    assumed = [os.fsdecode(row[2:]) for row in flagged.split(b"\0") if row[:1].islower()]
+    with _pkg().integrations.review_git_env(repo_root) as env:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "-uall"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env, check=True,
+        )
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()
     entries = proc.stdout.split("\0")
@@ -474,14 +471,6 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         dst.parent.resolve().relative_to(wt_resolved)
         if dst.is_symlink() or dst.is_file():
             dst.unlink()
-
-    for name in assumed:
-        rel = PurePosixPath(name)
-        src = repo_root / rel
-        if src.exists() or src.is_symlink():
-            _copy_isolated_entry(src, worktree_dir / rel, repo_resolved, wt_resolved)
-        else:
-            remove_entry(rel)
 
     while idx < len(entries):
         entry = entries[idx]

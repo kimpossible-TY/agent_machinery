@@ -226,6 +226,21 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_dirty_working_tree(repo, mirror)
 
+    def test_merge_rejects_hidden_edits_and_isolation_sees_them(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+                base = _init_git_repo(repo)
+                _git(repo, "update-index", flag, "src/app.py")
+                self.assertTrue(state_machine._check_merge_checkout(str(repo), base))
+                (repo / "src/app.py").write_text("not committed")
+                self.assertFalse(state_machine._check_merge_checkout(str(repo), base))
+                try:
+                    verifiers._create_isolated_worktree(repo, mirror, base)
+                    self.assertEqual((mirror / "src/app.py").read_text(), "not committed")
+                finally:
+                    verifiers._cleanup_isolated_worktree(repo, mirror)
+
     def test_assumed_file_edits_change_review_diff_and_fingerprint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

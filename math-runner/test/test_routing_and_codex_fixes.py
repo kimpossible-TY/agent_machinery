@@ -73,18 +73,40 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_worker_session_and_error_are_bound_to_parent(self):
+        import tempfile
+        from math_runner.adapters.opencode import OpencodeAdapter, worker_output
+        result = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "parent", "remaining_issues": [], "question": None}
+        events = [{"type": "step_start", "sessionID": "parent"},
+                  {"type": "text", "sessionID": "parent", "part": {"text": "x" * 80000}},
+                  {"type": "text", "sessionID": "parent", "part": {"text": json.dumps(result)}},
+                  {"type": "error", "sessionID": "child", "message": "429"},
+                  {"type": "text", "sessionID": "child", "part": {"text": json.dumps(dict(result, test_summary="child"))}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            path.write_text("\n".join(json.dumps(event) for event in events))
+            parent, output, error = worker_output(path)
+            self.assertEqual((parent, error), ("parent", None))
+            req = CliRequest(run_id="r", step_name="work", repo_root=directory, executor="opencode",
+                             model="opencode/test", effort="default", prompt="test")
+            self.assertEqual(OpencodeAdapter().parse_output(req, output, None), ("parent", result))
+            for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
+                path.write_text(json.dumps(envelope, indent=2))
+                self.assertIn("429", worker_output(path, failed=True)[2])
+
     def test_long_opencode_log_does_not_attribute_child_quota_to_parent(self):
-        from math_runner.cli_runner import _opencode_failure
+        from math_runner.adapters.opencode import worker_output
         path = self.case_dir / "events"
         events = [{"type": "step_start", "sessionID": "parent"},
                   {"type": "text", "sessionID": "parent", "part": {"text": "x" * 100000}},
                   {"type": "error", "sessionID": "child", "message": "429"},
                   {"type": "step_finish", "sessionID": "parent"}]
         path.write_text("\n".join(json.dumps(e) for e in events))
-        self.assertIsNone(_opencode_failure(path))
+        self.assertIsNone(worker_output(path)[2])
         events[2]["sessionID"] = "parent"
         path.write_text("\n".join(json.dumps(e) for e in events))
-        self.assertIn("429", _opencode_failure(path))
+        self.assertIn("429", worker_output(path)[2])
 
     def test_exit_zero_opencode_error_does_not_synthesize_completion(self):
         from math_runner.cli_runner import run_cli

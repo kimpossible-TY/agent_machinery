@@ -452,7 +452,7 @@ def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
         ["git", "--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
         capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
     )
-    return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) is not None
+    return proc.returncode == 0 and not proc.stdout and _policy_snapshot(repo, candidate_sha) == hashlib.sha256(b"").hexdigest()
 
 
 def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str) -> tuple[dict, dict]:

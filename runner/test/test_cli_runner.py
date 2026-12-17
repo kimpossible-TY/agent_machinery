@@ -418,6 +418,27 @@ print(json.dumps({{
             self.assertNotIn("--disable-slash-commands", calls[1])
             self.assertTrue(calls[1][calls[1].index("--print-timeout") + 1].endswith("s"))
 
+    def test_worker_session_and_error_are_bound_to_parent(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter, worker_output
+        result = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "parent", "remaining_issues": [], "question": None}
+        events = [{"type": "step_start", "sessionID": "parent"},
+                  {"type": "text", "sessionID": "parent", "part": {"text": "x" * 80000}},
+                  {"type": "text", "sessionID": "parent", "part": {"text": json.dumps(result)}},
+                  {"type": "error", "sessionID": "child", "message": "429"},
+                  {"type": "text", "sessionID": "child", "part": {"text": json.dumps(dict(result, test_summary="child"))}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            path.write_text("\n".join(json.dumps(event) for event in events))
+            parent, output, error = worker_output(path)
+            self.assertEqual((parent, error), ("parent", None))
+            req = CliRequest(run_id="r", step_name="work", repo_root=directory, executor="opencode",
+                             model="opencode/test", effort="default", prompt="test")
+            self.assertEqual(OpencodeAdapter().parse_output(req, output, None), ("parent", result))
+            for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
+                path.write_text(json.dumps(envelope, indent=2))
+                self.assertIn("429", worker_output(path, failed=True)[2])
+
     def test_opencode_requires_provider_prefix_and_parses_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

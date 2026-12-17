@@ -69,6 +69,11 @@ class OpencodeAdapter:
                     if isinstance(obj, dict):
                         objs.append(obj)
 
+        parent = req.resume_session_id or next(
+            (extract_session_id_from_obj(obj) for obj in objs if obj.get("type") == "step_start"), None)
+        if parent:
+            objs = [obj for obj in objs if extract_session_id_from_obj(obj) == parent]
+            session_id = parent
         text_by_msg: dict[str, list[str]] = {}
         for obj in objs:
             sid = extract_session_id_from_obj(obj)
@@ -97,3 +102,57 @@ class OpencodeAdapter:
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
         return session_id, structured
+
+
+def worker_output(path, resume_id=None, *, failed=False):
+    """Keep only the parent stream. Bound both record and retained output sizes."""
+    from collections import deque
+
+    limit = 1024 * 1024
+    parent, failure = resume_id, None
+    retained = deque()
+    size = 0
+    with path.open("rb") as stream:
+        if path.stat().st_size <= limit:
+            data = stream.read(limit)
+            try:
+                envelope = json.loads(data)
+            except (ValueError, UnicodeError, RecursionError):
+                envelope = None
+            if isinstance(envelope, dict):
+                sid = extract_session_id_from_obj(envelope)
+                if parent and sid and parent != sid:
+                    return parent, "", None
+                text = data.decode("utf-8", "replace")
+                if (envelope.get("type") in ("error", "retry") or envelope.get("error")
+                        or (failed and envelope.get("message") and not envelope.get("type"))):
+                    return parent or sid, "", text
+                return parent or sid, text, None
+            stream.seek(0)
+        while raw := stream.readline(limit):
+            if len(raw) == limit and not raw.endswith(b"\n"):
+                while raw and not raw.endswith(b"\n"):
+                    raw = stream.readline(limit)
+                continue
+            try:
+                event = json.loads(raw)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            sid = extract_session_id_from_obj(event)
+            kind = event.get("type")
+            if not parent and kind == "step_start" and sid:
+                parent = sid
+            if parent and sid != parent:
+                continue
+            if kind == "step_start":
+                failure = None
+            if kind in ("error", "retry") or (not kind and event.get("error")):
+                failure = raw.decode("utf-8", "replace")
+            if parent:
+                retained.append(raw)
+                size += len(raw)
+                while size > limit:
+                    size -= len(retained.popleft())
+    return parent, b"".join(retained).decode("utf-8", "replace"), failure

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
-import json
 from pathlib import Path
 import re
 import signal
@@ -12,6 +11,7 @@ import time
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
+from .adapters.opencode import worker_output
 from .config import MathRunnerConfig
 
 TAIL_BYTES = 65536
@@ -108,33 +108,6 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def _opencode_failure(path):
-    """Read bounded records from the start to bind diagnostics to the parent."""
-    parent = error = None
-    with path.open("rb") as stream:
-        while line := stream.readline(1024 * 1024):
-            if not line.endswith(b"\n") and len(line) == 1024 * 1024:
-                while line and not line.endswith(b"\n"):
-                    line = stream.readline(1024 * 1024)
-                continue
-            try:
-                event = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind, sid = event.get("type"), event.get("sessionID")
-            if kind == "step_start" and not parent and isinstance(sid, str):
-                parent = sid
-            if parent and sid != parent:
-                continue
-            if kind == "step_start":
-                error = None
-            elif kind in ("error", "retry") or (not kind and event.get("error")):
-                error = line.decode("utf-8", "replace")
-    return error
-
-
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
@@ -224,7 +197,11 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    parent = failure = None
+    if req.executor == "opencode":
+        parent, stdout_tail, failure = worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
     session_id, raw_structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    session_id = parent or session_id
     structured = normalize_worker_result(raw_structured) if raw_structured is not None else None
 
     if timed_out:
@@ -240,10 +217,8 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         )
 
     now_ts = int(now_fn())
-    failure = _opencode_failure(stdout_path) if req.executor == "opencode" else None
     if req.executor == "opencode" and exit_code != 0:
-        # Plain startup errors can precede any JSON stream.
-        plain = stdout_tail if stdout_path.stat().st_size <= TAIL_BYTES and "{" not in stdout_tail else ""
+        plain = combined_tail if not parent and "{" not in combined_tail else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
     if failure and exit_code == 0:
         combined_tail = failure

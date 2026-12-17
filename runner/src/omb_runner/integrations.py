@@ -32,11 +32,12 @@ def generated_review_path(path, run_dir, db_path):
 
 @contextmanager
 def review_git_env(repo):
-    """Expose assume-unchanged edits to Git without changing the user index."""
+    """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
     env = repo_profile.clean_git_env()
     flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
     hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
-    if not hidden:
+    skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
+    if not hidden and not skipped:
         yield env
         return
     with tempfile.TemporaryDirectory() as tmp:
@@ -45,9 +46,11 @@ def review_git_env(repo):
         index = Path(tmp) / "index"
         index.write_bytes((Path(repo) / os.fsdecode(source)).read_bytes())
         env["GIT_INDEX_FILE"] = str(index)
-        subprocess.run(["git", "-c", "core.ignorestat=false", "update-index", "--no-split-index",
-                        "--no-assume-unchanged", "-z", "--stdin"], input=b"\0".join(hidden) + b"\0",
-                       cwd=repo, env=env, check=True, timeout=30)
+        for option, paths in (("--no-assume-unchanged", hidden), ("--no-skip-worktree", skipped)):
+            if paths:
+                subprocess.run(["git", "-c", "core.ignorestat=false", "update-index", "--no-split-index",
+                                option, "-z", "--stdin"], input=b"\0".join(paths) + b"\0",
+                               cwd=repo, env=env, check=True, timeout=30)
         yield env
 
 
