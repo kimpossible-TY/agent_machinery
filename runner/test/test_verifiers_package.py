@@ -111,6 +111,41 @@ class VerifiersPackageTest(unittest.TestCase):
                 self.assertIs(res2, sentinel)
                 self.assertEqual(patched_cli.call_count, 2)
 
+    def test_auth_error_records_writer_committed_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = RunnerConfig(state_dir=Path(tmp) / "state")
+            cand = {"id": "p1", "quota_group": "codex:default"}
+            res = SimpleNamespace(status="auth_error")
+            committed = {"updated_at": 1100, "availability_seq": 7, "applied": True, "stale": False}
+            ctx = {"readiness_path": str(Path(tmp) / "readiness.json")}
+            with mock.patch.object(verifiers.integrations, "update_readiness",
+                                   return_value=(0, committed, "")):
+                verifiers._record_quota_or_auth(cfg, "run-1", ctx, cand, res, 1100)
+            self.assertEqual(ctx["auth_failed_seq"]["p1"], 7)
+            # A delayed event superseded by a newer verification must not
+            # bind the verification's sequence as the failure sequence.
+            stale = {"updated_at": 1200, "availability_seq": 8, "applied": False, "stale": True}
+            ctx2 = {"readiness_path": str(Path(tmp) / "readiness.json")}
+            with mock.patch.object(verifiers.integrations, "update_readiness",
+                                   return_value=(0, stale, "")):
+                verifiers._record_quota_or_auth(cfg, "run-2", ctx2, cand, res, 1000)
+            self.assertNotIn("p1", ctx2.get("auth_failed_seq", {}))
+
+    def test_record_readiness_event_returns_writer_result_and_none_on_failure(self):
+        from omb_runner.readiness_schema import record_readiness_event
+        ctx = {}
+        committed = {"updated_at": 100, "availability_seq": 3, "applied": True, "stale": False}
+        result = record_readiness_event(
+            ctx, lambda _config, **_event: (0, committed, ""), None,
+            event="auth_error", profile_id="p1", now=100)
+        self.assertEqual(result, committed)
+        self.assertNotIn("readiness_write_failures", ctx)
+        failed = record_readiness_event(
+            ctx, lambda _config, **_event: (1, {"reason_codes": ["readiness_lock_timeout"]}, ""), None,
+            event="auth_error", profile_id="p1", now=100)
+        self.assertIsNone(failed)
+        self.assertEqual(ctx["readiness_write_failures"][0]["event"], "auth_error")
+
     def test_mock_patch_integrations_propagates_to_common(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = RunnerConfig(state_dir=Path(tmp) / "state")

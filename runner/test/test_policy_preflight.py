@@ -598,10 +598,13 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_standalone_schemas_match_selector(self):
         root = Path(__file__).resolve().parents[2]
-        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py"):
+        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py",
+                         "opencode_stream.py", "route_binding.py"):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
             for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
+        self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
+                         (root / "runner/src/omb_runner/process_groups.py").read_bytes())
 
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]
@@ -678,6 +681,43 @@ class PolicyPreflightTests(unittest.TestCase):
         note_auth_failure(ctx2, path, "peer", 1000)  # captures the verify seq
         restore_verified_profiles(ctx2, path, 1000)
         self.assertEqual(ctx2["disabled_profiles"], ["peer"])
+
+    def test_auth_failure_records_lock_committed_sequence_not_reread_verification(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "auth-order.json"
+        failure = update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        ctx = {"disabled_profiles": ["peer"]}
+        # Operator re-verifies after the locked failure write but before
+        # note_auth_failure consumes the writer's returned sequence.
+        update_readiness(path, event="set-availability", profile_id="peer",
+                         availability="available", verified_by="operator", now=1000)
+        note_auth_failure(ctx, path, "peer", 1000, result=failure)
+        self.assertEqual(ctx["auth_failed_seq"]["peer"], failure["availability_seq"])
+        restore_verified_profiles(ctx, path, 1000)
+        self.assertEqual(ctx["disabled_profiles"], [])
+
+    def test_stale_auth_error_does_not_capture_newer_verification_sequence(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "stale-auth.json"
+        verified = update_readiness(path, event="set-availability", profile_id="peer",
+                                    availability="available", verified_by="operator", now=1100)
+        stale = update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        self.assertEqual((stale["applied"], stale["stale"]), (False, True))
+        self.assertEqual(stale["availability_seq"], verified["availability_seq"])
+        ctx = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx, path, "peer", 1000, result=stale)
+        self.assertNotIn("peer", ctx.get("auth_failed_seq", {}))
+        restore_verified_profiles(ctx, path, 1200)
+        self.assertEqual(ctx["disabled_profiles"], [])
+        # Even on write failure (result=None), a strictly newer verification
+        # must not be captured as auth_failed_seq.
+        ctx_fallback = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx_fallback, path, "peer", 1000, result=None)
+        self.assertNotIn("peer", ctx_fallback.get("auth_failed_seq", {}))
+        restore_verified_profiles(ctx_fallback, path, 1200)
+        self.assertEqual(ctx_fallback["disabled_profiles"], [])
 
     def test_legacy_timers_keep_explicit_blocks(self):
         ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],

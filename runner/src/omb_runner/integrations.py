@@ -11,6 +11,7 @@ import subprocess
 import selectors
 import time
 
+from .catalog_schema import sqlite_family
 from .config import RunnerConfig
 from .process_groups import terminate_process_group, wait_group
 from .selector_transport import _run_json_tool, _selector_env
@@ -27,7 +28,7 @@ def generated_review_path(path, run_dir, db_path):
     database = db_path.parent.resolve() / db_path.name
     return (absolute.is_relative_to(run_dir.resolve()) or
             (absolute.parent == database.parent and
-             absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
+             absolute.name in {member.name for member in sqlite_family(database)}))
 
 
 @contextmanager

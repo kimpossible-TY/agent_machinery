@@ -193,18 +193,48 @@ def profile_availability_seq(path, profile_id):
     return seq if type(seq) is int else None
 
 
-def note_auth_failure(ctx, path, profile_id, failed_at):
+def note_auth_failure(ctx, path, profile_id, failed_at, result=None):
     """Record an auth failure and the availability seq it produced.
 
-    Called after the ``auth_error`` readiness write, so the captured seq
-    is the failure's own event position: only a later availability write
-    (higher seq) can restore the profile on resume, even within the
-    same wall-clock second.
+    Prefer the lock-committed writer result (``update_readiness`` /
+    ``record_readiness_event``): it reports whether the failure was
+    applied and the exact ``availability_seq`` it produced, so a
+    concurrent re-verification between the locked write and this call
+    cannot leak the verification's seq into ``auth_failed_seq``. Stale
+    events that were superseded by a newer verification record no seq.
+    Only when the writer result is unavailable (write failure or legacy
+    callers) fall back to reading the file, and then never capture the
+    seq of a row already superseded by a newer verification.
     """
     ctx.setdefault("auth_failed_at", {})[profile_id] = failed_at
     seqs = ctx.setdefault("auth_failed_seq", {})
-    seq = profile_availability_seq(path, profile_id) if path else None
-    if seq is None:
+    if isinstance(result, dict) and ("applied" in result or "stale" in result):
+        seq = result.get("availability_seq")
+        if result.get("applied") is True and not result.get("stale") and type(seq) is int:
+            seqs[profile_id] = seq
+        else:
+            seqs.pop(profile_id, None)
+        return
+    if not path:
+        seqs.pop(profile_id, None)
+        return
+    try:
+        row = load_readiness(Path(path))["profiles"].get(profile_id, {})
+    except (OSError, ValueError):
+        seqs.pop(profile_id, None)
+        return
+    seq = row.get("availability_seq")
+    verified_at = row.get("verified_at")
+    # Only skip capturing seq when the row is already superseded by a
+    # strictly newer verification; a verification at or before failed_at
+    # (when the failure write did not land) must not restore on resume.
+    superseded = (
+        row.get("availability") == "available"
+        and type(verified_at) is int
+        and type(failed_at) is int
+        and verified_at > failed_at
+    )
+    if superseded or type(seq) is not int:
         seqs.pop(profile_id, None)
     else:
         seqs[profile_id] = seq
@@ -289,6 +319,9 @@ def update_readiness(
     if lock_path.is_symlink():
         raise InvalidInput("readiness_lock_symlink_rejected")
 
+    applied = True
+    stale = False
+    target_profile = None
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         deadline = time.monotonic() + 3
@@ -338,6 +371,7 @@ def update_readiness(
 
         elif event == "auth_error":
             pid = _require_nonempty_str(profile_id, "profile_id")
+            target_profile = pid
             # Validate arguments before the staleness guard so malformed
             # events are rejected regardless of their event time.
             reason_code = _require_nonempty_str(reason, "reason") if reason is not None else "auth_error"
@@ -348,7 +382,10 @@ def update_readiness(
             # availability_changed_at stamp this branch writes is what
             # keeps a later-arriving older success from resurrecting
             # the profile after verified_at is cleared below.
-            if not _availability_is_stale(existing_p, current_now):
+            if _availability_is_stale(existing_p, current_now):
+                applied = False
+                stale = True
+            else:
                 existing_p["availability"] = "unavailable"
                 existing_p["verified_by"] = None
                 existing_p["verified_at"] = None
@@ -360,6 +397,7 @@ def update_readiness(
 
         elif event == "set-availability":
             pid = _require_nonempty_str(profile_id, "profile_id")
+            target_profile = pid
             # Validate every argument before the staleness guard so a
             # stale event cannot smuggle malformed values past review.
             if availability not in VALID_AVAILABILITY:
@@ -375,6 +413,8 @@ def update_readiness(
                 # Stale availability write: a newer availability change
                 # already superseded this event time (under the lock);
                 # leave the row untouched.
+                applied = False
+                stale = True
                 existing_p = None
             else:
                 existing_p["availability"] = availability
@@ -419,7 +459,14 @@ def update_readiness(
         data["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
         validate_readiness(data)
         write_json_atomic(path, data)
-        return data
+        row = data["profiles"].get(target_profile, {}) if target_profile else {}
+        availability_seq = row.get("availability_seq") if isinstance(row, dict) else None
+        return {
+            "updated_at": data["updated_at"],
+            "availability_seq": availability_seq if type(availability_seq) is int else None,
+            "applied": applied,
+            "stale": stale,
+        }
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -428,11 +475,16 @@ def update_readiness(
 
 
 def record_readiness_event(ctx, writer, config, **event):
-    """Retry a busy writer once and expose failures without copying provider text."""
+    """Retry a busy writer once and expose failures without copying provider text.
+
+    Returns the writer's lock-committed result (updated_at,
+    availability_seq, applied, stale) on success, or ``None`` after
+    recording a write failure.
+    """
     for attempt in range(2):
         code, result, error = writer(config, **event)
         if not code:
-            return
+            return result if isinstance(result, dict) else None
         busy = isinstance(result, dict) and result.get("reason_codes") == ["readiness_lock_timeout"]
         if not busy or attempt:
             break
@@ -442,3 +494,4 @@ def record_readiness_event(ctx, writer, config, **event):
         "at": event["now"], "exit_code": code, "attempts": attempt + 1,
         "reason": "lock_timeout" if busy else "write_failed",
     })
+    return None

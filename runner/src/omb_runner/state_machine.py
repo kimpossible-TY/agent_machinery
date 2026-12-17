@@ -47,7 +47,16 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .catalog_schema import reviewer_order, normalize_legacy_ranks, supports_step, preference_key, validate_catalog, write_json_atomic
+from .catalog_schema import (
+    paths_conflict,
+    preference_key,
+    normalize_legacy_ranks,
+    reviewer_order,
+    supports_step,
+    validate_catalog,
+    write_json_atomic,
+)
+from .route_binding import _candidate_route, _reusable_resume_session, _retain_matching_sessions
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -192,70 +201,19 @@ def _build_initial_context(
     }
 
 
-def _candidate_route(cand):
-    return {"executor": cand.get("executor"), "model": cand.get("model"), "effort": cand.get("effort")}
-
-
-def _retain_matching_sessions(ctx, previous, current):
-    """Keep a resume session only when its executor/model/effort survives."""
-    prev = {c["id"]: _candidate_route(c) for c in previous or []
-            if isinstance(c, dict) and c.get("id")}
-    curr = {c["id"]: _candidate_route(c) for c in current or []
-            if isinstance(c, dict) and c.get("id")}
-    bound = ctx.get("resume_session_routes") or {}
-    kept = {}
-    for pid, sid in (ctx.get("resume_sessions") or {}).items():
-        if pid not in curr:
-            continue
-        expected = bound.get(pid, prev.get(pid))
-        if expected is not None and expected == curr[pid]:
-            kept[pid] = sid
-    ctx["resume_sessions"] = kept
-    ctx["resume_session_routes"] = {pid: curr[pid] for pid in kept}
-
-
-def _reusable_resume_session(ctx, cand):
-    sid = (ctx.get("resume_sessions") or {}).get(cand["id"])
-    if not sid:
-        return None
-    bound = (ctx.get("resume_session_routes") or {}).get(cand["id"])
-    if bound is not None and bound != _candidate_route(cand):
-        return None
-    return sid
-
-# Vendored mirror in the other standalone package (keep identical): a
-# JSON output must never land on an input, its SQLite sidecars, or the
-# readiness "<path>.lock" lock file.
-def _sqlite_family(path):
-    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal"),
-            Path(str(path) + ".lock")]
-
-
-def _paths_conflict(candidate, sources):
-    candidates = _sqlite_family(candidate)
-    for source in sources:
-        for member in _sqlite_family(source):
-            if any(c.resolve() == member.resolve() for c in candidates):
-                return True
-            for c in candidates:
-                if c.exists() and member.exists() and c.samefile(member):
-                    return True
-    return False
-
-
 def _protect_selector_inputs(root, ctx, config=None):
     sources = [Path(ctx[key]) for key in ("catalog_path", "readiness_path", "selector_state_path",
                "decision_file", "plan_path", "acceptance_plan_path",
                "acceptance_results_path", "handoff_path", "selector_results_path") if ctx.get(key)]
     # The runner's own SQLite database (and its -wal/-shm/-journal
-    # siblings, expanded by _paths_conflict) must never be a JSON output.
+    # siblings, expanded by paths_conflict) must never be a JSON output.
     db_path = getattr(config, "db_path", None) or ctx.get("db_path")
     if db_path:
         sources.append(Path(db_path))
     for name in ("selector-input.json", "dispatch-candidates.json", "fixed-review-input.json",
                  "fixed-review-catalog.json", "resolved-catalog.json", "planning-catalog.json"):
         output = root / name
-        if output.is_symlink() or _paths_conflict(output, sources):
+        if output.is_symlink() or paths_conflict(output, sources):
             raise ValueError("selector_input_output_conflict")
 
 

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, normalize_legacy_ranks, paths_conflict, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .selector_transport import _run_json_tool, _selector_env
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
@@ -373,33 +373,13 @@ def _available_for_math(profile, require_verified):
     return availability not in ("unavailable", "blocked", "disabled")
 
 
-# Vendored mirror in the other standalone package (keep identical): a
-# JSON output must never land on an input, its SQLite sidecars, or the
-# readiness "<path>.lock" lock file.
-def _sqlite_family(path):
-    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal"),
-            Path(str(path) + ".lock")]
-
-
-def _paths_conflict(candidate, sources):
-    candidates = _sqlite_family(candidate)
-    for source in sources:
-        for member in _sqlite_family(source):
-            if any(c.resolve() == member.resolve() for c in candidates):
-                return True
-            for c in candidates:
-                if c.exists() and member.exists() and c.samefile(member):
-                    return True
-    return False
-
-
 def _protect_dispatch_inputs(run_dir, *sources):
     inputs = [Path(value) for value in sources if value]
     for name in ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
                  "resolved-catalog.pool.json", "normalized-math-catalog.json", "pinned-selector.sqlite3",
                  "dispatch-catalog.json", "dispatch-catalog.pool.json", "math-check-candidates.json"):
         output = run_dir / name
-        if output.is_symlink() or _paths_conflict(output, inputs):
+        if output.is_symlink() or paths_conflict(output, inputs):
             raise ValueError("selector_input_output_conflict")
 
 
@@ -691,7 +671,7 @@ def resolve_routing_candidates(
     if (profile_id and not live_selector and not decision_file
             and effective_catalog_path and Path(effective_catalog_path).is_file()
             and not (config.model_selector_root / "src" / "model_selector").is_dir()):
-        catalog = json.loads(Path(effective_catalog_path).read_text())
+        catalog = json.loads(Path(effective_catalog_path).read_text(encoding="utf-8"))
         floor = next((p["capability_tier"] for p in catalog["profiles"] if p["id"] == profile_id), 0)
         pool = _local_pin_pool(catalog, profile_id, floor, blocked_groups)
         if not pool or pool[0]["id"] != profile_id:

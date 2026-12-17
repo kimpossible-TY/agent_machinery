@@ -9,20 +9,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-def _json_text(value) -> str:
-    """JSON text safe to bind into SQLite TEXT columns.
-
-    Valid text keeps the historical ensure_ascii=False form. Values
-    carrying surrogateescape code points (non-UTF-8 Git paths) would
-    raise UnicodeEncodeError on the SQLite UTF-8 binding, so fall back
-    to ASCII \\uXXXX escaping, which json.loads restores exactly.
-    """
-    text = json.dumps(value, ensure_ascii=False)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(value, ensure_ascii=True)
-    return text
+from .catalog_schema import json_text
 
 ALL_STATES = frozenset({
     "INIT",
@@ -259,7 +246,7 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded = _json_text(context)
+    encoded = json_text(context)
     with transaction(conn):
         conn.execute(
             """
@@ -365,9 +352,9 @@ def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def _serialize_result_json(result: dict | None) -> str | None:
     if result is None:
         return None
-    raw = _json_text(result)
+    raw = json_text(result)
     if len(raw.encode("utf-8", "surrogateescape")) > 65536:
-        raw = _json_text({"truncated": True, "keys": sorted(result.keys())})
+        raw = json_text({"truncated": True, "keys": sorted(result.keys())})
     return raw
 
 
@@ -395,7 +382,7 @@ def commit_step(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded_ctx = _json_text(context)
+    encoded_ctx = json_text(context)
     with transaction(conn):
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:

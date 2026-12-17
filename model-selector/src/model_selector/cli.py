@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, paths_conflict
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -164,20 +164,8 @@ def _check_resolved_output(output, *inputs):
     # callers never spend an external lookup on an unwritable target.
     if Path(output).is_symlink():
         raise InvalidInput("resolved_output_symlink_rejected")
-    target = Path(output).resolve()
-    for source in inputs:
-        if source:
-            source_path = Path(source)
-            # The readiness writer locks "<readiness>.lock" beside the
-            # readiness file (readiness_schema.update_readiness). An
-            # output aimed at that lock path would be replaced atomically
-            # by write_json_atomic, handing the next writer a fresh inode
-            # and silently losing its update, so treat every input's
-            # lock sibling as a conflicting input too.
-            lock_path = source_path.parent / f"{source_path.name}.lock"
-            for path in (source_path.resolve(), lock_path.resolve()):
-                if target == path or (target.exists() and path.exists() and target.samefile(path)):
-                    raise InvalidInput("resolved_output_conflicts_with_input")
+    if paths_conflict(Path(output), [Path(source) for source in inputs if source]):
+        raise InvalidInput("resolved_output_conflicts_with_input")
 
 
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
@@ -188,7 +176,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     validate(task, catalog)
     if resolved_output:
         db = state.resolve()
-        _check_resolved_output(resolved_output, db, *(str(db) + suffix for suffix in ("-wal", "-shm", "-journal")),
+        _check_resolved_output(resolved_output, db,
                                key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
     # A task_id derived from a non-UTF-8 file name cannot be bound in
@@ -576,7 +564,14 @@ def main(argv=None):
                 source_run_id=args.source_run_id,
                 reason=args.reason,
             )
-            print(json.dumps({"status": "ok", "schema_version": 1, "updated_at": updated["updated_at"]}, ensure_ascii=False, indent=2))
+            print(json.dumps({
+                "status": "ok",
+                "schema_version": 1,
+                "updated_at": updated["updated_at"],
+                "availability_seq": updated.get("availability_seq"),
+                "applied": updated.get("applied", True),
+                "stale": updated.get("stale", False),
+            }, ensure_ascii=False, indent=2))
             return 0
     except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         # Avoid echoing JSON inputs, paths, or upstream responses into bot transcripts.

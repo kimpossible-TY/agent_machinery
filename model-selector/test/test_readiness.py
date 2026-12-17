@@ -111,6 +111,29 @@ class ReadinessTests(unittest.TestCase):
             row = load_readiness(rpath)
             self.assertEqual(row["profiles"]["p1"]["availability"], "available")
 
+    def test_update_readiness_reports_lock_committed_sequence_and_staleness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            verified = update_readiness(
+                rpath, event="set-availability", profile_id="p1",
+                availability="available", verified_by="operator", now=105,
+            )
+            self.assertEqual((verified["applied"], verified["stale"]), (True, False))
+            self.assertEqual(verified["availability_seq"], 1)
+            stale = update_readiness(rpath, event="auth_error", profile_id="p1", now=100)
+            self.assertEqual((stale["applied"], stale["stale"]), (False, True))
+            self.assertEqual(stale["availability_seq"], 1)
+            self.assertEqual(stale["updated_at"], 105)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main([
+                    "update-readiness", "--readiness", str(rpath),
+                    "--event", "auth_error", "--profile", "p1", "--now", "110",
+                ]), 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual((payload["applied"], payload["stale"]), (True, False))
+            self.assertEqual(payload["availability_seq"], 2)
+
     def test_check_candidates_pricing_flags_advertise_no_effect(self):
         buf = io.StringIO()
         with redirect_stdout(buf), self.assertRaises(SystemExit):
@@ -125,6 +148,17 @@ class ReadinessTests(unittest.TestCase):
             lock = Path(directory) / "readiness.local.json.lock"
             with self.assertRaises(InvalidInput):
                 cli._check_resolved_output(str(lock), str(rpath))
+
+    def test_resolved_output_must_not_target_sqlite_sidecars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "state.sqlite3"
+            for suffix in ("-wal", "-shm", "-journal"):
+                with self.assertRaises(InvalidInput):
+                    cli._check_resolved_output(str(db) + suffix, str(db))
+            # The candidate's own sidecar family must not alias an input either.
+            lock = Path(str(db) + ".lock")
+            with self.assertRaises(InvalidInput):
+                cli._check_resolved_output(str(db), str(lock))
 
     def setUp(self):
         self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))

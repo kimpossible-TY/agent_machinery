@@ -6,6 +6,7 @@ import re
 import sys
 
 from ..adapters import CliRequest
+from ..catalog_schema import write_json_atomic
 from ..config import RunnerConfig
 from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import gui_backends, store
@@ -70,23 +71,15 @@ def _run_gui_external(
     reports_dir = config.state_dir / "runs" / run["run_id"] / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     handoff_file = reports_dir / "gui-handoff.json"
-    handoff_file.write_text(
-        json.dumps(
-            {
-                "run_id": run["run_id"],
-                "task_id": run["task_id"],
-                "repo_root": run["repo_root"],
-                "current_sha": run["current_sha"],
-                "role": role,
-                "resources": spec.get("resources", []),
-                "acceptance_plan_path": ap,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    write_json_atomic(handoff_file, {
+        "run_id": run["run_id"],
+        "task_id": run["task_id"],
+        "repo_root": run["repo_root"],
+        "current_sha": run["current_sha"],
+        "role": role,
+        "resources": spec.get("resources", []),
+        "acceptance_plan_path": ap,
+    })
     return [], "paused_approval", "awaiting_external_gui_verification"
 
 def _safe_gui_token(value: str) -> str:
@@ -156,7 +149,7 @@ def _prepare_bound_acceptance_plan(
 
     if needs_rewrite:
         effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        write_json_atomic(effective_path, bound_plan)
     else:
         effective_path = plan_src
 
@@ -463,26 +456,18 @@ def _run_gui_verify(
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
         handoff_file = reports_dir / "gui-live-handoff.json"
-        handoff_file.write_text(
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "task_id": run["task_id"],
-                    "repo_root": run["repo_root"],
-                    "current_sha": run["current_sha"],
-                    "role": role,
-                    "backend": requested_backend,
-                    "resources": spec.get("resources", []),
-                    "acceptance_plan_path": str(plan_src) if plan_src else None,
-                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
-                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        write_json_atomic(handoff_file, {
+            "run_id": run_id,
+            "task_id": run["task_id"],
+            "repo_root": run["repo_root"],
+            "current_sha": run["current_sha"],
+            "role": role,
+            "backend": requested_backend,
+            "resources": spec.get("resources", []),
+            "acceptance_plan_path": str(plan_src) if plan_src else None,
+            "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
+            "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
+        })
         return [], "paused_approval", "awaiting_live_gui_authorization"
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
@@ -802,10 +787,7 @@ def _run_gui_verify(
 
                 if not deferred_case_ids and not failed_case_ids:
                     # All required cases passed in Tier 1 -> run full acceptance-check immediately.
-                    unified_results_path.write_text(
-                        json.dumps(tier_data, indent=2, ensure_ascii=True) + "\n",
-                        encoding="utf-8",
-                    )
+                    write_json_atomic(unified_results_path, tier_data)
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
@@ -844,10 +826,7 @@ def _run_gui_verify(
                     current_sha=run["current_sha"],
                     artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
                 )
-                unified_results_path.write_text(
-                    json.dumps(merged, indent=2, ensure_ascii=True) + "\n",
-                    encoding="utf-8",
-                )
+                write_json_atomic(unified_results_path, merged)
                 for row in merged.get("cases") or []:
                     if isinstance(row, dict) and row.get("status") == "failed":
                         failed_case_ids.append(str(row.get("id")))

@@ -18,6 +18,7 @@ from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
+from .opencode_stream import diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
@@ -131,29 +132,6 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
             return qty * 60
         return qty
     return None
-
-
-def _diagnostic_tail(path):
-    data = _read_tail(path, TAIL_BYTES + 1)
-    if path.stat().st_size > TAIL_BYTES:
-        data = data.partition("\n")[2]
-    return plain_diagnostics(data)
-
-
-def plain_diagnostics(text: str) -> str:
-    # Keep provider prefixes such as HTTP 429 followed by a JSON response
-    # while excluding complete event records and their quoted child output.
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("{", "[{")))
-
-
-def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
-    if not path.is_file():
-        return ""
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        if size > max_bytes:
-            stream.seek(size - max_bytes)
-        return stream.read(max_bytes).decode("utf-8", errors="replace")
 
 
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:

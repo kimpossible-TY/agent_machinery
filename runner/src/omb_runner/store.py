@@ -8,22 +8,8 @@ import sqlite3
 import time
 
 from . import work_items
+from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
-
-def _json_text(value) -> str:
-    """JSON text safe to bind into SQLite TEXT columns.
-
-    Valid text keeps the historical ensure_ascii=False form. Values
-    carrying surrogateescape code points (non-UTF-8 Git paths) would
-    raise UnicodeEncodeError on the SQLite UTF-8 binding, so fall back
-    to ASCII \\uXXXX escaping, which json.loads restores exactly.
-    """
-    text = json.dumps(value, ensure_ascii=False)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(value, ensure_ascii=True)
-    return text
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
@@ -302,7 +288,7 @@ def register_work_item(
         isinstance(item, str) and item.strip() for item in acceptance
     ):
         raise StoreError("work item requires non-empty acceptance criteria")
-    metadata = (project_id, title, _json_text(acceptance))
+    metadata = (project_id, title, json_text(acceptance))
     with nullcontext() if conn.in_transaction else transaction(conn):
         existing = conn.execute(
             "SELECT project_id, title, acceptance_json FROM work_items WHERE work_item_id = ?",
@@ -353,7 +339,7 @@ def create_run(
         if work_item_id is not None:
             display = work_items.bind_display(conn, work_item_id, work_items.planner_display(context))
             context = {**context, **display}
-        encoded = _json_text(context)
+        encoded = json_text(context)
         conn.execute(
             """
             INSERT INTO runs (
@@ -513,9 +499,9 @@ def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def _serialize_result_json(result: dict | None) -> str | None:
     if result is None:
         return None
-    raw = _json_text(result)
+    raw = json_text(result)
     if len(raw.encode("utf-8", "surrogateescape")) > 65536:
-        raw = _json_text({"truncated": True, "keys": sorted(result.keys())})
+        raw = json_text({"truncated": True, "keys": sorted(result.keys())})
     return raw
 
 
@@ -544,7 +530,7 @@ def commit_step(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded_ctx = _json_text(context)
+    encoded_ctx = json_text(context)
     with transaction(conn):
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:

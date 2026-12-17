@@ -584,6 +584,45 @@ print(json.dumps({{
             self.assertEqual((parent, output), ("parent", ""))
             self.assertTrue(failure)
 
+    def test_worker_single_envelope_typed_events_share_classifier_rules(self):
+        from omb_runner.adapters.opencode import worker_output
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            # Any lone stream-typed event without its step_finish is
+            # incomplete, including events other than text/tool_use.
+            for envelope in (
+                {"type": "reasoning", "sessionID": "parent", "text": "thinking"},
+                {"type": "patch", "sessionID": "parent", "part": {"text": "{}"}},
+                {"type": "background_wait", "sessionID": "parent"},
+                {"type": "synthetic", "sessionID": "parent", "text": "x"},
+            ):
+                path.write_text(json.dumps(envelope))
+                parent, output, failure = worker_output(path, "parent")
+                self.assertEqual((parent, output), ("parent", ""))
+                self.assertTrue(failure, envelope)
+            # A typed event carrying a non-diagnostic error field is not a
+            # provider diagnostic: classify_single_envelope ignores `error`
+            # whenever a stream type is present.
+            path.write_text(json.dumps({
+                "type": "reasoning", "sessionID": "parent", "error": "not diagnostic"}))
+            parent, output, failure = worker_output(path)
+            self.assertEqual((parent, output), (None, ""))
+            self.assertEqual(failure, "OpenCode event without parent session")
+            # Multi-line stream of non-text typed events without step_finish
+            # must also be incomplete (matching single-envelope rules).
+            path.write_text(
+                json.dumps({"type": "reasoning", "sessionID": "parent", "text": "a"}) + "\n"
+                + json.dumps({"type": "patch", "sessionID": "parent", "text": "b"}) + "\n"
+            )
+            parent, output, failure = worker_output(path, "parent")
+            self.assertEqual((parent, output), ("parent", ""))
+            self.assertTrue(failure)
+            # Typeless single-object responses keep the legacy path.
+            path.write_text(json.dumps({"sessionID": "parent", "part": {"text": "legacy"}}))
+            parent, output, failure = worker_output(path, "parent")
+            self.assertIsNone(failure)
+            self.assertIn("legacy", output)
+
     def test_opencode_requires_provider_prefix_and_parses_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

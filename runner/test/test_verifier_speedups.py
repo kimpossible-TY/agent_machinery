@@ -302,6 +302,58 @@ class NonUtf8PathTests(unittest.TestCase):
         report_path_text.encode("utf-8")  # human report must be writable as UTF-8
         self.assertNotIn(bad, report_path_text)
 
+    def test_shared_path_escape_and_json_helpers_are_reused(self):
+        import os
+
+        from omb_runner import catalog_schema as shared
+        from omb_runner import store as runner_store
+        from omb_runner.verifiers import common
+
+        self.assertIs(common.escape_path_text, shared.escape_id_text)
+        self.assertIs(runner_store.json_text, shared.json_text)
+        bad = os.fsdecode(b"bad-\xff.py")
+        payload = {"path": bad, "valid": "한국어.py"}
+        parsed = json.loads(shared.json_text(payload))
+        self.assertEqual(parsed, payload)
+        self.assertEqual(shared.json_text(payload).encode("utf-8").decode("utf-8"),
+                         shared.json_text(payload))
+
+    def test_gui_handoff_json_survives_non_utf8_repo_root(self):
+        import os
+
+        from omb_runner.verifiers import gui
+
+        bad_root = os.fsdecode(b"/tmp/repo-\xff")
+        with tempfile.TemporaryDirectory() as directory:
+            config = RunnerConfig(state_dir=Path(directory) / "state")
+            run = {"run_id": "run-bad", "task_id": "task", "repo_root": bad_root,
+                   "current_sha": "a" * 40}
+            ctx = {"acceptance_plan_path": None}
+            recs, outcome, reason = gui._run_gui_external(
+                config, run, ctx, {"role": "gui-review", "resources": []})
+            self.assertEqual((recs, outcome), ([], "paused_approval"))
+            self.assertEqual(reason, "awaiting_external_gui_verification")
+            handoff = config.state_dir / "runs" / "run-bad" / "reports" / "gui-handoff.json"
+            loaded = json.loads(handoff.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["repo_root"], bad_root)
+            self.assertEqual(loaded["acceptance_plan_path"], None)
+            # Sibling gui-live handoff path also uses write_json_atomic.
+            bad_plan = os.fsdecode(b"/tmp/plan-\xff.json")
+            recs2, outcome2, reason2 = gui._run_gui_verify(
+                None, config, run,
+                {"task_snapshot": {}, "acceptance_plan_path": bad_plan},
+                {"role": "gui-live", "strategy": "gui-live", "resources": []},
+                pick_candidate_fn=lambda: None,
+                next_attempt_fn=lambda _step: 1,
+                now_fn=lambda: 1000,
+            )
+            self.assertEqual((recs2, outcome2), ([], "paused_approval"))
+            self.assertEqual(reason2, "awaiting_live_gui_authorization")
+            live_handoff = config.state_dir / "runs" / "run-bad" / "reports" / "gui-live-handoff.json"
+            loaded_live = json.loads(live_handoff.read_text(encoding="utf-8"))
+            self.assertEqual(loaded_live["repo_root"], bad_root)
+            self.assertEqual(loaded_live["acceptance_plan_path"], str(Path(bad_plan).resolve()))
+
     def test_canonical_digest_accepts_non_utf8_git_paths(self):
         import os
 

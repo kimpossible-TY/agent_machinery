@@ -11,7 +11,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from ..catalog_schema import write_bytes_atomic
+from ..catalog_schema import escape_id_text as escape_path_text, write_bytes_atomic
 from .. import store
 from ..readiness_schema import note_auth_failure, record_readiness_event
 
@@ -84,39 +84,6 @@ IMPLEMENTER_REVIEW_CRITERIA: tuple[str, ...] = (
     "재현해 우회하지 않고 실제 코드 경로를 통과해야 하며, 기존 테스트의 skip·삭제·완화로 통과시키지 않는다. 테스트 파일이 "
     "write_paths 밖이면 만들지 말고 필요한 테스트를 remaining_issues에 적는다.",
 )
-
-def escape_path_text(path: str) -> str:
-    """Render a Git path safely for JSON files and prompts, unambiguously.
-
-    Valid UTF-8 paths without a backslash are returned unchanged. Every
-    other path (non-UTF-8 bytes arriving via surrogateescape, or a valid
-    path containing a literal backslash) is escaped byte-wise as
-    ``\\xNN`` with backslashes doubled, so the result is pure ASCII.
-    Escaping literal backslashes too keeps the mapping injective: the
-    valid path ``a\\xff`` (backslash, x, f, f) renders as ``a\\\\xff``
-    and never collides with the non-UTF-8 byte path ``a\\xff``. The
-    original bytes recover as
-    ``escaped.encode("ascii").decode("unicode_escape").encode("latin-1")``
-    (for the unchanged case the path itself is already the bytes).
-    """
-    raw = os.fsencode(path)
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    else:
-        if "\\" not in path:
-            return path
-    out = []
-    for byte in raw:
-        if byte == 0x5C:
-            out.append("\\\\")
-        elif 0x20 <= byte < 0x7F:
-            out.append(chr(byte))
-        else:
-            out.append(f"\\x{byte:02x}")
-    return "".join(out)
-
 
 def escape_paths(paths) -> list[str]:
     return [escape_path_text(path) for path in paths]
@@ -420,14 +387,15 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
     elif res.status == "auth_error":
+        result = None
         if ctx.get("readiness_path"):
-            record_readiness_event(ctx, _pkg().integrations.update_readiness, config,
+            result = record_readiness_event(ctx, _pkg().integrations.update_readiness, config,
                 readiness_path=ctx["readiness_path"],
                 event="auth_error",
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        note_auth_failure(ctx, ctx.get("readiness_path"), cand["id"], finished_at)
+        note_auth_failure(ctx, ctx.get("readiness_path"), cand["id"], finished_at, result=result)
         disabled = list(ctx.get("disabled_profiles", []))
         if cand["id"] not in disabled:
             disabled.append(cand["id"])

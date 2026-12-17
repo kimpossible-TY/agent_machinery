@@ -126,7 +126,7 @@ def escape_id_text(text: str) -> str:
     value (non-UTF-8 bytes arriving via surrogateescape, or a literal
     backslash) is escaped byte-wise as ``\\xNN`` with backslashes
     doubled, so the result is pure ASCII and injective. This matches
-    the runner's ``escape_path_text`` scheme and keeps the identifier
+    the runner's ``escape_path_text`` alias and keeps the identifier
     bindable in SQLite and storable in JSON.
     """
     raw = os.fsencode(text)
@@ -148,16 +148,24 @@ def escape_id_text(text: str) -> str:
     return "".join(out)
 
 
-def write_json_atomic(path: Path, payload: dict) -> None:
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+def json_text(value, *, indent=None) -> str:
+    """JSON text that safely round-trips surrogateescape code points.
+
+    Valid text keeps the historical ensure_ascii=False form. Values
+    carrying surrogateescape code points (non-UTF-8 paths) fall back to
+    ASCII \\uXXXX escaping, which json.loads restores exactly and which
+    is legal UTF-8 for strict readers and SQLite TEXT columns.
+    """
+    text = json.dumps(value, indent=indent, ensure_ascii=False)
     try:
-        encoded = text.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError:
-        # Payload carries surrogateescape code points (non-UTF-8 paths):
-        # ASCII-escaped JSON round-trips them losslessly ((\udcXX)) and
-        # stays valid UTF-8 for strict readers.
-        encoded = json.dumps(payload, indent=2, ensure_ascii=True).encode("ascii") + b"\n"
-    write_bytes_atomic(path, encoded)
+        text = json.dumps(value, indent=indent, ensure_ascii=True)
+    return text
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    write_bytes_atomic(path, (json_text(payload, indent=2) + "\n").encode("utf-8"))
 
 
 def write_bytes_atomic(path: Path, encoded: bytes) -> None:
@@ -178,6 +186,33 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def sqlite_family(path):
+    """A path plus its SQLite WAL/SHM/journal sidecars (no lock sibling)."""
+    path = Path(path)
+    return [path, *(Path(str(path) + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES)]
+
+
+def protected_path_family(path):
+    """A path plus SQLite sidecars and the readiness writer lock sibling."""
+    return [*sqlite_family(path), Path(str(Path(path)) + ".lock")]
+
+
+def paths_conflict(candidate, sources) -> bool:
+    """True when candidate, its sidecars, or its lock alias any source family."""
+    candidates = protected_path_family(candidate)
+    for source in sources:
+        for member in protected_path_family(source):
+            if any(item.resolve() == member.resolve() for item in candidates):
+                return True
+            for item in candidates:
+                if item.exists() and member.exists() and item.samefile(member):
+                    return True
+    return False
 
 
 def math_retry_pool(candidates, profiles, disabled, pin=None):

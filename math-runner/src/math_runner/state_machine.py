@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from .readiness_schema import note_auth_failure, record_readiness_event
+from .route_binding import _candidate_route, _reusable_resume_session, _retain_matching_sessions
 from . import __version__
 from . import aci
 from .adapters import CliRequest
@@ -115,43 +116,6 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     ctx["candidate_order"] = fresh.get("candidate_order", [])
     ctx["candidates"] = active or deferred
     ctx["deferred_candidates"] = deferred if active else []
-
-
-def _candidate_route(cand):
-    return {"executor": cand.get("executor"), "model": cand.get("model"), "effort": cand.get("effort")}
-
-
-def _retain_matching_sessions(ctx, previous, current):
-    """Keep a resume session only when its route survives reassignment.
-
-    A profile id alone is not a session identity: the same id reassigned
-    to another executor/model must not inherit the old CLI session.
-    """
-    prev = {c["id"]: _candidate_route(c) for c in previous or []
-            if isinstance(c, dict) and c.get("id")}
-    curr = {c["id"]: _candidate_route(c) for c in current or []
-            if isinstance(c, dict) and c.get("id")}
-    bound = ctx.get("resume_session_routes") or {}
-    kept = {}
-    for pid, sid in (ctx.get("resume_sessions") or {}).items():
-        if pid not in curr:
-            continue
-        expected = bound.get(pid, prev.get(pid))
-        if expected is not None and expected == curr[pid]:
-            kept[pid] = sid
-    ctx["resume_sessions"] = kept
-    ctx["resume_session_routes"] = {pid: curr[pid] for pid in kept}
-
-
-def _reusable_resume_session(ctx, cand):
-    """Return the stored session only if it was bound to this exact route."""
-    sid = (ctx.get("resume_sessions") or {}).get(cand["id"])
-    if not sid:
-        return None
-    bound = (ctx.get("resume_session_routes") or {}).get(cand["id"])
-    if bound is not None and bound != _candidate_route(cand):
-        return None
-    return sid
 
 
 def _restore_legacy_cooldowns(ctx):
@@ -1110,14 +1074,15 @@ def _execute_cli_with_boundary(
         return "committed", committed
 
     if res.status == "auth_error":
+        result = None
         if readiness_path:
-            record_readiness_event(ctx, selector.update_readiness, config,
+            result = record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="auth_error",
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        note_auth_failure(ctx, readiness_path, cand["id"], finished_at)
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
@@ -1403,14 +1368,15 @@ def _execute_aci_repair_step(
         has_fallback = next_idx is not None
         reset_ts = min(ctx["quota_resets"], default=None)
     elif boundary.ok and res.status == "auth_error":
+        result = None
         if readiness_path:
-            record_readiness_event(ctx, selector.update_readiness, config,
+            result = record_readiness_event(ctx, selector.update_readiness, config,
                 readiness_path=readiness_path,
                 event="auth_error",
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        note_auth_failure(ctx, readiness_path, cand["id"], finished_at)
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])

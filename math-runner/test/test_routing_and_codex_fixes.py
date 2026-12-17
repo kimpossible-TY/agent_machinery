@@ -166,6 +166,80 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertLess(failure.index(order[0].get("message", "429 second")),
                             failure.index(order[1].get("message", "429 second")))
 
+    def test_lone_typed_opencode_envelope_is_not_completed(self):
+        import tempfile
+        from math_runner.adapters.opencode import worker_output
+        from math_runner.cli_runner import run_cli
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events"
+            for envelope in (
+                {"type": "reasoning", "sessionID": "parent", "text": "thinking"},
+                {"type": "patch", "sessionID": "parent", "part": {"text": "{}"}},
+                {"type": "synthetic", "sessionID": "parent", "text": "x"},
+            ):
+                path.write_text(json.dumps(envelope))
+                parent, output, failure = worker_output(path, "parent")
+                self.assertEqual((parent, output), ("parent", ""))
+                self.assertTrue(failure, envelope)
+        binary = self.case_dir / "fake-opencode-typed"
+        envelope = json.dumps({"type": "reasoning", "sessionID": "parent", "text": "thinking"})
+        binary.write_text("#!/bin/sh\nprintf '%s\\n' '" + envelope + "'\n")
+        binary.chmod(0o700)
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
+        result = run_cli(CliRequest(run_id="typed-envelope", step_name="worker", repo_root=str(self.case_dir),
+                                    executor="opencode", model="opencode/test", effort="default", prompt="test",
+                                    resume_session_id="parent"), cfg)
+        self.assertNotEqual(result.status, "ok", result)
+        self.assertIsNone(result.structured_output)
+
+    def test_store_reuses_shared_json_text_for_non_utf8_paths(self):
+        import os
+        from math_runner import catalog_schema, store
+        self.assertIs(store.json_text, catalog_schema.json_text)
+        bad = os.fsdecode(b"bad-\xff.typ")
+        payload = {"path": bad}
+        self.assertEqual(json.loads(catalog_schema.json_text(payload)), payload)
+        self.assertNotIn(bad, catalog_schema.json_text(payload))
+
+    def test_math_runner_auth_error_uses_lock_committed_readiness_sequence(self):
+        import tempfile
+        from math_runner.readiness_schema import (
+            note_auth_failure, record_readiness_event, restore_verified_profiles, update_readiness)
+        from math_runner import selector
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            cfg = MathRunnerConfig(
+                state_dir=self.state_dir,
+                db_path=self.state_dir / "mr.sqlite3",
+                model_selector_root=Path(directory) / "no-selector",
+            )
+            ctx = {"disabled_profiles": ["p1"]}
+            committed = record_readiness_event(
+                ctx, selector.update_readiness, cfg,
+                readiness_path=str(rpath), event="auth_error", profile_id="p1", now=1000,
+            )
+            self.assertEqual((committed["applied"], committed["stale"]), (True, False))
+            # Operator re-verifies before note_auth_failure runs.
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=1000)
+            note_auth_failure(ctx, str(rpath), "p1", 1000, result=committed)
+            self.assertEqual(ctx["auth_failed_seq"]["p1"], committed["availability_seq"])
+            restore_verified_profiles(ctx, str(rpath), 1000)
+            self.assertEqual(ctx["disabled_profiles"], [])
+            # Delayed/stale auth_error must not capture the newer verification seq.
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=1200)
+            ctx_stale = {"disabled_profiles": ["p1"]}
+            stale = record_readiness_event(
+                ctx_stale, selector.update_readiness, cfg,
+                readiness_path=str(rpath), event="auth_error", profile_id="p1", now=1100,
+            )
+            self.assertEqual((stale["applied"], stale["stale"]), (False, True))
+            note_auth_failure(ctx_stale, str(rpath), "p1", 1100, result=stale)
+            self.assertNotIn("p1", ctx_stale.get("auth_failed_seq", {}))
+            restore_verified_profiles(ctx_stale, str(rpath), 1200)
+            self.assertEqual(ctx_stale["disabled_profiles"], [])
+
     def test_long_opencode_log_does_not_attribute_child_quota_to_parent(self):
         from math_runner.adapters.opencode import worker_output
         path = self.case_dir / "events"
@@ -400,11 +474,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
 
     def test_standalone_catalog_schema_matches_selector(self):
         root = Path(__file__).resolve().parents[2]
-        source = (root / "model-selector/src/model_selector/catalog_schema.py").read_bytes()
-        for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
-            self.assertEqual((root / package / "readiness_schema.py").read_bytes(),
-                             (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
-            self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
+        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py",
+                         "opencode_stream.py", "route_binding.py"):
+            source = (root / "model-selector/src/model_selector" / filename).read_bytes()
+            for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+                self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
         self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
                          (root / "runner/src/omb_runner/process_groups.py").read_bytes())
 
