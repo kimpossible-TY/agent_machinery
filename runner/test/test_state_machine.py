@@ -92,7 +92,9 @@ class StateMachineIntegrationTests(unittest.TestCase):
         with patch.object(state_machine.integrations, "repo_status", return_value=(
             0, {"status": "ok", "result": {"head": run["current_sha"], "dirty": False, "changes": []}}, "",
         )):
-            state_machine._handle_gating(conn, config, run, lambda: 1000)
+            # The fixture uses a synthetic SHA and a non-Git temporary directory.
+            with patch.object(state_machine, "_git_name_only_paths", return_value=[]):
+                state_machine._handle_gating(conn, config, run, lambda: 1000)
         return state_machine.build_summary(conn, run["run_id"])
 
     def test_pass_with_unverified_items_is_advisory_and_reaches_done(self):

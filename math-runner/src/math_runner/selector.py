@@ -373,6 +373,17 @@ def _available_for_math(profile, require_verified):
     return availability not in ("unavailable", "blocked", "disabled")
 
 
+def _protect_dispatch_inputs(run_dir, *sources):
+    inputs = [Path(value) for value in sources if value]
+    for name in ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
+                 "resolved-catalog.pool.json", "normalized-math-catalog.json", "pinned-selector.sqlite3",
+                 "dispatch-catalog.json", "dispatch-catalog.pool.json", "math-check-candidates.json"):
+        output = run_dir / name
+        if output.is_symlink() or any(output.resolve() == source.resolve() or
+                (output.exists() and source.exists() and output.samefile(source)) for source in inputs):
+            raise ValueError("selector_input_output_conflict")
+
+
 def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None, disabled_profiles=(), assigned_worker_ids=(), assigned_workers=()):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
@@ -386,6 +397,11 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
         # Never infer permission to downgrade from today's catalog.
         return [], []
     readiness = request.get("readiness_path")
+    try:
+        _protect_dispatch_inputs(run_dir, path, readiness, request.get("decision_file"),
+                                 request.get("selector_state_path"), request.get("target_file"))
+    except (ValueError, OSError, RuntimeError):
+        return [], []
     try:
         _validate_catalog_path(path)
         if candidates == [DIRECT_CLI_DEFAULTS["codex"]] and (not path or not Path(path).exists()):
@@ -641,15 +657,11 @@ def resolve_routing_candidates(
 
     try:
         # Protect inputs before even the preliminary readiness snapshot is written.
-        inputs = [Path(value) for value in (catalog_path, readiness_path, decision_file,
-                  selector_state_path or config.default_selector_state, target_file) if value]
-        names = ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
-                 "resolved-catalog.pool.json", "normalized-math-catalog.json", "pinned-selector.sqlite3")
-        for name in names:
-            output = run_dir / name
-            if output.is_symlink() or any(output.resolve() == source.resolve() or
-                    (output.exists() and source.exists() and output.samefile(source)) for source in inputs):
-                return {"status": "error", "error": "selector_input_output_conflict"}
+        _protect_dispatch_inputs(run_dir, catalog_path, readiness_path, decision_file,
+                                 selector_state_path or config.default_selector_state, target_file)
+    except (ValueError, OSError, RuntimeError):
+        return {"status": "error", "error": "selector_input_output_conflict"}
+    try:
         group_resets, readiness_disabled, profile_resets, effective_catalog_path, resolved_catalog_sha = _math_snapshot(
             config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now, runtime_cooldowns)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):

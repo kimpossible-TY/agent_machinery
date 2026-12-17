@@ -192,6 +192,17 @@ def _build_initial_context(
     }
 
 
+def _protect_selector_inputs(root, ctx):
+    sources = [Path(ctx[key]) for key in ("catalog_path", "readiness_path", "selector_state_path",
+               "decision_file", "plan_path", "acceptance_plan_path") if ctx.get(key)]
+    for name in ("selector-input.json", "dispatch-candidates.json", "fixed-review-input.json",
+                 "fixed-review-catalog.json", "resolved-catalog.json", "planning-catalog.json"):
+        output = root / name
+        if output.is_symlink() or any(output.resolve() == source.resolve() or
+                (output.exists() and source.exists() and output.samefile(source)) for source in sources):
+            raise ValueError("selector_input_output_conflict")
+
+
 def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list[str] | None:
     # Disabling rename detection retains both sides of a moved path for policy matching.
     try:
@@ -834,6 +845,11 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             context=ctx, now=now,
         )
 
+    try:
+        _protect_selector_inputs(rdir, ctx)
+    except (ValueError, OSError, RuntimeError):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="selector_input_output_conflict",
+                                 context=ctx, now=now)
     effective_catalog_path = ctx["catalog_path"]
     planning_path = None
     resolved_sha = None
@@ -1013,6 +1029,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input_path = rdir / "selector-input.json"
     sel_input = dict(ctx["selector_input"])
     try:
+        _protect_selector_inputs(rdir, ctx)
         write_json_atomic(sel_input_path, sel_input)
     except (ValueError, OSError):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="selector_input_write_failed",
@@ -1593,6 +1610,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         local = [c for c in ctx["candidates"] if c["environment"] == "local"
                  and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
         try:
+            _protect_selector_inputs(rdir, ctx)
             write_json_atomic(packet_path, {
                 "preferred_worker": ctx.get("question_worker") or ctx.get("retry_worker"),
                 "task": dispatch_task, "candidates": local, "assessment": dispatch_assessment,
@@ -2297,7 +2315,8 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         env_overrides=preflight_env,
     )
     failures.extend(invariant_failures)
-    if fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"]):
+    if (fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"])
+            or (merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]))):
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     evidence = {
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
@@ -2426,7 +2445,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if transition is not None:
             return transition
     preflight = ctx.get("verification_preflight")
-    if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+    merge = ctx.get("merge_candidate")
+    if ((preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]))
+            or (merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]))):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
@@ -2491,6 +2512,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                      reason="verifier_selector_failed", context=ctx, now=now)
         output = _run_dir(config, run_id) / "fixed-review-input.json"
         try:
+            _protect_selector_inputs(output.parent, ctx)
             write_json_atomic(output, catalog)
         except (ValueError, OSError):
             return store.commit_step(conn, run_id, next_state="BLOCKED",

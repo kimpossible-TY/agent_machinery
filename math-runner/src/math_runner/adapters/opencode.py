@@ -154,11 +154,11 @@ def worker_output(path, resume_id=None, *, failed=False):
                 return parent or sid, text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
-        incomplete = False
+        incomplete = expired = False
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
-                incomplete = True
+                incomplete = expired = True
                 start = max(stream.tell(), end - limit)
                 if start:
                     stream.seek(start - 1)
@@ -187,6 +187,10 @@ def worker_output(path, resume_id=None, *, failed=False):
             if parent and sid != parent and (sid or not diagnostic):
                 continue
             if kind == "step_start":
+                if parent and sid == parent:
+                    incomplete = expired
+                    retained.clear()
+                    size = 0
                 failure = None
             if diagnostic:
                 retained.clear()

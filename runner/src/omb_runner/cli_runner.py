@@ -633,7 +633,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     progress.provider_error = progress.provider_error or plain_diagnostics(stdout_tail)
             if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
                 if "error" in envelope or (exit_code != 0 and "message" in envelope):
-                    progress.provider_error = json.dumps(envelope.get("error") or envelope.get("message"), ensure_ascii=False)
+                    progress.provider_error = json.dumps(envelope, ensure_ascii=False)
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":
