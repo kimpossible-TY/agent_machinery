@@ -68,6 +68,30 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
     return None
 
 
+def _diagnostic_tail(path):
+    data = _read_tail(path, TAIL_BYTES + 1)
+    if path.stat().st_size > TAIL_BYTES:
+        data = data.partition("\n")[2]
+    return plain_diagnostics(data)
+
+
+def _wait_group(proc, timeout):
+    """Wait for the leader and all its writers within the same deadline."""
+    end = time.monotonic() + timeout
+    code = proc.wait(timeout=timeout)
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return code
+        except PermissionError:
+            pass
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(min(left, 0.05))
+
+
 def plain_diagnostics(text: str) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
@@ -193,7 +217,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
-            exit_code = proc.wait(timeout=req.timeout_sec)
+            exit_code = _wait_group(proc, req.timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_group(proc)
@@ -202,7 +226,6 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    raw_stdout = stdout_tail
     parent = failure = None
     if req.executor == "opencode":
         parent, stdout_tail, failure = (
@@ -227,7 +250,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
 
     now_ts = int(now_fn())
     if req.executor == "opencode" and exit_code != 0:
-        plain = plain_diagnostics(raw_stdout) if stdout_path.stat().st_size <= TAIL_BYTES else ""
+        plain = _diagnostic_tail(stdout_path)
         combined_tail = (failure or plain) + "\n" + stderr_tail
     if exit_code == 0 and structured is not None:
         failure = None

@@ -125,6 +125,40 @@ def _last_response(text):
     return last
 
 
+def _child_prefix(raw, parent):
+    """Only trust a complete top-level session field before an oversized part."""
+    if not parent:
+        return False
+    text = raw[:65536].decode("utf-8", "replace").lstrip()
+    if not text.startswith("{"):
+        return False
+    decoder = json.JSONDecoder()
+    pos = 1
+    try:
+        for _ in range(32):
+            while text[pos].isspace():
+                pos += 1
+            key, pos = decoder.raw_decode(text, pos)
+            while text[pos].isspace():
+                pos += 1
+            if text[pos] != ":":
+                return False
+            pos += 1
+            while text[pos].isspace():
+                pos += 1
+            value, pos = decoder.raw_decode(text, pos)
+            if key in ("sessionID", "sessionId", "session_id"):
+                return isinstance(value, str) and bool(value.strip()) and value.strip() != parent
+            while text[pos].isspace():
+                pos += 1
+            if text[pos] != ",":
+                return False
+            pos += 1
+    except (ValueError, IndexError, RecursionError):
+        pass
+    return False
+
+
 def worker_output(path, resume_id=None, *, failed=False):
     """Keep only the parent stream. Bound both record and retained output sizes."""
     from collections import deque
@@ -169,13 +203,15 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not raw:
                 break
             if len(raw) == limit and stream.tell() < end and not raw.endswith(b"\n"):
-                incomplete = True
+                incomplete = incomplete or not _child_prefix(raw, parent)
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(min(limit, end - stream.tell()))
                 continue
             try:
                 event = json.loads(raw)
             except (ValueError, UnicodeError, RecursionError):
+                if raw.lstrip().startswith(b"{") and not _child_prefix(raw, parent):
+                    incomplete = True
                 continue
             if not isinstance(event, dict):
                 continue

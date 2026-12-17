@@ -37,6 +37,11 @@ def review_git_env(repo):
     flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
     hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
     skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
+    if skipped:
+        sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
+                                env=env, capture_output=True, timeout=30)
+        if sparse.stdout.strip() == b"true":
+            skipped = [path for path in skipped if os.path.lexists(Path(repo) / os.fsdecode(path))]
     if not hidden and not skipped:
         yield env
         return

@@ -132,6 +132,30 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
     return None
 
 
+def _diagnostic_tail(path):
+    data = _read_tail(path, TAIL_BYTES + 1)
+    if path.stat().st_size > TAIL_BYTES:
+        data = data.partition("\n")[2]
+    return plain_diagnostics(data)
+
+
+def _wait_group(proc, timeout):
+    """Wait for the leader and all its writers within the same deadline."""
+    end = time.monotonic() + timeout
+    code = proc.wait(timeout=timeout)
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return code
+        except PermissionError:
+            pass
+        left = end - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(min(left, 0.05))
+
+
 def plain_diagnostics(text: str) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
@@ -248,7 +272,7 @@ def _wait_with_memory_guard(
     """
     if max_rss_mb <= 0 and report_ready is None:
         try:
-            return proc.wait(timeout=timeout_sec), None, None
+            return _wait_group(proc, timeout_sec), None, None
         except subprocess.TimeoutExpired:
             return None, "timeout", None
 
@@ -260,7 +284,7 @@ def _wait_with_memory_guard(
         if remaining <= 0:
             return None, "timeout", None
         try:
-            return proc.wait(timeout=min(step, remaining)), None, None
+            return _wait_group(proc, min(step, remaining)), None, None
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 return None, "timeout", None
@@ -643,7 +667,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = parent or session_id
-        plain = plain_diagnostics(stdout_tail) if stdout_path.stat().st_size <= TAIL_BYTES else ""
+        plain = _diagnostic_tail(stdout_path)
         combined_tail = (failure or plain) + "\n" + stderr_tail
         if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None

@@ -467,6 +467,13 @@ print(json.dumps({{
             parent, output, error = worker_output(path)
             self.assertIsNone(error)
             self.assertEqual(OpencodeAdapter().parse_output(req, output, None)[1], result)
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], huge, events[3])))
+            parent, output, error = worker_output(path)
+            self.assertIsNone(error)
+            self.assertEqual(OpencodeAdapter().parse_output(req, output, None)[1], result)
+            with path.open("a") as log:
+                log.write('\n{"sessionID":"parent","type":"error","message":')
+            self.assertTrue(worker_output(path)[2])
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
