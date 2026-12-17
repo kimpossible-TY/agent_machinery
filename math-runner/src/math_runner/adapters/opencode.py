@@ -149,7 +149,7 @@ def worker_output(path, resume_id=None, *, failed=False):
             if kind == "step_start":
                 failure = None
             if kind in ("error", "retry") or (not kind and event.get("error")):
-                failure = raw.decode("utf-8", "replace")
+                failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
             if parent:
                 retained.append(raw)
                 size += len(raw)
