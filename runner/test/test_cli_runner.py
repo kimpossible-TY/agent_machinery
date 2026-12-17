@@ -444,6 +444,13 @@ print(json.dumps({{
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
             path.write_text("\n".join(json.dumps(event) for event in events))
             self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
+            for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
+                             {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
+                stream = [events[0], events[3], terminal]
+                path.write_text("\n".join(json.dumps(event) for event in stream))
+                parent, output, error = worker_output(path)
+                self.assertEqual((parent, output), ("parent", ""))
+                self.assertTrue(error)
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
@@ -626,7 +633,7 @@ print(json.dumps({{"type": "step_finish", "sessionID": "ses_real_1"}}))
                 CliRequest(
                     run_id="r-oc-ndjson", step_name="verify:code-reviewer", repo_root=str(root),
                     executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
-                    prompt="review", read_only=True, attempt=1, result_kind="verifier",
+                    prompt="review", read_only=True, attempt=1, result_kind="verifier", require_final_report=True,
                 ),
                 cfg,
             )

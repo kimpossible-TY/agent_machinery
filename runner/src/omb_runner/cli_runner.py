@@ -143,29 +143,28 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
 
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
+    # Both CLI and session export use start_new_session=True. A leader
+    # exiting on TERM does not imply that its descendants have stopped.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.poll()
+            break
+        except PermissionError:
+            if proc.poll() is None:
+                proc.kill()
+            break
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            time.sleep(0.05)
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -615,7 +614,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
     if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
         # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path, final=True)
+        progress = read_review_progress(stdout_path, final=True, legacy_finish=not (watch_egm or req.egm_required_jobs))
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
         if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
             stdout_tail = _read_tail(stdout_path, 1024 * 1024)

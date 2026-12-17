@@ -116,8 +116,9 @@ def worker_output(path, resume_id=None, *, failed=False):
     retained = deque()
     size = 0
     with path.open("rb") as stream:
-        if path.stat().st_size <= limit:
-            data = stream.read(limit)
+        end = path.stat().st_size
+        if end <= limit:
+            data = stream.read(end)
             try:
                 envelope = json.loads(data)
             except (ValueError, UnicodeError, RecursionError):
@@ -133,7 +134,6 @@ def worker_output(path, resume_id=None, *, failed=False):
                 return parent or sid, text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
-        end = path.stat().st_size
         incomplete = False
         while stream.tell() < end:
             if time.monotonic() >= deadline:
@@ -143,14 +143,15 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if start:
                     stream.seek(start - 1)
                     if stream.read(1) != b"\n":
-                        stream.readline(limit)
+                        stream.readline(min(limit, end - stream.tell()))
                 deadline = float("inf")
-            raw = stream.readline(limit)
+            raw = stream.readline(min(limit, end - stream.tell()))
             if not raw:
                 break
-            if len(raw) == limit and not raw.endswith(b"\n"):
+            if len(raw) == limit and stream.tell() < end and not raw.endswith(b"\n"):
+                incomplete = True
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
-                    raw = stream.readline(limit)
+                    raw = stream.readline(min(limit, end - stream.tell()))
                 continue
             try:
                 event = json.loads(raw)
@@ -162,11 +163,12 @@ def worker_output(path, resume_id=None, *, failed=False):
             kind = event.get("type")
             if not parent and kind == "step_start" and sid:
                 parent = sid
-            if parent and sid != parent:
+            diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
+            if parent and sid != parent and (sid or not diagnostic):
                 continue
             if kind == "step_start":
                 failure = None
-            if kind in ("error", "retry") or (not kind and event.get("error")):
+            if diagnostic:
                 retained.clear()
                 size = 0
                 failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
@@ -177,5 +179,5 @@ def worker_output(path, resume_id=None, *, failed=False):
                 while size > limit:
                     size -= len(retained.popleft())
     if incomplete:
-        return parent, "", failure or "OpenCode log processing deadline exceeded"
+        return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure
