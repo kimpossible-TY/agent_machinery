@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
+import json
 from pathlib import Path
 import re
 import signal
@@ -105,6 +106,29 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _opencode_failure(output):
+    """Only structured provider errors count, never prose in a worker report."""
+    error = None
+    parent = None
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "step_start" and parent is None:
+            parent = event.get("sessionID")
+        if parent and event.get("sessionID") != parent:
+            continue
+        if kind == "step_start":
+            error = None
+        elif kind in ("error", "retry") or (not kind and event.get("error")):
+            error = line
+    return error
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
@@ -212,7 +236,11 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         )
 
     now_ts = int(now_fn())
-    if exit_code != 0:
+    failure = _opencode_failure(stdout_tail) if req.executor == "opencode" else None
+    if failure and exit_code == 0:
+        combined_tail = failure
+        structured = None
+    if exit_code != 0 or failure:
         if QUOTA_429_RE.search(combined_tail):
             return CliResult(
                 status="quota_429",

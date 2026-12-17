@@ -260,6 +260,7 @@ def verifier_candidates(config, ctx, spec, *, now=None):
               or (ctx.get("assessment") or {}).get("routing_intent"))
     goal = None
     if ctx.get("merge_candidate"):
+        argv.append("--protected-merge")
         intent = None
     elif not intent:
         # Older cached worker assignments predate assessment.routing_intent.

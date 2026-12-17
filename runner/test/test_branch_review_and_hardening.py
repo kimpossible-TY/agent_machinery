@@ -109,6 +109,24 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
 
+    def test_failed_worktree_creation_removes_partial_registration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            run = subprocess.run
+
+            def timeout_after_creation(argv, **kwargs):
+                result = run(argv, **kwargs)
+                if "worktree" in argv and "add" in argv:
+                    raise subprocess.TimeoutExpired(argv, 60)
+                return result
+
+            with patch.object(subprocess, "run", side_effect=timeout_after_creation):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    verifiers._create_isolated_worktree(repo, mirror, base)
+            self.assertFalse(mirror.exists())
+            self.assertNotIn(str(mirror.resolve()), _git(repo, "worktree", "list").stdout)
+
     def test_isolated_checkout_never_replaces_an_existing_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
@@ -129,12 +147,15 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             (repo / "added.py").write_text("unstaged")
             (repo / "intent.py").write_text("intent")
             _git(repo, "add", "-N", "intent.py")
+            _git(repo, "update-index", "--assume-unchanged", "moved.py")
+            (repo / "moved.py").write_text("hidden edit")
             try:
                 verifiers._create_isolated_worktree(repo, mirror, base)
                 for args in (("write-tree",), ("ls-files", "--stage"), ("diff", "--cached"), ("diff",)):
                     self.assertEqual(_git(repo, *args).stdout, _git(mirror, *args).stdout)
                 self.assertEqual(_git(mirror, "show", ":added.py").stdout, "staged")
                 self.assertEqual((mirror / "added.py").read_text(), "unstaged")
+                self.assertEqual((mirror / "moved.py").read_text(), "hidden edit")
             finally:
                 verifiers._cleanup_isolated_worktree(repo, mirror)
 

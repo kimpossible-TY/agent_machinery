@@ -1944,6 +1944,8 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     elif "selection" in spec:
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
         candidates = response.get("candidates", [])
+        if ctx.get("merge_candidate") and not pin:
+            candidates = [c for c in candidates if not c.get("fallback_only")]
         order = response.get("substeps", {}).get(spec.get("substep"))
         if order is not None:
             # Substeps may only reorder profiles within the selector's eligible pool.

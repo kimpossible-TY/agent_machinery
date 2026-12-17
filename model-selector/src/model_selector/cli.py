@@ -332,6 +332,8 @@ def main(argv=None):
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
+    verify.add_argument("--protected-merge", action="store_true",
+                        help="Exclude fallback-only billing routes from delegated merge review")
     verify.add_argument("--codebase-required-jobs", action="store_true")
     verify.add_argument("--strategy", default="standard")
     domain = verify.add_mutually_exclusive_group()
@@ -419,11 +421,14 @@ def main(argv=None):
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
 
             def select(resolved):
+                excluded = list(args.disabled_profile)
+                if args.protected_merge:
+                    excluded.extend(p["id"] for p in resolved["profiles"] if p.get("fallback_only"))
                 return verifier_candidates(resolved, args.role, args.tool, args.tier,
                                            strategy=args.strategy, routing_intent=intent,
                                            worker_model=args.worker_model, worker_family=args.worker_family,
                                            worker_profile=args.worker_profile, required_jobs=args.codebase_required_jobs,
-                                           blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
+                                           blocked_groups=args.blocked_group, disabled_profiles=excluded)
 
             result = select(catalog)
             cooling = _deadlines(readiness, catalog["profiles"], now)

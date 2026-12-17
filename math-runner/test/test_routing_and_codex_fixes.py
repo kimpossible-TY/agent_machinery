@@ -73,6 +73,19 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_exit_zero_opencode_error_does_not_synthesize_completion(self):
+        from math_runner.cli_runner import run_cli
+        binary = self.case_dir / "fake-opencode"
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
+        for message, status in (("expired credentials", "auth_error"), ("429 Retry-After: 10", "quota_429")):
+            error = json.dumps({"error": {"message": message}})
+            binary.write_text(f"#!/bin/sh\necho '{error}'\n")
+            binary.chmod(0o700)
+            result = run_cli(CliRequest(run_id="opencode-error", step_name="worker", repo_root=str(self.case_dir),
+                                        executor="opencode", model="opencode/test", effort="default", prompt="test"), cfg)
+            self.assertEqual(result.status, status, result)
+            self.assertIsNone(result.structured_output)
+
     def test_provider_credential_failures_are_auth_errors(self):
         from math_runner.cli_runner import AUTH_ERR_RE
         for diagnostic in ("expired credentials", "credential chain failed", "session has expired"):

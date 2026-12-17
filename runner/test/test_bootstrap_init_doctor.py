@@ -342,6 +342,11 @@ class BootstrapInitDoctorTests(unittest.TestCase):
             self.assertEqual(diag_ok["readiness"]["available_profile_ids"], ["codex-a"])
             self.assertEqual(diag_ok["hints"], [])
 
+            legacy = json.loads(catalog.read_text())
+            for key in ("capability_tier", "usage_rank", "latency_rank", "priority"):
+                del legacy["profiles"][0][key]
+            catalog.write_text(json.dumps(legacy))
+            self.assertTrue(bootstrap.diagnose_environment(cfg_ok)["ready"])
             state["quota_groups"]["primary"] = {"blocked_until": 9999999999}
             readiness.write_text(json.dumps(state))
             self.assertFalse(bootstrap.diagnose_environment(cfg_ok)["ready"])

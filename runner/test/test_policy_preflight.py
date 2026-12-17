@@ -355,6 +355,18 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(out["routing_intent"], "math")
         self.assertEqual(out["candidates"][0]["model"], "gpt-6.2-sol")
 
+    def test_protected_merge_waits_instead_of_selecting_paid_sol(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "merge_candidate": {"candidate_sha": "a" * 40},
+               "blocked_quota_groups": ["chatgpt-primary", "google-primary"],
+               "runtime_cooldowns": {"chatgpt-primary": 1800, "google-primary": 1500}}
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep",
+                "selection": {"allowed_tiers": [3], "required_tools": ["repository", "shell"]}}
+        rc, out, err = state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["candidates"], [])
+        self.assertEqual({item["until"] for item in out["cooldowns"]}, {1500, 1800})
+
     def test_preexisting_verifier_quota_pauses_only_for_eligible_tiers(self):
         self.use_local_routes()
         self.set_policy(pr_commands=["true"])

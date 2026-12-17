@@ -454,8 +454,10 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         timeout=30,
         env=_pkg().repo_profile.clean_git_env(), check=True,
     )
-    if proc.returncode != 0 or not proc.stdout:
-        return
+    # Status omits local edits to entries marked assume-unchanged.
+    flagged = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo_root,
+                                      env=_pkg().repo_profile.clean_git_env(), timeout=30)
+    assumed = [os.fsdecode(row[2:]) for row in flagged.split(b"\0") if row[:1].islower()]
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()
     entries = proc.stdout.split("\0")
@@ -472,6 +474,14 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         dst.parent.resolve().relative_to(wt_resolved)
         if dst.is_symlink() or dst.is_file():
             dst.unlink()
+
+    for name in assumed:
+        rel = PurePosixPath(name)
+        src = repo_root / rel
+        if src.exists() or src.is_symlink():
+            _copy_isolated_entry(src, worktree_dir / rel, repo_resolved, wt_resolved)
+        else:
+            remove_entry(rel)
 
     while idx < len(entries):
         entry = entries[idx]
@@ -588,17 +598,17 @@ def _create_isolated_worktree(
     worktree_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if worktree_dir.exists() or worktree_dir.is_symlink():
         raise RuntimeError("isolated_worktree_path_in_use")
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
-        capture_output=True,
-        text=True,
-        env=_pkg().repo_profile.clean_git_env(),
-        timeout=60,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
     try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
+            capture_output=True,
+            text=True,
+            env=_pkg().repo_profile.clean_git_env(),
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
         _populate_isolated_worktree(repo_root, worktree_dir, copy_ignored_paths)
     except Exception:
         _cleanup_isolated_worktree(repo_root, worktree_dir)

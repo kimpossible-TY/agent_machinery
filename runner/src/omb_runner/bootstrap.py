@@ -9,7 +9,7 @@ import stat
 import time
 import subprocess
 
-from .catalog_schema import validate_catalog
+from .catalog_schema import normalize_legacy_ranks, validate_catalog
 from .readiness_schema import apply_readiness, load_readiness
 
 from . import __version__
@@ -395,8 +395,9 @@ def diagnose_environment(config: RunnerConfig) -> dict:
             total_profiles = len(loaded["profiles"])
             if catalog_exists:
                 catalog = json.loads(config.default_catalog.read_text(encoding="utf-8"))
-                if not isinstance(catalog, dict):
+                if not isinstance(catalog, dict) or not isinstance(catalog.get("profiles"), list):
                     raise ValueError("invalid catalog")
+                catalog = normalize_legacy_ranks(catalog)
                 validate_catalog(catalog)
                 apply_readiness(catalog, loaded, int(time.time()))
                 available_profile_ids = sorted(
