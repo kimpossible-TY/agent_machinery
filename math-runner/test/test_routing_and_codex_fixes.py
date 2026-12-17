@@ -73,6 +73,19 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_long_opencode_log_does_not_attribute_child_quota_to_parent(self):
+        from math_runner.cli_runner import _opencode_failure
+        path = self.case_dir / "events"
+        events = [{"type": "step_start", "sessionID": "parent"},
+                  {"type": "text", "sessionID": "parent", "part": {"text": "x" * 100000}},
+                  {"type": "error", "sessionID": "child", "message": "429"},
+                  {"type": "step_finish", "sessionID": "parent"}]
+        path.write_text("\n".join(json.dumps(e) for e in events))
+        self.assertIsNone(_opencode_failure(path))
+        events[2]["sessionID"] = "parent"
+        path.write_text("\n".join(json.dumps(e) for e in events))
+        self.assertIn("429", _opencode_failure(path))
+
     def test_exit_zero_opencode_error_does_not_synthesize_completion(self):
         from math_runner.cli_runner import run_cli
         binary = self.case_dir / "fake-opencode"

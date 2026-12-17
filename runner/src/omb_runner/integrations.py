@@ -1,4 +1,6 @@
 """Subprocess wrappers for task-planner, model-selector, omb-common, and verification commands."""
+from contextlib import contextmanager
+import tempfile
 import copy
 import hashlib
 import json
@@ -28,10 +30,31 @@ def generated_review_path(path, run_dir, db_path):
              absolute.name in {database.name + suffix for suffix in ("", "-shm", "-wal", "-journal")}))
 
 
-def stream_git_diff(command, consume, timeout=30):
+@contextmanager
+def review_git_env(repo):
+    """Expose assume-unchanged edits to Git without changing the user index."""
+    env = repo_profile.clean_git_env()
+    flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
+    hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
+    if not hidden:
+        yield env
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        source = subprocess.check_output(["git", "rev-parse", "--git-path", "index"],
+                                         cwd=repo, env=env, timeout=30).removesuffix(b"\n")
+        index = Path(tmp) / "index"
+        index.write_bytes((Path(repo) / os.fsdecode(source)).read_bytes())
+        env["GIT_INDEX_FILE"] = str(index)
+        subprocess.run(["git", "-c", "core.ignorestat=false", "update-index", "--no-split-index",
+                        "--no-assume-unchanged", "-z", "--stdin"], input=b"\0".join(hidden) + b"\0",
+                       cwd=repo, env=env, check=True, timeout=30)
+        yield env
+
+
+def stream_git_diff(command, consume, timeout=30, *, env=None):
     """Stream a git diff through a bounded pipe under one wall-clock deadline."""
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(command, env=repo_profile.clean_git_env(), stdout=subprocess.PIPE,
+    with subprocess.Popen(command, env=env or repo_profile.clean_git_env(), stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
         try:
             with selectors.DefaultSelector() as events:
@@ -65,11 +88,12 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
         # Preserve the original preflight byte stream across upgrades. Only
         # transient review fingerprints can use the compact binary summary.
         digest = hashlib.sha256()
-        stream_git_diff(
-            ["git", "--no-optional-locks", "-C", repo, "diff",
-             "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
-            digest.update,
-        )
+        with review_git_env(repo) as env:
+            stream_git_diff(
+                ["git", "--no-optional-locks", "-C", repo, "diff",
+                 "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
+                digest.update, env=env,
+            )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue

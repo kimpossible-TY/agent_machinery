@@ -108,26 +108,30 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def _opencode_failure(output):
-    """Only structured provider errors count, never prose in a worker report."""
-    error = None
-    parent = None
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = event.get("type")
-        if kind == "step_start" and parent is None:
-            parent = event.get("sessionID")
-        if parent and event.get("sessionID") != parent:
-            continue
-        if kind == "step_start":
-            error = None
-        elif kind in ("error", "retry") or (not kind and event.get("error")):
-            error = line
+def _opencode_failure(path):
+    """Read bounded records from the start to bind diagnostics to the parent."""
+    parent = error = None
+    with path.open("rb") as stream:
+        while line := stream.readline(1024 * 1024):
+            if not line.endswith(b"\n") and len(line) == 1024 * 1024:
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(1024 * 1024)
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind, sid = event.get("type"), event.get("sessionID")
+            if kind == "step_start" and not parent and isinstance(sid, str):
+                parent = sid
+            if parent and sid != parent:
+                continue
+            if kind == "step_start":
+                error = None
+            elif kind in ("error", "retry") or (not kind and event.get("error")):
+                error = line.decode("utf-8", "replace")
     return error
 
 
@@ -236,7 +240,11 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         )
 
     now_ts = int(now_fn())
-    failure = _opencode_failure(stdout_tail) if req.executor == "opencode" else None
+    failure = _opencode_failure(stdout_path) if req.executor == "opencode" else None
+    if req.executor == "opencode" and exit_code != 0:
+        # Plain startup errors can precede any JSON stream.
+        plain = stdout_tail if stdout_path.stat().st_size <= TAIL_BYTES and "{" not in stdout_tail else ""
+        combined_tail = (failure or plain) + "\n" + stderr_tail
     if failure and exit_code == 0:
         combined_tail = failure
         structured = None

@@ -143,8 +143,6 @@ def _capture_diff_bundle(
     effective_base = diff_base_sha or run["base_sha"]
     log_dir = run_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    git_env = _pkg().repo_profile.clean_git_env()
-
     def diff_command(*options):
         return (
             ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo),
@@ -155,8 +153,6 @@ def _capture_diff_bundle(
         raw = subprocess.check_output(diff_command(*options), env=git_env, timeout=30)
         return raw.decode("utf-8")
 
-    diff_stat = diff("--stat").strip()
-    changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
     digest = hashlib.sha256()
     prefix = bytearray()
     total_chars = 0
@@ -170,7 +166,11 @@ def _capture_diff_bundle(
         prefix.extend(raw[:capacity - len(prefix)])
 
     decoder = codecs.getincrementaldecoder("utf-8")()
-    _pkg().integrations.stream_git_diff(diff_command("--full-index"), lambda data: append(decoder.decode(data)))
+    with _pkg().integrations.review_git_env(repo) as git_env:
+        diff_stat = diff("--stat").strip()
+        changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
+        _pkg().integrations.stream_git_diff(diff_command("--full-index"),
+                                             lambda data: append(decoder.decode(data)), env=git_env)
     append(decoder.decode(b"", final=True))
 
     untracked_rels = _pkg()._collect_untracked_files(repo)

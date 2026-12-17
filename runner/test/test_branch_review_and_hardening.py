@@ -226,6 +226,26 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_dirty_working_tree(repo, mirror)
 
+    def test_assumed_file_edits_change_review_diff_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            base = _init_git_repo(repo)
+            _git(repo, "update-index", "--assume-unchanged", "src/app.py")
+            run = {"repo_root": str(repo), "base_sha": base, "context": {"task_snapshot": {}}}
+            original = verifiers.integrations.policy_snapshot(str(repo), base)
+            (repo / "src/app.py").write_text("local edit")
+            changed = verifiers.integrations.policy_snapshot(str(repo), base)
+            self.assertIsNotNone(changed)
+            self.assertNotEqual(original, changed)
+            bundle = verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            self.assertEqual(bundle["changed_files"], ["src/app.py"])
+            self.assertIn("local edit", bundle["inline_excerpt"])
+            self.assertEqual(state_machine._policy_paths(str(repo), base), ["src/app.py"])
+            (repo / "src/app.py").write_text("later edit")
+            self.assertNotEqual(changed, verifiers.integrations.policy_snapshot(str(repo), base))
+            self.assertTrue(_git(repo, "ls-files", "-v", "src/app.py").stdout.startswith("h "))
+
     def test_diff_preserves_link_and_bounds_utf8_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

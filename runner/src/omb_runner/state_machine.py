@@ -194,11 +194,15 @@ def _build_initial_context(
 
 def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list[str] | None:
     # Disabling rename detection retains both sides of a moved path for policy matching.
-    result = subprocess.run(
-        ["git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
-         base_sha, *([head_sha] if head_sha else []), "--"],
-        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
-    )
+    try:
+        with integrations.review_git_env(repo) as env:
+            result = subprocess.run(
+                ["git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
+                 base_sha, *([head_sha] if head_sha else []), "--"],
+                capture_output=True, env=env, timeout=30, check=False,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if result.returncode:
         return None
     return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
