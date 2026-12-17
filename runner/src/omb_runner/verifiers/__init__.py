@@ -101,7 +101,11 @@ def run_specialized_verifier(
                          next_attempt_fn=next_attempt_fn, now_fn=now_fn)
         # Keep legacy dashboard paths for default roles and isolated tests. Evidence always points
         # to the role-specific snapshot, never to the latest display copy.
-        if outcome[1] == "done" and (spec["role"] == default_role or strategy == "code-test-isolated"):
+        roles = [v["role"] for v in ctx.get("verification_specs", []) if v.get("strategy") == strategy]
+        owner = default_role
+        if strategy == "code-test-isolated" and default_role not in roles:
+            owner = roles[0] if roles else spec["role"]
+        if outcome[1] == "done" and spec["role"] == owner:
             root = config.state_dir / "runs" / run["run_id"]
             snapshot = report_directory(root, run, spec)
             for name in files:

@@ -199,7 +199,10 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     parent = failure = None
     if req.executor == "opencode":
-        parent, stdout_tail, failure = worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        parent, stdout_tail, failure = (
+            (req.resume_session_id, "", None) if timed_out else
+            worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        )
     session_id, raw_structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     session_id = parent or session_id
     structured = normalize_worker_result(raw_structured) if raw_structured is not None else None
@@ -218,7 +221,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
 
     now_ts = int(now_fn())
     if req.executor == "opencode" and exit_code != 0:
-        plain = combined_tail if not parent and "{" not in combined_tail else ""
+        plain = combined_tail if "{" not in combined_tail else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
     if exit_code == 0 and structured is not None:
         failure = None

@@ -2437,7 +2437,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         rc, snapshot, _ = integrations.repo_status(config, run["repo_root"])
         result = (snapshot or {}).get("result", {})
         return (rc == 0 and result.get("dirty") is False
-                and result.get("head") == run["current_sha"])
+                and result.get("head") == run["current_sha"]
+                and _policy_snapshot(run["repo_root"], run["current_sha"]) == hashlib.sha256(b"").hexdigest())
 
     # A preflight-backed run may be attached after verification.
     track_checkout = linked or (preflight and preflight.get("dirty") is False)

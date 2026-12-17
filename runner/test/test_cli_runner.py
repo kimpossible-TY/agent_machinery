@@ -437,6 +437,8 @@ print(json.dumps({{
             self.assertEqual(OpencodeAdapter().parse_output(req, output, None), ("parent", result))
             from dataclasses import replace
             resumed = replace(req, resume_session_id="parent")
+            direct = dict(result, status="needs_input", question="Continue?")
+            self.assertEqual(OpencodeAdapter().parse_output(resumed, json.dumps(direct), None)[1], direct)
             envelope = json.dumps({"structured_output": result})
             self.assertEqual(OpencodeAdapter().parse_output(resumed, envelope, None)[1], result)
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})

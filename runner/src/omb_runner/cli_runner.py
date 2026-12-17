@@ -629,10 +629,13 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":
-        parent, output, failure = worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        parent, output, failure = (
+            (req.resume_session_id, "", None) if timed_out else
+            worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = parent or session_id
-        plain = stdout_tail if not parent and "{" not in stdout_tail else ""
+        plain = stdout_tail if "{" not in stdout_tail else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
         if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None
