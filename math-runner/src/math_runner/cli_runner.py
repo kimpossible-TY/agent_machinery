@@ -5,7 +5,6 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import time
 
@@ -13,6 +12,8 @@ from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
 from .config import MathRunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
 TAIL_BYTES = 65536
 
@@ -75,23 +76,6 @@ def _diagnostic_tail(path):
     return plain_diagnostics(data)
 
 
-def _wait_group(proc, timeout):
-    """Wait for the leader and all its writers within the same deadline."""
-    end = time.monotonic() + timeout
-    code = proc.wait(timeout=timeout)
-    while True:
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            return code
-        except PermissionError:
-            pass
-        left = end - time.monotonic()
-        if left <= 0:
-            raise subprocess.TimeoutExpired(proc.args, timeout)
-        time.sleep(min(left, 0.05))
-
-
 def plain_diagnostics(text: str) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
@@ -106,35 +90,6 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         if size > max_bytes:
             stream.seek(size - max_bytes)
         return stream.read(max_bytes).decode("utf-8", errors="replace")
-
-
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    # Both CLI and session export use start_new_session=True. A leader
-    # exiting on TERM does not imply that its descendants have stopped.
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            proc.poll()
-            break
-        except PermissionError:
-            if proc.poll() is None:
-                proc.kill()
-            break
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            proc.poll()
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                pass
-            time.sleep(0.05)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
@@ -213,7 +168,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         try:
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass

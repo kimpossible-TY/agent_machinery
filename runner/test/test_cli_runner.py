@@ -44,7 +44,11 @@ class CliRunnerTests(unittest.TestCase):
             self.assertIsNone(progress.report)
             self.assertIsNone(read_review_progress(path).provider_error)
 
-    def test_overflow_without_parent_ignores_child_quota(self):
+    def test_lone_startup_error_without_parent_is_preserved_like_worker(self):
+        # Shared startup-attribution rule: with no step_start ever, the
+        # lone error's session is the startup session (worker_output
+        # preserves it), so the reviewer path must surface the 429 too.
+        # Child attribution only applies once a parent step_start exists.
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root, patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
             path = Path(root) / "log"
@@ -53,6 +57,12 @@ class CliRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "log"
             path.write_text(json.dumps({"type": "error", "sessionID": "child", "error": {"message": "429"}}))
+            self.assertIn("429", read_review_progress(path, final=True).provider_error)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            events = [{"type": "error", "sessionID": "child", "message": "429"},
+                      {"type": "step_start", "sessionID": "parent"}]
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
             self.assertIsNone(read_review_progress(path, final=True).provider_error)
 
     def test_overflow_only_recovers_parent_provider_error(self):

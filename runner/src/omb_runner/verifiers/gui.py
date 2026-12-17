@@ -299,7 +299,7 @@ def _build_gui_verifier_prompt(
         f"- Goal: {task.get('goal')}",
         f"- Revision SHA: {run['current_sha']}",
         f"- Artifact ID: {artifact_id or '(not specified)'}",
-        f"- Changed files ({len(changed_files)}): {', '.join(changed_files[:30]) or '(working tree snapshot)'}",
+        f"- Changed files ({len(changed_files)}): {', '.join(_pkg().escape_paths(changed_files[:30])) or '(working tree snapshot)'}",
         "- Acceptance criteria:",
     ]
     for item in task.get("acceptance") or []:

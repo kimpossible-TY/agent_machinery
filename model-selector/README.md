@@ -138,3 +138,35 @@ task and verifier routing, and readiness checks. The local catalog uses Ember 1.
 DeepSeek V4.1 Flash Eco, GPT-6.2 Sol and Gemini 4 Neon. Each route starts with
 `availability: unknown`. Run the inventory check and verify the relevant execution
 path before activating a profile. Offline fixtures use separate catalogs.
+
+## Runner/Math-Runner call contracts
+
+These flags are the shared contract between the standalone runners and this CLI; keep
+this section in sync when their meaning changes.
+
+- `math-readiness [--catalog CATALOG --output PATH] --now EPOCH [--readiness PATH]`:
+  resolves active profile/quota timers and `disabled` (profiles whose readiness
+  availability is `unavailable`) from one validated readiness snapshot and prints
+  JSON. `--catalog` and `--output` must be supplied together; when given, `--output`
+  receives the catalog resolved at the latest active timer (the first moment every
+  temporary cooldown has expired). The Runner's fixed-review snapshot
+  (`integrations.fixed_review_snapshot`) is the production caller: it passes its
+  normalized catalog plus the shared readiness file. Note the `disabled` semantics
+  differ by caller: `math-readiness` itself lists every `unavailable` profile,
+  while the Runner additionally requires a profile to be `available` in the
+  resolved catalog before it may join the fixed review pool, so `unknown`
+  profiles never enter that pool through this path.
+- `resolve-catalog --planning-output PATH`: in addition to `--output` (the catalog
+  effective at `--now`), writes a separate feasibility snapshot resolved at the
+  latest active cooldown deadline. Planning sees which routes would be eligible
+  once temporary timers expire; dispatch still uses the effective catalog.
+- `recommend --resolved-output PATH`: writes the effective catalog actually used
+  for the recommendation (readiness + pricing overlays applied) before any
+  assignment is stored. The path must not collide with the task, catalog,
+  decision file, readiness, pricing cache, selector state DB (including its
+  `-wal`/`-shm`/`-journal` siblings) or the key file, and must not be a symlink.
+- `--cooling-group GROUP UNTIL` (repeatable, on `recommend` and
+  `verifier-candidates`): overlays a runtime (in-memory) cooldown that is not yet
+  persisted in the readiness file, as `blocked_until` for that quota group.
+  Persisted timers come from `--readiness`; `--cooling-group` only adds runtime
+  timers owned by the calling runner for the current run.

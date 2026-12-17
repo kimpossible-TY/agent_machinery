@@ -415,7 +415,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     try:
         _protect_dispatch_inputs(run_dir, path, readiness, request.get("decision_file"),
                                  request.get("selector_state_path") or config.default_selector_state,
-                                 request.get("target_file"))
+                                 config.db_path, request.get("target_file"))
     except (ValueError, OSError, RuntimeError):
         return [], []
     try:
@@ -674,7 +674,7 @@ def resolve_routing_candidates(
     try:
         # Protect inputs before even the preliminary readiness snapshot is written.
         _protect_dispatch_inputs(run_dir, catalog_path, readiness_path, decision_file,
-                                 selector_state_path or config.default_selector_state, target_file)
+                                 selector_state_path or config.default_selector_state, config.db_path, target_file)
     except (ValueError, OSError, RuntimeError):
         return {"status": "error", "error": "selector_input_output_conflict"}
     try:

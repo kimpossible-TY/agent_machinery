@@ -160,6 +160,10 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
 def _check_resolved_output(output, *inputs):
     if not output:
         return
+    # Reject symlink outputs here, before any pricing fetch or write, so
+    # callers never spend an external lookup on an unwritable target.
+    if Path(output).is_symlink():
+        raise InvalidInput("resolved_output_symlink_rejected")
     target = Path(output).resolve()
     for source in inputs:
         if source:

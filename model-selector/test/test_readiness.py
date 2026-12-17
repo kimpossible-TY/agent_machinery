@@ -54,6 +54,23 @@ class ReadinessTests(unittest.TestCase):
                         update_readiness(path, event="quota_429", quota_group="g", blocked_until=100)
                 self.assertFalse(path.exists())
 
+    def test_late_auth_failure_does_not_erase_newer_operator_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=105)
+            update_readiness(rpath, event="auth_error", profile_id="p1", now=100)
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "available")
+            self.assertEqual(row["profiles"]["p1"]["verified_by"], "operator")
+            self.assertEqual(row["profiles"]["p1"]["verified_at"], 105)
+            self.assertEqual(row["updated_at"], 105)
+            # A genuinely newer auth failure still demotes.
+            update_readiness(rpath, event="auth_error", profile_id="p1", now=106)
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "unavailable")
+            self.assertIsNone(row["profiles"]["p1"]["verified_at"])
+
     def setUp(self):
         self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))
         self.example_catalog = json.loads((ROOT / "examples/catalog.json").read_text(encoding="utf-8"))

@@ -243,10 +243,11 @@ def update_readiness(
                 existing_qg = data["quota_groups"].get(qg_name, {})
                 prev_until = existing_qg.get("blocked_until")
                 new_until = max(prev_until, blocked_until) if type(prev_until) is int else blocked_until
+                prev_updated = existing_qg.get("updated_at")
                 entry = {
                     "blocked_until": new_until,
                     "reason": _require_nonempty_str(reason, "reason") if reason is not None else "quota_429",
-                    "updated_at": current_now,
+                    "updated_at": max(prev_updated, current_now) if type(prev_updated) is int else current_now,
                 }
                 if source_run_id is not None:
                     entry["source_run_id"] = _require_nonempty_str(source_run_id, "source_run_id")
@@ -264,33 +265,45 @@ def update_readiness(
         elif event == "auth_error":
             pid = _require_nonempty_str(profile_id, "profile_id")
             existing_p = dict(data["profiles"].get(pid, {}))
-            existing_p["availability"] = "unavailable"
-            existing_p["verified_by"] = None
-            existing_p["verified_at"] = None
-            existing_p["last_error_code"] = _require_nonempty_str(reason, "reason") if reason is not None else "auth_error"
-            data["profiles"][pid] = existing_p
+            # A failure recorded late (its event time predates a later
+            # operator verification) must not erase that verification.
+            # Compared here, under the lock, against the stored row.
+            verified_at = existing_p.get("verified_at")
+            if not (type(verified_at) is int and verified_at > current_now):
+                existing_p["availability"] = "unavailable"
+                existing_p["verified_by"] = None
+                existing_p["verified_at"] = None
+                existing_p["last_error_code"] = _require_nonempty_str(reason, "reason") if reason is not None else "auth_error"
+                data["profiles"][pid] = existing_p
 
         elif event == "set-availability":
             pid = _require_nonempty_str(profile_id, "profile_id")
             if availability not in VALID_AVAILABILITY:
                 raise InvalidInput("invalid_profile_availability")
             existing_p = dict(data["profiles"].get(pid, {}))
-            existing_p["availability"] = availability
-            if availability == "available":
+            verified_at = existing_p.get("verified_at")
+            if type(verified_at) is int and verified_at > current_now:
+                # Stale availability write: a newer verification already
+                # superseded this event time; leave the row untouched.
+                existing_p = None
+            else:
+                existing_p["availability"] = availability
+            if existing_p is not None and availability == "available":
                 if verified_by not in VALID_VERIFIERS:
                     raise InvalidInput("set_availability_available_requires_verifier")
                 existing_p["verified_by"] = verified_by
                 existing_p["verified_at"] = current_now
                 existing_p["last_error_code"] = None
-            else:
+            elif existing_p is not None:
                 existing_p["verified_by"] = None
                 existing_p["verified_at"] = None
-            if blocked_until == 0:
-                existing_p["blocked_until"] = None
-            elif blocked_until is not None:
-                _require_nonneg_int(blocked_until, "blocked_until")
-                existing_p["blocked_until"] = blocked_until
-            data["profiles"][pid] = existing_p
+            if existing_p is not None:
+                if blocked_until == 0:
+                    existing_p["blocked_until"] = None
+                elif blocked_until is not None:
+                    _require_nonneg_int(blocked_until, "blocked_until")
+                    existing_p["blocked_until"] = blocked_until
+                data["profiles"][pid] = existing_p
 
         elif event == "clear-cooldown":
             if not quota_group and not profile_id:
@@ -300,7 +313,8 @@ def update_readiness(
                 if qg_name in data["quota_groups"]:
                     entry = dict(data["quota_groups"][qg_name])
                     entry["blocked_until"] = None
-                    entry["updated_at"] = current_now
+                    prev_updated = entry.get("updated_at")
+                    entry["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
                     data["quota_groups"][qg_name] = entry
             if profile_id:
                 pid = _require_nonempty_str(profile_id, "profile_id")
@@ -311,7 +325,8 @@ def update_readiness(
         else:
             raise InvalidInput("unknown_readiness_event")
 
-        data["updated_at"] = current_now
+        prev_updated = data.get("updated_at")
+        data["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
         validate_readiness(data)
         write_json_atomic(path, data)
         return data

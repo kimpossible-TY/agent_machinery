@@ -192,6 +192,37 @@ def _build_initial_context(
     }
 
 
+def _candidate_route(cand):
+    return {"executor": cand.get("executor"), "model": cand.get("model"), "effort": cand.get("effort")}
+
+
+def _retain_matching_sessions(ctx, previous, current):
+    """Keep a resume session only when its executor/model/effort survives."""
+    prev = {c["id"]: _candidate_route(c) for c in previous or []
+            if isinstance(c, dict) and c.get("id")}
+    curr = {c["id"]: _candidate_route(c) for c in current or []
+            if isinstance(c, dict) and c.get("id")}
+    bound = ctx.get("resume_session_routes") or {}
+    kept = {}
+    for pid, sid in (ctx.get("resume_sessions") or {}).items():
+        if pid not in curr:
+            continue
+        expected = bound.get(pid, prev.get(pid))
+        if expected is not None and expected == curr[pid]:
+            kept[pid] = sid
+    ctx["resume_sessions"] = kept
+    ctx["resume_session_routes"] = {pid: curr[pid] for pid in kept}
+
+
+def _reusable_resume_session(ctx, cand):
+    sid = (ctx.get("resume_sessions") or {}).get(cand["id"])
+    if not sid:
+        return None
+    bound = (ctx.get("resume_session_routes") or {}).get(cand["id"])
+    if bound is not None and bound != _candidate_route(cand):
+        return None
+    return sid
+
 def _sqlite_family(path):
     return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")]
 
@@ -208,10 +239,15 @@ def _paths_conflict(candidate, sources):
     return False
 
 
-def _protect_selector_inputs(root, ctx):
+def _protect_selector_inputs(root, ctx, config=None):
     sources = [Path(ctx[key]) for key in ("catalog_path", "readiness_path", "selector_state_path",
                "decision_file", "plan_path", "acceptance_plan_path",
                "acceptance_results_path", "handoff_path", "selector_results_path") if ctx.get(key)]
+    # The runner's own SQLite database (and its -wal/-shm/-journal
+    # siblings, expanded by _paths_conflict) must never be a JSON output.
+    db_path = getattr(config, "db_path", None) or ctx.get("db_path")
+    if db_path:
+        sources.append(Path(db_path))
     for name in ("selector-input.json", "dispatch-candidates.json", "fixed-review-input.json",
                  "fixed-review-catalog.json", "resolved-catalog.json", "planning-catalog.json"):
         output = root / name
@@ -862,7 +898,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     try:
-        _protect_selector_inputs(rdir, ctx)
+        _protect_selector_inputs(rdir, ctx, config)
     except (ValueError, OSError, RuntimeError):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="selector_input_output_conflict",
                                  context=ctx, now=now)
@@ -1045,7 +1081,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     sel_input_path = rdir / "selector-input.json"
     sel_input = dict(ctx["selector_input"])
     try:
-        _protect_selector_inputs(rdir, ctx)
+        _protect_selector_inputs(rdir, ctx, config)
         write_json_atomic(sel_input_path, sel_input)
     except (ValueError, OSError):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="selector_input_write_failed",
@@ -1094,6 +1130,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
                 now=now,
             )
         selected = candidates[0]
+        _retain_matching_sessions(ctx, ctx.get("candidates") or [], candidates)
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
         ctx["assessment"] = {"spec_status": "not_evaluated", "review_only": True}
@@ -1173,6 +1210,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             order = {pid: i for i, pid in enumerate(sel_out.get("candidate_order", []))}
             candidates.sort(key=lambda c: order.get(c["id"], len(order)))
         ctx["assessment"] = sel_out.get("assessment", {})
+        _retain_matching_sessions(ctx, ctx.get("candidates") or [], candidates)
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = candidates.index(sel_out["selection"])
         return store.commit_step(
@@ -1626,7 +1664,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         local = [c for c in ctx["candidates"] if c["environment"] == "local"
                  and c["id"] not in ctx.get("disabled_profiles", []) + ctx.get("exhausted_workers", [])]
         try:
-            _protect_selector_inputs(rdir, ctx)
+            _protect_selector_inputs(rdir, ctx, config)
             write_json_atomic(packet_path, {
                 "preferred_worker": ctx.get("question_worker") or ctx.get("retry_worker"),
                 "task": dispatch_task, "candidates": local, "assessment": dispatch_assessment,
@@ -1692,7 +1730,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
         (exec_profile or {}).get("require_clean_commit")
     )
-    resume_sid = ctx.get("resume_sessions", {}).get(cand["id"])
+    resume_sid = _reusable_resume_session(ctx, cand)
     prompt = _build_worker_prompt(
         task,
         fix_feedback=ctx.get("fix_feedback"),
@@ -1733,6 +1771,9 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         sessions = dict(ctx.get("resume_sessions", {}))
         sessions[cand["id"]] = res.session_id
         ctx["resume_sessions"] = sessions
+        bound_routes = dict(ctx.get("resume_session_routes") or {})
+        bound_routes[cand["id"]] = _candidate_route(cand)
+        ctx["resume_session_routes"] = bound_routes
 
     attempt_rec = store.AttemptRecord(
         step_name="exec",
@@ -2528,7 +2569,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                      reason="verifier_selector_failed", context=ctx, now=now)
         output = _run_dir(config, run_id) / "fixed-review-input.json"
         try:
-            _protect_selector_inputs(output.parent, ctx)
+            _protect_selector_inputs(output.parent, ctx, config)
             write_json_atomic(output, catalog)
         except (ValueError, OSError):
             return store.commit_step(conn, run_id, next_state="BLOCKED",

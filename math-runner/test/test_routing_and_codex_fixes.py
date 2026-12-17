@@ -334,6 +334,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual((root / package / "readiness_schema.py").read_bytes(),
                              (root / "model-selector/src/model_selector/readiness_schema.py").read_bytes())
             self.assertEqual((root / package / "catalog_schema.py").read_bytes(), source)
+        self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
+                         (root / "runner/src/omb_runner/process_groups.py").read_bytes())
 
     def test_direct_profiles_separate_auth_but_share_quota(self):
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
@@ -503,6 +505,53 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         sample["profiles"][0]["capability_tier"] = 2
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1501), (None, None))
+
+    def test_explicit_reassignment_drops_session_bound_to_old_route(self):
+        from math_runner import state_machine as sm
+
+        old = {"id": "p1", "executor": "codex", "model": "gpt-sol", "effort": "high", "quota_group": "g"}
+        reassigned = dict(old, executor="agy", model="gemini-neon")
+        ctx = {"candidates": [old], "deferred_candidates": [],
+               "resume_sessions": {"p1": "codex-session"}}
+        captured = {}
+
+        def fake_commit(conn, run_id, **kwargs):
+            captured.update(kwargs)
+            return {"context": kwargs.get("context")}
+
+        routing = {"status": "assigned", "routing_mode": "cli",
+                   "candidates": [reassigned], "deferred_candidates": [], "candidate_order": ["p1"]}
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        run = {"run_id": "r1", "target_file": str(self.case_dir / "main.typ"),
+               "context": {**ctx, "scope": {},
+                           "routing_request": {}, "runtime_cooldowns": {}}}
+        with mock.patch.object(sm.selector, "resolve_routing_candidates", return_value=routing), \
+             mock.patch.object(sm.store, "next_attempt_number", return_value=1), \
+             mock.patch.object(sm.store, "commit_step", side_effect=fake_commit):
+            sm._handle_scope_validated(None, cfg, run, lambda: 1000)
+        self.assertEqual(captured["context"]["resume_sessions"], {})
+
+        # Same route reassignment keeps the session.
+        ctx2 = {"candidates": [old], "deferred_candidates": [],
+                "resume_sessions": {"p1": "codex-session"}, "scope": {},
+                "routing_request": {}, "runtime_cooldowns": {}}
+        run2 = {"run_id": "r1", "target_file": str(self.case_dir / "main.typ"), "context": ctx2}
+        routing2 = dict(routing, candidates=[dict(old)])
+        with mock.patch.object(sm.selector, "resolve_routing_candidates", return_value=routing2), \
+             mock.patch.object(sm.store, "next_attempt_number", return_value=1), \
+             mock.patch.object(sm.store, "commit_step", side_effect=fake_commit):
+            sm._handle_scope_validated(None, cfg, run2, lambda: 1000)
+        self.assertEqual(captured["context"]["resume_sessions"], {"p1": "codex-session"})
+
+    def test_reusable_session_requires_matching_bound_route(self):
+        from math_runner.state_machine import _reusable_resume_session
+
+        cand = {"id": "p1", "executor": "agy", "model": "gemini-neon", "effort": "high"}
+        ctx = {"resume_sessions": {"p1": "codex-session"},
+               "resume_session_routes": {"p1": {"executor": "codex", "model": "gpt-sol", "effort": "high"}}}
+        self.assertIsNone(_reusable_resume_session(ctx, cand))
+        ctx["resume_session_routes"]["p1"] = {"executor": "agy", "model": "gemini-neon", "effort": "high"}
+        self.assertEqual(_reusable_resume_session(ctx, cand), "codex-session")
 
     def test_resume_refreshes_recovered_default_and_migrates_catalogless_sol(self):
         from math_runner.state_machine import _refresh_default_candidates

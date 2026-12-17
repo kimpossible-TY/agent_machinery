@@ -225,7 +225,7 @@ def _run_gui_design(
         f"- Title: {task.get('title')}",
         f"- Goal: {task.get('goal')}",
         f"- Revision SHA: {run['current_sha']}",
-        f"- Changed files ({len(changed_files)}): {', '.join(changed_files[:30]) or '(working tree snapshot)'}",
+        f"- Changed files ({len(changed_files)}): {', '.join(_pkg().escape_paths(changed_files[:30])) or '(working tree snapshot)'}",
     ]
     if launch_cmd:
         prompt_lines.extend(["", "## Isolated Launch Command (if additional state captures are needed)", f"- `{launch_cmd}`"])

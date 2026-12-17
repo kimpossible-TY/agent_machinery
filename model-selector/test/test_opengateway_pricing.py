@@ -174,6 +174,17 @@ class OpenGatewayPricingTests(unittest.TestCase):
             load_or_refresh_pricing(Path("prices"), now=1001)
             fetch.assert_called_once()
 
+    def test_symlink_cache_path_is_rejected_before_any_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "pricing.json"
+            target.write_text("{}", encoding="utf-8")
+            link = Path(directory) / "link.json"
+            link.symlink_to(target)
+            with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+                with self.assertRaises(ValueError):
+                    load_or_refresh_pricing(link, force_refresh=True)
+            fetch.assert_not_called()
+
     def test_cache_invalidates_on_until_expiry_and_fails_safe_offline(self):
         snap = {
             "schema_version": 1,

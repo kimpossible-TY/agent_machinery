@@ -54,16 +54,22 @@ def _overflow_progress(stream, size, parent, final):
                 event = _object(json.loads(line))
             except (ValueError, UnicodeError, RecursionError):
                 continue
-            if event.get("type") == "step_start" and isinstance(event.get("sessionID"), str):
-                parent = event["sessionID"]
-                for sid, text in pre_start:
-                    if sid in (None, parent):
+            sid = extract_session_id_from_obj(event)
+            if event.get("type") == "step_start" and sid:
+                parent = sid
+                for esid, text in pre_start:
+                    if esid in (None, parent):
                         result.provider_error = ((result.provider_error or "") + "\n" + text)[-65536:]
                 break
             if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
-                pre_start.append((event.get("sessionID"), json.dumps(event, ensure_ascii=False)))
+                pre_start.append((sid, json.dumps(event, ensure_ascii=False)))
     if not parent:
-        # Without a parent identity, a child failure cannot authorize a quota pause.
+        # No step_start in the opening window: startup diagnostics are
+        # preserved like worker_output does (shared attribution rule).
+        # Events carrying another session id are still never promoted
+        # once a parent is known; here none was ever established.
+        if pre_start:
+            result.provider_error = "\n".join(text for _, text in pre_start)[-65536:]
         return result
     start = max(0, size - window)
     stream.seek(start)
@@ -72,7 +78,7 @@ def _overflow_progress(stream, size, parent, final):
             event = _object(json.loads(line))
         except (ValueError, UnicodeError, RecursionError):
             continue
-        if parent and event.get("sessionID") not in (None, parent):
+        if parent and extract_session_id_from_obj(event) not in (None, parent):
             continue
         if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
@@ -113,7 +119,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
             if not isinstance(event, dict):
                 invalid_stream = True
                 continue
-            kind, sid = event.get("type"), event.get("sessionID")
+            kind, sid = event.get("type"), extract_session_id_from_obj(event)
             diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
             established = bool(progress.session_id)
             if not established and kind == "step_start" and isinstance(sid, str):
@@ -209,9 +215,14 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                 message_id = None
                 part_id = None
     if not progress.session_id and not progress.provider_error:
-        anonymous = [text for esid, text in pre_parent_errors if esid is None]
-        if anonymous:
-            progress.provider_error = "\n".join(anonymous)[-65536:]
+        # Shared startup-attribution rule (see worker_output): when no
+        # step_start ever establishes a parent session, diagnostics that
+        # preceded it cannot be child-session failures (children only
+        # exist after a parent step starts), so the buffered startup
+        # failures are the provider error. Once a parent is established,
+        # child-session diagnostics are excluded by exact id above.
+        if pre_parent_errors:
+            progress.provider_error = "\n".join(text for _, text in pre_parent_errors)[-65536:]
     if invalid_stream:
         return OpenCodeReviewProgress(provider_error=progress.provider_error)
     return progress

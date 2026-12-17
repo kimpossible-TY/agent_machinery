@@ -7,12 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import selectors
 import time
 
 from .config import RunnerConfig
+from .process_groups import terminate_process_group, wait_for_process_group
 from .selector_transport import _run_json_tool, _selector_env
 from . import repo_profile
 
@@ -453,43 +453,14 @@ def run_verification_command(
             start_new_session=True,
         )
 
-        def wait_group(deadline):
-            # The group outlives its leader when the command backgrounds work.
-            while True:
-                proc.poll()
-                try:
-                    os.killpg(proc.pid, 0)
-                except ProcessLookupError:
-                    return True
-                except PermissionError:
-                    # Darwin may deny a probe while the group is being reaped.
-                    # Do not turn that into a successful verification.
-                    pass
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                time.sleep(min(0.05, remaining))
-
+        # Shared policy (process_groups): the group outlives its leader
+        # when the command backgrounds work, so wait for group exit too.
         deadline = time.monotonic() + timeout_sec
         try:
             code = proc.wait(timeout=timeout_sec)
-            if wait_group(deadline):
+            if wait_for_process_group(proc, deadline):
                 return code, False
         except subprocess.TimeoutExpired:
             pass
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                break
-            except PermissionError:
-                if proc.poll() is None:
-                    proc.kill()
-                break
-            if wait_group(time.monotonic() + 5):
-                break
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        terminate_process_group(proc)
         return -1, True

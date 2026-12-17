@@ -85,6 +85,7 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
             ctx["candidates"] = [dict(default)]
             ctx["routing_migration"] = "catalogless_codex_default_6_2"
             ctx["resume_sessions"] = {}
+            ctx["resume_session_routes"] = {}
         return
     fresh = selector.resolve_routing_candidates(
         config, run_dir=run_dir,
@@ -108,16 +109,55 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     sessions = ctx.get("resume_sessions") or {}
     ctx["resume_sessions"] = {c["id"]: sessions[c["id"]] for c in active + deferred
                               if c in old and c["id"] in sessions}
+    routes = ctx.get("resume_session_routes") or {}
+    ctx["resume_session_routes"] = {c["id"]: routes[c["id"]] for c in active + deferred
+                                    if c in old and c["id"] in routes}
     ctx["candidate_order"] = fresh.get("candidate_order", [])
     ctx["candidates"] = active or deferred
     ctx["deferred_candidates"] = deferred if active else []
 
 
+def _candidate_route(cand):
+    return {"executor": cand.get("executor"), "model": cand.get("model"), "effort": cand.get("effort")}
+
+
+def _retain_matching_sessions(ctx, previous, current):
+    """Keep a resume session only when its route survives reassignment.
+
+    A profile id alone is not a session identity: the same id reassigned
+    to another executor/model must not inherit the old CLI session.
+    """
+    prev = {c["id"]: _candidate_route(c) for c in previous or []
+            if isinstance(c, dict) and c.get("id")}
+    curr = {c["id"]: _candidate_route(c) for c in current or []
+            if isinstance(c, dict) and c.get("id")}
+    bound = ctx.get("resume_session_routes") or {}
+    kept = {}
+    for pid, sid in (ctx.get("resume_sessions") or {}).items():
+        if pid not in curr:
+            continue
+        expected = bound.get(pid, prev.get(pid))
+        if expected is not None and expected == curr[pid]:
+            kept[pid] = sid
+    ctx["resume_sessions"] = kept
+    ctx["resume_session_routes"] = {pid: curr[pid] for pid in kept}
+
+
+def _reusable_resume_session(ctx, cand):
+    """Return the stored session only if it was bound to this exact route."""
+    sid = (ctx.get("resume_sessions") or {}).get(cand["id"])
+    if not sid:
+        return None
+    bound = (ctx.get("resume_session_routes") or {}).get(cand["id"])
+    if bound is not None and bound != _candidate_route(cand):
+        return None
+    return sid
+
+
 def _restore_legacy_cooldowns(ctx):
     if "runtime_cooldowns" in ctx:
         return
-    permanent = set(ctx.get("task_snapshot", {}).get("blocked_quota_groups", []))
-    groups = [g for g in ctx.get("blocked_quota_groups", []) if g not in permanent]
+    groups = list(ctx.get("blocked_quota_groups", []))
     resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
     from .readiness_schema import legacy_cooldowns
     ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, (ctx.get("routing_request") or {}).get("readiness_path"))
@@ -697,6 +737,11 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     ctx.pop("resolved_catalog_sha", None)
     r_status = routing.get("status")
     if r_status == "assigned":
+        _retain_matching_sessions(
+            ctx,
+            list(ctx.get("candidates") or []) + list(ctx.get("deferred_candidates") or []),
+            list(routing["candidates"]) + list(routing.get("deferred_candidates") or []),
+        )
         ctx.pop("prior_default_ids", None)
         ctx.pop("prior_default_routes", None)
         ctx["routing_mode"] = routing["routing_mode"]
@@ -924,11 +969,7 @@ def _execute_cli_with_boundary(
     ctx.pop("question_worker", None)
     ctx["last_dispatched_candidate"] = dict(cand)
     attempt = store.next_attempt_number(conn, run_id, step_name)
-    resume_sid = (
-        (ctx.get("resume_sessions") or {}).get(cand["id"])
-        if allow_session_resume
-        else None
-    )
+    resume_sid = _reusable_resume_session(ctx, cand) if allow_session_resume else None
 
     snapshot = capture_workspace_snapshot(
         repo_path,
@@ -965,6 +1006,9 @@ def _execute_cli_with_boundary(
         sessions = dict(ctx.get("resume_sessions") or {})
         sessions[cand["id"]] = res.session_id
         ctx["resume_sessions"] = sessions
+        bound_routes = dict(ctx.get("resume_session_routes") or {})
+        bound_routes[cand["id"]] = _candidate_route(cand)
+        ctx["resume_session_routes"] = bound_routes
 
     if not boundary.ok:
         ctx["boundary_violation"] = boundary.to_dict()

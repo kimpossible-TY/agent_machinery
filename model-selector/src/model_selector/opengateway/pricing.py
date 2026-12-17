@@ -204,6 +204,10 @@ def load_or_refresh_pricing(
     cached = load_pricing_cache(cache_path)
     if not force_refresh and is_cache_fresh(cached, current_now, tracked):
         return cached
+    if Path(cache_path).is_symlink():
+        # Refuse before any external fetch: write_atomic would reject
+        # this target only after the lookup already happened.
+        raise ValueError("pricing_cache_symlink_rejected")
     try:
         fresh = fetch_opengateway_pricing(now=current_now, ttl_sec=ttl_sec, url=url, timeout_sec=timeout_sec)
         if write_atomic is not None:

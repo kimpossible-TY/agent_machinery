@@ -85,6 +85,45 @@ IMPLEMENTER_REVIEW_CRITERIA: tuple[str, ...] = (
     "write_paths 밖이면 만들지 말고 필요한 테스트를 remaining_issues에 적는다.",
 )
 
+def escape_path_text(path: str) -> str:
+    """Render a Git path safely for JSON files and prompts.
+
+    Valid UTF-8 paths are returned unchanged. Paths whose bytes are not
+    valid UTF-8 (arriving here via surrogateescape) are escaped byte-wise
+    as ``\\xNN`` with backslashes doubled, so the result is pure ASCII
+    that standard JSON decoders and UTF-8 prompt encoders accept. The
+    original bytes recover as
+    ``escaped.encode("ascii").decode("unicode_escape").encode("latin-1")``.
+    """
+    raw = os.fsencode(path)
+    try:
+        if raw.decode("utf-8").encode("utf-8") == raw:
+            return path
+    except UnicodeDecodeError:
+        pass
+    out = []
+    for byte in raw:
+        if byte == 0x5C:
+            out.append("\\\\")
+        elif 0x20 <= byte < 0x7F:
+            out.append(chr(byte))
+        else:
+            out.append(f"\\x{byte:02x}")
+    return "".join(out)
+
+
+def escape_paths(paths) -> list[str]:
+    return [escape_path_text(path) for path in paths]
+
+
+def escape_nonutf8_text(text: str) -> str:
+    """Replace surrogateescape code points with \\xNN, keeping valid text."""
+    return "".join(
+        f"\\x{ord(char) - 0xDC00:02x}" if 0xDC80 <= ord(char) <= 0xDCFF else char
+        for char in text
+    )
+
+
 def _verifier_schema_hint() -> str:
     return (
         '{"role":"...","verdict":"pass"|"fail"|"blocked"|"unverified","findings":["..."],'
@@ -168,7 +207,7 @@ def _capture_diff_bundle(
 
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
     with _pkg().integrations.review_git_env(repo) as git_env:
-        diff_stat = diff("--stat").strip()
+        diff_stat = escape_nonutf8_text(diff("--stat").strip())
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
         _pkg().integrations.stream_git_diff(diff_command("--full-index"),
                                              lambda data: append(decoder.decode(data)), env=git_env)
@@ -181,7 +220,7 @@ def _capture_diff_bundle(
         if paths:
             names = [os.fsdecode(path) for path in paths.split(b"\0") if path]
             changed_files = list(dict.fromkeys(changed_files + names))
-            diff_stat += "\nStaged against HEAD: " + json.dumps(names, ensure_ascii=False)
+            diff_stat += "\nStaged against HEAD: " + json.dumps(escape_paths(names), ensure_ascii=False)
             append("\n\n=== STAGED AGAINST HEAD ===\n")
             decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
             _pkg().integrations.stream_git_diff(staged, lambda data: append(decoder.decode(data)), env=git_env)
@@ -247,7 +286,7 @@ def _capture_diff_bundle(
     inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = encoded[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", "ignore")
     changed_files = sorted(set(changed_files))
-    paths_bytes = json.dumps(changed_files, ensure_ascii=False, indent=2).encode("utf-8", "surrogateescape")
+    paths_bytes = json.dumps(escape_paths(changed_files), ensure_ascii=False, indent=2).encode("utf-8")
     paths_digest = hashlib.sha256(paths_bytes).hexdigest()
     paths_file = log_dir / f"changed-files-{scope}-{paths_digest}.json"
     write_bytes_atomic(paths_file, paths_bytes)

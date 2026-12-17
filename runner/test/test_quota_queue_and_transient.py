@@ -478,6 +478,40 @@ class MergeGateRegressionTests(unittest.TestCase):
         self.assertIsNone(read_review_progress(path, final=True).provider_error)
         self.assertIsNone(worker_output(path)[2])
 
+    def test_lone_startup_error_without_step_start_is_preserved_by_both_paths(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        path = self._write_events([
+            {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
+        ])
+        self.assertIn("429", read_review_progress(path, final=True).provider_error)
+        self.assertIn("429", worker_output(path)[2])
+
+    def test_child_error_with_sessionid_alias_is_not_attributed_to_parent(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        path = self._write_events([
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "error", "sessionId": "child", "message": "429 rate limited"},
+            {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m", "reason": "stop"}},
+        ])
+        self.assertIsNone(read_review_progress(path, final=True).provider_error)
+        self.assertIsNone(worker_output(path)[2])
+
+    def test_verifier_lone_429_startup_error_classifies_as_quota_not_nonzero(self):
+        script = _write_exec_script(
+            self.root / "fake-verifier-429",
+            """printf '%s\n' '{"type":"error","sessionID":"ses_parent","error":{"message":"429 Too Many Requests"}}'
+exit 1""",
+        )
+        req = CliRequest(
+            run_id="r-verifier-429", step_name="code-review-deep.finder1", repo_root=str(self.root),
+            executor="opencode", model="opencode/test", effort="default", prompt="review",
+            result_kind="verifier", require_final_report=True,
+        )
+        res = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "sv", opencode_bin=str(script)))
+        self.assertEqual(res.status, "quota_429")
+
     def test_single_error_envelope_preserves_provider_diagnostic(self):
         from omb_runner.adapters.opencode import worker_output
 
@@ -533,6 +567,18 @@ exit 1""",
         )
         res = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "s1", opencode_bin=str(script)))
         self.assertEqual(res.status, "quota_429")
+
+    def test_selector_outputs_protect_configured_db_path_and_sidecars(self):
+        run_dir = self.root / "run2"
+        run_dir.mkdir()
+        db_path = run_dir / "resolved-catalog.json"
+        cfg = RunnerConfig(state_dir=self.root / "state-db", db_path=db_path)
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, {}, cfg)
+        wal = Path(str(run_dir / "planning-catalog.json") + "-wal")
+        cfg_retry = RunnerConfig(state_dir=self.root / "state-db2", db_path=wal)
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, {}, cfg_retry)
 
     def test_selector_outputs_protect_results_and_sqlite_sidecars(self):
         run_dir = self.root / "run"

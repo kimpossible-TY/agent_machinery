@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -20,6 +19,8 @@ from typing import BinaryIO
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
 from .config import RunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
 TAIL_BYTES = 65536
 NICE_BIN = "/usr/bin/nice"
@@ -139,23 +140,6 @@ def _diagnostic_tail(path):
     return plain_diagnostics(data)
 
 
-def _wait_group(proc, timeout):
-    """Wait for the leader and all its writers within the same deadline."""
-    end = time.monotonic() + timeout
-    code = proc.wait(timeout=timeout)
-    while True:
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            return code
-        except PermissionError:
-            pass
-        left = end - time.monotonic()
-        if left <= 0:
-            raise subprocess.TimeoutExpired(proc.args, timeout)
-        time.sleep(min(left, 0.05))
-
-
 def plain_diagnostics(text: str) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
@@ -170,35 +154,6 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         if size > max_bytes:
             stream.seek(size - max_bytes)
         return stream.read(max_bytes).decode("utf-8", errors="replace")
-
-
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    # Both CLI and session export use start_new_session=True. A leader
-    # exiting on TERM does not imply that its descendants have stopped.
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            proc.poll()
-            break
-        except PermissionError:
-            if proc.poll() is None:
-                proc.kill()
-            break
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            proc.poll()
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                pass
-            time.sleep(0.05)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
@@ -560,7 +515,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    # Prompt builders escape non-UTF-8 paths to ASCII; the
+                    # surrogateescape fallback preserves any stray path
+                    # bytes instead of failing the spawn encoding.
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
@@ -656,8 +614,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
-            if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
-                if "error" in envelope or (exit_code != 0 and "message" in envelope):
+            if isinstance(envelope, dict) and "part" not in envelope:
+                if envelope.get("type") in ("error", "retry") or "error" in envelope or (exit_code != 0 and "message" in envelope):
                     progress.provider_error = json.dumps(envelope, ensure_ascii=False)
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)

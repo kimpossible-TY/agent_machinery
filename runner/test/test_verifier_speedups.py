@@ -256,6 +256,25 @@ class NonUtf8PathTests(unittest.TestCase):
         self.assertEqual(len(copied), 1)
         self.assertEqual(os.fsencode(copied[0][0]), os.path.join(os.fsencode(repo), bad_b))
 
+    def test_non_utf8_paths_are_escaped_recoverably_for_json_and_prompts(self):
+        import os
+
+        from omb_runner.verifiers.common import escape_path_text, escape_paths
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        escaped = escape_paths([bad, "good.py", "한국어.py"])
+        blob = json.dumps(escaped, ensure_ascii=False, indent=2).encode("utf-8")
+        decoded = json.loads(blob.decode("utf-8"))
+        self.assertEqual(decoded, escaped)
+        # Original bytes recover exactly from the escaped form.
+        recovered = decoded[0].encode("ascii").decode("unicode_escape").encode("latin-1")
+        self.assertEqual(recovered, b"bad-\xff.py")
+        # Prompt encoding must not fail on the escaped lists.
+        prompt = "files: " + json.dumps(escaped, ensure_ascii=False)
+        prompt.encode("utf-8")
+        self.assertEqual(escape_path_text("한국어.py"), "한국어.py")
+        self.assertEqual(escape_path_text("a\\b"), "a\\b")
+
 
 if __name__ == "__main__":
     unittest.main()
