@@ -139,6 +139,8 @@ def _build_initial_context(
     verification_specs: list[dict],
     authorize_live_gui: bool,
 ) -> dict:
+    if live_selector and decision_file:
+        raise RunnerError("--live-selector and --decision-file are mutually exclusive")
     return {
         "schema_version": 1,
         "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
@@ -2381,6 +2383,15 @@ def _verifier_resets(ctx, specs, now):
     return sorted(resets)
 
 
+def _runnable_verifiers(ctx, pending, now):
+    # A cooling optional specialist must not consume the only verifier slot.
+    # Keep it pending in the run so it can resume after runnable work.
+    waiting = [s for s in pending if not s.get("required", True)
+               and s.get("strategy") in ("egm-docs", "code-review-deep", "code-test-isolated")
+               and _verifier_resets(ctx, [s], now)]
+    return [s for s in pending if s not in waiting] or pending
+
+
 def _normalized_review_catalog(catalog, *, fixed_specs=()):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
@@ -2577,6 +2588,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                                      pause_reason="quota_exhausted", resume_after=min(resets), now=now)
         return store.commit_step(conn, run_id, next_state="BLOCKED",
                                  reason="verifying_no_unblocked_candidates", context=ctx, now=now)
+
+    pending = _runnable_verifiers(ctx, pending, now)
 
     parallel_specs = [
         s for s in pending

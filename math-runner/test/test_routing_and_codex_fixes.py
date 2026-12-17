@@ -73,6 +73,14 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_resume_cannot_mix_saved_decision_with_live_selector(self):
+        from math_runner import state_machine
+        run = {"state": "PAUSED_QUOTA", "context": {"routing_request": {"decision_file": "fixture.json"}}}
+        with mock.patch.object(state_machine.store, "load_run", return_value=run):
+            with self.assertRaisesRegex(state_machine.RunnerError, "decision-file"):
+                state_machine.resume_run(None, None, "paused", live_selector=True)
+
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("routing-codex")
         self.state_dir = self.case_dir / "state"

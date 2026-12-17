@@ -450,6 +450,8 @@ def start_run(
     authorized: bool = False,
     now_fn=time.time,
 ) -> dict[str, Any]:
+    if live_selector and decision_file:
+        raise RunnerError("--live-selector and --decision-file are mutually exclusive")
     if prompt_text and prompt_file:
         raise RunnerError("Specify at most one of --prompt and --prompt-file")
     if max_retries < 0:
@@ -2599,6 +2601,8 @@ def resume_run(
         rreq["cli"] = None
     if readiness_path is not None:
         rreq["readiness_path"] = str(Path(readiness_path).absolute())
+    if (live_selector or rreq.get("live_selector")) and rreq.get("decision_file"):
+        raise RunnerError("--live-selector conflicts with the saved --decision-file")
     if live_selector:
         rreq["live_selector"] = True
         rreq["cli"] = None

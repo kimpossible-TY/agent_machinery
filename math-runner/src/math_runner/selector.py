@@ -103,6 +103,8 @@ def recommend_model(
     runtime_cooldowns: dict[str, int] | None = None,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
+    if live and decision_file:
+        return 2, None, "--live-selector and --decision-file are mutually exclusive"
     argv = [
         config.python_bin,
         "-B",
@@ -578,6 +580,8 @@ def resolve_routing_candidates(
     responses (and never mutates the caller's `routing_request`), while keeping each candidate's
     profile/default `effort` intact when `effort` is `None`.
     """
+    if live_selector and decision_file:
+        return {"status": "error", "error": "--live-selector and --decision-file are mutually exclusive"}
     explicit_effort = extract_explicit_effort({"effort": effort})
     # 1. Direct interactive CLI selection (`--cli codex|agy|opencode [--model ...]`)
     if cli:

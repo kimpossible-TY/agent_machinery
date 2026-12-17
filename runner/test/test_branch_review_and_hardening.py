@@ -117,9 +117,12 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             (repo / "added.py").write_text("staged")
             _git(repo, "add", "added.py")
             (repo / "added.py").write_text("unstaged")
+            (repo / "intent.py").write_text("intent")
+            _git(repo, "add", "-N", "intent.py")
             try:
                 verifiers._create_isolated_worktree(repo, mirror, base)
-                self.assertEqual(_git(repo, "write-tree").stdout, _git(mirror, "write-tree").stdout)
+                for args in (("write-tree",), ("ls-files", "--stage"), ("diff", "--cached"), ("diff",)):
+                    self.assertEqual(_git(repo, *args).stdout, _git(mirror, *args).stdout)
                 self.assertEqual(_git(mirror, "show", ":added.py").stdout, "staged")
                 self.assertEqual((mirror / "added.py").read_text(), "unstaged")
             finally:

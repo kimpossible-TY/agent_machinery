@@ -1,4 +1,6 @@
 """Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-background`, `gui-live`, `gui-external`, `gui-design`)."""
+import logging
+
 from ..adapters import CliRequest
 from ..catalog_schema import write_bytes_atomic
 from .common import report_directory
@@ -104,10 +106,13 @@ def run_specialized_verifier(
             snapshot = report_directory(root, run, spec)
             for name in files:
                 source, latest = snapshot / name, root / "reports" / name
-                if source.is_file():
-                    write_bytes_atomic(latest, source.read_bytes())
-                else:
-                    latest.unlink(missing_ok=True)
+                try:
+                    if source.is_file():
+                        write_bytes_atomic(latest, source.read_bytes())
+                    else:
+                        latest.unlink(missing_ok=True)
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).warning("Cannot refresh dashboard copy %s: %s", name, exc)
         return outcome
     if strategy == "gui-external":
         return _run_gui_external(config, run, ctx, spec)
