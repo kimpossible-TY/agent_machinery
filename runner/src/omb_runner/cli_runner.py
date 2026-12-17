@@ -634,7 +634,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         session_id = parent or session_id
         plain = stdout_tail if not parent and "{" not in stdout_tail else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
-        if failure:
+        if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None
     else:
         session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)

@@ -71,7 +71,8 @@ class OpencodeAdapter:
 
         parent = req.resume_session_id or next(
             (extract_session_id_from_obj(obj) for obj in objs if obj.get("type") == "step_start"), None)
-        if parent:
+        if parent and not (isinstance(whole, dict) and not extract_session_id_from_obj(whole)
+                           and not whole.get("type") and "structured_output" in whole):
             objs = [obj for obj in objs if extract_session_id_from_obj(obj) == parent]
             session_id = parent
         text_by_msg: dict[str, list[str]] = {}
@@ -129,9 +130,25 @@ def worker_output(path, resume_id=None, *, failed=False):
                     return parent or sid, "", text
                 return parent or sid, text, None
             stream.seek(0)
-        while raw := stream.readline(limit):
+        # Read the session header and recent messages even for multi-GB logs.
+        end = path.stat().st_size
+        skipped = False
+        while stream.tell() < end:
+            if not skipped and end > 4 * limit and stream.tell() >= limit:
+                stream.seek(end - 2 * limit)
+                skipped = True
+                retained.clear()
+                size = 0
+                # Discard the partial first record in the tail.
+                while (chunk := stream.readline(limit)) and not chunk.endswith(b"\n") and stream.tell() < end:
+                    pass
+            raw = stream.readline(limit)
+            if not raw:
+                break
             if len(raw) == limit and not raw.endswith(b"\n"):
-                while raw and not raw.endswith(b"\n"):
+                if not skipped and end > 4 * limit:
+                    continue
+                while raw and not raw.endswith(b"\n") and stream.tell() < end:
                     raw = stream.readline(limit)
                 continue
             try:
@@ -149,7 +166,10 @@ def worker_output(path, resume_id=None, *, failed=False):
             if kind == "step_start":
                 failure = None
             if kind in ("error", "retry") or (not kind and event.get("error")):
+                retained.clear()
+                size = 0
                 failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
+                continue
             if parent:
                 retained.append(raw)
                 size += len(raw)

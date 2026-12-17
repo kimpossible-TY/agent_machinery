@@ -99,9 +99,9 @@ def run_specialized_verifier(
         verify, default_role, files = report_strategies[strategy]
         outcome = verify(conn, config, run, ctx, spec, pick_candidate_fn=pick_candidate_fn,
                          next_attempt_fn=next_attempt_fn, now_fn=now_fn)
-        # Keep legacy dashboard paths for default roles. Evidence always points
+        # Keep legacy dashboard paths for default roles and isolated tests. Evidence always points
         # to the role-specific snapshot, never to the latest display copy.
-        if outcome[1] == "done" and spec["role"] == default_role:
+        if outcome[1] == "done" and (spec["role"] == default_role or strategy == "code-test-isolated"):
             root = config.state_dir / "runs" / run["run_id"]
             snapshot = report_directory(root, run, spec)
             for name in files:

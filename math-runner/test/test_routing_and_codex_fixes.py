@@ -91,6 +91,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             req = CliRequest(run_id="r", step_name="work", repo_root=directory, executor="opencode",
                              model="opencode/test", effort="default", prompt="test")
             self.assertEqual(OpencodeAdapter().parse_output(req, output, None), ("parent", result))
+            from dataclasses import replace
+            resumed = replace(req, resume_session_id="parent")
+            envelope = json.dumps({"structured_output": result})
+            self.assertEqual(OpencodeAdapter().parse_output(resumed, envelope, None)[1], result)
+            events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
+            path.write_text("\n".join(json.dumps(event) for event in events))
+            self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])

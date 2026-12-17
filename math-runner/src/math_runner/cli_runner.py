@@ -220,6 +220,8 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     if req.executor == "opencode" and exit_code != 0:
         plain = combined_tail if not parent and "{" not in combined_tail else ""
         combined_tail = (failure or plain) + "\n" + stderr_tail
+    if exit_code == 0 and structured is not None:
+        failure = None
     if failure and exit_code == 0:
         combined_tail = failure
         structured = None
