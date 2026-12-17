@@ -239,7 +239,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
-        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog) == "math"):
+        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog)):
             cooling = _deadlines(readiness, catalog["profiles"], now)
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)

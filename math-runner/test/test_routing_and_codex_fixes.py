@@ -635,6 +635,25 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
 
+    def test_legacy_unknown_primary_cooldown_preserves_assigned_api_peer(self):
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        primary = sample["profiles"][0]
+        primary["availability"] = "unknown"
+        sample["profiles"] = [primary, dict(primary, id="paid", quota_group="api",
+                                            fallback_only=True, availability="available")]
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        timers = {primary["quota_group"]: 1200}
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                         has_authoring_prompt=False, catalog_path=str(path), now=1000,
+                                         runtime_cooldowns=timers)
+        self.assertEqual(ctx["candidates"][0]["id"], "paid")
+        ctx.update(routing_request={"catalog_path": str(path)}, runtime_cooldowns=timers)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[1]["id"], "paid")
+
     def test_partial_legacy_profiles_are_rechecked_against_current_catalog(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 

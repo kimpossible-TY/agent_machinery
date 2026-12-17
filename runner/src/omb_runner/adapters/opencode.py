@@ -56,6 +56,9 @@ def _overflow_progress(stream, size, parent, final):
             if event.get("type") == "step_start" and isinstance(event.get("sessionID"), str):
                 parent = event["sessionID"]
                 break
+    if not parent:
+        # Without a parent identity, a child failure cannot authorize a quota pause.
+        return result
     start = max(0, size - window)
     stream.seek(start)
     for line in stream.read(size - start).split(b"\n")[int(bool(start)):]:

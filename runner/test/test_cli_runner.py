@@ -44,6 +44,13 @@ class CliRunnerTests(unittest.TestCase):
             self.assertIsNone(progress.report)
             self.assertIsNone(read_review_progress(path).provider_error)
 
+    def test_overflow_without_parent_ignores_child_quota(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        with tempfile.TemporaryDirectory() as root, patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+            path = Path(root) / "log"
+            path.write_text(json.dumps({"type": "error", "sessionID": "child", "message": "429"}))
+            self.assertIsNone(read_review_progress(path, final=True).provider_error)
+
     def test_overflow_only_recovers_parent_provider_error(self):
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root:
