@@ -12,7 +12,7 @@ from .catalog_schema import InvalidInput, write_json_atomic
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
 VALID_VERIFIERS = ("operator", "live_probe")
-PROFILE_ALLOWED_KEYS = frozenset({"availability", "verified_by", "verified_at", "blocked_until", "last_error_code", "availability_changed_at"})
+PROFILE_ALLOWED_KEYS = frozenset({"availability", "verified_by", "verified_at", "blocked_until", "last_error_code", "availability_changed_at", "availability_seq"})
 QUOTA_GROUP_ALLOWED_KEYS = frozenset({"blocked_until", "reason", "updated_at", "source_run_id"})
 ROOT_ALLOWED_KEYS = frozenset({"schema_version", "updated_at", "profiles", "quota_groups"})
 
@@ -105,6 +105,9 @@ def validate_readiness(data: dict) -> dict:
         changed_at = entry.get("availability_changed_at")
         if changed_at is not None:
             _require_nonneg_int(changed_at, "availability_changed_at")
+        seq = entry.get("availability_seq")
+        if seq is not None:
+            _require_nonneg_int(seq, "availability_seq")
         if availability == "available":
             if verified_by not in VALID_VERIFIERS or type(verified_at) is not int or verified_at < 0:
                 raise InvalidInput("unverified_available_promotion")
@@ -161,7 +164,7 @@ def with_cooldowns(readiness, groups, now):
 
 def apply_readiness(resolved, readiness, current_now):
     """Overlay validated availability and active timers on a catalog copy."""
-    canonical = json.dumps(readiness, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    canonical = json.dumps(readiness, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
     r_sha = hashlib.sha256(canonical).hexdigest()[:12]
     resolved["version"] = f"{resolved.get('version', 'unspecified')}+readiness:{r_sha}"
 
@@ -180,8 +183,46 @@ def apply_readiness(resolved, readiness, current_now):
         profile["availability"] = eff
 
 
+def profile_availability_seq(path, profile_id):
+    """Current availability sequence for a profile, or None if unreadable."""
+    try:
+        row = load_readiness(Path(path))["profiles"].get(profile_id, {})
+    except (OSError, ValueError):
+        return None
+    seq = row.get("availability_seq")
+    return seq if type(seq) is int else None
+
+
+def note_auth_failure(ctx, path, profile_id, failed_at):
+    """Record an auth failure and the availability seq it produced.
+
+    Called after the ``auth_error`` readiness write, so the captured seq
+    is the failure's own event position: only a later availability write
+    (higher seq) can restore the profile on resume, even within the
+    same wall-clock second.
+    """
+    ctx.setdefault("auth_failed_at", {})[profile_id] = failed_at
+    seqs = ctx.setdefault("auth_failed_seq", {})
+    seq = profile_availability_seq(path, profile_id) if path else None
+    if seq is None:
+        seqs.pop(profile_id, None)
+    else:
+        seqs[profile_id] = seq
+
+
 def restore_verified_profiles(ctx, path, now):
-    """Lift only auth exclusions with newer, explicit verification evidence."""
+    """Lift only auth exclusions with newer, explicit verification evidence.
+
+    Event order, not just wall-clock seconds, decides: when the runner
+    recorded the profile's ``availability_seq`` at auth-failure time, a
+    shared row is restored only if a later availability write (higher
+    seq) made it available -- this orders a same-second re-verification
+    after the failure and a same-second failure after an earlier
+    verification correctly. Contexts without a recorded seq (legacy
+    rows / manually built contexts) fall back to timestamps, where a
+    same-second re-verification counts because the shared row being
+    ``available`` means the verification was the last write.
+    """
     failures = ctx.get("auth_failed_at", {})
     if not path or not failures:
         return
@@ -189,11 +230,24 @@ def restore_verified_profiles(ctx, path, now):
         profiles = load_readiness(Path(path))["profiles"]
     except (OSError, ValueError):
         return
+    seqs = ctx.get("auth_failed_seq") or {}
     for pid, failed in list(failures.items()):
         row = profiles.get(pid, {})
-        if row.get("availability") == "available" and failed < row["verified_at"] <= now:
+        if row.get("availability") != "available":
+            continue
+        verified_at = row.get("verified_at")
+        if type(verified_at) is not int or verified_at > now:
+            continue
+        failed_seq, row_seq = seqs.get(pid), row.get("availability_seq")
+        if type(failed_seq) is int and type(row_seq) is int:
+            restored = row_seq > failed_seq
+        else:
+            restored = failed <= verified_at
+        if restored:
             ctx["disabled_profiles"] = [p for p in ctx.get("disabled_profiles", []) if p != pid]
             del failures[pid]
+            if pid in seqs:
+                del seqs[pid]
 
 
 def legacy_cooldowns(groups, resets, path):
@@ -299,6 +353,8 @@ def update_readiness(
                 existing_p["verified_by"] = None
                 existing_p["verified_at"] = None
                 existing_p["availability_changed_at"] = current_now
+                prev_seq = existing_p.get("availability_seq")
+                existing_p["availability_seq"] = prev_seq + 1 if type(prev_seq) is int else 1
                 existing_p["last_error_code"] = reason_code
                 data["profiles"][pid] = existing_p
 
@@ -323,6 +379,8 @@ def update_readiness(
             else:
                 existing_p["availability"] = availability
                 existing_p["availability_changed_at"] = current_now
+                prev_seq = existing_p.get("availability_seq")
+                existing_p["availability_seq"] = prev_seq + 1 if type(prev_seq) is int else 1
             if existing_p is not None and availability == "available":
                 existing_p["verified_by"] = verified_by
                 existing_p["verified_at"] = current_now

@@ -394,7 +394,7 @@ def _run_code_test_isolated(
                     "product_source_immutability=VIOLATED",
                     f"task_id={run['task_id']}",
                     f"revision={run['base_sha']}..{run['current_sha']}",
-                    f"illegal_product_changes={json.dumps(illegal_product_changes, ensure_ascii=False)}",
+                    f"illegal_product_changes={json.dumps(_pkg().escape_paths(illegal_product_changes), ensure_ascii=False)}",
                     "",
                     "The isolated Code Tester modified files outside allowed test_paths. Results are rejected.",
                 ]) + "\n",
@@ -403,7 +403,7 @@ def _run_code_test_isolated(
             results[role] = {
                 "role": role,
                 "verdict": "unverified",
-                "findings": [f"tester_modified_product_source: {', '.join(illegal_product_changes)}"],
+                "findings": [f"tester_modified_product_source: {', '.join(_pkg().escape_paths(illegal_product_changes))}"],
                 "checked_sha": run["current_sha"],
                 "evidence": [str(report_path)],
                 "unverified_items": [f"{role}:source_immutability"],
@@ -574,7 +574,7 @@ def _run_code_test_isolated(
             f"diff_chars={diff_bundle['total_chars']}",
             f"changed_files_count={len(changed_files)}",
             f"verdict={final_verdict}",
-            f"tester_test_files={json.dumps(tester_test_changes, ensure_ascii=False)}",
+            f"tester_test_files={json.dumps(_pkg().escape_paths(tester_test_changes), ensure_ascii=False)}",
             f"test_patch_path={str(patch_path) if patch_written else 'none'}",
             "",
             "## Deterministic Re-execution Results",
@@ -591,7 +591,7 @@ def _run_code_test_isolated(
         if unverified_items:
             report_lines.extend(["", "## Unverified Items"])
             report_lines.extend([f"- {u}" for u in unverified_items])
-        report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+        report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
 
         results[role] = {
             "role": role,

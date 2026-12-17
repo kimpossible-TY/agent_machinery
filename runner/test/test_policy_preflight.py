@@ -659,6 +659,26 @@ class PolicyPreflightTests(unittest.TestCase):
             restore_verified_profiles(ctx, path, 1300)
             self.assertEqual(ctx["disabled_profiles"], expected)
 
+    def test_same_second_reverification_restores_by_event_order(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "same-second.json"
+        update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        ctx = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx, path, "peer", 1000)
+        # Operator re-verifies in the same wall-clock second, after the failure.
+        update_readiness(path, event="set-availability", profile_id="peer",
+                         availability="available", verified_by="operator", now=1000)
+        restore_verified_profiles(ctx, path, 1000)
+        self.assertEqual(ctx["disabled_profiles"], [])
+        self.assertEqual(ctx["auth_failed_at"], {})
+        # Opposite order: verification before the failure (failure write did
+        # not land) must not be restored by the equal timestamp alone.
+        ctx2 = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx2, path, "peer", 1000)  # captures the verify seq
+        restore_verified_profiles(ctx2, path, 1000)
+        self.assertEqual(ctx2["disabled_profiles"], ["peer"])
+
     def test_legacy_timers_keep_explicit_blocks(self):
         ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],
                "task_snapshot": {"blocked_quota_groups": ["never"]}}

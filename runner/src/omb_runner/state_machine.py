@@ -2800,8 +2800,16 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     if p not in disabled_profiles:
                         disabled_profiles.append(p)
                 failures = ctx.setdefault("auth_failed_at", {})
+                failed_seqs = ctx.setdefault("auth_failed_seq", {})
                 for pid, failed in local_ctx.get("auth_failed_at", {}).items():
+                    take_seq = failed >= failures.get(pid, 0)
                     failures[pid] = max(failures.get(pid, 0), failed)
+                    if take_seq:
+                        local_seq = (local_ctx.get("auth_failed_seq") or {}).get(pid)
+                        if type(local_seq) is int:
+                            failed_seqs[pid] = local_seq
+                        else:
+                            failed_seqs.pop(pid, None)
                 timers = ctx.setdefault("runtime_cooldowns", {})
                 for group, until in local_ctx.get("runtime_cooldowns", {}).items():
                     timers[group] = max(timers.get(group, 0), until)

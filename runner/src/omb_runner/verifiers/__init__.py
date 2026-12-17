@@ -48,6 +48,7 @@ from .common import (
     _run_fresh_verifier_cli,
     _snapshot_worktree_files,
     _verifier_schema_hint,
+    escape_nonutf8_text,
     escape_path_text,
     escape_paths,
 )

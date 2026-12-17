@@ -47,6 +47,23 @@ def _is_diagnostic_event(event, *, failed=False) -> bool:
     )
 
 
+def classify_single_envelope(envelope, *, failed=False) -> str:
+    """Classify a lone JSON envelope with the JSONL stream rules.
+
+    Returns ``diagnostic`` (provider error), ``incomplete`` (a lone
+    stream-typed event, which by itself has no step_finish-completed
+    message) or ``legacy`` (a typeless single-object response, the
+    pre-streaming format). A typeless envelope whose ``error`` field is
+    null is *not* a diagnostic: the shared predicate treats only a
+    truthy error as failure, exactly as in the JSONL path.
+    """
+    if _is_diagnostic_event(envelope, failed=failed):
+        return "diagnostic"
+    if envelope.get("type"):
+        return "incomplete"
+    return "legacy"
+
+
 EGM_EVENT_LIMIT = 8 * 1024 * 1024
 EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
@@ -123,6 +140,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
             if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
+            if not line.strip():
+                continue
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError, RecursionError):
@@ -601,10 +620,13 @@ def worker_output(path, resume_id=None, *, failed=False):
             if isinstance(envelope, dict):
                 sid = extract_session_id_from_obj(envelope)
                 if not parent and envelope.get("type") and (sid or envelope.get("part")):
-                    if envelope.get("type") == "step_start":
-                        return sid, "", None
                     if envelope.get("type") in ("error", "retry") or envelope.get("error"):
                         return sid, "", data.decode("utf-8", "replace")
+                    # A lone step_start establishes the parent but proves
+                    # nothing completed; other lone typed events cannot
+                    # establish a parent at all.
+                    if envelope.get("type") == "step_start":
+                        return sid, "", "OpenCode log incomplete or over limit"
                     return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
                     return parent, "", None
@@ -612,18 +634,17 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if _is_diagnostic_event(envelope, failed=failed):
                     return parent or sid, "", text
                 # A lone stream-typed envelope must meet the same
-                # completion condition as the JSONL path below: a text
-                # event without its step_finish is incomplete, never a
-                # finished response (even on exit 0 / resumed sessions).
-                # Typeless envelopes keep the legacy single-object path.
-                if envelope.get("type") == "text":
+                # completion condition as the JSONL path below: any
+                # stream event without its step_finish is incomplete,
+                # never a finished response (even on exit 0 / resumed
+                # sessions). Typeless envelopes keep the legacy path.
+                if envelope.get("type") in ("text", "step_start", "tool_use", "step_finish"):
                     return parent or sid, "", "OpenCode log incomplete or over limit"
-                if envelope.get("type") in ("step_start", "tool_use", "step_finish"):
-                    return parent or sid, "", None
                 return parent or sid, text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
+        stream_started = False
         current_mid = None
         current_pid = None
         finished = False
@@ -645,6 +666,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                 incomplete = incomplete or not _child_prefix(raw, parent)
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(min(limit, end - stream.tell()))
+                continue
+            if not raw.strip():
                 continue
             try:
                 event = json.loads(raw)
@@ -679,6 +702,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             if parent and sid != parent and (sid or not diagnostic):
                 continue
+            if kind in ("step_start", "tool_use", "text", "step_finish"):
+                stream_started = True
             if kind in ("step_start", "tool_use", "text") or diagnostic:
                 finished = False
             if kind == "step_start":
@@ -706,12 +731,17 @@ def worker_output(path, resume_id=None, *, failed=False):
             part = event.get("part")
             if kind == "step_finish":
                 finish = part if isinstance(part, dict) else event
-                finished = (finish.get("reason") == "stop" and current_mid is not None
-                            and (finish.get("messageID") or event.get("messageID") or "_default") == current_mid)
+                # step_finish(stop) completes the step: it must match the
+                # tracked message when one is known, and a finish with no
+                # tracked message (tool-only/empty step) still completes.
+                finished = (finish.get("reason") == "stop"
+                            and (current_mid is None
+                                 or (finish.get("messageID") or event.get("messageID") or "_default") == current_mid))
                 continue
             if kind == "tool_use":
                 retained.clear()
-                current_mid = None
+                tool_part = part if isinstance(part, dict) else event
+                current_mid = tool_part.get("messageID") or event.get("messageID") or None
                 current_pid = None
                 size = 0
                 continue
@@ -736,6 +766,6 @@ def worker_output(path, resume_id=None, *, failed=False):
         # Child events after a parent step_start are handled above and
         # remain excluded.
         failure = "\n".join(t for _, t in pre_parent_errors)[-limit:]
-    if incomplete or size > limit or (current_mid is not None and not finished):
+    if incomplete or size > limit or (stream_started and not finished) or (current_mid is not None and not finished):
         return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

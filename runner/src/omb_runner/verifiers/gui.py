@@ -156,7 +156,7 @@ def _prepare_bound_acceptance_plan(
 
     if needs_rewrite:
         effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
     else:
         effective_path = plan_src
 
@@ -708,7 +708,7 @@ def _run_gui_verify(
         }
         if modified_repo_paths:
             results[role]["verdict"] = "unverified"
-            results[role]["findings"].append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
+            results[role]["findings"].append(f"gui_tester_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
             results[role]["unverified_items"].append(f"{role}:repo_immutability")
         ctx["verification_results"] = results
         return attempt_records, "done", None
@@ -723,7 +723,7 @@ def _run_gui_verify(
     hard_unverified = False
     if modified_repo_paths:
         hard_unverified = True
-        findings.append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
+        findings.append(f"gui_tester_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
         unverified_items.append(f"{role}:repo_immutability")
 
     # Hard Gate 2: Backend trace audit (policy enforcement + anti-fabrication check)
@@ -803,7 +803,7 @@ def _run_gui_verify(
                 if not deferred_case_ids and not failed_case_ids:
                     # All required cases passed in Tier 1 -> run full acceptance-check immediately.
                     unified_results_path.write_text(
-                        json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
+                        json.dumps(tier_data, indent=2, ensure_ascii=True) + "\n",
                         encoding="utf-8",
                     )
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
@@ -845,7 +845,7 @@ def _run_gui_verify(
                     artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
                 )
                 unified_results_path.write_text(
-                    json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+                    json.dumps(merged, indent=2, ensure_ascii=True) + "\n",
                     encoding="utf-8",
                 )
                 for row in merged.get("cases") or []:
@@ -910,7 +910,7 @@ def _run_gui_verify(
     ]
     if unverified_items:
         report_lines.extend(["", "## Unverified / Deferred Items", *[f"- {u}" for u in unverified_items]])
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
 
     results = dict(ctx.get("verification_results") or {})
     results[role] = {

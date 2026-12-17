@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from .catalog_schema import dispatch_order, math_retry_pool, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, normalize_legacy_ranks, sort_profiles, validate_catalog, write_json_atomic
 from .config import MathRunnerConfig
 from .selector_transport import _run_json_tool, _selector_env
 from .readiness_schema import apply_readiness, load_readiness, with_cooldowns
@@ -295,7 +295,7 @@ def build_math_selector_input(
     fp = hashlib.sha256(
         json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogateescape")
     ).hexdigest()[:12]
-    stem = Path(target_file).stem.replace(" ", "_") or "typst"
+    stem = escape_id_text(Path(target_file).stem.replace(" ", "_")) or "typst"
     return {
         "task_id": f"math-runner:{stem}:{fp}",
         **task_body,

@@ -311,7 +311,7 @@ def _run_gui_design(
         }
         if modified_repo_paths:
             results[role]["verdict"] = "unverified"
-            results[role]["findings"].append(f"gui_design_reviewer_modified_repo:{', '.join(modified_repo_paths[:20])}")
+            results[role]["findings"].append(f"gui_design_reviewer_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
             results[role]["unverified_items"].append(f"{role}:repo_immutability")
         ctx["verification_results"] = results
         return attempt_records, "done", None
@@ -325,7 +325,7 @@ def _run_gui_design(
     hard_unverified = False
     if modified_repo_paths:
         hard_unverified = True
-        findings.append(f"gui_design_reviewer_modified_repo:{', '.join(modified_repo_paths[:20])}")
+        findings.append(f"gui_design_reviewer_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
         unverified_items.append(f"{role}:repo_immutability")
 
     trace_audit = backend.audit_trace(session) if (backend is not None and session is not None) else None
@@ -382,7 +382,7 @@ def _run_gui_design(
     ]
     if unverified_items:
         report_lines.extend(["", "## Unverified Items", *[f"- {u}" for u in unverified_items]])
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
 
     results = dict(ctx.get("verification_results") or {})
     results[role] = {

@@ -17,7 +17,7 @@ import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
+from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
@@ -614,9 +614,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
-            if isinstance(envelope, dict) and "part" not in envelope:
-                if envelope.get("type") in ("error", "retry") or "error" in envelope or (exit_code != 0 and "message" in envelope):
+            if isinstance(envelope, dict):
+                # Same diagnostic/completion rules as the JSONL path:
+                # a truthy-error envelope is a provider failure, a lone
+                # stream-typed event is incomplete, and only a typeless
+                # single-object response takes the legacy parse path.
+                # ("error": null on a verdict is not a diagnostic.)
+                kind = classify_single_envelope(envelope, failed=exit_code != 0)
+                if kind == "diagnostic":
                     progress.provider_error = json.dumps(envelope, ensure_ascii=False)
+                elif kind == "incomplete":
+                    progress.provider_error = (
+                        (progress.provider_error or "") + "\nOpenCode log incomplete or over limit")[-65536:]
                 elif exit_code == 0 and not req.egm_required_jobs:
                     session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":

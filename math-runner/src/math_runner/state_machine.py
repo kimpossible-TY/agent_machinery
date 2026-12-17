@@ -9,7 +9,7 @@ import shlex
 import time
 from typing import Any
 
-from .readiness_schema import record_readiness_event
+from .readiness_schema import note_auth_failure, record_readiness_event
 from . import __version__
 from . import aci
 from .adapters import CliRequest
@@ -1117,7 +1117,7 @@ def _execute_cli_with_boundary(
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at)
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])
@@ -1410,7 +1410,7 @@ def _execute_aci_repair_step(
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at)
         disabled = list(ctx.get("disabled_profiles") or [])
         if cand["id"] not in disabled:
             disabled.append(cand["id"])

@@ -13,7 +13,7 @@ from ..adapters import CliRequest
 from ..config import RunnerConfig
 from ..catalog_schema import write_bytes_atomic
 from .. import store
-from ..readiness_schema import record_readiness_event
+from ..readiness_schema import note_auth_failure, record_readiness_event
 
 def review_fingerprint(run, run_dir, config):
     return _pkg().integrations.policy_snapshot(
@@ -427,7 +427,7 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
                 profile_id=cand["id"],
                 now=finished_at,
             )
-        ctx.setdefault("auth_failed_at", {})[cand["id"]] = finished_at
+        note_auth_failure(ctx, ctx.get("readiness_path"), cand["id"], finished_at)
         disabled = list(ctx.get("disabled_profiles", []))
         if cand["id"] not in disabled:
             disabled.append(cand["id"])

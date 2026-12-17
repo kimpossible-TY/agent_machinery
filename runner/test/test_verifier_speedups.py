@@ -283,6 +283,25 @@ class NonUtf8PathTests(unittest.TestCase):
             b"bad-\\xff.py",
         )
 
+    def test_write_json_atomic_and_report_text_survive_non_utf8_paths(self):
+        import os, tempfile
+        from pathlib import Path as _Path
+        from omb_runner.catalog_schema import escape_id_text, write_json_atomic
+        from omb_runner.verifiers.common import escape_nonutf8_text, escape_paths
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        with tempfile.TemporaryDirectory() as directory:
+            out = _Path(directory) / "input.json"
+            payload = {"task_id": f"task:{bad}", "goal": f"edit {bad}", "paths": [bad]}
+            write_json_atomic(out, payload)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), payload)
+        self.assertEqual(escape_id_text(f"task:{bad}"), "task:bad-\\xff.py")
+        self.assertEqual(escape_paths([bad]), ["bad-\\xff.py"])
+        report = f"illegal={bad}\nfindings: {', '.join(escape_paths([bad]))}"
+        report_path_text = escape_nonutf8_text(report)
+        report_path_text.encode("utf-8")  # human report must be writable as UTF-8
+        self.assertNotIn(bad, report_path_text)
+
     def test_canonical_digest_accepts_non_utf8_git_paths(self):
         import os
 

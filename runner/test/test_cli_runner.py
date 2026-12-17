@@ -543,6 +543,47 @@ print(json.dumps({{
             self.assertIn("429", read_review_progress(path, final=True, failed=True).provider_error)
             self.assertIsNone(read_review_progress(path, final=True).provider_error)
 
+    def test_review_stream_blank_lines_and_single_envelope_classification(self):
+        from omb_runner.adapters.opencode import classify_single_envelope, read_review_progress, worker_output
+        verdict = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                   "checked_sha": "abc", "evidence": [], "unverified_items": [], "next_action": None}
+        events = [{"type": "step_start", "sessionID": "parent"},
+                  {"type": "text", "sessionID": "parent",
+                   "part": {"messageID": "m", "id": "p1", "text": json.dumps(verdict)}},
+                  {"type": "step_finish", "sessionID": "parent",
+                   "part": {"messageID": "m", "reason": "stop"}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            # A blank line in a completed report stream is framing, not corruption.
+            framed = [events[0], {}, events[1], {}, events[2]]
+            lines = []
+            for e in framed:
+                lines.append(json.dumps(e) if e else "")
+            path.write_text("\n".join(lines) + "\n")
+            progress = read_review_progress(path, final=True)
+            self.assertTrue(progress.report_is_current, progress)
+            self.assertEqual(progress.report["verdict"], "pass")
+            # A genuinely corrupted event still invalidates the stream.
+            path.write_text("\n".join([json.dumps(events[0]), "{corrupted", json.dumps(events[1]),
+                                          json.dumps(events[2])]) + "\n")
+            self.assertIsNone(read_review_progress(path, final=True).report)
+        # Single-envelope classification shares the JSONL rules.
+        self.assertEqual(classify_single_envelope({"verdict": "pass", "error": None}), "legacy")
+        self.assertEqual(classify_single_envelope({"type": "text", "text": "{}"}), "incomplete")
+        self.assertEqual(classify_single_envelope({"error": {"message": "429"}}), "diagnostic")
+        self.assertEqual(classify_single_envelope({"type": "error", "message": "429"}), "diagnostic")
+        self.assertEqual(classify_single_envelope({"message": "x"}, failed=True), "diagnostic")
+        self.assertEqual(classify_single_envelope({"message": "x"}), "legacy")
+        # Symmetric worker rule: started-but-unfinished JSONL is a failure.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            path.write_text("\n".join(json.dumps(e) for e in [
+                {"type": "step_start", "sessionID": "parent"},
+                {"type": "tool_use", "sessionID": "parent", "part": {"messageID": "m"}}]))
+            parent, output, failure = worker_output(path)
+            self.assertEqual((parent, output), ("parent", ""))
+            self.assertTrue(failure)
+
     def test_opencode_requires_provider_prefix_and_parses_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

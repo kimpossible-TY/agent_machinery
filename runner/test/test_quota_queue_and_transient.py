@@ -476,7 +476,12 @@ class MergeGateRegressionTests(unittest.TestCase):
         ]
         path = self._write_events(child_events)
         self.assertIsNone(read_review_progress(path, final=True).provider_error)
-        self.assertIsNone(worker_output(path)[2])
+        # Child 429 is not attributed; the step_start-only stream is
+        # nevertheless started-and-unfinished, so worker_output reports
+        # it incomplete (without the child's diagnostic text).
+        child_failure = worker_output(path)[2]
+        self.assertTrue(child_failure)
+        self.assertNotIn("429", child_failure)
 
     def test_lone_startup_error_without_step_start_is_preserved_by_both_paths(self):
         from omb_runner.adapters.opencode import read_review_progress, worker_output

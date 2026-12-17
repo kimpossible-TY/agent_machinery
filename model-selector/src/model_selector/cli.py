@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import dispatch_order, math_retry_pool
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -191,6 +191,10 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         _check_resolved_output(resolved_output, db, *(str(db) + suffix for suffix in ("-wal", "-shm", "-journal")),
                                key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
+    # A task_id derived from a non-UTF-8 file name cannot be bound in
+    # SQLite; escape it once (same scheme for every caller) so the
+    # stored key, digest and returned identity agree.
+    task = {**task, "task_id": escape_id_text(task["task_id"])}
     digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.

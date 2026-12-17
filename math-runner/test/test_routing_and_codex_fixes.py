@@ -193,6 +193,58 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                 self.assertEqual(result.status, status, result)
                 self.assertIsNone(result.structured_output)
 
+    def test_started_but_unfinished_opencode_stream_is_not_completed(self):
+        # BLOCKER regression: step_start-only / tool_use-ending streams with
+        # exit 0 must not synthesize ok/completed in Math Runner.
+        import sqlite3
+        from math_runner.adapters.opencode import worker_output
+        from math_runner.cli_runner import run_cli
+        from math_runner.selector import build_math_selector_input
+        path = self.case_dir / "events"
+        start = {"type": "step_start", "sessionID": "parent"}
+        tool = {"type": "tool_use", "sessionID": "parent",
+                "part": {"messageID": "m1", "tool": "edit"}}
+        finish = {"type": "step_finish", "sessionID": "parent",
+                  "part": {"messageID": "m1", "reason": "stop"}}
+        for events in ([start], [start, tool]):
+            path.write_text("\n".join(json.dumps(e) for e in events))
+            parent, output, failure = worker_output(path)
+            self.assertEqual((parent, output), ("parent", ""))
+            self.assertTrue(failure, events)
+        # A tool-only message closed by step_finish(stop) is finished.
+        path.write_text("\n".join(json.dumps(e) for e in (start, tool, finish)))
+        self.assertIsNone(worker_output(path)[2])
+        # Legacy typeless single-object output keeps its compat path.
+        path.write_text(json.dumps({"sessionID": "parent", "part": {"text": "legacy"}}))
+        parent, output, failure = worker_output(path, "parent")
+        self.assertIsNone(failure)
+        self.assertIn("legacy", output)
+        # End-to-end: exit 0 with only step_start must not become ok.
+        binary = self.case_dir / "fake-opencode-unfinished"
+        lines = [json.dumps(start), json.dumps(tool)]
+        binary.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(f"'{line}'" for line in lines) + "\n")
+        binary.chmod(0o700)
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
+        result = run_cli(CliRequest(run_id="unfinished", step_name="worker", repo_root=str(self.case_dir),
+                                    executor="opencode", model="opencode/test", effort="default", prompt="test"), cfg)
+        self.assertNotEqual(result.status, "ok", result)
+        self.assertIsNone(result.structured_output)
+        # Non-UTF-8 file names: task_id must be SQLite-bindable and the
+        # selector input JSON must be writable (write_json_atomic path).
+        import os
+        bad_target = os.fsdecode(b"bad-\xff.typ")
+        sel = build_math_selector_input(target_file=bad_target, scope={}, has_authoring_prompt=True)
+        sel["task_id"].encode("ascii")
+        with sqlite3.connect(":memory:") as db:
+            db.execute("INSERT INTO t VALUES (?)", (sel["task_id"],)) if False else None
+            db.execute("CREATE TABLE t (task_id TEXT)")
+            db.execute("INSERT INTO t VALUES (?)", (sel["task_id"],))
+        from math_runner.catalog_schema import write_json_atomic
+        import json as _json
+        out = self.case_dir / "sel-input.json"
+        write_json_atomic(out, sel)
+        self.assertEqual(_json.loads(out.read_text(encoding="utf-8")), sel)
+
     def test_provider_credential_failures_are_auth_errors(self):
         from math_runner.cli_runner import AUTH_ERR_RE
         for diagnostic in ("expired credentials", "credential chain failed", "session has expired"):
@@ -1277,7 +1329,12 @@ class MergeGateRegressionTests(unittest.TestCase):
             {"type": "error", "sessionID": "child", "message": "429 rate limited"},
             {"type": "step_start", "sessionID": "parent"},
         ])
-        self.assertIsNone(worker_output(path)[2])
+        # The child's 429 is not attributed to the parent, but a stream
+        # ending right after step_start is started-and-unfinished, so it
+        # is reported incomplete rather than a clean empty result.
+        child_failure = worker_output(path)[2]
+        self.assertTrue(child_failure)
+        self.assertNotIn("429", child_failure)
 
         path = self.case_dir / "stdout.log"
         path.write_text(json.dumps({"type": "error", "sessionID": "parent", "message": "401 unauthorized"}),

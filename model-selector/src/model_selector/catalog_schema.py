@@ -119,8 +119,44 @@ def sort_profiles(candidates, preferred_order, preference):
     ))
 
 
+def escape_id_text(text: str) -> str:
+    """Render an identifier (e.g. a task_id derived from a file name) safely.
+
+    Valid UTF-8 without a backslash is returned unchanged. Every other
+    value (non-UTF-8 bytes arriving via surrogateescape, or a literal
+    backslash) is escaped byte-wise as ``\\xNN`` with backslashes
+    doubled, so the result is pure ASCII and injective. This matches
+    the runner's ``escape_path_text`` scheme and keeps the identifier
+    bindable in SQLite and storable in JSON.
+    """
+    raw = os.fsencode(text)
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        if "\\" not in text:
+            return text
+    out = []
+    for byte in raw:
+        if byte == 0x5C:
+            out.append("\\\\")
+        elif 0x20 <= byte < 0x7F:
+            out.append(chr(byte))
+        else:
+            out.append(f"\\x{byte:02x}")
+    return "".join(out)
+
+
 def write_json_atomic(path: Path, payload: dict) -> None:
-    encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Payload carries surrogateescape code points (non-UTF-8 paths):
+        # ASCII-escaped JSON round-trips them losslessly ((\udcXX)) and
+        # stays valid UTF-8 for strict readers.
+        encoded = json.dumps(payload, indent=2, ensure_ascii=True).encode("ascii") + b"\n"
     write_bytes_atomic(path, encoded)
 
 
