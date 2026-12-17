@@ -226,7 +226,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     if exit_code == 0 and structured is not None:
         failure = None
     if failure and exit_code == 0:
-        combined_tail = failure
+        combined_tail = failure + "\n" + stderr_tail
         structured = None
     if exit_code != 0 or failure:
         if QUOTA_429_RE.search(combined_tail):

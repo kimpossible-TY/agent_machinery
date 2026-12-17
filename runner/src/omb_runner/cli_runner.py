@@ -681,9 +681,9 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         # Exclude stdout report text. Providers may emit only stderr on failure,
         # even after the parent session has started.
         combined_tail = progress.provider_error or ""
-        if (exit_code != 0 or structured is None) and not any(pattern.search(combined_tail)
-                                      for pattern in (QUOTA_429_RE, AUTH_ERR_RE, TRANSIENT_ERR_RE)):
-            combined_tail = stderr_tail
+        # Missing required EGM evidence takes precedence over startup stderr noise.
+        if exit_code != 0 or structured is None or not req.egm_required_jobs:
+            combined_tail += "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):

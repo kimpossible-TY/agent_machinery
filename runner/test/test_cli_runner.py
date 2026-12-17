@@ -577,6 +577,13 @@ time.sleep(60)
                 return [{"type": "step_start", "sessionID": "parent"},
                         {"type": "text", "sessionID": "parent", "part": {"messageID": mid, "text": text}},
                         {"type": "step_finish", "sessionID": "parent", "part": {"messageID": mid, "reason": "stop"}}]
+            from omb_runner.adapters.opencode import read_review_progress
+            events = message("m1", json.dumps(report)) + [{"sessionID": "parent", "error": {"message": "429"}}]
+            path = root / "events"
+            path.write_text("\n".join(json.dumps(event) for event in events))
+            progress = read_review_progress(path, final=True)
+            self.assertFalse(progress.report_is_current)
+            self.assertIn("429", progress.provider_error)
             for attempt, last in enumerate((json.dumps(report), "incomplete"), 1):
                 events = message("m1", json.dumps(report)) + message("m2", last)
                 stream = "\n".join(json.dumps(e) for e in events)

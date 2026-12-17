@@ -108,7 +108,9 @@ class OpencodeAdapter:
 def worker_output(path, resume_id=None, *, failed=False):
     """Keep only the parent stream. Bound both record and retained output sizes."""
     from collections import deque
+    import time
 
+    deadline = time.monotonic() + 5
     limit = 1024 * 1024
     parent, failure = resume_id, None
     retained = deque()
@@ -132,12 +134,19 @@ def worker_output(path, resume_id=None, *, failed=False):
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         end = path.stat().st_size
+        incomplete = False
         while stream.tell() < end:
+            if time.monotonic() >= deadline:
+                # Keep terminal parent diagnostics, but never certify partial output.
+                incomplete = True
+                stream.seek(max(stream.tell(), end - limit))
+                stream.readline(limit)
+                deadline = float("inf")
             raw = stream.readline(limit)
             if not raw:
                 break
             if len(raw) == limit and not raw.endswith(b"\n"):
-                while raw and not raw.endswith(b"\n") and stream.tell() < end:
+                while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(limit)
                 continue
             try:
@@ -164,4 +173,6 @@ def worker_output(path, resume_id=None, *, failed=False):
                 size += len(raw)
                 while size > limit:
                     size -= len(retained.popleft())
+    if incomplete:
+        return parent, "", failure or "OpenCode log processing deadline exceeded"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

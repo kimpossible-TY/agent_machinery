@@ -68,7 +68,7 @@ def _overflow_progress(stream, size, parent, final):
             continue
         if parent and event.get("sessionID") != parent:
             continue
-        if event.get("type") in ("error", "retry"):
+        if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
         elif event.get("type") == "step_start":
             result.provider_error = None
@@ -110,6 +110,8 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 progress.session_id = sid
             if progress.session_id and sid != progress.session_id:
                 continue
+            if not kind and event.get("error"):
+                kind = "error"
             if kind in ("error", "retry"):
                 # Provider failures may precede step_start. Do not use them
                 # to establish the parent session or authorize a report.
@@ -457,7 +459,9 @@ class OpencodeAdapter:
 def worker_output(path, resume_id=None, *, failed=False):
     """Keep only the parent stream. Bound both record and retained output sizes."""
     from collections import deque
+    import time
 
+    deadline = time.monotonic() + 5
     limit = 1024 * 1024
     parent, failure = resume_id, None
     retained = deque()
@@ -481,12 +485,19 @@ def worker_output(path, resume_id=None, *, failed=False):
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         end = path.stat().st_size
+        incomplete = False
         while stream.tell() < end:
+            if time.monotonic() >= deadline:
+                # Keep terminal parent diagnostics, but never certify partial output.
+                incomplete = True
+                stream.seek(max(stream.tell(), end - limit))
+                stream.readline(limit)
+                deadline = float("inf")
             raw = stream.readline(limit)
             if not raw:
                 break
             if len(raw) == limit and not raw.endswith(b"\n"):
-                while raw and not raw.endswith(b"\n") and stream.tell() < end:
+                while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(limit)
                 continue
             try:
@@ -513,4 +524,6 @@ def worker_output(path, resume_id=None, *, failed=False):
                 size += len(raw)
                 while size > limit:
                     size -= len(retained.popleft())
+    if incomplete:
+        return parent, "", failure or "OpenCode log processing deadline exceeded"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

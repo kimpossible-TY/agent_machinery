@@ -108,6 +108,18 @@ class MathRoutingTests(unittest.TestCase):
             candidates = [result["selection"], *result["fallbacks"]]
             self.assertEqual(result["candidate_order"], [c["id"] for c in candidates])
 
+    def test_implementation_excludes_disabled_assignments_before_recovery(self):
+        self.task.update(routing_intent="implementation", goal="Implement a new parser")
+        first = self.route()
+        candidate = first["selection"]
+        packet = {"task": self.task, "assessment": first["assessment"], "candidates": [candidate],
+                  "disabled_profiles": [candidate["id"]], "include_quota_resets": True}
+        with patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["quota_resets"], [])
+
     def test_inferred_implementation_waits_for_recovery(self):
         self.catalog["infer_intent"] = True
         self.task.update(goal="Implement a new parser")

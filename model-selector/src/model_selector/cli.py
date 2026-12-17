@@ -458,6 +458,8 @@ def main(argv=None):
                 packet["candidates"] = math_retry_pool(
                     [c for c in packet["candidates"] if c["id"] not in disabled],
                     catalog["profiles"], disabled, packet["task"].get("requested_profile"))
+            else:
+                packet["candidates"] = [c for c in packet["candidates"] if c["id"] not in disabled]
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
                                          fallback_ids=packet.get("assigned_fallback_ids", []),
                                          preferred=packet.get("preferred_worker"))
