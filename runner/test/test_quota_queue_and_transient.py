@@ -446,5 +446,113 @@ exit 1""",
         self.assertEqual(ctx["verification_results"]["code-reviewer"]["findings"], ["cli_timeout_expired"])
 
 
+class MergeGateRegressionTests(unittest.TestCase):
+    """Regressions for PR #14 merge-gate findings (diagnostics, parts, collisions)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _write_events(self, events):
+        path = self.root / "stdout.log"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return path
+
+    def test_parent_startup_error_before_step_start_is_preserved(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        events = [
+            {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ]
+        path = self._write_events(events)
+        self.assertIn("429", read_review_progress(path, final=True).provider_error)
+        self.assertIn("429", worker_output(path)[2])
+
+        child_events = [
+            {"type": "error", "sessionID": "child", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ]
+        path = self._write_events(child_events)
+        self.assertIsNone(read_review_progress(path, final=True).provider_error)
+        self.assertIsNone(worker_output(path)[2])
+
+    def test_single_error_envelope_preserves_provider_diagnostic(self):
+        from omb_runner.adapters.opencode import worker_output
+
+        path = self.root / "stdout.log"
+        path.write_text(json.dumps({"type": "error", "sessionID": "parent", "message": "401 unauthorized"}),
+                        encoding="utf-8")
+        parent, output, failure = worker_output(path)
+        self.assertEqual(parent, "parent")
+        self.assertEqual(output, "")
+        self.assertIn("401", failure)
+
+    def test_final_text_parts_are_not_merged(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+
+        result = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "last part", "remaining_issues": [], "question": None}
+        req = CliRequest(run_id="r", step_name="work", repo_root=str(self.root), executor="opencode",
+                         model="opencode/test", effort="default", prompt="test")
+        stream = "\n".join(json.dumps(e) for e in [
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p1", "messageID": "m", "text": '{"status": "completed", "test_summary": "trunc'}},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p2", "messageID": "m", "text": json.dumps(result)}},
+        ])
+        self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+
+        report = {"role": "reviewer", "verdict": "pass", "findings": [], "checked_sha": None,
+                  "evidence": [], "unverified_items": [], "next_action": None}
+        path = self._write_events([
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p1", "messageID": "m", "text": json.dumps(report)}},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p2", "messageID": "m", "text": '{"verdict": "pass", "findings": ['}},
+            {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m", "reason": "stop"}},
+        ])
+        progress = read_review_progress(path, final=True)
+        self.assertFalse(progress.report_is_current)
+        self.assertNotEqual(progress.report, report)
+
+    def test_plain_stdout_429_survives_incomplete_log_failure(self):
+        script = _write_exec_script(
+            self.root / "fake-plain-429",
+            """printf '%s\\n' 'Error: HTTP 429 Too Many Requests'
+printf '%s\\n' '{"type":"text","sessionID":"parent","part":'
+exit 1""",
+        )
+        req = CliRequest(
+            run_id="r-plain", step_name="exec", repo_root=str(self.root), executor="opencode",
+            model="amazon-bedrock/global.amazon.ergo-1.0", effort="default", prompt="hello",
+            quota_group="aws-bedrock",
+        )
+        res = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "s1", opencode_bin=str(script)))
+        self.assertEqual(res.status, "quota_429")
+
+    def test_selector_outputs_protect_results_and_sqlite_sidecars(self):
+        run_dir = self.root / "run"
+        run_dir.mkdir()
+        ctx = {"acceptance_results_path": str(run_dir / "selector-input.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        ctx = {"handoff_path": str(run_dir / "dispatch-candidates.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        ctx = {"selector_results_path": str(run_dir / "resolved-catalog.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        # A SQLite sidecar of a protected input must not be an output either.
+        ctx = {"selector_state_path": str(run_dir / "resolved-catalog.json")}
+        sidecar_ctx = {"readiness_path": str(run_dir / "planning-catalog.json-wal")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, sidecar_ctx)
+        self.assertFalse((run_dir / "selector-input.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1180,5 +1180,93 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertNotIn("Not inside a trusted directory", combined)
 
 
+class MergeGateRegressionTests(unittest.TestCase):
+    """Regressions for PR #14 merge-gate findings in the math adapter/selector."""
+
+    def setUp(self):
+        self.case_dir = make_case_dir("math-merge-gate-")
+        self.addCleanup(cleanup_tree_with_unlink, self.case_dir)
+        self.run_dir = self.case_dir / "run"
+        self.run_dir.mkdir(parents=True)
+        self.state_dir = self.case_dir / "state"
+        self.state_dir.mkdir()
+
+    def _write_events(self, events):
+        path = self.case_dir / "stdout.log"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return path
+
+    def test_parent_startup_error_before_step_start_is_preserved(self):
+        from math_runner.adapters.opencode import worker_output
+
+        path = self._write_events([
+            {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ])
+        self.assertIn("429", worker_output(path)[2])
+
+        path = self._write_events([
+            {"type": "error", "sessionID": "child", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ])
+        self.assertIsNone(worker_output(path)[2])
+
+        path = self.case_dir / "stdout.log"
+        path.write_text(json.dumps({"type": "error", "sessionID": "parent", "message": "401 unauthorized"}),
+                        encoding="utf-8")
+        parent, output, failure = worker_output(path)
+        self.assertEqual((parent, output), ("parent", ""))
+        self.assertIn("401", failure)
+
+    def test_final_text_parts_are_not_merged(self):
+        from math_runner.adapters.opencode import OpencodeAdapter
+
+        result = {"status": "completed", "changed_files": [], "summary": "last part",
+                  "remaining_issues": [], "question": None}
+        req = CliRequest(run_id="r", step_name="work", repo_root=str(self.case_dir),
+                         executor="opencode", model="opencode/test", effort="default", prompt="test")
+        stream = "\n".join(json.dumps(e) for e in [
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p1", "messageID": "m", "text": '{"status": "completed", "summary": "trunc'}},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p2", "messageID": "m", "text": json.dumps(result)}},
+        ])
+        self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+
+    def test_checked_candidates_reject_default_selector_state_collision(self):
+        from math_runner.selector import _protect_dispatch_inputs, checked_math_candidates
+
+        from dataclasses import replace
+
+        cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3",
+                               model_selector_root=self.case_dir / "absent")
+        catalog = self.case_dir / "catalog.json"
+        catalog.write_text(json.dumps(_sample_catalog()))
+        candidates = resolve_routing_candidates(
+            cfg, run_dir=self.run_dir, target_file="main.typ", scope={}, has_authoring_prompt=False,
+            catalog_path=str(catalog), now=1000,
+        )["candidates"]
+        # Reassignment must also protect the default selector DB path, which
+        # is used when the stored request has no explicit selector state.
+        cfg = replace(cfg, default_selector_state=self.run_dir / "dispatch-catalog.json")
+        # The default selector DB path itself is a checked output collision.
+        self.assertEqual(
+            checked_math_candidates(cfg, self.run_dir, {"catalog_path": str(catalog)}, candidates, 1000),
+            ([], []),
+        )
+        with self.assertRaises(ValueError):
+            _protect_dispatch_inputs(self.run_dir, str(self.run_dir / "math-check-candidates.json"))
+        with self.assertRaises(ValueError):
+            _protect_dispatch_inputs(self.run_dir, str(self.run_dir / "resolved-catalog.json-wal"))
+        # Reassignment receives the real target document, not a placeholder.
+        from math_runner.state_machine import _pick_dispatch_candidate
+
+        ctx = {"routing_request": {"catalog_path": str(catalog)}, "candidates": candidates}
+        target = self.run_dir / "dispatch-catalog.json"
+        idx, _cand = _pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000, target_file=str(target))
+        self.assertIsNone(idx)
+
+
 if __name__ == "__main__":
     unittest.main()

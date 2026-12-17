@@ -48,6 +48,7 @@ def _overflow_progress(stream, size, parent, final):
     window = 256 * 1024
     stream.seek(0)
     if not parent:
+        pre_start = []
         for line in stream.read(min(size, window)).split(b"\n")[:-1]:
             try:
                 event = _object(json.loads(line))
@@ -55,7 +56,12 @@ def _overflow_progress(stream, size, parent, final):
                 continue
             if event.get("type") == "step_start" and isinstance(event.get("sessionID"), str):
                 parent = event["sessionID"]
+                for sid, text in pre_start:
+                    if sid in (None, parent):
+                        result.provider_error = ((result.provider_error or "") + "\n" + text)[-65536:]
                 break
+            if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
+                pre_start.append((event.get("sessionID"), json.dumps(event, ensure_ascii=False)))
     if not parent:
         # Without a parent identity, a child failure cannot authorize a quota pause.
         return result
@@ -82,6 +88,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
     chunks: list[str] = []
     message_size = job_size = 0
     message_id = None
+    part_id = None
+    pre_parent_errors: list[tuple] = []
     with path.open("rb") as stream:
         remaining = size = os.fstat(stream.fileno()).st_size
         if remaining > EGM_LOG_LIMIT:
@@ -106,9 +114,23 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                 invalid_stream = True
                 continue
             kind, sid = event.get("type"), event.get("sessionID")
-            if not progress.session_id and kind == "step_start" and isinstance(sid, str):
-                progress.session_id = sid
             diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
+            established = bool(progress.session_id)
+            if not established and kind == "step_start" and isinstance(sid, str):
+                progress.session_id = sid
+                # Provider failures may precede the first step_start. Keep
+                # those belonging to this parent (or unattributed), but
+                # never let a child session's error authorize a quota pause
+                # or establish the parent identity.
+                matching = [text for esid, text in pre_parent_errors if esid in (None, sid)]
+                pre_parent_errors = []
+                if matching:
+                    progress.provider_error = ("\n".join(matching))[-65536:]
+            elif not established and diagnostic:
+                pre_parent_errors.append((sid, json.dumps(event, ensure_ascii=False)))
+                if sum(len(text) for _, text in pre_parent_errors) > 65536:
+                    pre_parent_errors = pre_parent_errors[-1:]
+                continue
             if sid and not progress.session_id:
                 continue
             if progress.session_id and sid != progress.session_id and (sid or not diagnostic):
@@ -116,10 +138,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
             if not kind and event.get("error"):
                 kind = "error"
             if kind in ("error", "retry"):
-                # Provider failures may precede step_start. Do not use them
-                # to establish the parent session or authorize a report.
                 progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
-            elif kind == "step_start":
+            elif kind == "step_start" and established:
                 progress.provider_error = None
             if invalid_stream or not progress.session_id:
                 continue
@@ -144,6 +164,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
             if kind in ("step_start", "tool_use", "retry", "error"):
                 chunks.clear()
                 message_id = None
+                part_id = None
                 progress.report_is_current = False
             if not isinstance(part, dict):
                 continue
@@ -160,9 +181,13 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                         progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
-                if part.get("messageID") != message_id:
+                # Fragments join only within the same part; a new part in
+                # the same message replaces, never extends, the prior part.
+                new_part = part.get("id") if isinstance(part.get("id"), str) else None
+                if part.get("messageID") != message_id or new_part != part_id:
                     chunks.clear()
                     message_id = part.get("messageID")
+                    part_id = new_part
                 message_size = (message_size if chunks else 0) + len(part["text"]) + 1
                 if message_size > EGM_EVENT_LIMIT:
                     return _overflow_progress(stream, size, progress.session_id, final)
@@ -182,6 +207,11 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                         progress.report_is_current = True
                 chunks.clear()
                 message_id = None
+                part_id = None
+    if not progress.session_id and not progress.provider_error:
+        anonymous = [text for esid, text in pre_parent_errors if esid is None]
+        if anonymous:
+            progress.provider_error = "\n".join(anonymous)[-65536:]
     if invalid_stream:
         return OpenCodeReviewProgress(provider_error=progress.provider_error)
     return progress
@@ -432,10 +462,12 @@ class OpencodeAdapter:
                            and not whole.get("type") and "part" not in whole):
             objs = [obj for obj in objs if extract_session_id_from_obj(obj) == parent]
             session_id = parent
-        text_by_msg: dict[str, list[str]] = {}
+        text_by_msg: dict[tuple, list[str]] = {}
+        last_text_key = None
         for obj in objs:
             if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
                 text_by_msg.clear()
+                last_text_key = None
                 structured = None
                 continue
             sid = extract_session_id_from_obj(obj)
@@ -449,10 +481,15 @@ class OpencodeAdapter:
                 ptext = part.get("text")
                 if isinstance(ptext, str):
                     mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    if mid not in text_by_msg:
+                    # Only fragments of the same part join; validate the
+                    # last part instead of merging distinct parts.
+                    pid = part.get("id") if isinstance(part.get("id"), str) else None
+                    key = (mid, pid)
+                    if key not in text_by_msg:
                         text_by_msg.clear()
                     structured = None
-                    text_by_msg.setdefault(mid, []).append(ptext)
+                    last_text_key = key
+                    text_by_msg.setdefault(key, []).append(ptext)
                 candidate = try_decode_json_dict(ptext) if not isinstance(ptext, str) else None
                 if candidate and looks_like_expected_result(candidate, req.result_kind):
                     structured = candidate
@@ -461,8 +498,8 @@ class OpencodeAdapter:
                 if candidate and looks_like_expected_result(candidate, req.result_kind):
                     structured = candidate
 
-        if structured is None:
-            for chunks in text_by_msg.values():
+        if structured is None and last_text_key in text_by_msg:
+            for chunks in (text_by_msg[last_text_key],):
                 candidate = _last_response("".join(chunks))
                 if candidate and looks_like_expected_result(candidate, req.result_kind):
                     structured = candidate
@@ -543,6 +580,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if not parent and envelope.get("type") and (sid or envelope.get("part")):
                     if envelope.get("type") == "step_start":
                         return sid, "", None
+                    if envelope.get("type") in ("error", "retry") or envelope.get("error"):
+                        return sid, "", data.decode("utf-8", "replace")
                     return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
                     return parent, "", None
@@ -555,7 +594,9 @@ def worker_output(path, resume_id=None, *, failed=False):
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
         current_mid = None
+        current_pid = None
         finished = False
+        pre_parent_errors: list[tuple] = []
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
@@ -584,11 +625,21 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             sid = extract_session_id_from_obj(event)
             kind = event.get("type")
+            just_established = False
             if not parent and kind == "step_start" and sid:
                 parent = sid
+                just_established = True
             diagnostic = kind in ("error", "retry") or (not kind and (event.get("error") or (failed and event.get("message"))))
             if not parent and sid:
-                incomplete = True
+                if diagnostic:
+                    # Buffer startup failures until the parent identity is
+                    # known; child errors stay excluded, parent ones (and
+                    # unattributed ones) are preserved below.
+                    pre_parent_errors.append((sid, raw.decode("utf-8", "replace")))
+                    if sum(len(t) for _, t in pre_parent_errors) > limit:
+                        pre_parent_errors = pre_parent_errors[-1:]
+                else:
+                    incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
                 continue
@@ -598,9 +649,17 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if parent and sid == parent:
                     incomplete = expired
                     current_mid = None
+                    current_pid = None
                     retained.clear()
                     size = 0
+                prior_failure = failure
                 failure = None
+                if just_established:
+                    matching = [t for esid, t in pre_parent_errors if esid in (None, parent)]
+                    pre_parent_errors = []
+                    parts = ([prior_failure] if prior_failure else []) + matching
+                    if parts:
+                        failure = "\n".join(parts)[-limit:]
             if diagnostic:
                 retained.clear()
                 size = 0
@@ -617,14 +676,17 @@ def worker_output(path, resume_id=None, *, failed=False):
             if kind == "tool_use":
                 retained.clear()
                 current_mid = None
+                current_pid = None
                 size = 0
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
                 mid = part.get("messageID") or event.get("messageID") or "_default"
-                if mid != current_mid:
+                pid = part.get("id") if isinstance(part.get("id"), str) else None
+                if mid != current_mid or pid != current_pid:
                     retained.clear()
                     current_mid = mid
+                    current_pid = pid
                     size = 0
             size += len(raw)
             if size > limit:
@@ -632,6 +694,12 @@ def worker_output(path, resume_id=None, *, failed=False):
                 retained.clear()
                 continue
             retained.append(raw)
+    if not parent and pre_parent_errors and not failure:
+        # No step_start ever arrived: a startup failure is the only stream
+        # content, so preserve it instead of a generic incomplete marker.
+        # Child events after a parent step_start are handled above and
+        # remain excluded.
+        failure = "\n".join(t for _, t in pre_parent_errors)[-limit:]
     if incomplete or size > limit or (current_mid is not None and not finished):
         return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

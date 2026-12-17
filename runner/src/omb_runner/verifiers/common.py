@@ -115,7 +115,7 @@ def _collect_untracked_files(repo: Path) -> list[str]:
         ["git", "--no-optional-locks", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "-z"],
         env=_pkg().repo_profile.clean_git_env(), timeout=30,
     )
-    return [path for path in raw.decode("utf-8").split("\0") if path]
+    return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
 def capture_review_diff(config, run, ctx, spec, run_dir, **kwargs):
@@ -151,7 +151,8 @@ def _capture_diff_bundle(
 
     def diff(*options):
         raw = subprocess.check_output(diff_command(*options), env=git_env, timeout=30)
-        return raw.decode("utf-8")
+        # fsdecode (surrogateescape) preserves non-UTF-8 path bytes losslessly.
+        return os.fsdecode(raw)
 
     digest = hashlib.sha256()
     prefix = bytearray()
@@ -160,12 +161,12 @@ def _capture_diff_bundle(
 
     def append(text):
         nonlocal total_chars
-        raw = text.encode("utf-8")
+        raw = text.encode("utf-8", "surrogateescape")
         digest.update(raw)
         total_chars += len(text)
         prefix.extend(raw[:capacity - len(prefix)])
 
-    decoder = codecs.getincrementaldecoder("utf-8")()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
     with _pkg().integrations.review_git_env(repo) as git_env:
         diff_stat = diff("--stat").strip()
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
@@ -182,7 +183,7 @@ def _capture_diff_bundle(
             changed_files = list(dict.fromkeys(changed_files + names))
             diff_stat += "\nStaged against HEAD: " + json.dumps(names, ensure_ascii=False)
             append("\n\n=== STAGED AGAINST HEAD ===\n")
-            decoder = codecs.getincrementaldecoder("utf-8")()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
             _pkg().integrations.stream_git_diff(staged, lambda data: append(decoder.decode(data)), env=git_env)
             append(decoder.decode(b"", final=True))
 
@@ -246,7 +247,7 @@ def _capture_diff_bundle(
     inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = encoded[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", "ignore")
     changed_files = sorted(set(changed_files))
-    paths_bytes = json.dumps(changed_files, ensure_ascii=False, indent=2).encode("utf-8")
+    paths_bytes = json.dumps(changed_files, ensure_ascii=False, indent=2).encode("utf-8", "surrogateescape")
     paths_digest = hashlib.sha256(paths_bytes).hexdigest()
     paths_file = log_dir / f"changed-files-{scope}-{paths_digest}.json"
     write_bytes_atomic(paths_file, paths_bytes)
@@ -464,13 +465,12 @@ def _mirror_dirty_working_tree(repo_root: Path, worktree_dir: Path) -> None:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "-uall"],
             capture_output=True,
-            text=True,
             timeout=30,
             env=env, check=True,
         )
     repo_resolved = repo_root.resolve()
     wt_resolved = worktree_dir.resolve()
-    entries = proc.stdout.split("\0")
+    entries = os.fsdecode(proc.stdout).split("\0")
     idx = 0
     def remove_entry(rel):
         # A parent may have been replaced earlier in the porcelain stream.
@@ -604,13 +604,13 @@ def _create_isolated_worktree(
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
             capture_output=True,
-            text=True,
             env=_pkg().repo_profile.clean_git_env(),
             timeout=60,
             check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+            detail = os.fsdecode(proc.stderr or proc.stdout or b"").strip()[:300]
+            raise RuntimeError(f"git_worktree_add_failed: {detail}")
         _populate_isolated_worktree(repo_root, worktree_dir, copy_ignored_paths)
     except Exception:
         _cleanup_isolated_worktree(repo_root, worktree_dir)
@@ -622,8 +622,8 @@ def _populate_isolated_worktree(repo_root, worktree_dir, copy_ignored_paths):
     # write-tree. Expand split indexes against the source's shared index.
     env = _pkg().repo_profile.clean_git_env()
     def index_path(root):
-        name = subprocess.check_output(["git", "rev-parse", "--git-path", "index"], cwd=root,
-                                       env=env, text=True, timeout=30).removesuffix("\n")
+        name = os.fsdecode(subprocess.check_output(["git", "rev-parse", "--git-path", "index"], cwd=root,
+                                       env=env, timeout=30)).removesuffix("\n")
         return root / name
 
     source = index_path(repo_root)

@@ -222,5 +222,40 @@ class VerifierSpeedupTests(unittest.TestCase):
         self.assertEqual(verifiers._scope_unittest_discover_commands("pytest -q", ["test/test_new.py"]), ["pytest -q"])
 
 
+class NonUtf8PathTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_non_utf8_paths_survive_untracked_and_dirty_mirroring(self):
+        # APFS rejects non-UTF-8 filenames, so feed Git's NUL-separated byte
+        # stream directly through the real collection/mirroring code paths.
+        import os
+        from types import SimpleNamespace
+
+        from omb_runner.verifiers import common
+        from omb_runner.verifiers.common import _collect_untracked_files, _mirror_dirty_working_tree
+
+        bad_b, good_b = b"bad-\xff.py", b"good.py"
+        with patch("subprocess.check_output", return_value=bad_b + b"\0" + good_b + b"\0"):
+            collected = _collect_untracked_files(self.root)
+        self.assertEqual([os.fsencode(p) for p in collected], [bad_b, good_b])
+
+        repo = self.root / "repo"
+        worktree = self.root / "isolated"
+        repo.mkdir()
+        worktree.mkdir()
+        copied = []
+        fake = SimpleNamespace(stdout=b" M " + bad_b + b"\0", returncode=0)
+        with patch("subprocess.run", return_value=fake), \
+             patch("os.path.lexists", return_value=True), \
+             patch.object(common, "_copy_isolated_entry",
+                          lambda src, dst, *_a: copied.append((src, dst))):
+            _mirror_dirty_working_tree(repo, worktree)
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(os.fsencode(copied[0][0]), os.path.join(os.fsencode(repo), bad_b))
+
+
 if __name__ == "__main__":
     unittest.main()

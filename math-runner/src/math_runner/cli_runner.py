@@ -251,7 +251,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     now_ts = int(now_fn())
     if req.executor == "opencode" and exit_code != 0:
         plain = _diagnostic_tail(stdout_path)
-        combined_tail = (failure or plain) + "\n" + stderr_tail
+        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
     if req.executor == "opencode" and exit_code == 0 and structured is None:
         diagnostic = _diagnostic_tail(stdout_path) + "\n" + stderr_tail
         if QUOTA_429_RE.search(diagnostic) or AUTH_ERR_RE.search(diagnostic):

@@ -75,10 +75,12 @@ class OpencodeAdapter:
                            and not whole.get("type") and "part" not in whole):
             objs = [obj for obj in objs if extract_session_id_from_obj(obj) == parent]
             session_id = parent
-        text_by_msg: dict[str, list[str]] = {}
+        text_by_msg: dict[tuple, list[str]] = {}
+        last_text_key = None
         for obj in objs:
             if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
                 text_by_msg.clear()
+                last_text_key = None
                 structured = None
                 continue
             sid = extract_session_id_from_obj(obj)
@@ -92,10 +94,13 @@ class OpencodeAdapter:
                 ptext = part.get("text")
                 if isinstance(ptext, str):
                     mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    if mid not in text_by_msg:
+                    pid = part.get("id") if isinstance(part.get("id"), str) else None
+                    key = (mid, pid)
+                    if key not in text_by_msg:
                         text_by_msg.clear()
                     structured = None
-                    text_by_msg.setdefault(mid, []).append(ptext)
+                    last_text_key = key
+                    text_by_msg.setdefault(key, []).append(ptext)
                 candidate = try_decode_json_dict(ptext) if not isinstance(ptext, str) else None
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
@@ -104,8 +109,8 @@ class OpencodeAdapter:
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
 
-        if structured is None:
-            for chunks in text_by_msg.values():
+        if structured is None and last_text_key in text_by_msg:
+            for chunks in (text_by_msg[last_text_key],):
                 candidate = _last_response("".join(chunks))
                 if candidate and (looks_like_span_patch_result(candidate) or looks_like_worker_result(candidate)):
                     structured = candidate
@@ -186,6 +191,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if not parent and envelope.get("type") and (sid or envelope.get("part")):
                     if envelope.get("type") == "step_start":
                         return sid, "", None
+                    if envelope.get("type") in ("error", "retry") or envelope.get("error"):
+                        return sid, "", data.decode("utf-8", "replace")
                     return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
                     return parent, "", None
@@ -198,7 +205,9 @@ def worker_output(path, resume_id=None, *, failed=False):
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
         current_mid = None
+        current_pid = None
         finished = False
+        pre_parent_errors: list[tuple] = []
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
@@ -227,11 +236,18 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             sid = extract_session_id_from_obj(event)
             kind = event.get("type")
+            just_established = False
             if not parent and kind == "step_start" and sid:
                 parent = sid
+                just_established = True
             diagnostic = kind in ("error", "retry") or (not kind and (event.get("error") or (failed and event.get("message"))))
             if not parent and sid:
-                incomplete = True
+                if diagnostic:
+                    pre_parent_errors.append((sid, raw.decode("utf-8", "replace")))
+                    if sum(len(t) for _, t in pre_parent_errors) > limit:
+                        pre_parent_errors = pre_parent_errors[-1:]
+                else:
+                    incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
                 continue
@@ -241,9 +257,17 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if parent and sid == parent:
                     incomplete = expired
                     current_mid = None
+                    current_pid = None
                     retained.clear()
                     size = 0
+                prior_failure = failure
                 failure = None
+                if just_established:
+                    matching = [t for esid, t in pre_parent_errors if esid in (None, parent)]
+                    pre_parent_errors = []
+                    parts = ([prior_failure] if prior_failure else []) + matching
+                    if parts:
+                        failure = "\n".join(parts)[-limit:]
             if diagnostic:
                 retained.clear()
                 size = 0
@@ -260,14 +284,17 @@ def worker_output(path, resume_id=None, *, failed=False):
             if kind == "tool_use":
                 retained.clear()
                 current_mid = None
+                current_pid = None
                 size = 0
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
                 mid = part.get("messageID") or event.get("messageID") or "_default"
-                if mid != current_mid:
+                pid = part.get("id") if isinstance(part.get("id"), str) else None
+                if mid != current_mid or pid != current_pid:
                     retained.clear()
                     current_mid = mid
+                    current_pid = pid
                     size = 0
             size += len(raw)
             if size > limit:
@@ -275,6 +302,8 @@ def worker_output(path, resume_id=None, *, failed=False):
                 retained.clear()
                 continue
             retained.append(raw)
+    if not parent and pre_parent_errors and not failure:
+        failure = "\n".join(t for _, t in pre_parent_errors)[-limit:]
     if incomplete or size > limit or (current_mid is not None and not finished):
         return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

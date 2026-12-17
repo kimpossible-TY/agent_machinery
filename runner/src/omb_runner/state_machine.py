@@ -192,14 +192,30 @@ def _build_initial_context(
     }
 
 
+def _sqlite_family(path):
+    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")]
+
+
+def _paths_conflict(candidate, sources):
+    candidates = _sqlite_family(candidate)
+    for source in sources:
+        for member in _sqlite_family(source):
+            if any(c.resolve() == member.resolve() for c in candidates):
+                return True
+            for c in candidates:
+                if c.exists() and member.exists() and c.samefile(member):
+                    return True
+    return False
+
+
 def _protect_selector_inputs(root, ctx):
     sources = [Path(ctx[key]) for key in ("catalog_path", "readiness_path", "selector_state_path",
-               "decision_file", "plan_path", "acceptance_plan_path") if ctx.get(key)]
+               "decision_file", "plan_path", "acceptance_plan_path",
+               "acceptance_results_path", "handoff_path", "selector_results_path") if ctx.get(key)]
     for name in ("selector-input.json", "dispatch-candidates.json", "fixed-review-input.json",
                  "fixed-review-catalog.json", "resolved-catalog.json", "planning-catalog.json"):
         output = root / name
-        if output.is_symlink() or any(output.resolve() == source.resolve() or
-                (output.exists() and source.exists() and output.samefile(source)) for source in sources):
+        if output.is_symlink() or _paths_conflict(output, sources):
             raise ValueError("selector_input_output_conflict")
 
 

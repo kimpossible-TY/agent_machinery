@@ -87,7 +87,9 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
             ctx["resume_sessions"] = {}
         return
     fresh = selector.resolve_routing_candidates(
-        config, run_dir=run_dir, target_file="resume", scope={}, has_authoring_prompt=False,
+        config, run_dir=run_dir,
+        target_file=request.get("target_file") or ctx.get("target_file") or "resume",
+        scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
         runtime_cooldowns=ctx.get("runtime_cooldowns"),
     )
@@ -127,9 +129,15 @@ def _record_math_cooldown(ctx, group, until):
     ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) | {group})
 
 
-def _pick_dispatch_candidate(config, run_dir, ctx, now):
+def _pick_dispatch_candidate(config, run_dir, ctx, now, target_file=None):
     _restore_legacy_cooldowns(ctx)
     request = ctx.get("routing_request") or {}
+    # Legacy contexts did not persist the target document; the run row is
+    # its owner, so callers pass it explicitly for collision checks.
+    if target_file and not request.get("target_file"):
+        request = {**request, "target_file": target_file}
+    elif not request.get("target_file") and ctx.get("target_file"):
+        request = {**request, "target_file": ctx["target_file"]}
     candidates = ctx.get("candidates") or []
     if (ctx.get("routing_mode") == "profile" and not ctx.get("dispatch_assignment")
             and request.get("profile_id") and request.get("catalog_path") and not request.get("cli")):
@@ -537,6 +545,7 @@ def start_run(
             "catalog_path": resolved_cat,
             "readiness_path": resolved_readiness,
             "selector_state_path": resolved_sel_state,
+            "target_file": str(resolved_target),
             "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
             "live_selector": bool(live_selector),
         },
@@ -886,7 +895,7 @@ def _execute_cli_with_boundary(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now, target_file=run["target_file"])
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:
@@ -1027,7 +1036,7 @@ def _execute_cli_with_boundary(
         _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
         ctx["active_candidate_idx"] = 0
 
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
         if next_idx is not None:
             committed = store.commit_step(
                 conn,
@@ -1071,7 +1080,7 @@ def _execute_cli_with_boundary(
         ctx["disabled_profiles"] = disabled
         ctx["active_candidate_idx"] = 0
 
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
         if next_idx is not None:
             committed = store.commit_step(
                 conn,
@@ -1229,7 +1238,7 @@ def _execute_aci_repair_step(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now, target_file=run["target_file"])
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:
@@ -1346,7 +1355,7 @@ def _execute_aci_repair_step(
             )
         _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
         ctx["active_candidate_idx"] = 0
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
         has_fallback = next_idx is not None
         reset_ts = min(ctx["quota_resets"], default=None)
     elif boundary.ok and res.status == "auth_error":
@@ -1363,7 +1372,7 @@ def _execute_aci_repair_step(
             disabled.append(cand["id"])
         ctx["disabled_profiles"] = disabled
         ctx["active_candidate_idx"] = 0
-        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at)
+        next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
         has_fallback = next_idx is not None
         reset_ts = min(ctx["quota_resets"], default=None)
 

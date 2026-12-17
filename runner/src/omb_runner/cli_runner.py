@@ -652,7 +652,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             except (ValueError, RecursionError):
                 envelope = None
                 if exit_code != 0:
-                    progress.provider_error = progress.provider_error or plain_diagnostics(stdout_tail)
+                    plain = plain_diagnostics(stdout_tail)
+                    progress.provider_error = (
+                        ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
+                        else progress.provider_error)
             if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
                 if "error" in envelope or (exit_code != 0 and "message" in envelope):
                     progress.provider_error = json.dumps(envelope, ensure_ascii=False)
@@ -666,7 +669,9 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = parent or session_id
         plain = _diagnostic_tail(stdout_path)
-        combined_tail = (failure or plain) + "\n" + stderr_tail
+        # An incomplete-log marker must not mask plain-text provider
+        # diagnostics (e.g. a bare HTTP 429 line) on stdout.
+        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
         if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None
     else:

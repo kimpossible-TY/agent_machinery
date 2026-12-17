@@ -373,14 +373,29 @@ def _available_for_math(profile, require_verified):
     return availability not in ("unavailable", "blocked", "disabled")
 
 
+def _sqlite_family(path):
+    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")]
+
+
+def _paths_conflict(candidate, sources):
+    candidates = _sqlite_family(candidate)
+    for source in sources:
+        for member in _sqlite_family(source):
+            if any(c.resolve() == member.resolve() for c in candidates):
+                return True
+            for c in candidates:
+                if c.exists() and member.exists() and c.samefile(member):
+                    return True
+    return False
+
+
 def _protect_dispatch_inputs(run_dir, *sources):
     inputs = [Path(value) for value in sources if value]
     for name in ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
                  "resolved-catalog.pool.json", "normalized-math-catalog.json", "pinned-selector.sqlite3",
                  "dispatch-catalog.json", "dispatch-catalog.pool.json", "math-check-candidates.json"):
         output = run_dir / name
-        if output.is_symlink() or any(output.resolve() == source.resolve() or
-                (output.exists() and source.exists() and output.samefile(source)) for source in inputs):
+        if output.is_symlink() or _paths_conflict(output, inputs):
             raise ValueError("selector_input_output_conflict")
 
 
@@ -399,7 +414,8 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
     readiness = request.get("readiness_path")
     try:
         _protect_dispatch_inputs(run_dir, path, readiness, request.get("decision_file"),
-                                 request.get("selector_state_path"), request.get("target_file"))
+                                 request.get("selector_state_path") or config.default_selector_state,
+                                 request.get("target_file"))
     except (ValueError, OSError, RuntimeError):
         return [], []
     try:
