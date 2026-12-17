@@ -139,6 +139,8 @@ def _build_initial_context(
     verification_specs: list[dict],
     authorize_live_gui: bool,
 ) -> dict:
+    if live_selector and decision_file:
+        raise RunnerError("--live-selector and --decision-file are mutually exclusive")
     return {
         "schema_version": 1,
         "canonical_repo_root": str(repo_profile.resolve_canonical_repo_root(Path(target_repo))),
@@ -863,7 +865,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
         # Use the Selector subprocess snapshot instead of reopening raw input.
         if planning_path and not (res_cat.get("infer_intent") or ctx["selector_input"].get("requested_profile")
-                                  or ctx["selector_input"].get("routing_intent") == "math"):
+                                  or ctx["selector_input"].get("routing_intent")):
             planning_path = None
         effective_catalog_path = str(resolved_out_path)
         ctx["resolved_catalog_path"] = effective_catalog_path
@@ -2381,6 +2383,15 @@ def _verifier_resets(ctx, specs, now):
     return sorted(resets)
 
 
+def _runnable_verifiers(ctx, pending, now):
+    # A cooling optional specialist must not consume the only verifier slot.
+    # Keep it pending in the run so it can resume after runnable work.
+    waiting = [s for s in pending if not s.get("required", True)
+               and s.get("strategy") in ("egm-docs", "code-review-deep", "code-test-isolated")
+               and _verifier_resets(ctx, [s], now)]
+    return [s for s in pending if s not in waiting] or pending
+
+
 def _normalized_review_catalog(catalog, *, fixed_specs=()):
     """Legacy fixed reviews omit ranking fields, which are unused for pins."""
     try:
@@ -2578,6 +2589,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         return store.commit_step(conn, run_id, next_state="BLOCKED",
                                  reason="verifying_no_unblocked_candidates", context=ctx, now=now)
 
+    pending = _runnable_verifiers(ctx, pending, now)
+
     parallel_specs = [
         s for s in pending
         if s.get("strategy", "standard") == "standard" and s["read_only"] and not s["resources"]
@@ -2612,7 +2625,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifying_fallback_retry",
                                      context=ctx, attempt_records=attempt_records, now=end_now)
 
-        next_state = "GATING" if not (serial_specs or specialized_specs or deferred) else "VERIFYING"
+        remaining = [s for s in specs if s["role"] not in ctx["verification_results"]]
+        next_state = "VERIFYING" if remaining else "GATING"
         return store.commit_step(
             conn,
             run_id,

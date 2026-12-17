@@ -139,7 +139,7 @@ def is_cache_fresh(snapshot: dict | None, now: int, tracked_model_ids: set[str] 
     for mid in check_ids:
         entry = models.get(mid)
         if not isinstance(entry, dict):
-            continue
+            return False
         until_epoch = entry.get("until_epoch")
         if type(until_epoch) is int and until_epoch <= now:
             return False

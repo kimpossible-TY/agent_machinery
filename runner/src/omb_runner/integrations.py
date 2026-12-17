@@ -323,6 +323,8 @@ def recommend_model(
     live: bool = False,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
+    if live and decision_file:
+        return 2, None, "--live-selector and --decision-file are mutually exclusive"
     argv = [
         config.python_bin,
         "-B",

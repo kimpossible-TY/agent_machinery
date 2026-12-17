@@ -731,6 +731,15 @@ class PolicyPreflightTests(unittest.TestCase):
         ctx["blocked_quota_groups"] = ["b"]
         self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
 
+    def test_optional_cooling_egm_yields_to_required_deep_review(self):
+        egm = {"role": "docs", "strategy": "egm-docs", "required": False, "profile": "sol"}
+        deep = {"role": "reviewer", "strategy": "code-review-deep", "profile": "neon"}
+        ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"},
+                              {"id": "neon", "quota_group": "google"}],
+               "blocked_quota_groups": ["chatgpt"], "runtime_cooldowns": {"chatgpt": 1400}}
+        self.assertEqual(state_machine._runnable_verifiers(ctx, [egm, deep], 1000), [deep])
+        self.assertEqual(state_machine._runnable_verifiers(ctx, [egm], 1000), [egm])
+
     def test_pinned_verifier_only_waits_for_its_own_group(self):
         spec = {"role": "reviewer", "profile": "sol"}
         ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"}],

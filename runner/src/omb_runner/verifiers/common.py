@@ -597,12 +597,22 @@ def _create_isolated_worktree(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
-    # A linked worktree shares objects, but has its own index. Preserve staged
-    # content separately from any subsequent edits in the working copy.
+    # Copy the actual index, including intent-to-add entries omitted by
+    # write-tree. Expand split indexes against the source's shared index.
     env = _pkg().repo_profile.clean_git_env()
-    tree = subprocess.check_output(["git", "write-tree"], cwd=repo_root, env=env,
-                                   text=True, timeout=30).strip()
-    subprocess.run(["git", "read-tree", tree], cwd=worktree_dir, env=env, check=True, timeout=30)
+    def index_path(root):
+        name = subprocess.check_output(["git", "rev-parse", "--git-path", "index"], cwd=root,
+                                       env=env, text=True, timeout=30).removesuffix("\n")
+        return root / name
+
+    source = index_path(repo_root)
+    target = index_path(worktree_dir)
+    if source.is_file():
+        write_bytes_atomic(target, source.read_bytes())
+        subprocess.run(["git", "update-index", "--no-split-index"], cwd=repo_root,
+                       env={**env, "GIT_INDEX_FILE": str(target.resolve())}, check=True, timeout=30)
+    else:
+        target.unlink(missing_ok=True)
     _pkg()._mirror_dirty_working_tree(repo_root, worktree_dir)
     _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
 

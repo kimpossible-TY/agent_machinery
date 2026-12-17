@@ -11,6 +11,21 @@ from omb_runner.config import RunnerConfig
 
 
 class VerifiersPackageTest(unittest.TestCase):
+    def test_dashboard_copy_failure_preserves_verifier_outcome(self):
+        outcome = ([object()], "done", None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "code-test-report.md").write_text("evidence")
+            with (mock.patch.object(verifiers, "_run_code_test_isolated", return_value=outcome),
+                  mock.patch.object(verifiers, "report_directory", return_value=root),
+                  mock.patch.object(verifiers, "write_bytes_atomic", side_effect=OSError("read only")),
+                  self.assertLogs(verifiers.__name__, level="WARNING")):
+                actual = verifiers.run_specialized_verifier(
+                    None, SimpleNamespace(state_dir=root), {"run_id": "test"}, {},
+                    {"strategy": "code-test-isolated", "role": "code-tester"},
+                    pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
+            self.assertIs(actual, outcome)
+
     def test_package_layout_and_submodules(self):
         self.assertTrue(hasattr(verifiers, "__path__"))
         pkg_dir = Path(verifiers.__file__).resolve().parent

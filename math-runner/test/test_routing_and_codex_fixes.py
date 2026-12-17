@@ -73,6 +73,36 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_provider_credential_failures_are_auth_errors(self):
+        from math_runner.cli_runner import AUTH_ERR_RE
+        for diagnostic in ("expired credentials", "credential chain failed", "session has expired"):
+            self.assertRegex(diagnostic, AUTH_ERR_RE)
+
+    def test_resume_does_not_reassign_a_replaced_only_route(self):
+        from math_runner import state_machine
+        path = self.case_dir / "catalog.json"
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        path.write_text(json.dumps(sample))
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
+                                         has_authoring_prompt=False, catalog_path=str(path), now=1000)
+        ctx["routing_request"] = {"catalog_path": str(path)}
+        sample["profiles"][0]["model"] = "replacement"
+        path.write_text(json.dumps(sample))
+        run = {"state": "PAUSED_QUOTA", "context": ctx}
+        with mock.patch.object(state_machine.store, "load_run", return_value=run):
+            with self.assertRaisesRegex(state_machine.RunnerError, "identity changed"):
+                state_machine.resume_run(None, cfg, "paused")
+
+    def test_resume_cannot_mix_saved_decision_with_live_selector(self):
+        from math_runner import state_machine
+        run = {"state": "PAUSED_QUOTA", "context": {"routing_request": {"decision_file": "fixture.json"}}}
+        with mock.patch.object(state_machine.store, "load_run", return_value=run):
+            with self.assertRaisesRegex(state_machine.RunnerError, "decision-file"):
+                state_machine.resume_run(None, None, "paused", live_selector=True)
+
+
     def setUp(self) -> None:
         self.case_dir = make_case_dir("routing-codex")
         self.state_dir = self.case_dir / "state"

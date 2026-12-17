@@ -14,7 +14,7 @@ from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
+from .opengateway import effective_agent_cost, collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
 from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
@@ -35,7 +35,11 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
         return None
     snapshot = load_pricing_cache(cache_path)
     clock = int(time.time()) if now is None else now
-    return snapshot if is_cache_fresh(snapshot, clock, tracked) else None
+    if not is_cache_fresh(snapshot, clock, tracked):
+        return None
+    if any(effective_agent_cost(snapshot["models"].get(mid)) is None for mid in tracked):
+        return None
+    return snapshot
 
 
 def load(path):
@@ -133,7 +137,7 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
             if deferred:
                 available.update(deferred_fallbacks=deferred, fallback_order=ids,
                                  quota_resets=sorted({cooling[p["id"]] for p in deferred}))
-    if ids:
+    if assignment_intent(task, catalog, assessment) == "math":
         allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
         # Older rows only recorded a selection followed by ordered peers.
         order = result.get("candidate_order", [result["selection"]["id"], *ids])
@@ -151,6 +155,17 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
     return available
 
 
+def _check_resolved_output(output, *inputs):
+    if not output:
+        return
+    target = Path(output).resolve()
+    for source in inputs:
+        if source:
+            path = Path(source).resolve()
+            if target == path or (target.exists() and path.exists() and target.samefile(path)):
+                raise InvalidInput("resolved_output_conflicts_with_input")
+
+
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
     now = int(time.time()) if now is None else now
     raw_catalog = catalog
@@ -158,6 +173,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
     if resolved_output:
+        db = state.resolve()
+        _check_resolved_output(resolved_output, db, *(str(db) + suffix for suffix in ("-wal", "-shm", "-journal")),
+                               key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
     digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -256,7 +274,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     result["quota_resets"] = [deadline]
                     break
         if result["status"] == "assigned":
-            math = task_intent(task, catalog) == "math"
+            math = assignment_intent(task, catalog, result.get("assessment", {})) == "math"
             if math and readiness:
                 cooling = _deadlines(readiness, catalog["profiles"], now)
                 if cooling:
@@ -269,10 +287,12 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                                                 result["assessment"], fallback_ids=fallback_ids)
                     result["candidate_order"] = [p["id"] for p in ranked]
                     result["fallbacks"] = [p for p in ranked if p["id"] != result["selection"]["id"]]
+            if math:
+                result.setdefault("candidate_order", [c["id"] for c in [result["selection"], *result["fallbacks"]]])
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
-            if math and readiness:
+            if math:
                 return _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest)
         return result
 
@@ -372,6 +392,7 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
         if args.command == "math-readiness":
+            _check_resolved_output(args.output, args.catalog, args.readiness)
             state = (load_readiness(Path(args.readiness)) if args.readiness else
                      {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
             timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
@@ -451,6 +472,10 @@ def main(argv=None):
             print(json.dumps(result))
             return 0
         if args.command == "recommend":
+            price_path = args.pricing_cache or (Path(args.readiness).parent / "opengateway_pricing.local.json"
+                                                if args.readiness else None)
+            _check_resolved_output(args.resolved_output, args.task, args.catalog, args.decision_file,
+                                   args.readiness, price_path)
             raw_cat = load(args.catalog)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
@@ -468,6 +493,9 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
+            price_path = args.pricing_cache or Path(args.readiness).parent / "opengateway_pricing.local.json"
+            _check_resolved_output(args.output, args.catalog, args.readiness, price_path, args.planning_output)
+            _check_resolved_output(args.planning_output, args.catalog, args.readiness, price_path)
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             readiness = load_readiness(Path(args.readiness))
@@ -489,6 +517,7 @@ def main(argv=None):
                 else (Path(args.readiness).parent / "opengateway_pricing.local.json"
                       if args.readiness else Path(".state/opengateway_pricing.local.json"))
             )
+            _check_resolved_output(cache_path, args.catalog, args.readiness)
             snapshot = load_or_refresh_pricing(
                 cache_path,
                 catalog=raw_cat,

@@ -26,8 +26,11 @@ class MathRoutingTests(unittest.TestCase):
     def test_explicit_clock_keeps_implicit_pricing_cache(self):
         with patch.object(cli, "collect_tracked_model_ids", return_value=["one", "two"]), \
                 patch.object(cli, "load_pricing_cache") as load:
+            entry = {"until_epoch": 1000, "prompt_per_1m": 1, "completion_per_1m": 2}
             load.return_value = {"schema_version": 1, "fetched_at": 950, "ttl_sec": 100,
-                                 "models": {"one": {"until_epoch": 1000}}}
+                                 "models": {"one": entry}}
+            self.assertIsNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=999))
+            load.return_value["models"]["two"] = entry
             self.assertIsNotNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=999))
             self.assertIsNone(cli._resolve_pricing_overlay(self.catalog, self.state, now=1000))
         self.assertEqual(load.call_args.args[0], self.state.with_name("opengateway_pricing.local.json"))
@@ -71,6 +74,39 @@ class MathRoutingTests(unittest.TestCase):
 
     def route(self):
         return core.route(self.task, self.catalog, self.response)
+
+    def test_snapshot_outputs_must_be_distinct_from_inputs_and_each_other(self):
+        catalog = self.state.parent / "catalog.json"
+        ready = self.state.parent / "ready.json"
+        catalog.write_text(json.dumps(self.catalog))
+        original = json.dumps({"schema_version": 1, "updated_at": 1, "profiles": {}, "quota_groups": {}})
+        ready.write_text(original)
+        output = self.state.parent / "out.json"
+        for command, extra in (("math-readiness", ["--output", str(ready)]),
+                               ("resolve-catalog", ["--planning-output", str(ready)]),
+                               ("resolve-catalog", ["--output", str(output), "--planning-output", str(output)])):
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main([command, "--catalog", str(catalog), "--readiness", str(ready), "--now", "1", *extra])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(ready.read_text(), original)
+            self.assertFalse(output.exists())
+
+    def test_resolved_output_cannot_replace_assignment_db(self):
+        cli.recommend(self.task, self.catalog, self.response, self.state)
+        original = self.state.read_bytes()
+        alias = self.state.with_name("alias")
+        alias.hardlink_to(self.state)
+        for path in (self.state, alias, Path(str(self.state) + "-wal")):
+            with self.assertRaisesRegex(cli.InvalidInput, "resolved_output_conflicts"):
+                cli.recommend(self.task, self.catalog, None, self.state, resolved_output=path)
+            self.assertEqual(self.state.read_bytes(), original)
+
+    def test_math_order_without_readiness_on_first_and_cached_response(self):
+        self.task.update(routing_intent="math")
+        for response in (self.response, None):
+            result = cli.recommend(self.task, self.catalog, response, self.state)
+            candidates = [result["selection"], *result["fallbacks"]]
+            self.assertEqual(result["candidate_order"], [c["id"] for c in candidates])
 
     def test_inferred_implementation_waits_for_recovery(self):
         self.catalog["infer_intent"] = True

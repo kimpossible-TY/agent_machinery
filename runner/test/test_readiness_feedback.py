@@ -212,7 +212,13 @@ print(json.dumps({{
                 else:
                     os.environ["OMB_AGY_BIN"] = old_agy
 
+    def test_explicit_implementation_waits_without_inference_or_pin(self):
+        self._check_initial_cooldown(implementation=True)
+
     def test_initial_planner_accepts_temporary_math_cooldown_without_running_worker(self):
+        self._check_initial_cooldown(implementation=False)
+
+    def _check_initial_cooldown(self, implementation):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -230,12 +236,26 @@ print(json.dumps({{
                            "environment": "local", "role": "worker", "routing_intent": "math",
                            "requested_profile": "codex-sol-62"}],
             }))
+            options = []
+            if implementation:
+                data = json.loads(plan.read_text())
+                task = data["tasks"][0]
+                task.pop("requested_profile")
+                task.update(routing_intent="implementation", goal="Implement parser")
+                plan.write_text(json.dumps(data))
+                catalog = root / "catalog.json"
+                profiles = json.loads((MODEL_SELECTOR_ROOT / "config/catalog.local.json").read_text())["profiles"]
+                profile = next(p for p in profiles if p["id"] == "codex-sol-62")
+                catalog.write_text(json.dumps({"version": "test", "profiles": [profile], "infer_intent": False}))
+                options = ["--catalog", str(catalog)]
             common = ["--state-dir", str(root / "state"), "--db", str(root / "runner.sqlite3")]
             code, result = self._run_cli([*common, "start", "--plan", str(plan), "--repo", str(repo),
                                           "--task-id", "t", "--readiness", str(ready),
-                                          "--selector-state", str(root / "selector.sqlite3"), "--run-id", "initial"])
+                                          "--selector-state", str(root / "selector.sqlite3"), "--run-id", "initial", *options])
             self.assertEqual(code, 10, result)
             self.assertEqual(result["resume_after"], 1500)
+            if implementation:
+                return
             code, result = self._run_cli([*common, "resume", "--run-id", "initial"], now_val=1500)
             self.assertEqual(code, 11, result)
             self.assertEqual(result["state"], "PAUSED_APPROVAL")
