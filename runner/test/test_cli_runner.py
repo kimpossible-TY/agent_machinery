@@ -444,6 +444,9 @@ print(json.dumps({{
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
             path.write_text("\n".join(json.dumps(event) for event in events))
             self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
+            prose = {"type": "text", "sessionID": "parent",
+                     "part": {"text": "A literal { precedes the response. " + json.dumps(direct)}}
+            self.assertEqual(OpencodeAdapter().parse_output(resumed, json.dumps(prose), None)[1], direct)
             chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
             messages = [dict(type="text", sessionID="parent", part=dict(messageID=str(int(i > 0)), text=t))
                         for i, t in enumerate(chunks)]

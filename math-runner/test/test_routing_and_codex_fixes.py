@@ -100,6 +100,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
             path.write_text("\n".join(json.dumps(event) for event in events))
             self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
+            prose = {"type": "text", "sessionID": "parent",
+                     "part": {"text": "A literal { precedes the response. " + json.dumps(direct)}}
+            self.assertEqual(OpencodeAdapter().parse_output(resumed, json.dumps(prose), None)[1], direct)
             chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
             messages = [dict(type="text", sessionID="parent", part=dict(messageID=str(int(i > 0)), text=t))
                         for i, t in enumerate(chunks)]
@@ -153,12 +156,13 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
         for message, status in (("expired credentials", "auth_error"), ("429 Retry-After: 10", "quota_429")):
             error = json.dumps({"error": {"message": message}})
-            binary.write_text(f"#!/bin/sh\necho '{error}'\n")
-            binary.chmod(0o700)
-            result = run_cli(CliRequest(run_id="opencode-error", step_name="worker", repo_root=str(self.case_dir),
-                                        executor="opencode", model="opencode/test", effort="default", prompt="test"), cfg)
-            self.assertEqual(result.status, status, result)
-            self.assertIsNone(result.structured_output)
+            for redirect in ("", " >&2"):
+                binary.write_text(f"#!/bin/sh\necho '{error}'{redirect}\n")
+                binary.chmod(0o700)
+                result = run_cli(CliRequest(run_id="opencode-error", step_name="worker", repo_root=str(self.case_dir),
+                                            executor="opencode", model="opencode/test", effort="default", prompt="test"), cfg)
+                self.assertEqual(result.status, status, result)
+                self.assertIsNone(result.structured_output)
 
     def test_provider_credential_failures_are_auth_errors(self):
         from math_runner.cli_runner import AUTH_ERR_RE

@@ -93,10 +93,17 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
     try:
         if git("rev-parse", "HEAD").strip().decode("ascii") != head:
             return None
-        # Preserve the original preflight byte stream across upgrades. Only
-        # transient review fingerprints can use the compact binary summary.
+        # Hash staged content separately, preserving the historical byte
+        # stream when there are no staged changes.
         digest = hashlib.sha256()
         with review_git_env(repo) as env:
+            staged = hashlib.sha256()
+            stream_git_diff(
+                ["git", "--no-optional-locks", "-C", repo, "diff", "--cached", "--raw", "--no-abbrev",
+                 "--no-renames", "--no-ext-diff", "-z", head, "--"], staged.update, env=env,
+            )
+            if staged.digest() != hashlib.sha256(b"").digest():
+                digest.update(b"index\0" + staged.digest())
             stream_git_diff(
                 ["git", "--no-optional-locks", "-C", repo, "diff",
                  "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],

@@ -304,6 +304,19 @@ def _run_code_test_isolated(
         before_entries = {rel: _test_entry(worktree_dir / rel) for rel in before_snap
                           if _pkg()._is_allowed_test_path(rel, test_paths)}
 
+        # Only newly created, explicitly declared ignored XML reports may appear.
+        reports = set()
+        for rel in declared:
+            if (rel in before_snap or initial_reports[rel] is not None
+                    or _pkg()._is_allowed_test_path(rel, test_paths)):
+                continue
+            ignored_report = subprocess.run(
+                ["git", "check-ignore", "-q", "--", rel], cwd=worktree_dir,
+                env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+            )
+            if ignored_report.returncode == 0:
+                reports.add(rel)
+
         prompt = "\n".join([
             "역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.",
             f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}"
@@ -343,9 +356,14 @@ def _run_code_test_isolated(
         after_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
         deleted = {p for p in before_snap if p not in after_snap}
-        all_touched = sorted(changed_or_added | deleted)
+        invalid_reports = set()
+        for rel in declared:
+            state = _report_state(worktree_dir, rel)
+            if state == "unsafe" or (rel not in reports and state != initial_reports[rel]):
+                invalid_reports.add(rel)
+        all_touched = sorted((changed_or_added | deleted) - reports)
         illegal_product_changes = [p for p in all_touched if not _pkg()._is_allowed_test_path(p, test_paths)]
-        illegal_product_changes = sorted(set(illegal_product_changes) | {
+        illegal_product_changes = sorted(set(illegal_product_changes) | invalid_reports | {
             str(path) for path in expected.keys() | observed.keys() if expected.get(path) != observed.get(path)
         })
         tester_test_changes = [p for p in all_touched if _pkg()._is_allowed_test_path(p, test_paths)]
@@ -461,22 +479,6 @@ def _run_code_test_isolated(
             py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
             for tdir in test_dirs:
                 commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {shlex.quote(tdir)} -v")
-
-        # Only newly created, explicitly declared ignored XML reports may appear.
-        reports = set()
-        for rel in declared:
-            state = _report_state(worktree_dir, rel)
-            if state == "unsafe" or state != initial_reports[rel]:
-                return reject_product_changes([rel])
-            if (rel in after_snap or (worktree_dir / rel).exists()
-                    or _pkg()._is_allowed_test_path(rel, test_paths)):
-                continue
-            ignored_report = subprocess.run(
-                ["git", "check-ignore", "-q", "--", rel], cwd=worktree_dir,
-                env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
-            )
-            if ignored_report.returncode == 0:
-                reports.add(rel)
 
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []

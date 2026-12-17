@@ -328,6 +328,8 @@ with open({str(cwds_log)!r}, "a") as f:
 if "독립 코드 테스터" in prompt:
     # Verify uncommitted worker edit is visible inside the isolated worktree!
     assert "return a + b" in Path("src/app.py").read_text(encoding="utf-8")
+    Path("reports").mkdir(exist_ok=True)
+    Path("reports/junit.xml").write_text("<testsuite/>")
     Path("test/test_adversarial.py").write_text(
         "import unittest\\nfrom app import add\\n\\nclass AdvTest(unittest.TestCase):\\n"
         "    def test_negative(self):\\n        self.assertEqual(add(-4, 1), -3)\\n"

@@ -121,7 +121,11 @@ def _last_response(text):
         try:
             last, pos = decoder.raw_decode(text, start)
         except (ValueError, RecursionError):
-            return None
+            # Skip prose braces, but do not recover nested examples from
+            # a malformed or truncated JSON object.
+            pos = start + 1
+            if text[pos:pos + 64].lstrip().startswith('"'):
+                return None
     return last
 
 
