@@ -400,10 +400,10 @@ def diagnose_environment(config: RunnerConfig) -> dict:
                 catalog = normalize_legacy_ranks(catalog)
                 validate_catalog(catalog)
                 apply_readiness(catalog, loaded, int(time.time()))
+                total_profiles = len(catalog["profiles"])
                 available_profile_ids = sorted(
                     p["id"] for p in catalog["profiles"]
                     if p["availability"] == "available" and p["environment"] == "local"
-                    and loaded["profiles"].get(p["id"], {}).get("availability") == "available"
                     and tools.get(p["executor"], {}).get("available")
                 )
         except (OSError, ValueError, RecursionError) as exc:

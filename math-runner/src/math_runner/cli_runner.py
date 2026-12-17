@@ -68,6 +68,12 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
     return None
 
 
+def plain_diagnostics(text: str) -> str:
+    # Keep provider prefixes such as HTTP 429 followed by a JSON response
+    # while excluding complete event records and their quoted child output.
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("{", "[{")))
+
+
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
     if not path.is_file():
         return ""
@@ -79,29 +85,28 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
 
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
+    # Both CLI and session export use start_new_session=True. A leader
+    # exiting on TERM does not imply that its descendants have stopped.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.poll()
+            break
+        except PermissionError:
+            if proc.poll() is None:
+                proc.kill()
+            break
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            time.sleep(0.05)
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -197,6 +202,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    raw_stdout = stdout_tail
     parent = failure = None
     if req.executor == "opencode":
         parent, stdout_tail, failure = (
@@ -221,7 +227,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
 
     now_ts = int(now_fn())
     if req.executor == "opencode" and exit_code != 0:
-        plain = combined_tail if "{" not in combined_tail else ""
+        plain = plain_diagnostics(raw_stdout)
         combined_tail = (failure or plain) + "\n" + stderr_tail
     if exit_code == 0 and structured is not None:
         failure = None

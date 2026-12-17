@@ -640,6 +640,16 @@ def resolve_routing_candidates(
         }
 
     try:
+        # Protect inputs before even the preliminary readiness snapshot is written.
+        inputs = [Path(value) for value in (catalog_path, readiness_path, decision_file,
+                  selector_state_path or config.default_selector_state, target_file) if value]
+        names = ("selector-input.json", "selector-resolved-catalog.json", "resolved-catalog.json",
+                 "normalized-math-catalog.json", "pinned-selector.sqlite3")
+        for name in names:
+            output = run_dir / name
+            if output.is_symlink() or any(output.resolve() == source.resolve() or
+                    (output.exists() and source.exists() and output.samefile(source)) for source in inputs):
+                return {"status": "error", "error": "selector_input_output_conflict"}
         group_resets, readiness_disabled, profile_resets, effective_catalog_path, resolved_catalog_sha = _math_snapshot(
             config, readiness_path, catalog_path, run_dir / "resolved-catalog.json", now, runtime_cooldowns)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):

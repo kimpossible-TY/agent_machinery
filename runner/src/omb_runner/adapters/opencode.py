@@ -443,8 +443,11 @@ class OpencodeAdapter:
                 ptext = part.get("text")
                 if isinstance(ptext, str):
                     mid = str(part.get("messageID") or obj.get("messageID") or "_default")
+                    if mid not in text_by_msg:
+                        text_by_msg.clear()
+                    structured = None
                     text_by_msg.setdefault(mid, []).append(ptext)
-                candidate = try_decode_json_dict(ptext)
+                candidate = try_decode_json_dict(ptext) if not isinstance(ptext, str) else None
                 if candidate and looks_like_expected_result(candidate, req.result_kind):
                     structured = candidate
             for key in ("structured_output", "text", "content", "message", "result"):

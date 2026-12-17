@@ -444,6 +444,11 @@ print(json.dumps({{
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
             path.write_text("\n".join(json.dumps(event) for event in events))
             self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
+            chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
+            messages = [dict(type="text", sessionID="parent", part=dict(messageID=str(int(i > 0)), text=t))
+                        for i, t in enumerate(chunks)]
+            stream = "\n".join(json.dumps(event) for event in [events[0], *messages])
+            self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
             for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
                              {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
                 stream = [events[0], events[3], terminal]

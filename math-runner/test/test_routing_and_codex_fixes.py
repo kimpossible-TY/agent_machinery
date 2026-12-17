@@ -100,6 +100,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             events.insert(1, {"type": "retry", "sessionID": "parent", "message": "429"})
             path.write_text("\n".join(json.dumps(event) for event in events))
             self.assertEqual(OpencodeAdapter().parse_output(req, worker_output(path)[1], None)[1], result)
+            chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
+            messages = [dict(type="text", sessionID="parent", part=dict(messageID=str(int(i > 0)), text=t))
+                        for i, t in enumerate(chunks)]
+            stream = "\n".join(json.dumps(event) for event in [events[0], *messages])
+            self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
             for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
                              {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
                 stream = [events[0], events[3], terminal]
@@ -934,6 +939,17 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(summary["pause_reason"], "dry_run_ready")
         self.assertIsNotNone(summary["routing"]["active_candidate"])
         self.assertEqual(summary["routing"]["active_candidate"]["id"], "codex-sol")
+
+    def test_decision_input_is_protected_before_snapshot_write(self):
+        from math_runner.selector import resolve_routing_candidates
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        for name in ("selector-resolved-catalog.json", "resolved-catalog.json", "selector-input.json"):
+            path = self.case_dir / name
+            path.write_text("original")
+            response = resolve_routing_candidates(cfg, run_dir=self.case_dir, target_file="doc.typ",
+                scope={}, has_authoring_prompt=False, decision_file=str(path), now=1)
+            self.assertEqual(response["error"], "selector_input_output_conflict")
+            self.assertEqual(path.read_text(), "original")
 
     def test_offline_decision_file_preserves_paused_approval_and_populates_question(self) -> None:
         cat_path = self.case_dir / "catalog.json"

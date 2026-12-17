@@ -132,6 +132,12 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
     return None
 
 
+def plain_diagnostics(text: str) -> str:
+    # Keep provider prefixes such as HTTP 429 followed by a JSON response
+    # while excluding complete event records and their quoted child output.
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("{", "[{")))
+
+
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
     if not path.is_file():
         return ""
@@ -623,8 +629,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 envelope = json.loads(stdout_tail)
             except (ValueError, RecursionError):
                 envelope = None
-                if exit_code != 0 and "{" not in stdout_tail:
-                    progress.provider_error = stdout_tail
+                if exit_code != 0:
+                    progress.provider_error = progress.provider_error or plain_diagnostics(stdout_tail)
             if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
                 if "error" in envelope or (exit_code != 0 and "message" in envelope):
                     progress.provider_error = json.dumps(envelope.get("error") or envelope.get("message"), ensure_ascii=False)
@@ -637,7 +643,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = parent or session_id
-        plain = stdout_tail if "{" not in stdout_tail else ""
+        plain = plain_diagnostics(stdout_tail)
         combined_tail = (failure or plain) + "\n" + stderr_tail
         if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None
