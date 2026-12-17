@@ -524,6 +524,28 @@ time.sleep(60)
                     break
             self.assertFalse(alive, f"child process {child_pid} survived killpg")
 
+    def test_merge_verifier_uses_only_completed_final_parent_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = {"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": "a" * 40,
+                      "evidence": ["checked"], "unverified_items": [], "next_action": None}
+            def message(mid, text):
+                return [{"type": "step_start", "sessionID": "parent"},
+                        {"type": "text", "sessionID": "parent", "part": {"messageID": mid, "text": text}},
+                        {"type": "step_finish", "sessionID": "parent", "part": {"messageID": mid, "reason": "stop"}}]
+            for attempt, last in enumerate((json.dumps(report), "incomplete"), 1):
+                events = message("m1", json.dumps(report)) + message("m2", last)
+                stream = "\n".join(json.dumps(e) for e in events)
+                binary = _write_exec(root / "mock-opencode", f"print({stream!r})")
+                cfg = RunnerConfig(state_dir=root / "state", db_path=root / "r.sqlite3", opencode_bin=binary)
+                result = run_cli(CliRequest(
+                    run_id="final-report", step_name="verify:code-reviewer:synth", repo_root=str(root),
+                    executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
+                    prompt="review", read_only=True, attempt=attempt, result_kind="verifier",
+                    require_final_report=True), cfg)
+                self.assertEqual(result.status == "ok", attempt == 1, result)
+                self.assertEqual(result.structured_output, report if attempt == 1 else None)
+
     def test_opencode_ndjson_stream_concatenates_parts_and_extracts_prose_json(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -35,6 +35,10 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
         return None
     snapshot = load_pricing_cache(cache_path)
     clock = int(time.time()) if now is None else now
+    return _usable_prices(snapshot, clock, tracked)
+
+
+def _usable_prices(snapshot, clock, tracked):
     if not is_cache_fresh(snapshot, clock, tracked):
         return None
     if any(effective_agent_cost(snapshot["models"].get(mid)) is None for mid in tracked):
@@ -524,6 +528,7 @@ def main(argv=None):
                 force_refresh=args.force,
                 write_atomic=write_json_atomic,
             )
+            snapshot = _usable_prices(snapshot, int(time.time()), collect_tracked_model_ids(raw_cat))
             resolved = resolve_catalog(
                 raw_cat,
                 load_readiness(Path(args.readiness)) if args.readiness else None,

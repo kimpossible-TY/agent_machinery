@@ -123,10 +123,11 @@ class PublicPortabilityTests(unittest.TestCase):
     def test_isolated_command_waits_for_background_output(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "out"
-            result = run_verification_command("(sleep 0.15 && echo final) &", repo_root=root,
-                                              log_path=log, timeout_sec=5, posix_shell=True)
-            self.assertEqual(result, (0, False))
-            self.assertEqual(log.read_text().strip(), "final")
+            for posix in (True, False):
+                result = run_verification_command("(sleep 0.15 && echo final) &", repo_root=root,
+                                                  log_path=log, timeout_sec=5, posix_shell=posix)
+                self.assertEqual(result, (0, False))
+                self.assertEqual(log.read_text().strip(), "final")
 
     def test_run_verification_command_executes_portably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

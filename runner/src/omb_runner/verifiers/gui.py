@@ -679,6 +679,7 @@ def _run_gui_verify(
             log_dir=str(logs_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
             env_overrides=tuple(env_pairs),
         ),

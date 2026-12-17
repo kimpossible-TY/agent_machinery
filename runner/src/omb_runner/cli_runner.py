@@ -612,7 +612,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None
-    if watch_egm and not timed_out and not review_deadline_detail:
+    final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
+    if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
@@ -622,7 +623,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 envelope = json.loads(stdout_tail)
             except ValueError:
                 envelope = None
-            if isinstance(envelope, dict) and not envelope.get("type"):
+            if isinstance(envelope, dict) and "type" not in envelope and "part" not in envelope:
                 session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     else:
         session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)

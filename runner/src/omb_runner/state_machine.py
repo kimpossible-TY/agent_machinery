@@ -2068,6 +2068,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
             log_dir=str(rdir / "logs"),
             attempt=attempt_num,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
         ),
         config,

@@ -1,5 +1,6 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
 import tempfile
+import uuid
 import os
 import json
 from pathlib import Path, PurePosixPath
@@ -118,6 +119,7 @@ def _run_isolated_tester_cli(
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
         ),
         config,
@@ -249,7 +251,11 @@ def _run_code_test_isolated(
     configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
 
     att = next_attempt_fn(conn, run_id, f"verify:{role}:isolated")
-    worktree_dir = run_dir / "worktrees" / f"{role}-attempt-{att}"
+    worktrees = run_dir / "worktrees"
+    if worktrees.is_symlink() or worktrees.resolve().parent != run_dir.resolve():
+        return changed_checkout([])
+    worktree_dir = worktrees / uuid.uuid4().hex
+    owned = None
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     try:
@@ -261,6 +267,7 @@ def _run_code_test_isolated(
                 run["current_sha"],
                 copy_ignored_paths=spec.get("copy_ignored_paths") or [],
             )
+            owned = worktree_dir.lstat()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             ctx.setdefault("verification_results", {})[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
@@ -570,4 +577,6 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return attempt_records, "done", None
     finally:
-        _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)
+        if (owned is not None and not worktrees.is_symlink() and worktree_dir.exists()
+                and os.path.samestat(owned, worktree_dir.lstat())):
+            _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)

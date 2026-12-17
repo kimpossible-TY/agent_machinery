@@ -698,7 +698,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
 
         path = self.case_dir / "partial-catalog.json"
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
-        for tier in ({}, {"capability_tier": 3}):
+        for tier in ({}, {"capability_tier": 3}, {"tools": ["repository", "shell"]}):
             profile = dict(id="legacy", model="test", executor="codex", **tier)
             path.write_text(json.dumps({"profiles": [profile]}))
             result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",

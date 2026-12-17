@@ -433,7 +433,7 @@ def run_verification_command(
         deadline = time.monotonic() + timeout_sec
         try:
             code = proc.wait(timeout=timeout_sec)
-            if not posix_shell or wait_group(deadline):
+            if wait_group(deadline):
                 return code, False
         except subprocess.TimeoutExpired:
             pass

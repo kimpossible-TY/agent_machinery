@@ -397,6 +397,7 @@ def _run_fresh_verifier_cli(
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
             egm_checked_sha=run["current_sha"] if egm_required_jobs is not None else None,
             egm_required_jobs=egm_required_jobs or (),
@@ -585,8 +586,8 @@ def _create_isolated_worktree(
     copy_ignored_paths: list[str] | None = None,
 ) -> None:
     worktree_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if worktree_dir.exists():
-        _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)
+    if worktree_dir.exists() or worktree_dir.is_symlink():
+        raise RuntimeError("isolated_worktree_path_in_use")
     proc = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree_dir), head_sha],
         capture_output=True,
@@ -597,6 +598,14 @@ def _create_isolated_worktree(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+    try:
+        _populate_isolated_worktree(repo_root, worktree_dir, copy_ignored_paths)
+    except Exception:
+        _cleanup_isolated_worktree(repo_root, worktree_dir)
+        raise
+
+
+def _populate_isolated_worktree(repo_root, worktree_dir, copy_ignored_paths):
     # Copy the actual index, including intent-to-add entries omitted by
     # write-tree. Expand split indexes against the source's shared index.
     env = _pkg().repo_profile.clean_git_env()
@@ -617,19 +626,13 @@ def _create_isolated_worktree(
     _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
 
 def _cleanup_isolated_worktree(repo_root: Path, worktree_dir: Path) -> None:
+    # Only Git can remove a registered linked worktree. Never recursively
+    # delete an unregistered path or prune unrelated worktrees.
+    if worktree_dir.is_symlink() or worktree_dir.parent.is_symlink():
+        return
     git_env = _pkg().repo_profile.clean_git_env()
     subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree_dir)],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    if worktree_dir.exists():
-        shutil.rmtree(worktree_dir, ignore_errors=True)
-    subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "prune"],
         capture_output=True,
         text=True,
         env=git_env,

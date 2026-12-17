@@ -109,6 +109,16 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
 
+    def test_isolated_checkout_never_replaces_an_existing_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            mirror.mkdir()
+            (mirror / "keep").write_text("owned elsewhere")
+            with self.assertRaises(RuntimeError):
+                verifiers._create_isolated_worktree(repo, mirror, base)
+            self.assertEqual((mirror / "keep").read_text(), "owned elsewhere")
+
     def test_isolated_index_matches_staged_rename_and_partial_edit(self):
         with tempfile.TemporaryDirectory() as directory:
             repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"

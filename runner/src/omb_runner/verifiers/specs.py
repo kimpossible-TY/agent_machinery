@@ -139,6 +139,8 @@ def normalize_verification_specs(
         if not isinstance(role, str) or not role.strip():
             raise VerifierSpecError("verifier_role_must_be_nonempty_string")
         role = role.strip()
+        if role in (".", "..") or any(c in role for c in ("/", "\\", "\0")):
+            raise VerifierSpecError("invalid_verifier_role_path")
         if ":" in role:
             raise VerifierSpecError("verifier_role_contains_step_separator")
         if role in seen:

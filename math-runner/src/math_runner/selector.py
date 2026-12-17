@@ -325,13 +325,13 @@ def _selector_catalog(path, run_dir):
     if catalog.get("require_verified_math_profiles"):
         return path
     # Only the original unranked standalone format implied local shell access.
-    legacy = all(not {"usage_rank", "latency_rank", "priority", "tools"}.intersection(p)
+    legacy = all(not {"usage_rank", "latency_rank", "priority"}.intersection(p)
                  for p in catalog["profiles"])
     for index, entry in enumerate(catalog["profiles"] if legacy else []):
         entry.setdefault("environment", "local")
         entry.setdefault("effort", "default")
         entry.setdefault("quota_group", f"{entry['executor']}-default")
-        entry["tools"] = ["repository", "shell"]
+        entry.setdefault("tools", ["repository", "shell"])
         entry.setdefault("availability", "unknown" if entry.get("fallback_only") else "available")
         if entry["availability"] in ("blocked", "disabled"):
             entry["availability"] = "unavailable"
