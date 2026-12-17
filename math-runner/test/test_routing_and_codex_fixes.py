@@ -78,9 +78,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         from math_runner.adapters.opencode import OpencodeAdapter, worker_output
         result = {"status": "completed", "changed_files": [], "commit_sha": None,
                   "test_summary": "parent", "remaining_issues": [], "question": None}
+        finish = {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}
         events = [{"type": "step_start", "sessionID": "parent"},
                   {"type": "text", "sessionID": "parent", "part": {"text": "x" * 80000}},
                   {"type": "text", "sessionID": "parent", "part": {"text": json.dumps(result)}},
+                  finish,
                   {"type": "error", "sessionID": "child", "message": "429"},
                   {"type": "text", "sessionID": "child", "part": {"text": json.dumps(dict(result, test_summary="child"))}}]
         with tempfile.TemporaryDirectory() as directory:
@@ -114,6 +116,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             for kind in ("step_start", "tool_use"):
                 reset = json.dumps({"type": kind, "sessionID": "parent"})
                 self.assertIsNone(OpencodeAdapter().parse_output(req, stream + "\n" + reset, None)[1])
+            for suffix in ([], [dict(finish, part={"reason": "length"})]):
+                path.write_text("\n".join(json.dumps(e) for e in [events[0], events[3], *suffix]))
+                self.assertTrue(worker_output(path)[2])
             for terminal in ({"type": "error", "message": "429"}, {"error": "429"},
                              {"type": "error", "sessionID": "parent", "message": "x" * 1048576}):
                 stream = [events[0], events[3], terminal]
@@ -122,11 +127,11 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                 self.assertEqual((parent, output), ("parent", ""))
                 self.assertTrue(error)
             huge = {"sessionID": "child", "type": "text", "text": "x" * 1048576}
-            path.write_text("\n".join(json.dumps(e) for e in (events[0], huge, events[0], events[3])))
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], huge, events[0], events[3], finish)))
             parent, output, error = worker_output(path)
             self.assertIsNone(error)
             self.assertEqual(OpencodeAdapter().parse_output(req, output, None)[1], result)
-            path.write_text("\n".join(json.dumps(e) for e in (events[0], huge, events[3])))
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], huge, events[3], finish)))
             parent, output, error = worker_output(path)
             self.assertIsNone(error)
             self.assertEqual(OpencodeAdapter().parse_output(req, output, None)[1], result)
@@ -136,7 +141,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             path.write_text(json.dumps(events[-1]))
             self.assertEqual(worker_output(path)[:2], (None, ""))
             big_chunk = {"type": "text", "sessionID": "parent", "part": {"text": " " * 550000}}
-            path.write_text("\n".join(json.dumps(e) for e in (events[0], big_chunk, big_chunk, events[3])))
+            path.write_text("\n".join(json.dumps(e) for e in (events[0], big_chunk, big_chunk, events[3], finish)))
             self.assertEqual(worker_output(path)[:2], ("parent", ""))
             for envelope in ({"message": "429"}, {"error": {"message": "429"}}):
                 path.write_text(json.dumps(envelope, indent=2))
@@ -148,7 +153,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         events = [{"type": "step_start", "sessionID": "parent"},
                   {"type": "text", "sessionID": "parent", "part": {"text": "x" * 100000}},
                   {"type": "error", "sessionID": "child", "message": "429"},
-                  {"type": "step_finish", "sessionID": "parent"}]
+                  {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}]
         path.write_text("\n".join(json.dumps(e) for e in events))
         self.assertIsNone(worker_output(path)[2])
         events[2]["sessionID"] = "parent"

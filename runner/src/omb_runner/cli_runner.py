@@ -231,10 +231,8 @@ def _host_memory_pressure_level() -> int | None:
 
 def _process_group_rss_mb(pid: int) -> float | None:
     """Return aggregate resident memory (MB) across the process group of `pid`."""
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return None
+    # start_new_session makes the original PID the PGID even after leader exit.
+    pgid = pid
     try:
         completed = subprocess.run(
             ["/bin/ps", "-o", "rss=", "-g", str(pgid)],

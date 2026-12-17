@@ -481,7 +481,7 @@ def _last_response(text):
             # Skip prose braces, but do not recover nested examples from
             # a malformed or truncated JSON object.
             pos = start + 1
-            if text[pos:pos + 64].lstrip().startswith('"'):
+            if not text[pos:pos + 64].strip() or text[pos:pos + 64].lstrip().startswith('"'):
                 return None
     return last
 
@@ -555,6 +555,7 @@ def worker_output(path, resume_id=None, *, failed=False):
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
         current_mid = None
+        finished = False
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
@@ -585,12 +586,14 @@ def worker_output(path, resume_id=None, *, failed=False):
             kind = event.get("type")
             if not parent and kind == "step_start" and sid:
                 parent = sid
-            diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
+            diagnostic = kind in ("error", "retry") or (not kind and (event.get("error") or (failed and event.get("message"))))
             if not parent and sid:
                 incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
                 continue
+            if kind in ("step_start", "tool_use", "text") or diagnostic:
+                finished = False
             if kind == "step_start":
                 if parent and sid == parent:
                     incomplete = expired
@@ -603,15 +606,21 @@ def worker_output(path, resume_id=None, *, failed=False):
                 size = 0
                 failure = ((failure or "") + raw.decode("utf-8", "replace"))[-limit:]
                 continue
-            if not parent or kind in ("step_start", "step_finish"):
+            if not parent or kind == "step_start":
                 continue
             part = event.get("part")
+            if kind == "step_finish":
+                finish = part if isinstance(part, dict) else event
+                finished = (finish.get("reason") == "stop" and current_mid is not None
+                            and (finish.get("messageID") or event.get("messageID") or "_default") == current_mid)
+                continue
             if kind == "tool_use":
                 retained.clear()
                 current_mid = None
                 size = 0
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
+                finished = False
                 mid = part.get("messageID") or event.get("messageID") or "_default"
                 if mid != current_mid:
                     retained.clear()
@@ -623,6 +632,6 @@ def worker_output(path, resume_id=None, *, failed=False):
                 retained.clear()
                 continue
             retained.append(raw)
-    if incomplete or size > limit:
+    if incomplete or size > limit or (current_mid is not None and not finished):
         return parent, "", failure or "OpenCode log incomplete or over limit"
     return parent, b"".join(retained).decode("utf-8", "replace"), failure

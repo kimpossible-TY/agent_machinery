@@ -54,6 +54,7 @@ print(json.dumps({{
         "question": None,
     }})}}
 }}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses_q", "part": {{"reason": "stop"}}}}))
 PY
 """,
         )

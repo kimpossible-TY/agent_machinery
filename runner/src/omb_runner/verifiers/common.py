@@ -171,7 +171,20 @@ def _capture_diff_bundle(
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
         _pkg().integrations.stream_git_diff(diff_command("--full-index"),
                                              lambda data: append(decoder.decode(data)), env=git_env)
-    append(decoder.decode(b"", final=True))
+        append(decoder.decode(b"", final=True))
+        # Isolated testers also receive the index, including partially staged changes.
+        staged = diff_command("--cached", "--no-renames")
+        staged[-2] = "HEAD"
+        paths = subprocess.check_output(staged[:-2] + ["--name-only", "-z", "HEAD", "--"],
+                                        env=git_env, timeout=30)
+        if paths:
+            names = [os.fsdecode(path) for path in paths.split(b"\0") if path]
+            changed_files = list(dict.fromkeys(changed_files + names))
+            diff_stat += "\nStaged against HEAD: " + json.dumps(names, ensure_ascii=False)
+            append("\n\n=== STAGED AGAINST HEAD ===\n")
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            _pkg().integrations.stream_git_diff(staged, lambda data: append(decoder.decode(data)), env=git_env)
+            append(decoder.decode(b"", final=True))
 
     untracked_rels = _pkg()._collect_untracked_files(repo)
     source_truncated = False

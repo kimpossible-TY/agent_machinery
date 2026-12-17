@@ -241,6 +241,21 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 finally:
                     verifiers._cleanup_isolated_worktree(repo, mirror)
 
+    def test_index_only_edit_in_review_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            base = _init_git_repo(repo)
+            path = repo / "src/app.py"
+            before = path.read_bytes()
+            path.write_text("staged only")
+            _git(repo, "add", "src/app.py")
+            path.write_bytes(before)
+            run = {"repo_root": str(repo), "base_sha": base, "context": {"task_snapshot": {}}}
+            bundle = verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            self.assertEqual(bundle["changed_files"], ["src/app.py"])
+            self.assertIn("staged only", bundle["inline_excerpt"])
+
     def test_assumed_file_edits_change_review_diff_and_fingerprint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
