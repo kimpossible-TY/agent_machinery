@@ -493,6 +493,15 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         primary.update(availability="available", model="replacement")
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1506), (None, None))
+        state["profiles"]["codex-sol"] = {"availability": "available", "verified_by": "operator", "verified_at": 1000}
+        ready.write_text(json.dumps(state))
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1507)
+        self.assertNotIn("codex-sol", [c["id"] for c in ctx["candidates"]])
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1507), (None, None))
+        primary.update(model=sample["profiles"][1]["model"], tools=["repository"])
+        path.write_text(json.dumps(sample))
+        _refresh_default_candidates(cfg, self.run_dir, ctx, 1508)
+        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1508), (None, None))
 
     def test_deterministic_verified_pin_uses_selector_fallback_policy(self):
         sample = _sample_catalog()

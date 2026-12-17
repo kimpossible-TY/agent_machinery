@@ -96,12 +96,13 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
     ctx["resolved_catalog_sha"] = fresh.get("resolved_catalog_sha")
     old = ctx.get("candidates", []) + ctx.get("deferred_candidates", [])
     # Refresh may omit a previously authorized worker during an auth outage.
-    # Retain original identities only for the paid fallback check, never for dispatch.
+    # Bind readiness to the original route across refreshes, including outages.
     for worker in old:
         ctx.setdefault("prior_default_routes", {}).setdefault(worker["id"], worker)
     ctx["prior_default_ids"] = sorted(set(ctx.get("prior_default_ids", [])) | {c["id"] for c in old})
-    active = fresh.get("candidates", [])
-    deferred = fresh.get("deferred_candidates", [])
+    prior = ctx.get("prior_default_routes", {})
+    active = [c for c in fresh.get("candidates", []) if prior.get(c["id"], c) == c]
+    deferred = [c for c in fresh.get("deferred_candidates", []) if prior.get(c["id"], c) == c]
     sessions = ctx.get("resume_sessions") or {}
     ctx["resume_sessions"] = {c["id"]: sessions[c["id"]] for c in active + deferred
                               if c in old and c["id"] in sessions}

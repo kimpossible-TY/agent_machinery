@@ -412,11 +412,13 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 recovered = [c for c in candidates if c in fresh.get("candidates", [])]
             assigned_ids = set(assigned_worker_ids) | {c["id"] for c in candidates}
             outages = (set(disabled_profiles) | disabled) & assigned_ids
-            verified = {p["id"] for p in catalog["profiles"]
-                        if _available_for_math(p, catalog.get("require_verified_math_profiles", False))}
-            outages.update(assigned_ids - verified)
-            profiles = {p["id"]: _normalize_profile_entry(p) for p in catalog["profiles"]}
-            outages.update(c["id"] for c in (*assigned_workers, *candidates) if profiles.get(c["id"]) != c)
+            if not pin:
+                # fresh is evaluated with quota timers removed but all other
+                # eligibility checks intact, including required tools.
+                eligible = fresh.get("candidates", [])
+                outages.update(assigned_ids - {p["id"] for p in eligible})
+                outages.update(c["id"] for c in (*assigned_workers, *candidates) if c not in eligible)
+                recovered = [c for c in recovered if c["id"] not in outages]
             recovered = math_retry_pool(recovered, catalog["profiles"], outages, pin)
             recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],

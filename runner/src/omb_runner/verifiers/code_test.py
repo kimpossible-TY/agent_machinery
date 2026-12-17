@@ -206,13 +206,20 @@ def _run_code_test_isolated(
 
     ignored = spec.get("copy_ignored_paths") or []
 
+    def index_entries(root):
+        return subprocess.check_output(
+            ["git", "ls-files", "--stage", "-z"], cwd=root,
+            env=_pkg().repo_profile.clean_git_env(), timeout=30,
+        )
+
     def at_candidate():
         try:
             head = subprocess.check_output(
                 ["git", "rev-parse", "--verify", "HEAD"], cwd=worktree_dir,
                 env=_pkg().repo_profile.clean_git_env(), timeout=30, text=True,
             )
-            return head.strip() == run["current_sha"]
+            return (head.strip() == run["current_sha"]
+                    and index_entries(repo_root) == expected_index == index_entries(worktree_dir))
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return False
 
@@ -243,6 +250,7 @@ def _run_code_test_isolated(
 
     try:
         try:
+            expected_index = index_entries(repo_root)
             _pkg()._create_isolated_worktree(
                 repo_root,
                 worktree_dir,

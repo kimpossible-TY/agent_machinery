@@ -419,6 +419,10 @@ def run_verification_command(
                     os.killpg(proc.pid, 0)
                 except ProcessLookupError:
                     return True
+                except PermissionError:
+                    # Darwin may deny a probe while the group is being reaped.
+                    # Do not turn that into a successful verification.
+                    pass
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -435,6 +439,10 @@ def run_verification_command(
             try:
                 os.killpg(proc.pid, sig)
             except ProcessLookupError:
+                break
+            except PermissionError:
+                if proc.poll() is None:
+                    proc.kill()
                 break
             if wait_group(time.monotonic() + 5):
                 break

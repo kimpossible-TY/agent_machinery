@@ -244,6 +244,13 @@ class MathRoutingTests(unittest.TestCase):
             self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog"]), 0)
         self.assertEqual(json.loads(output.getvalue())["candidates"], [])
 
+        without_shell = {**self.catalog, "profiles": [
+            dict(p, tools=["repository"]) if p["id"] == "standard" else p
+            for p in self.catalog["profiles"]]}
+        with patch.object(cli, "load", side_effect=[packet, without_shell]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["check-candidates", "--packet", "packet", "--catalog", "catalog"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
         packet = {"task": self.task, "assessment": first["assessment"], "candidates": first["fallbacks"],
                   "disabled_profiles": ["unassigned-reviewer"]}
         with (patch.object(cli, "load", side_effect=[packet, self.catalog]), redirect_stdout(io.StringIO()) as output):
