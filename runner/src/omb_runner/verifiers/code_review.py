@@ -118,9 +118,13 @@ def _run_code_review_deep(
         return (review_fingerprint(run, run_dir, config) != fingerprint
                 or contract_excerpts() != (review_context, review_spec_context))
 
+    # The identity is persisted in ctx (SQLite checkpoint): store the
+    # manifest-escaped paths, not raw surrogateescape Git paths, so the
+    # checkpoint binding cannot fail and bytes stay recoverable.
     identity = [effective_base_sha, run["current_sha"], fingerprint,
                 _pkg().integrations.canonical_digest([review_context, review_spec_context]),
-                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"], diff_bundle["changed_files"]]
+                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"],
+                _pkg().escape_paths(diff_bundle["changed_files"])]
     if sub.get("review_identity") != identity:
         finders_done = {}
         sub = {"review_identity": identity, "finders": finders_done}

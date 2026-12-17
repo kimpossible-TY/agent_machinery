@@ -35,12 +35,24 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _is_diagnostic_event(event, *, failed=False) -> bool:
+    """Single diagnostic predicate shared by worker and review paths.
+
+    A typeless ``message``-only event counts only on a failed run, so a
+    healthy stream's incidental message fields are not provider errors.
+    """
+    kind = event.get("type")
+    return kind in ("error", "retry") or (
+        not kind and (event.get("error") or (failed and event.get("message")))
+    )
+
+
 EGM_EVENT_LIMIT = 8 * 1024 * 1024
 EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
 
 
-def _overflow_progress(stream, size, parent, final):
+def _overflow_progress(stream, size, parent, final, failed=False):
     """Recover only provider diagnostics from bounded complete JSONL records."""
     result = OpenCodeReviewProgress()
     if not final:
@@ -61,7 +73,7 @@ def _overflow_progress(stream, size, parent, final):
                     if esid in (None, parent):
                         result.provider_error = ((result.provider_error or "") + "\n" + text)[-65536:]
                 break
-            if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
+            if _is_diagnostic_event(event, failed=failed):
                 pre_start.append((sid, json.dumps(event, ensure_ascii=False)))
     if not parent:
         # No step_start in the opening window: startup diagnostics are
@@ -80,14 +92,14 @@ def _overflow_progress(stream, size, parent, final):
             continue
         if parent and extract_session_id_from_obj(event) not in (None, parent):
             continue
-        if event.get("type") in ("error", "retry") or (not event.get("type") and event.get("error")):
+        if _is_diagnostic_event(event, failed=failed):
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
         elif event.get("type") == "step_start":
             result.provider_error = None
     return result
 
 
-def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> OpenCodeReviewProgress:
+def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
     invalid_stream = False
@@ -99,15 +111,15 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
     with path.open("rb") as stream:
         remaining = size = os.fstat(stream.fileno()).st_size
         if remaining > EGM_LOG_LIMIT:
-            return _overflow_progress(stream, size, None, final)
+            return _overflow_progress(stream, size, None, final, failed)
         records = 0
         while remaining > 0:
             records += 1
             if records > EGM_RECORD_LIMIT:
-                return _overflow_progress(stream, size, progress.session_id, final)
+                return _overflow_progress(stream, size, progress.session_id, final, failed)
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
             if len(line) > EGM_EVENT_LIMIT:
-                return _overflow_progress(stream, size, progress.session_id, final)
+                return _overflow_progress(stream, size, progress.session_id, final, failed)
             if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
@@ -120,7 +132,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                 invalid_stream = True
                 continue
             kind, sid = event.get("type"), extract_session_id_from_obj(event)
-            diagnostic = kind in ("error", "retry") or (not kind and event.get("error"))
+            diagnostic = _is_diagnostic_event(event, failed=failed)
             established = bool(progress.session_id)
             if not established and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
@@ -141,7 +153,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                 continue
             if progress.session_id and sid != progress.session_id and (sid or not diagnostic):
                 continue
-            if not kind and event.get("error"):
+            if diagnostic and not kind:
                 kind = "error"
             if kind in ("error", "retry"):
                 progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
@@ -159,7 +171,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                 for child in progress.waiting_jobs.keys() - progress.pending_at_report:
                     job_size += len(child) + 1
                 if job_size > EGM_EVENT_LIMIT:
-                    return _overflow_progress(stream, size, progress.session_id, final)
+                    return _overflow_progress(stream, size, progress.session_id, final, failed)
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
@@ -183,7 +195,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                     if child not in progress.launched_jobs:
                         job_size += len(child) + len(title) + 1
                         if job_size > EGM_EVENT_LIMIT:
-                            return _overflow_progress(stream, size, progress.session_id, final)
+                            return _overflow_progress(stream, size, progress.session_id, final, failed)
                         progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
@@ -196,7 +208,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False) -> Ope
                     part_id = new_part
                 message_size = (message_size if chunks else 0) + len(part["text"]) + 1
                 if message_size > EGM_EVENT_LIMIT:
-                    return _overflow_progress(stream, size, progress.session_id, final)
+                    return _overflow_progress(stream, size, progress.session_id, final, failed)
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
@@ -597,9 +609,17 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if parent and sid and parent != sid:
                     return parent, "", None
                 text = data.decode("utf-8", "replace")
-                if (envelope.get("type") in ("error", "retry") or envelope.get("error")
-                        or (failed and envelope.get("message") and not envelope.get("type"))):
+                if _is_diagnostic_event(envelope, failed=failed):
                     return parent or sid, "", text
+                # A lone stream-typed envelope must meet the same
+                # completion condition as the JSONL path below: a text
+                # event without its step_finish is incomplete, never a
+                # finished response (even on exit 0 / resumed sessions).
+                # Typeless envelopes keep the legacy single-object path.
+                if envelope.get("type") == "text":
+                    return parent or sid, "", "OpenCode log incomplete or over limit"
+                if envelope.get("type") in ("step_start", "tool_use", "step_finish"):
+                    return parent or sid, "", None
                 return parent or sid, text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
@@ -640,16 +660,21 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not parent and kind == "step_start" and sid:
                 parent = sid
                 just_established = True
-            diagnostic = kind in ("error", "retry") or (not kind and (event.get("error") or (failed and event.get("message"))))
-            if not parent and sid:
+            diagnostic = _is_diagnostic_event(event, failed=failed)
+            if not parent and not just_established:
                 if diagnostic:
-                    # Buffer startup failures until the parent identity is
-                    # known; child errors stay excluded, parent ones (and
-                    # unattributed ones) are preserved below.
+                    # Buffer every startup failure in arrival order until
+                    # the parent identity is known -- including
+                    # session-less diagnostics, which previously wrote
+                    # straight to `failure` and shadowed (dropped) any
+                    # session-carrying provider error buffered beside
+                    # them. At step_start only parent/unattributed
+                    # entries survive; with no step_start at all, this
+                    # ordered buffer is the preserved provider error.
                     pre_parent_errors.append((sid, raw.decode("utf-8", "replace")))
                     if sum(len(t) for _, t in pre_parent_errors) > limit:
                         pre_parent_errors = pre_parent_errors[-1:]
-                else:
+                elif sid:
                     incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
@@ -705,7 +730,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 retained.clear()
                 continue
             retained.append(raw)
-    if not parent and pre_parent_errors and not failure:
+    if not parent and pre_parent_errors:
         # No step_start ever arrived: a startup failure is the only stream
         # content, so preserve it instead of a generic incomplete marker.
         # Child events after a parent step_start are handled above and

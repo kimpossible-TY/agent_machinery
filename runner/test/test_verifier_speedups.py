@@ -273,7 +273,26 @@ class NonUtf8PathTests(unittest.TestCase):
         prompt = "files: " + json.dumps(escaped, ensure_ascii=False)
         prompt.encode("utf-8")
         self.assertEqual(escape_path_text("한국어.py"), "한국어.py")
-        self.assertEqual(escape_path_text("a\\b"), "a\\b")
+        # Literal backslashes are escaped too, so a valid path can never
+        # collide with the escaped form of a non-UTF-8 byte path.
+        self.assertEqual(escape_path_text("a\\b"), "a\\\\b")
+        literal = escape_path_text("bad-\\xff.py")
+        self.assertNotEqual(literal, escape_path_text(bad))
+        self.assertEqual(
+            literal.encode("ascii").decode("unicode_escape").encode("latin-1"),
+            b"bad-\\xff.py",
+        )
+
+    def test_canonical_digest_accepts_non_utf8_git_paths(self):
+        import os
+
+        from omb_runner.integrations import canonical_digest
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        digest = canonical_digest({"read_paths": [bad]})
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, canonical_digest({"read_paths": [bad]}))
+        self.assertNotEqual(digest, canonical_digest({"read_paths": ["bad-\\xff.py"]}))
 
 
 if __name__ == "__main__":

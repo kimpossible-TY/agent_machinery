@@ -167,9 +167,17 @@ def _check_resolved_output(output, *inputs):
     target = Path(output).resolve()
     for source in inputs:
         if source:
-            path = Path(source).resolve()
-            if target == path or (target.exists() and path.exists() and target.samefile(path)):
-                raise InvalidInput("resolved_output_conflicts_with_input")
+            source_path = Path(source)
+            # The readiness writer locks "<readiness>.lock" beside the
+            # readiness file (readiness_schema.update_readiness). An
+            # output aimed at that lock path would be replaced atomically
+            # by write_json_atomic, handing the next writer a fresh inode
+            # and silently losing its update, so treat every input's
+            # lock sibling as a conflicting input too.
+            lock_path = source_path.parent / f"{source_path.name}.lock"
+            for path in (source_path.resolve(), lock_path.resolve()):
+                if target == path or (target.exists() and path.exists() and target.samefile(path)):
+                    raise InvalidInput("resolved_output_conflicts_with_input")
 
 
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
@@ -183,7 +191,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         _check_resolved_output(resolved_output, db, *(str(db) + suffix for suffix in ("-wal", "-shm", "-journal")),
                                key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
-    digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
     fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
@@ -360,8 +368,8 @@ def main(argv=None):
     check.add_argument("--packet", required=True)
     check.add_argument("--catalog", required=True)
     check.add_argument("--readiness")
-    check.add_argument("--pricing-cache")
-    check.add_argument("--no-opengateway-pricing", action="store_true")
+    check.add_argument("--pricing-cache", help="Accepted for compatibility; ignored (check-candidates performs no pricing I/O)")
+    check.add_argument("--no-opengateway-pricing", action="store_true", help="Accepted for compatibility; ignored (check-candidates performs no pricing I/O)")
     check.add_argument("--now", type=int)
 
     res = sub.add_parser("resolve-catalog")

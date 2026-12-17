@@ -293,7 +293,7 @@ def build_math_selector_input(
         "task": task_body,
     }
     fp = hashlib.sha256(
-        json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogateescape")
     ).hexdigest()[:12]
     stem = Path(target_file).stem.replace(" ", "_") or "typst"
     return {
@@ -373,8 +373,12 @@ def _available_for_math(profile, require_verified):
     return availability not in ("unavailable", "blocked", "disabled")
 
 
+# Vendored mirror in the other standalone package (keep identical): a
+# JSON output must never land on an input, its SQLite sidecars, or the
+# readiness "<path>.lock" lock file.
 def _sqlite_family(path):
-    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")]
+    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal"),
+            Path(str(path) + ".lock")]
 
 
 def _paths_conflict(candidate, sources):

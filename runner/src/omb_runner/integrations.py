@@ -12,7 +12,7 @@ import selectors
 import time
 
 from .config import RunnerConfig
-from .process_groups import terminate_process_group, wait_for_process_group
+from .process_groups import terminate_process_group, wait_group
 from .selector_transport import _run_json_tool, _selector_env
 from . import repo_profile
 
@@ -131,9 +131,20 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
 
 
 def canonical_digest(value) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Non-UTF-8 Git paths arrive via surrogateescape (DC80-DCFF map to
+        # the original bytes); other lone surrogates fall back to the
+        # ASCII \\uXXXX escaping, which JSON decoders restore exactly.
+        try:
+            raw = text.encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError:
+            raw = json.dumps(
+                value, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+            ).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -453,13 +464,12 @@ def run_verification_command(
             start_new_session=True,
         )
 
-        # Shared policy (process_groups): the group outlives its leader
-        # when the command backgrounds work, so wait for group exit too.
-        deadline = time.monotonic() + timeout_sec
+        # Shared policy (process_groups.wait_group): the group outlives
+        # its leader when the command backgrounds work, so one deadline
+        # covers both the leader wait and the group-exit probe.
         try:
-            code = proc.wait(timeout=timeout_sec)
-            if wait_for_process_group(proc, deadline):
-                return code, False
+            code = wait_group(proc, timeout_sec)
+            return code, False
         except subprocess.TimeoutExpired:
             pass
         terminate_process_group(proc)

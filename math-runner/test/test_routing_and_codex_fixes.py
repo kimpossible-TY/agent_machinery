@@ -147,6 +147,25 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
 
+    def test_single_text_envelope_and_startup_diagnostics_are_not_completed(self):
+        from math_runner.adapters.opencode import worker_output
+        path = self.case_dir / "events"
+        path.write_text(json.dumps({
+            "type": "text", "sessionID": "parent",
+            "part": {"messageID": "m", "text": '{"status": "completed"}'}}))
+        parent, output, failure = worker_output(path, "parent")
+        self.assertEqual((parent, output), ("parent", ""))
+        self.assertTrue(failure)
+        events = [{"message": "first no-sid"},
+                  {"type": "error", "sessionID": "ses", "error": {"message": "429 second"}}]
+        for order in (events, list(reversed(events))):
+            path.write_text("".join(json.dumps(e) + "\n" for e in order))
+            failure = worker_output(path, failed=True)[2]
+            self.assertIn("first no-sid", failure)
+            self.assertIn("429 second", failure)
+            self.assertLess(failure.index(order[0].get("message", "429 second")),
+                            failure.index(order[1].get("message", "429 second")))
+
     def test_long_opencode_log_does_not_attribute_child_quota_to_parent(self):
         from math_runner.adapters.opencode import worker_output
         path = self.case_dir / "events"

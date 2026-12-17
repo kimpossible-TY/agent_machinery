@@ -600,7 +600,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
     if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
         # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path, final=True, legacy_finish=not (watch_egm or req.egm_required_jobs))
+        progress = read_review_progress(stdout_path, final=True, legacy_finish=not (watch_egm or req.egm_required_jobs), failed=exit_code != 0)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
         if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
             stdout_tail = _read_tail(stdout_path, 1024 * 1024)

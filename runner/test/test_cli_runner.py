@@ -509,6 +509,40 @@ print(json.dumps({{
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
 
+    def test_single_text_envelope_and_startup_diagnostics_are_not_completed(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output"
+            # A lone resumed-session text event has no step_finish: the
+            # JSONL completion condition must reject it as incomplete.
+            path.write_text(json.dumps({
+                "type": "text", "sessionID": "parent",
+                "part": {"messageID": "m", "text": '{"status": "completed"}'}}))
+            parent, output, failure = worker_output(path, "parent")
+            self.assertEqual((parent, output), ("parent", ""))
+            self.assertTrue(failure)
+            # Typeless single-object responses keep the legacy path.
+            path.write_text(json.dumps({"sessionID": "parent", "part": {"text": "legacy"}}))
+            self.assertEqual(worker_output(path, "parent")[1].strip(),
+                             '{"sessionID": "parent", "part": {"text": "legacy"}}')
+            # Session-less and session-carrying startup diagnostics are
+            # both preserved, in arrival order, whichever comes first.
+            events = [{"message": "first no-sid"},
+                      {"type": "error", "sessionID": "ses", "error": {"message": "429 second"}}]
+            for order in (events, list(reversed(events))):
+                path.write_text("".join(json.dumps(e) + "\n" for e in order))
+                failure = worker_output(path, failed=True)[2]
+                self.assertIn("first no-sid", failure)
+                self.assertIn("429 second", failure)
+                self.assertLess(failure.index(order[0].get("message", "429 second")),
+                                failure.index(order[1].get("message", "429 second")))
+            # Review path: message-only diagnostics count only on failure.
+            path.write_text("".join(json.dumps(e) + "\n" for e in [
+                {"type": "step_start", "sessionID": "parent"}, {"message": "429 msgonly"}]))
+            self.assertIn("429", read_review_progress(path, final=True, failed=True).provider_error)
+            self.assertIsNone(read_review_progress(path, final=True).provider_error)
+
     def test_opencode_requires_provider_prefix_and_parses_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

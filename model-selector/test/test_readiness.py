@@ -71,6 +71,61 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(row["profiles"]["p1"]["availability"], "unavailable")
             self.assertIsNone(row["profiles"]["p1"]["verified_at"])
 
+    def test_auth_failure_stamp_blocks_later_arriving_older_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            update_readiness(rpath, event="auth_error", profile_id="p1", now=100, reason="auth")
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "unavailable")
+            self.assertIsNone(row["profiles"]["p1"]["verified_at"])
+            # An older success arriving after the failure must not
+            # resurrect the profile: the failure cleared verified_at, so
+            # only the availability_changed_at stamp can stop it.
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=90)
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "unavailable")
+            # A genuinely newer success still verifies.
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=110)
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "available")
+            self.assertEqual(row["profiles"]["p1"]["verified_at"], 110)
+
+    def test_stale_readiness_events_still_validate_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            update_readiness(rpath, event="set-availability", profile_id="p1",
+                             availability="available", verified_by="operator", now=100)
+            with self.assertRaises(InvalidInput):
+                update_readiness(rpath, event="auth_error", profile_id="p1", now=50, reason="   ")
+            with self.assertRaises(InvalidInput):
+                update_readiness(rpath, event="set-availability", profile_id="p1",
+                                 availability="available", verified_by="bogus", now=50)
+            with self.assertRaises(InvalidInput):
+                update_readiness(rpath, event="set-availability", profile_id="p1",
+                                 availability="unavailable", verified_by="bogus", now=50)
+            with self.assertRaises(InvalidInput):
+                update_readiness(rpath, event="set-availability", profile_id="p1",
+                                 availability="unavailable", blocked_until=-1, now=50)
+            row = load_readiness(rpath)
+            self.assertEqual(row["profiles"]["p1"]["availability"], "available")
+
+    def test_check_candidates_pricing_flags_advertise_no_effect(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit):
+            cli.main(["check-candidates", "--help"])
+        help_text = buf.getvalue()
+        self.assertIn("ignored", help_text)
+        self.assertIn("--no-opengateway-pricing", help_text)
+
+    def test_resolved_output_must_not_target_readiness_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rpath = Path(directory) / "readiness.local.json"
+            lock = Path(directory) / "readiness.local.json.lock"
+            with self.assertRaises(InvalidInput):
+                cli._check_resolved_output(str(lock), str(rpath))
+
     def setUp(self):
         self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text(encoding="utf-8"))
         self.example_catalog = json.loads((ROOT / "examples/catalog.json").read_text(encoding="utf-8"))

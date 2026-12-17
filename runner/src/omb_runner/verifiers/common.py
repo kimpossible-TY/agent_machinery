@@ -86,21 +86,27 @@ IMPLEMENTER_REVIEW_CRITERIA: tuple[str, ...] = (
 )
 
 def escape_path_text(path: str) -> str:
-    """Render a Git path safely for JSON files and prompts.
+    """Render a Git path safely for JSON files and prompts, unambiguously.
 
-    Valid UTF-8 paths are returned unchanged. Paths whose bytes are not
-    valid UTF-8 (arriving here via surrogateescape) are escaped byte-wise
-    as ``\\xNN`` with backslashes doubled, so the result is pure ASCII
-    that standard JSON decoders and UTF-8 prompt encoders accept. The
+    Valid UTF-8 paths without a backslash are returned unchanged. Every
+    other path (non-UTF-8 bytes arriving via surrogateescape, or a valid
+    path containing a literal backslash) is escaped byte-wise as
+    ``\\xNN`` with backslashes doubled, so the result is pure ASCII.
+    Escaping literal backslashes too keeps the mapping injective: the
+    valid path ``a\\xff`` (backslash, x, f, f) renders as ``a\\\\xff``
+    and never collides with the non-UTF-8 byte path ``a\\xff``. The
     original bytes recover as
-    ``escaped.encode("ascii").decode("unicode_escape").encode("latin-1")``.
+    ``escaped.encode("ascii").decode("unicode_escape").encode("latin-1")``
+    (for the unchanged case the path itself is already the bytes).
     """
     raw = os.fsencode(path)
     try:
-        if raw.decode("utf-8").encode("utf-8") == raw:
-            return path
+        raw.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    else:
+        if "\\" not in path:
+            return path
     out = []
     for byte in raw:
         if byte == 0x5C:

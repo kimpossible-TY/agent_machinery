@@ -19,7 +19,7 @@ import time
 from . import __version__, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
-from .verifiers.common import _matches_revision, record_transient_failure
+from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
 from .config import RunnerConfig
 from . import integrations
 from .preflight import review_evidence_lines
@@ -223,8 +223,12 @@ def _reusable_resume_session(ctx, cand):
         return None
     return sid
 
+# Vendored mirror in the other standalone package (keep identical): a
+# JSON output must never land on an input, its SQLite sidecars, or the
+# readiness "<path>.lock" lock file.
 def _sqlite_family(path):
-    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal")]
+    return [path, Path(str(path) + "-wal"), Path(str(path) + "-shm"), Path(str(path) + "-journal"),
+            Path(str(path) + ".lock")]
 
 
 def _paths_conflict(candidate, sources):
@@ -705,9 +709,14 @@ def start_review_run(
             }
 
     branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+    # The synthetic task is persisted (SQLite context, selector digest,
+    # prompts), so render Git paths through the injective escape used by
+    # the review manifest; raw surrogateescape paths would fail those
+    # UTF-8 boundaries. Bytes recover via escape_path_text's scheme.
+    branch_changed_text = escape_paths(branch_changed)
     changed_summary = (
-        ", ".join(branch_changed[:15]) + (f" (+{len(branch_changed) - 15} more)" if len(branch_changed) > 15 else "")
-        if branch_changed
+        ", ".join(branch_changed_text[:15]) + (f" (+{len(branch_changed_text) - 15} more)" if len(branch_changed_text) > 15 else "")
+        if branch_changed_text
         else "working tree / HEAD snapshot"
     )
     review_goal = (
@@ -727,7 +736,7 @@ def start_review_run(
         ],
         "verification": list(test_commands or []),
         "write_paths": [],
-        "read_paths": list(branch_changed[:40]),
+        "read_paths": list(branch_changed_text[:40]),
         "resources": [],
         "required_tools": ["repository", "shell"],
         "environment": "local",

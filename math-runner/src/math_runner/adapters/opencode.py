@@ -117,6 +117,18 @@ class OpencodeAdapter:
         return session_id, structured
 
 
+def _is_diagnostic_event(event, *, failed=False) -> bool:
+    """Single diagnostic predicate shared by all OpenCode stream readers.
+
+    A typeless ``message``-only event counts only on a failed run, so a
+    healthy stream's incidental message fields are not provider errors.
+    """
+    kind = event.get("type")
+    return kind in ("error", "retry") or (
+        not kind and (event.get("error") or (failed and event.get("message")))
+    )
+
+
 def _last_response(text):
     """Read successive complete objects in order, including split text events."""
     decoder = json.JSONDecoder()
@@ -197,9 +209,17 @@ def worker_output(path, resume_id=None, *, failed=False):
                 if parent and sid and parent != sid:
                     return parent, "", None
                 text = data.decode("utf-8", "replace")
-                if (envelope.get("type") in ("error", "retry") or envelope.get("error")
-                        or (failed and envelope.get("message") and not envelope.get("type"))):
+                if _is_diagnostic_event(envelope, failed=failed):
                     return parent or sid, "", text
+                # A lone stream-typed envelope must meet the same
+                # completion condition as the JSONL path below: a text
+                # event without its step_finish is incomplete, never a
+                # finished response (even on exit 0 / resumed sessions).
+                # Typeless envelopes keep the legacy single-object path.
+                if envelope.get("type") == "text":
+                    return parent or sid, "", "OpenCode log incomplete or over limit"
+                if envelope.get("type") in ("step_start", "tool_use", "step_finish"):
+                    return parent or sid, "", None
                 return parent or sid, text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
@@ -240,13 +260,21 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not parent and kind == "step_start" and sid:
                 parent = sid
                 just_established = True
-            diagnostic = kind in ("error", "retry") or (not kind and (event.get("error") or (failed and event.get("message"))))
-            if not parent and sid:
+            diagnostic = _is_diagnostic_event(event, failed=failed)
+            if not parent and not just_established:
                 if diagnostic:
+                    # Buffer every startup failure in arrival order until
+                    # the parent identity is known -- including
+                    # session-less diagnostics, which previously wrote
+                    # straight to `failure` and shadowed (dropped) any
+                    # session-carrying provider error buffered beside
+                    # them. At step_start only parent/unattributed
+                    # entries survive; with no step_start at all, this
+                    # ordered buffer is the preserved provider error.
                     pre_parent_errors.append((sid, raw.decode("utf-8", "replace")))
                     if sum(len(t) for _, t in pre_parent_errors) > limit:
                         pre_parent_errors = pre_parent_errors[-1:]
-                else:
+                elif sid:
                     incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
@@ -302,7 +330,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 retained.clear()
                 continue
             retained.append(raw)
-    if not parent and pre_parent_errors and not failure:
+    if not parent and pre_parent_errors:
         failure = "\n".join(t for _, t in pre_parent_errors)[-limit:]
     if incomplete or size > limit or (current_mid is not None and not finished):
         return parent, "", failure or "OpenCode log incomplete or over limit"

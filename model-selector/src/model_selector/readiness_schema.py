@@ -12,7 +12,7 @@ from .catalog_schema import InvalidInput, write_json_atomic
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
 VALID_VERIFIERS = ("operator", "live_probe")
-PROFILE_ALLOWED_KEYS = frozenset({"availability", "verified_by", "verified_at", "blocked_until", "last_error_code"})
+PROFILE_ALLOWED_KEYS = frozenset({"availability", "verified_by", "verified_at", "blocked_until", "last_error_code", "availability_changed_at"})
 QUOTA_GROUP_ALLOWED_KEYS = frozenset({"blocked_until", "reason", "updated_at", "source_run_id"})
 ROOT_ALLOWED_KEYS = frozenset({"schema_version", "updated_at", "profiles", "quota_groups"})
 
@@ -56,6 +56,23 @@ def _require_nonempty_str(value, label: str) -> str:
     return value
 
 
+def _availability_is_stale(existing_p: dict, current_now: int) -> bool:
+    """True when a newer availability change already superseded this event.
+
+    Compared under the readiness lock against the stored row. Auth
+    failures clear ``verified_at``, so the per-profile
+    ``availability_changed_at`` stamp (set on every availability
+    change, including auth_error) is what stops an older success
+    arriving late from resurrecting ``available``; the legacy
+    ``verified_at`` comparison covers rows written before the stamp.
+    """
+    changed_at = existing_p.get("availability_changed_at")
+    if type(changed_at) is int and changed_at > current_now:
+        return True
+    verified_at = existing_p.get("verified_at")
+    return type(verified_at) is int and verified_at > current_now
+
+
 def validate_readiness(data: dict) -> dict:
     if not isinstance(data, dict):
         raise InvalidInput("readiness_must_be_object")
@@ -85,6 +102,9 @@ def validate_readiness(data: dict) -> dict:
         verified_at = entry.get("verified_at")
         if verified_at is not None:
             _require_nonneg_int(verified_at, "verified_at")
+        changed_at = entry.get("availability_changed_at")
+        if changed_at is not None:
+            _require_nonneg_int(changed_at, "availability_changed_at")
         if availability == "available":
             if verified_by not in VALID_VERIFIERS or type(verified_at) is not int or verified_at < 0:
                 raise InvalidInput("unverified_available_promotion")
@@ -264,33 +284,46 @@ def update_readiness(
 
         elif event == "auth_error":
             pid = _require_nonempty_str(profile_id, "profile_id")
+            # Validate arguments before the staleness guard so malformed
+            # events are rejected regardless of their event time.
+            reason_code = _require_nonempty_str(reason, "reason") if reason is not None else "auth_error"
             existing_p = dict(data["profiles"].get(pid, {}))
             # A failure recorded late (its event time predates a later
-            # operator verification) must not erase that verification.
-            # Compared here, under the lock, against the stored row.
-            verified_at = existing_p.get("verified_at")
-            if not (type(verified_at) is int and verified_at > current_now):
+            # availability change) must not erase that change. Compared
+            # here, under the lock, against the stored row; the
+            # availability_changed_at stamp this branch writes is what
+            # keeps a later-arriving older success from resurrecting
+            # the profile after verified_at is cleared below.
+            if not _availability_is_stale(existing_p, current_now):
                 existing_p["availability"] = "unavailable"
                 existing_p["verified_by"] = None
                 existing_p["verified_at"] = None
-                existing_p["last_error_code"] = _require_nonempty_str(reason, "reason") if reason is not None else "auth_error"
+                existing_p["availability_changed_at"] = current_now
+                existing_p["last_error_code"] = reason_code
                 data["profiles"][pid] = existing_p
 
         elif event == "set-availability":
             pid = _require_nonempty_str(profile_id, "profile_id")
+            # Validate every argument before the staleness guard so a
+            # stale event cannot smuggle malformed values past review.
             if availability not in VALID_AVAILABILITY:
                 raise InvalidInput("invalid_profile_availability")
+            if availability == "available" and verified_by not in VALID_VERIFIERS:
+                raise InvalidInput("set_availability_available_requires_verifier")
+            if verified_by is not None and verified_by not in VALID_VERIFIERS:
+                raise InvalidInput("invalid_verified_by")
+            if blocked_until is not None:
+                _require_nonneg_int(blocked_until, "blocked_until")
             existing_p = dict(data["profiles"].get(pid, {}))
-            verified_at = existing_p.get("verified_at")
-            if type(verified_at) is int and verified_at > current_now:
-                # Stale availability write: a newer verification already
-                # superseded this event time; leave the row untouched.
+            if _availability_is_stale(existing_p, current_now):
+                # Stale availability write: a newer availability change
+                # already superseded this event time (under the lock);
+                # leave the row untouched.
                 existing_p = None
             else:
                 existing_p["availability"] = availability
+                existing_p["availability_changed_at"] = current_now
             if existing_p is not None and availability == "available":
-                if verified_by not in VALID_VERIFIERS:
-                    raise InvalidInput("set_availability_available_requires_verifier")
                 existing_p["verified_by"] = verified_by
                 existing_p["verified_at"] = current_now
                 existing_p["last_error_code"] = None
@@ -301,7 +334,6 @@ def update_readiness(
                 if blocked_until == 0:
                     existing_p["blocked_until"] = None
                 elif blocked_until is not None:
-                    _require_nonneg_int(blocked_until, "blocked_until")
                     existing_p["blocked_until"] = blocked_until
                 data["profiles"][pid] = existing_p
 
