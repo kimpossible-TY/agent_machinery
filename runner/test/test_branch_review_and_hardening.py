@@ -109,6 +109,22 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
 
+    def test_isolated_index_matches_staged_rename_and_partial_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            _git(repo, "mv", "src/app.py", "moved.py")
+            (repo / "added.py").write_text("staged")
+            _git(repo, "add", "added.py")
+            (repo / "added.py").write_text("unstaged")
+            try:
+                verifiers._create_isolated_worktree(repo, mirror, base)
+                self.assertEqual(_git(repo, "write-tree").stdout, _git(mirror, "write-tree").stdout)
+                self.assertEqual(_git(mirror, "show", ":added.py").stdout, "staged")
+                self.assertEqual((mirror / "added.py").read_text(), "unstaged")
+            finally:
+                verifiers._cleanup_isolated_worktree(repo, mirror)
+
     def test_mirror_staged_delete_and_rename_with_replacements(self):
         for rename in (False, True):
             with self.subTest(rename=rename), tempfile.TemporaryDirectory() as directory:

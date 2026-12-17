@@ -206,13 +206,20 @@ def _run_code_test_isolated(
 
     ignored = spec.get("copy_ignored_paths") or []
 
+    def index_entries(root):
+        return subprocess.check_output(
+            ["git", "ls-files", "--stage", "-z"], cwd=root,
+            env=_pkg().repo_profile.clean_git_env(), timeout=30,
+        )
+
     def at_candidate():
         try:
             head = subprocess.check_output(
                 ["git", "rev-parse", "--verify", "HEAD"], cwd=worktree_dir,
                 env=_pkg().repo_profile.clean_git_env(), timeout=30, text=True,
             )
-            return head.strip() == run["current_sha"]
+            return (head.strip() == run["current_sha"]
+                    and index_entries(repo_root) == expected_index == index_entries(worktree_dir))
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return False
 
@@ -243,6 +250,7 @@ def _run_code_test_isolated(
 
     try:
         try:
+            expected_index = index_entries(repo_root)
             _pkg()._create_isolated_worktree(
                 repo_root,
                 worktree_dir,
@@ -422,6 +430,19 @@ def _run_code_test_isolated(
             for tdir in test_dirs:
                 commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {shlex.quote(tdir)} -v")
 
+        # Only newly created, explicitly declared ignored XML reports may appear.
+        reports = set()
+        for rel in spec.get("report_paths", []):
+            if (rel in after_snap or (worktree_dir / rel).exists() or (repo_root / rel).exists()
+                    or _pkg()._is_allowed_test_path(rel, test_paths)):
+                continue
+            ignored_report = subprocess.run(
+                ["git", "check-ignore", "-q", "--", rel], cwd=worktree_dir,
+                env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+            )
+            if ignored_report.returncode == 0:
+                reports.add(rel)
+
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []
         det_failures: list[str] = []
@@ -462,7 +483,8 @@ def _run_code_test_isolated(
             cmd_results.append(rec)
             current = _pkg()._snapshot_worktree_files(worktree_dir)
             modified = sorted(path for path in after_snap.keys() | current.keys()
-                              if after_snap.get(path) != current.get(path))
+                              if after_snap.get(path) != current.get(path)
+                              and not (path in reports and current.get(path, "").startswith("100644:")))
             if modified:
                 tests_changed = [path for path in modified if _pkg()._is_allowed_test_path(path, test_paths)]
                 if tests_changed:

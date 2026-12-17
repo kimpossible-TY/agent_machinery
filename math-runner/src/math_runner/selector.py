@@ -364,6 +364,13 @@ def _local_pin_pool(catalog, pin, floor, blocked):
     return [_normalize_profile_entry(p) for p in profiles]
 
 
+def _available_for_math(profile, require_verified):
+    availability = profile.get("availability")
+    if require_verified or profile.get("fallback_only"):
+        return availability == "available"
+    return availability not in ("unavailable", "blocked", "disabled")
+
+
 def checked_math_candidates(config, run_dir, request, candidates, now, *, assignment=None, runtime=None, preferred=None, disabled_profiles=(), assigned_worker_ids=(), assigned_workers=()):
     """Recheck stored model identities, tools and readiness without a new model call."""
     path = request.get("catalog_path")
@@ -405,10 +412,13 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 recovered = [c for c in candidates if c in fresh.get("candidates", [])]
             assigned_ids = set(assigned_worker_ids) | {c["id"] for c in candidates}
             outages = (set(disabled_profiles) | disabled) & assigned_ids
-            verified = {p["id"] for p in catalog["profiles"] if p.get("availability") == "available"}
-            outages.update(assigned_ids - verified)
-            profiles = {p["id"]: _normalize_profile_entry(p) for p in catalog["profiles"]}
-            outages.update(c["id"] for c in (*assigned_workers, *candidates) if profiles.get(c["id"]) != c)
+            if not pin:
+                # fresh is evaluated with quota timers removed but all other
+                # eligibility checks intact, including required tools.
+                eligible = fresh.get("candidates", [])
+                outages.update(assigned_ids - {p["id"] for p in eligible})
+                outages.update(c["id"] for c in (*assigned_workers, *candidates) if c not in eligible)
+                recovered = [c for c in recovered if c["id"] not in outages]
             recovered = math_retry_pool(recovered, catalog["profiles"], outages, pin)
             recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],
@@ -478,14 +488,13 @@ def _resolve_deterministic_catalog_candidates(
             continue
         if p.get("environment", "local") != "local":
             continue
-        avail = p.get("availability")
-        if (require_verified or p.get("fallback_only")) and avail != "available":
+        if not _available_for_math(p, require_verified):
             continue
         if not {"repository", "shell"}.issubset(p["tools"]):
             continue
         # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
         # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
-        if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:
+        if pid in readiness_disabled:
             continue
         norm = _normalize_profile_entry(p)
         if norm["quota_group"] in blocked_groups:

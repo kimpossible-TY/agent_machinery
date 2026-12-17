@@ -410,21 +410,41 @@ def run_verification_command(
             env=env,
             start_new_session=True,
         )
+
+        def wait_group(deadline):
+            # The group outlives its leader when the command backgrounds work.
+            while True:
+                proc.poll()
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    return True
+                except PermissionError:
+                    # Darwin may deny a probe while the group is being reaped.
+                    # Do not turn that into a successful verification.
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.05, remaining))
+
+        deadline = time.monotonic() + timeout_sec
         try:
             code = proc.wait(timeout=timeout_sec)
-            return code, False
+            if not posix_shell or wait_group(deadline):
+                return code, False
         except subprocess.TimeoutExpired:
+            pass
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except OSError:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                if proc.poll() is None:
                     proc.kill()
-                proc.wait(timeout=5)
-            return -1, True
+                break
+            if wait_group(time.monotonic() + 5):
+                break
+        proc.wait(timeout=5)
+        return -1, True

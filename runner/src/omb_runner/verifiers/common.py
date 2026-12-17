@@ -597,6 +597,12 @@ def _create_isolated_worktree(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git_worktree_add_failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+    # A linked worktree shares objects, but has its own index. Preserve staged
+    # content separately from any subsequent edits in the working copy.
+    env = _pkg().repo_profile.clean_git_env()
+    tree = subprocess.check_output(["git", "write-tree"], cwd=repo_root, env=env,
+                                   text=True, timeout=30).strip()
+    subprocess.run(["git", "read-tree", tree], cwd=worktree_dir, env=env, check=True, timeout=30)
     _pkg()._mirror_dirty_working_tree(repo_root, worktree_dir)
     _pkg()._mirror_ignored_paths(repo_root, worktree_dir, list(copy_ignored_paths or []))
 

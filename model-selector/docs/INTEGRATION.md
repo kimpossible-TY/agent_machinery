@@ -21,6 +21,22 @@ key without taking a key value in the command line. Only `goal`, `acceptance`, a
 profiles, prompts, task JSON, transcripts or logs. No MCP endpoint is implemented
 yet; PM can use this CLI through its permitted shell tools.
 
+For catalogs with multiple OpenGateway models, refresh the price cache explicitly
+before routing. Run this from the same directory as the example above.
+
+```sh
+PYTHONPATH=src python3 -m model_selector.cli sync-opengateway-pricing \
+  --catalog /path/to/verified-catalog.json --readiness .state/readiness.local.json --force
+```
+
+The default cache is `opengateway_pricing.local.json` beside the readiness file.
+Without `--readiness`, sync writes `.state/opengateway_pricing.local.json`.
+Pass the same readiness path to `recommend` and `resolve-catalog`, or provide
+`--pricing-cache` pointing at the file written by sync (override with `--cache`).
+These readers do not fetch prices. If the cache is missing, expired, incomplete,
+or unspecified, the catalog's normal order applies within the same tier,
+subject to routing preferences and availability.
+
 Optional `--readiness <PATH>` merges runtime availability overrides and active
 `quota_groups` cooldowns (`blocked_until > now`) over `--catalog` without mutating the
 static catalog file; `resolve-catalog` emits the same merged snapshot for

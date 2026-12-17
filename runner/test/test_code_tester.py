@@ -288,6 +288,16 @@ print(json.dumps({{"conversation_id": "nested", "structured_output": out}}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
+            (repo / ".gitignore").write_text("reports/*.xml\n")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "ignore reports"], cwd=repo, check=True)
+            spec = root / "test-spec.json"
+            spec.write_text(json.dumps([{
+                "role": "code-tester", "strategy": "code-test-isolated",
+                "report_paths": ["reports/junit.xml"],
+                "test_commands": ["mkdir -p reports && echo '<testsuite/>' > reports/junit.xml && "
+                                  "PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
+            }]))
             rpath = _seed_readiness(root, ["agy-neon-high"])
 
             plan_path = root / "plan.json"
@@ -349,7 +359,7 @@ print(json.dumps({{"conversation_id": "conv-ct", "structured_output": out}}))
                     "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                    "--verify-code-test", "--authorize", "--run-id", "run-ct-1",
+                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-1",
                 ])
                 self.assertEqual(code, 0, msg=res)
                 self.assertEqual(res["state"], "DONE")

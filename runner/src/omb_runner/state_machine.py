@@ -218,7 +218,7 @@ def _with_verifier_defaults(specs, catalog_path):
         strategy = spec["strategy"]
         if (not (spec.get("profile") or spec.get("selection"))
                 and any(key.partition(".")[0] == strategy for key in routes.get(spec["role"], {}))):
-            spec = {**spec, "selection": {
+            spec = {**spec, "default_selection": True, "selection": {
                 "required_tools": ["repository", "shell"],
                 "allowed_tiers": [3] if strategy == "code-review-deep" else [2, 3],
             }}
@@ -1936,7 +1936,7 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     if "selection" in spec and pin and "fixed_review_profiles" in ctx:
         # A pinned lens is checked against the resolved local snapshot even
         # when no delegated step remains and no selector subprocess is needed.
-        if pin not in ctx.get("fixed_lens_eligible", {}).get(spec["role"], []):
+        if not spec.get("default_selection") and pin not in ctx.get("fixed_lens_eligible", {}).get(spec["role"], []):
             return None
         spec = dict(spec, profile=pin)
     elif "selection" in spec:
@@ -2491,7 +2491,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                            if p["id"] in (catalog.get("routing_preferences") or {}).get(spec["role"], [])
                            and p["capability_tier"] in spec["selection"]["allowed_tiers"]
                            and set(spec["selection"]["required_tools"]).issubset(p.get("tools") or [])]
-            for spec in pending if spec.get("selection") and spec.get("lens_profiles")
+            for spec in pending if spec.get("selection") and not spec.get("default_selection") and spec.get("lens_profiles")
         }
         # Automatic reviews use the same baseline as the catalog's review defaults.
         required = {"repository", "shell"}

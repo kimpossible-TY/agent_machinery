@@ -216,6 +216,15 @@ def normalize_verification_specs(
             if tcmds is not None:
                 if not isinstance(tcmds, list) or any(not isinstance(c, str) or not c.strip() for c in tcmds):
                     raise VerifierSpecError("code_test_isolated_invalid_test_commands")
+            reports = item.get("report_paths", [])
+            if not isinstance(reports, list) or any(
+                not isinstance(r, str) or not r.endswith(".xml") or PurePosixPath(r).is_absolute()
+                or PurePosixPath(r).as_posix() != r or {"..", ".git"}.intersection(PurePosixPath(r).parts)
+                or "\0" in r for r in reports
+            ):
+                raise VerifierSpecError("code_test_isolated_invalid_report_paths")
+            if reports:
+                normalized["report_paths"] = reports
             cignored = item.get("copy_ignored_paths", [])
             if not isinstance(cignored, list) or any(
                 not isinstance(p, str) or not p.strip() or PurePosixPath(p.strip()).is_absolute() or ".." in PurePosixPath(p.strip()).parts

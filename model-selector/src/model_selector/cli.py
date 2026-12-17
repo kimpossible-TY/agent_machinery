@@ -71,14 +71,16 @@ def assignment_intent(task, catalog, assessment):
     return assessment.get("routing_intent") or task_intent(task, catalog)
 
 
-def _math_outages(assigned, raw_catalog, readiness, routes):
-    # Apply verification overrides, but keep quota timers separate from outages.
-    rows = (readiness or {}).get("profiles", {})
-    verified = {p["id"] for p in raw_catalog["profiles"]
-                if (rows.get(p["id"], {}).get("availability") or p["availability"]) == "available"}
-    profiles = {p["id"]: p for p in raw_catalog["profiles"]}
-    stale = {c["id"] for c in routes if c["id"] not in profiles or not _same_route(profiles[c["id"]], c)}
-    return (set(assigned) - verified) | stale
+def _math_outages(task, assessment, assigned, raw_catalog, readiness, routes, now):
+    # Ignore timers only. Loss of identity, tools, tier or verification must
+    # not promote a paid route when an assigned worker is no longer eligible.
+    cooling = _deadlines(readiness, raw_catalog["profiles"], now)
+    recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values(), default=now))
+    profiles = {p["id"]: p for p in recovered["profiles"]}
+    saved = {c["id"] for c in routes}
+    routes = [*routes, *(public_profile(profiles[pid]) for pid in set(assigned) - saved if pid in profiles)]
+    eligible_routes = current_candidates(task, recovered, routes, assessment)
+    return (set(assigned) - profiles.keys()) | {c["id"] for c in routes if c not in eligible_routes}
 
 
 def _same_route(profile, candidate):
@@ -187,7 +189,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             pool = [selected, *result["fallbacks"]]
             outages = []
             if not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
-                outages = _math_outages((c["id"] for c in pool), raw_catalog, readiness, pool)
+                outages = _math_outages(task, assessment, {c["id"] for c in pool}, raw_catalog, readiness, pool, now)
                 if outages:
                     pool = math_retry_pool(pool, catalog["profiles"], outages)
                     ids = {c["id"] for c in pool}
@@ -239,7 +241,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
-        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog) == "math"):
+        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog)):
             cooling = _deadlines(readiness, catalog["profiles"], now)
             for deadline in sorted(set(cooling.values())):
                 recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
@@ -422,7 +424,9 @@ def main(argv=None):
             disabled = set(packet.get("disabled_profiles", [])) & assigned
             if assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
                 routes = [*packet.get("assigned_workers", []), *packet["candidates"]]
-                disabled.update(_math_outages(assigned, raw_cat, readiness, routes))
+                if not packet["task"].get("requested_profile"):
+                    disabled.update(_math_outages(packet["task"], packet["assessment"], assigned,
+                                                   raw_cat, readiness, routes, now))
                 packet["candidates"] = math_retry_pool(
                     [c for c in packet["candidates"] if c["id"] not in disabled],
                     catalog["profiles"], disabled, packet["task"].get("requested_profile"))

@@ -56,9 +56,12 @@ def _overflow_progress(stream, size, parent, final):
             if event.get("type") == "step_start" and isinstance(event.get("sessionID"), str):
                 parent = event["sessionID"]
                 break
+    if not parent:
+        # Without a parent identity, a child failure cannot authorize a quota pause.
+        return result
     start = max(0, size - window)
     stream.seek(start)
-    for line in stream.read(size - start).split(b"\n")[int(bool(start)):-1]:
+    for line in stream.read(size - start).split(b"\n")[int(bool(start)):]:
         try:
             event = _object(json.loads(line))
         except (ValueError, UnicodeError, RecursionError):
@@ -125,7 +128,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                 for child in progress.waiting_jobs.keys() - progress.pending_at_report:
                     job_size += len(child) + 1
                 if job_size > EGM_EVENT_LIMIT:
-                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
+                    return _overflow_progress(stream, size, progress.session_id, final)
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
@@ -145,7 +148,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                     if child not in progress.launched_jobs:
                         job_size += len(child) + len(title) + 1
                         if job_size > EGM_EVENT_LIMIT:
-                            return OpenCodeReviewProgress(provider_error=progress.provider_error)
+                            return _overflow_progress(stream, size, progress.session_id, final)
                         progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
                 progress.report_is_current = False
@@ -154,7 +157,7 @@ def read_review_progress(path: Path, *, final=False) -> OpenCodeReviewProgress:
                     message_id = part.get("messageID")
                 message_size = (message_size if chunks else 0) + len(part["text"]) + 1
                 if message_size > EGM_EVENT_LIMIT:
-                    return OpenCodeReviewProgress(provider_error=progress.provider_error)
+                    return _overflow_progress(stream, size, progress.session_id, final)
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
