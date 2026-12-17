@@ -73,6 +73,11 @@ def _sample_catalog() -> dict:
 
 
 class RoutingAndCodexFixesTests(unittest.TestCase):
+    def test_provider_credential_failures_are_auth_errors(self):
+        from math_runner.cli_runner import AUTH_ERR_RE
+        for diagnostic in ("expired credentials", "credential chain failed", "session has expired"):
+            self.assertRegex(diagnostic, AUTH_ERR_RE)
+
     def test_resume_does_not_reassign_a_replaced_only_route(self):
         from math_runner import state_machine
         path = self.case_dir / "catalog.json"

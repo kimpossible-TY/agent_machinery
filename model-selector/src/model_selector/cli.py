@@ -14,7 +14,7 @@ from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
+from .opengateway import effective_agent_cost, collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
 from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
@@ -35,7 +35,11 @@ def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no
         return None
     snapshot = load_pricing_cache(cache_path)
     clock = int(time.time()) if now is None else now
-    return snapshot if is_cache_fresh(snapshot, clock, tracked) else None
+    if not is_cache_fresh(snapshot, clock, tracked):
+        return None
+    if any(effective_agent_cost(snapshot["models"].get(mid)) is None for mid in tracked):
+        return None
+    return snapshot
 
 
 def load(path):
@@ -388,6 +392,7 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
         if args.command == "math-readiness":
+            _check_resolved_output(args.output, args.catalog, args.readiness)
             state = (load_readiness(Path(args.readiness)) if args.readiness else
                      {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
             timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
@@ -488,6 +493,9 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
+            price_path = args.pricing_cache or Path(args.readiness).parent / "opengateway_pricing.local.json"
+            _check_resolved_output(args.output, args.catalog, args.readiness, price_path, args.planning_output)
+            _check_resolved_output(args.planning_output, args.catalog, args.readiness, price_path)
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
             readiness = load_readiness(Path(args.readiness))
@@ -509,6 +517,7 @@ def main(argv=None):
                 else (Path(args.readiness).parent / "opengateway_pricing.local.json"
                       if args.readiness else Path(".state/opengateway_pricing.local.json"))
             )
+            _check_resolved_output(cache_path, args.catalog, args.readiness)
             snapshot = load_or_refresh_pricing(
                 cache_path,
                 catalog=raw_cat,

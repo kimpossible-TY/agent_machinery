@@ -20,7 +20,7 @@ QUOTA_429_RE = re.compile(
     re.IGNORECASE,
 )
 AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired token|authentication failed|auth(?:entication)? required)",
+    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired[_ ]?(?:token|credentials)|authentication failed|auth(?:entication)? required|provider\.auth|session(?: has)? expired|please reauthenticate|credential chain failed)",
     re.IGNORECASE,
 )
 RETRY_DURATION_RE = re.compile(

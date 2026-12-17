@@ -865,7 +865,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
         # Use the Selector subprocess snapshot instead of reopening raw input.
         if planning_path and not (res_cat.get("infer_intent") or ctx["selector_input"].get("requested_profile")
-                                  or ctx["selector_input"].get("routing_intent") == "math"):
+                                  or ctx["selector_input"].get("routing_intent")):
             planning_path = None
         effective_catalog_path = str(resolved_out_path)
         ctx["resolved_catalog_path"] = effective_catalog_path

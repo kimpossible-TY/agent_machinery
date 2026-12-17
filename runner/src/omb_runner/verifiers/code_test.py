@@ -207,10 +207,14 @@ def _run_code_test_isolated(
     ignored = spec.get("copy_ignored_paths") or []
 
     def index_entries(root):
-        return subprocess.check_output(
-            ["git", "ls-files", "--stage", "-z"], cwd=root,
-            env=_pkg().repo_profile.clean_git_env(), timeout=30,
-        )
+        def read(*args):
+            return subprocess.check_output(["git", *args], cwd=root,
+                                           env=_pkg().repo_profile.clean_git_env(), timeout=30)
+        # Verbose mode includes skip-worktree and assume-unchanged. Cached
+        # diff distinguishes intent-to-add from a staged empty blob.
+        return (read("ls-files", "--stage", "-v", "-z"),
+                read("diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+                     "--no-ext-diff", "--ita-invisible-in-index", "-z", "--"))
 
     def at_candidate():
         try:
