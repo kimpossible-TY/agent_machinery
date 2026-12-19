@@ -1,0 +1,293 @@
+import json
+import io
+from pathlib import Path
+import sqlite3
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from omb_runner import remote_vm as vm
+from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
+
+
+def _make_db(path: Path, run_ids: list[str]) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+    for rid in run_ids:
+        conn.execute("INSERT INTO runs VALUES (?)", (rid,))
+    conn.commit()
+    conn.close()
+
+
+class RemoteVmDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = RemoteVmConfig(enabled=True)
+
+    def test_no_implicit_cloud_target_or_credential_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "remote.json"
+            for text in ["{}", "broken", '{"enabled":"false","project":"test"}']:
+                cfg.write_text(text)
+                with self.assertRaises(ValueError), patch.object(vm.subprocess, "run") as command:
+                    vm.ensure_vm_running(vm.load_remote_config(cfg))
+                command.assert_not_called()
+            cfg.write_text('{"enabled":true,"project":"test","user":"operator"}')
+            enabled = vm.load_remote_config(cfg)
+            self.assertEqual(enabled.remote_worktrees_root, "/home/operator/worktrees")
+            with (patch.object(vm, "LOCAL_CM_DIR", root / "cm"),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_remote_checked") as remote,
+                  patch.object(vm.subprocess, "run") as command):
+                vm.sync_machinery_to_vm(enabled)
+            self.assertGreaterEqual(len(command.call_args_list), 3)
+            for call in command.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[0], "rsync")
+                self.assertIn("StrictHostKeyChecking=yes", args[args.index("-e") + 1])
+                if "--files-from=-" in args:
+                    for item in call.kwargs["input"].split(b"\0"):
+                        self.assertTrue(not item or item.startswith((b"src/", b"bin/", b"config/")))
+                self.assertNotIn("auth.json", str(call))
+            self.assertNotIn("auth login", str(remote.call_args_list))
+
+    def test_dirty_sync_preserves_index_without_ignored_state_or_destructive_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "local"
+            local.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", local, *args], env=vm.repo_profile.clean_git_env())
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "test@example.org")
+            git("config", "user.name", "Test")
+            (local / ".gitignore").write_text("state/\n")
+            (local / "a").write_text("base\n")
+            (local / "gone").write_text("base\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            origin = "https://example.invalid/team/project.git"
+            git("remote", "add", "origin", origin)
+            (local / "a").write_text("index\n")
+            git("add", "a")
+            (local / "a").write_text("working\n")
+            (local / "gone").unlink()
+            (local / "visible").write_text("new")
+            (local / "state").mkdir()
+            (local / "state/private.db").write_text("secret")
+            cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(vm.LOCAL_MACHINERY_ROOT))
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{local}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                # Keep the remote's original origin string when checking its URL.
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
+                                      env=env, capture_output=True)
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local)))
+                self.assertEqual((dst / "a").read_text(), "working\n")
+                self.assertEqual(subprocess.check_output(["git", "-C", dst, "show", ":a"]), b"index\n")
+                self.assertFalse((dst / "gone").exists())
+                self.assertFalse((dst / "state").exists())
+                self.assertEqual((dst / "visible").read_text(), "new")
+                (dst / "a").write_text("preserve")
+                git("commit", "-qm", "local-only")
+                new = vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+                self.assertNotEqual(dst, Path(new))
+                self.assertEqual((dst / "a").read_text(), "preserve")
+                (local / "auth.json").write_text("{}")
+                with self.assertRaises(ValueError):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+
+    def test_mirror_never_extracts_links_or_parent_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, kind in [("../escape", tarfile.REGTYPE), ("bad", tarfile.SYMTYPE),
+                               ("bad", tarfile.LNKTYPE), ("/absolute", tarfile.REGTYPE)]:
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode="w:gz") as tf:
+                    info = tarfile.TarInfo(name)
+                    info.type = kind
+                    tf.addfile(info)
+                with self.assertRaises(ValueError):
+                    vm._safe_extract_tar(stream.getvalue(), Path(tmp))
+
+    def test_explicit_db_and_local_only_commands_stay_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, [])
+            _make_db(mirror_db, ["vm-run-1"])
+
+            target, args = decide_dispatch(
+                ["--db", str(local_db), "work-item", "list", "--json"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(target, "local")
+            self.assertEqual(args[0], "--db")
+
+            target, _ = decide_dispatch(
+                ["doctor"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(target, "local")
+
+    def test_start_and_review_route_by_macos_and_remote_requirements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, [])
+            _make_db(mirror_db, [])
+
+            # Non-remote repo stays local
+            t, _ = decide_dispatch(
+                ["review", "--repo", str(root), "--base", "origin/main"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: False,
+            )
+            self.assertEqual(t, "local")
+
+            # Remote git repo routes to VM
+            t, _ = decide_dispatch(
+                ["review", "--repo", "/workspace/app", "--base", "origin/main"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "vm")
+
+            # --verify-gui-live stays local
+            t, _ = decide_dispatch(
+                ["review", "--repo", "/workspace/app", "--verify-gui-live"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+
+            # Plan touching apps/macos/** stays local (canonical task_id field)
+            plan_mac = root / "plan_mac.json"
+            plan_mac.write_text(
+                json.dumps({"tasks": [{"task_id": "T1", "write_paths": ["apps/macos/App.swift"]}]}),
+                encoding="utf-8",
+            )
+            t, _ = decide_dispatch(
+                ["start", "--plan", str(plan_mac), "--task-id", "T1", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+
+            # Plan touching reader routes to VM (also supports legacy id field)
+            plan_reader = root / "plan_reader.json"
+            plan_reader.write_text(
+                json.dumps({"tasks": [
+                    {"task_id": "T1", "write_paths": ["apps/macos/App.swift"]},
+                    {"id": "T2", "write_paths": ["tools/flow-reader/web/app.js"]},
+                ]}),
+                encoding="utf-8",
+            )
+            t, _ = decide_dispatch(
+                ["start", "--plan", str(plan_reader), "--task-id", "T2", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "vm")
+
+            # Explicit --local / --vm overrides strip flag
+            t, clean = decide_dispatch(
+                ["--local", "review", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+            self.assertNotIn("--local", clean)
+
+    def test_run_id_lookup_routes_to_mirror_when_stopped_and_vm_for_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, ["local-run-1"])
+            _make_db(mirror_db, ["vm-run-1"])
+
+            t, _ = decide_dispatch(
+                ["status", "--run-id", "local-run-1"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                instance_cache={"status": "TERMINATED"},
+            )
+            self.assertEqual(t, "local")
+
+            # Read-only status for VM run while VM is TERMINATED uses mirror DB without waking VM
+            t, clean = decide_dispatch(
+                ["status", "--run-id", "vm-run-1", "--history"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                instance_cache={"status": "TERMINATED"},
+            )
+            self.assertEqual(t, "mirror_local")
+            self.assertEqual(clean[:2], ["--db", str(mirror_db)])
+
+            # Mutating approve for VM run routes to VM even when VM is TERMINATED
+            t, _ = decide_dispatch(
+                ["approve", "--run-id", "vm-run-1", "--run-now"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                instance_cache={"status": "TERMINATED"},
+            )
+            self.assertEqual(t, "vm")
+
+    def test_rewrite_staged_file_copy_preserves_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "plan.json"
+            orig_text = json.dumps({"repo": "/workspace/app"})
+            src.write_text(orig_text, encoding="utf-8")
+            stage = root / "stage"
+            stage.mkdir()
+            copied = _rewrite_staged_file_copy(
+                src,
+                stage,
+                {"/workspace": "/home/test/Developer", "/workspace/app": "/home/test/worktrees/lg-branch"},
+            )
+            self.assertEqual(src.read_text(encoding="utf-8"), orig_text)
+            self.assertIn("/home/test/worktrees/lg-branch", copied.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

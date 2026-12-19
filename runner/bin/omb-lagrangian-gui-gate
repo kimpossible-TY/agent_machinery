@@ -65,10 +65,36 @@ def evaluate(config, base, head, candidate):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs)
+
+    mirror_setting = os.environ.get("OMB_RUNNER_REMOTE_MIRROR_DIR")
+    mirror_dir = Path(mirror_setting or ".")
+    mirror_db = mirror_dir / "runner.sqlite3"
+
+    def _spec_passed(proof):
+        return (
+            proof.get("verdict") == "pass"
+            and proof.get("checked_sha") == candidate
+            and bool(proof.get("evidence"))
+            and bool(proof.get("sha256"))
+            and not proof.get("unverified_items")
+        )
+
+    missing_specs = [spec for spec in specs if not _spec_passed(checks.get(spec["role"]) or {})]
+    if mirror_setting and missing_specs and mirror_db.is_file() and not mirror_db.is_symlink():
+        mirror_cfg = RunnerConfig.from_env(state_dir=mirror_dir, db_path=mirror_db)
+        with closing(sqlite3.connect(mirror_db.resolve().as_uri() + "?mode=ro", uri=True)) as mdb:
+            mdb.row_factory = sqlite3.Row
+            mdb.execute("BEGIN")
+            mirror_checks = merge_gui.check(mdb, mirror_cfg, str(LOCAL), identity, profile, missing_specs,
+                                            trusted_state_dir=config.state_dir)
+        for spec in missing_specs:
+            mproof = mirror_checks.get(spec["role"]) or {}
+            if _spec_passed(mproof):
+                checks[spec["role"]] = mproof
+
     for spec in specs:
         proof = checks.get(spec["role"]) or {}
-        if (proof.get("verdict") != "pass" or proof.get("checked_sha") != candidate
-                or not proof.get("evidence") or not proof.get("sha256") or proof.get("unverified_items")):
+        if not _spec_passed(proof):
             return "pending", "Independent GUI evidence required for merge candidate " + candidate
     return "success", "Independent GUI acceptance verified for merge candidate " + candidate
 

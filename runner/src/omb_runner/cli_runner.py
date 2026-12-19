@@ -140,26 +140,60 @@ def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
     return list(argv)
 
 
-def _host_memory_pressure_level() -> int | None:
-    """Return macOS kernel VM pressure level (1=normal, 2=warn, 4=critical) or None."""
-    if sys.platform != "darwin":
-        return None
+def _linux_memory_pressure_level(
+    critical_avail_mb: int = 3072,
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Return Linux memory pressure level (1=normal, 2=warn, 4=critical) from /proc/meminfo."""
     try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        val = ctypes.c_int(0)
-        size = ctypes.c_size_t(ctypes.sizeof(val))
-        rc = libc.sysctlbyname(
-            b"kern.memorystatus_vm_pressure_level",
-            ctypes.byref(val),
-            ctypes.byref(size),
-            None,
-            0,
-        )
-        if rc != 0:
+        if meminfo_path.is_symlink() or not meminfo_path.is_file():
             return None
-        return int(val.value)
-    except (OSError, AttributeError, ValueError):
+        with meminfo_path.open("rb") as fh:
+            raw = fh.read(16384).decode("utf-8", errors="replace")
+    except OSError:
         return None
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) < 2:
+                return None
+            try:
+                avail_kb = int(parts[1])
+            except ValueError:
+                return None
+            if avail_kb < 0:
+                return None
+            avail_mb = avail_kb / 1024.0
+            if avail_mb < critical_avail_mb:
+                return MEMORY_PRESSURE_CRITICAL_LEVEL
+            if avail_mb < critical_avail_mb * 1.5:
+                return 2
+            return 1
+    return None
+
+
+def _host_memory_pressure_level(linux_critical_mem_available_mb: int = 3072) -> int | None:
+    """Return host memory pressure level (1=normal, 2=warn, 4=critical) or None."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val = ctypes.c_int(0)
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            rc = libc.sysctlbyname(
+                b"kern.memorystatus_vm_pressure_level",
+                ctypes.byref(val),
+                ctypes.byref(size),
+                None,
+                0,
+            )
+            if rc != 0:
+                return None
+            return int(val.value)
+        except (OSError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        return _linux_memory_pressure_level(linux_critical_mem_available_mb)
+    return None
 
 
 def _process_group_rss_mb(pid: int) -> float | None:
@@ -445,16 +479,22 @@ def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
     env = {**os.environ}
     if cmd.env_overrides:
         for k, v in cmd.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
     if req.env_overrides:
         for k, v in req.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     if config.block_on_critical_memory_pressure:
-        pressure = _host_memory_pressure_level()
+        pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
         if pressure is not None and pressure >= MEMORY_PRESSURE_CRITICAL_LEVEL:
             with stderr_path.open("ab") as err_f:
                 err_f.write(
