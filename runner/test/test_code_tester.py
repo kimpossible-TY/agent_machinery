@@ -116,6 +116,7 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 "goal": "Fix add",
                 "tasks": [{
                     "task_id": "t1", "title": "Fix add", "goal": "Fix add",
+                    "depends_on": [],
                     "acceptance": ["add works"], "verification": ["true"],
                     "write_paths": ["src/app.py"], "read_paths": ["test/test_basic.py"],
                     "resources": [], "required_tools": ["repository", "shell"],
@@ -146,11 +147,15 @@ print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
                     "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-unsafe",
+                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-unsafe", "--max-retries", "0",
                 ])
+                self.assertEqual((code, res["state"]), (1, "BLOCKED"), res)
+                self.assertIn("code-tester", res["verification_results"], res)
                 self.assertEqual(res["verification_results"]["code-tester"]["verdict"], "unverified")
                 report = (sdir / "runs" / "run-ct-unsafe" / "reports" / "code-test-report.md").read_text(encoding="utf-8")
                 self.assertIn("unsafe_test_links", report)
+                self.assertIn("escape-\\xff", report)
+                self.assertFalse((sdir / "runs" / "run-ct-unsafe" / "reports" / "code-tester-tests.patch").exists())
             finally:
                 if old_agy is None:
                     os.environ.pop("OMB_AGY_BIN", None)
