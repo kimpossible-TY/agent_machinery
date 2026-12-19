@@ -8,7 +8,7 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE.parents[1]
 SAMPLES = RUNNER / "examples/review"
-CASES = HERE.parent / "2026-12-12-editorial-feedback/cases.json"
+CASES = Path(os.environ.get("MATH_REVIEW_CASES", HERE.parent / "2026-12-12-editorial-feedback/cases.json")).resolve()
 SEED = ("--seed", "20261213")
 
 
