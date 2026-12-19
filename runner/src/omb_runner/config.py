@@ -179,6 +179,9 @@ class RunnerConfig:
     max_subprocess_rss_mb: int = 2560
     block_on_critical_memory_pressure: bool = True
     linux_critical_mem_available_mb: int = 3072
+    review_capture: bool = True
+    finder_shadow: bool = False
+    review_capture_timeout_sec: int = 12
 
     def __post_init__(self) -> None:
         if type(self.max_concurrent_runs) is not int or self.max_concurrent_runs < 1:
@@ -229,10 +232,14 @@ class RunnerConfig:
         sdir = Path(state_dir or os.environ.get("OMB_RUNNER_STATE_DIR") or cls.state_dir)
         dpath = Path(db_path or os.environ.get("OMB_RUNNER_DB") or (sdir / "runner.sqlite3"))
         block_pressure_raw = _get_env("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", "1") or "1"
+        capture = (_get_env("OMB_REVIEW_CAPTURE", "1") or "").strip().lower()
+        shadow = (_get_env("OMB_FINDER_SHADOW", "0") or "").strip().lower()
         return cls(
             runner_root=RUNNER_ROOT,
             state_dir=sdir,
             db_path=dpath,
+            review_capture=capture in ("1", "true", "yes", "on"),
+            finder_shadow=shadow in ("1", "true", "yes", "on"),
             python_bin=os.environ.get("OMB_PYTHON_BIN", _resolve_python()),
             task_planner_bin=os.environ.get("OMB_TASK_PLANNER_BIN", _resolve_task_planner(hub)),
             model_selector_root=ms_root,

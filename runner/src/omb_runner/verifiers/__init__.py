@@ -52,7 +52,7 @@ from .common import (
     escape_path_text,
     escape_paths,
 )
-from .code_review import _run_code_review_deep
+from .code_review import _run_code_review_deep, prepare_deep_review
 from .code_test import (
     _export_unified_test_patch,
     _is_allowed_test_path,
@@ -90,6 +90,7 @@ def run_specialized_verifier(
     pick_candidate_fn,
     next_attempt_fn,
     now_fn,
+    prepared=None,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     strategy = spec.get("strategy", "standard")
     report_strategies = {
@@ -100,8 +101,9 @@ def run_specialized_verifier(
     }
     if strategy in report_strategies:
         verify, default_role, files = report_strategies[strategy]
+        options = {"prepared": prepared} if prepared is not None else {}
         outcome = verify(conn, config, run, ctx, spec, pick_candidate_fn=pick_candidate_fn,
-                         next_attempt_fn=next_attempt_fn, now_fn=now_fn)
+                         next_attempt_fn=next_attempt_fn, now_fn=now_fn, **options)
         # Keep legacy dashboard paths for one owner per strategy. Evidence always points
         # to the role-specific snapshot, never to the latest display copy.
         roles = [v["role"] for v in ctx.get("verification_specs", []) if v.get("strategy") == strategy]

@@ -2934,6 +2934,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
 
     if specialized_specs:
+        def prepare_review(spec_item, local_ctx):
+            if spec_item.get("strategy") != "code-review-deep":
+                return {}
+            return {"prepared": verifiers.prepare_deep_review(
+                conn, config, run, local_ctx, spec_item, pick_candidate_fn=_pick_verifier_candidate, now=now,
+            )}
+
         parallel_specialized_strategies = frozenset({"code-review-deep", "code-test-isolated", "egm-docs"})
         parallel_specialized = [
             s for s in specialized_specs
@@ -2956,9 +2963,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_counts[step_name] = nxt
                     return nxt
 
-            def _run_spec_isolated(spec_item: dict):
-                local_ctx = copy.deepcopy(ctx)
-                local_ctx["readiness_write_failures"] = []
+            def _run_spec_isolated(spec_item, local_ctx, options):
                 recs, okind, preason = verifiers.run_specialized_verifier(
                     None,
                     config,
@@ -2968,12 +2973,20 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     pick_candidate_fn=_pick_verifier_candidate,
                     next_attempt_fn=_thread_safe_next_attempt,
                     now_fn=now_fn,
+                    **options,
                 )
                 return spec_item, local_ctx, recs, okind, preason
 
+            # Keep the connection on this thread. No SQLite handles or scores
+            # are exposed to the concurrent verifier workers.
+            batches = []
+            for item in parallel_specialized:
+                local_ctx = copy.deepcopy(ctx)
+                local_ctx["readiness_write_failures"] = []
+                batches.append((item, local_ctx, prepare_review(item, local_ctx)))
             max_workers = max(1, min(3, config.max_parallel_verifiers, len(parallel_specialized)))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = [pool.submit(_run_spec_isolated, s) for s in parallel_specialized]
+                futs = [pool.submit(_run_spec_isolated, *args) for args in batches]
                 par_results = [fut.result() for fut in futs]
 
             attempt_records: list[store.AttemptRecord] = []
@@ -3128,6 +3141,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 pick_candidate_fn=_pick_verifier_candidate,
                 next_attempt_fn=store.next_attempt_number,
                 now_fn=now_fn,
+                **prepare_review(spec, ctx),
             )
         finally:
             if res_keys:

@@ -4,6 +4,10 @@
 `runner/bin/harness-data --db runner/state/runner.sqlite3 status`로 수집 범위를 확인할 수 있습니다.
 사후 평가와 PM 목표 도달, 실행 종료는 각각 별도 이벤트입니다.
 [과거 이력 복원과 품질 점검](HARNESS_HISTORY.md)은 `harness-data --db DB backfill`에서 지원합니다.
+심층 코드 리뷰는 [회차·시도별 사용량과 Finder Shadow 비교](REVIEW_DATA.md)를
+`runner/bin/harness-data --db runner/state/runner.sqlite3 reviews`로 조회합니다.
+회차 수집은 기본으로 켜져 있고, 순위 비교는 `OMB_FINDER_SHADOW=1`로 선택합니다.
+두 기능 모두 실제 검토 순서와 전체 검토 의무를 유지합니다.
 
 ### 작업 목록에 표시할 한글 문구
 
@@ -16,10 +20,10 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
   - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
   - 시작 커밋부터 현재 HEAD까지의 변경과 미커밋 변경에 모두 `write_paths`를 적용합니다. 이름 변경은 이전 경로와 새 경로를 각각 검사합니다. 디렉터리와 `.`은 실제 변경 파일로 펼쳐 비교하고 삭제한 경로가 작업 트리에도 없는지 확인합니다.
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
-- **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
+- **브랜치 전체 통합 검수와 패치 스냅샷 (0.6.0)**:
   - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
   - 등록된 PM 작업의 `work_item_id`를 Planner task에 넣으면 `start`가 해당 실행을 작업에 연결합니다. 독립 리뷰에는 `review --repo <PATH> --plan <PLAN> --task-id <TASK>`로 같은 task를 지정하거나 `--work-item-id <ID>`를 전달합니다. 리뷰의 기준 브랜치와 검증 옵션은 기존 방식으로 지정합니다. 두 출처의 ID가 다르면 실행 전에 오류를 반환합니다. ID를 생략하면 실행은 작업 연결 없이 기록됩니다.
-  - `logs/code-review-diff-<역할과 기준 SHA의 해시>-<패치 해시>.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
+  - `logs/code-review-diff-<역할과 기준 SHA의 해시>-<패치 해시>.patch`는 최대 2 MiB, 인라인 발췌는 24 KiB입니다. 미추적 파일은 파일별 최대 64 KiB까지 담습니다. 잘림 경고와 별도 전체 경로 목록을 확인하고 원본 파일까지 직접 검토합니다.
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 

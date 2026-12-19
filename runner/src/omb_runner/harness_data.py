@@ -136,6 +136,8 @@ def main(argv=None):
     parser.add_argument("--db", required=True, type=Path, help="Existing OMB or Math Runner SQLite database")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="Report capture coverage and the stream cursor")
+    reviews = commands.add_parser("reviews", help="Summarize local Deep Review measurements and Shadow results")
+    reviews.add_argument("--run-id", help="Limit the comparison and all model attempts to one OMB run")
     history = commands.add_parser("backfill", help="Audit historical data or publish a separate history snapshot")
     history.add_argument("--output", type=Path, help="Parent directory for immutable snapshots (default: audit only)")
     history.add_argument("--with-usage", action="store_true", help="Read bounded native accounting logs under DB-adjacent runs/")
@@ -162,14 +164,17 @@ def main(argv=None):
                                     limit=args.limit, run_id=args.run_id):
                     print(json.dumps(event, allow_nan=False, separators=(",", ":")))
             else:
-                if args.command == "backfill":
+                if args.command == "reviews":
+                    from . import review_report
+                    result = review_report.report(conn, run_id=args.run_id)
+                elif args.command == "backfill":
                     from . import history_snapshot
                     result = history_snapshot.build(conn, args.db, _source(conn), _stream(conn),
                                                     output=args.output, with_usage=args.with_usage)
                 else:
                     result = _feedback(conn, args) if write else status(conn)
                 conn.commit()
-                print(json.dumps(result))
+                print(json.dumps(result, allow_nan=False))
         return 0
     except (ValueError, sqlite3.Error, OSError, OverflowError, KeyError) as exc:
         print(f"harness-data: {exc}", file=sys.stderr)

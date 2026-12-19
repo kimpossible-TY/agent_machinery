@@ -929,6 +929,8 @@ from pathlib import Path
 Path({str(env_dump)!r}).write_text(json.dumps({{
     "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT"),
     "CUSTOM_KEY": os.environ.get("CUSTOM_KEY"),
+    "capture": os.environ.get("OMB_REVIEW_CAPTURE"),
+    "shadow": os.environ.get("OMB_FINDER_SHADOW"),
 }}), encoding="utf-8")
 print(json.dumps({{"sessionID": "ses-env", "part": {{"text": json.dumps({{
     "status": "completed",
@@ -941,7 +943,7 @@ print(json.dumps({{"sessionID": "ses-env", "part": {{"text": json.dumps({{
 """,
             )
             cfg_exec = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3", opencode_bin=mock_opencode)
-            with patch.dict(os.environ, base_env, clear=False):
+            with patch.dict(os.environ, base_env, OMB_FINDER_SHADOW="1", clear=False):
                 os.environ.pop("OPENCODE_CONFIG", None)
                 os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
                 os.environ.pop("OMB_OPENCODE_KEEP_MCP", None)
@@ -954,13 +956,15 @@ print(json.dumps({{"sessionID": "ses-env", "part": {{"text": json.dumps({{
                         model="amazon-bedrock/global.amazon.ergo-1.0",
                         effort="default",
                         prompt="hi",
-                        env_overrides=(("CUSTOM_KEY", "from-req"),),
+                        env_overrides=(("CUSTOM_KEY", "from-req"), ("OMB_REVIEW_CAPTURE", "1")),
                     ),
                     cfg_exec,
                 )
             self.assertEqual(res.status, "ok")
             captured = json.loads(env_dump.read_text(encoding="utf-8"))
             self.assertEqual(captured["CUSTOM_KEY"], "from-req")
+            self.assertIsNone(captured["capture"])
+            self.assertIsNone(captured["shadow"])
             self.assertIn("aws-mcp", json.loads(captured["OPENCODE_CONFIG_CONTENT"])["mcp"])
 
     def test_opencode_bedrock_expired_session_classified_as_auth_error(self):

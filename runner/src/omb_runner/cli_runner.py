@@ -489,6 +489,8 @@ def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
                 env.pop(str(k), None)
             else:
                 env[str(k)] = str(v)
+    for key in ("OMB_REVIEW_CAPTURE", "OMB_FINDER_SHADOW"):
+        env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)

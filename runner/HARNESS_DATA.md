@@ -8,6 +8,9 @@ OMB Runner와 Math Runner가 **실행 당시**의 모델 선택, 검수, 수리�
 [조회 CLI](src/omb_runner/harness_data.py)가 두 Runner에 공통으로 적용된다.
 수집기 설치 이전 실행은 [과거 이력 복원과 품질 점검](HARNESS_HISTORY.md)의 `backfill`로 조회한다.
 복원은 기존 피드나 `status`의 실시간 수집 범위를 변경하지 않는다.
+OMB의 [Deep Review 관측](REVIEW_DATA.md)은 별도 로컬 테이블에서 회차와 시도를 연결한다.
+`reviews`는 이 테이블과 기존 `run.transition`을 함께 읽는다. 파일 경로와 Shadow 순위는
+공통 이벤트 피드에 추가하지 않는다.
 
 ## 조회와 내보내기
 

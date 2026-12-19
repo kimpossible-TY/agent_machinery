@@ -332,6 +332,7 @@ def _capture_diff_bundle(
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
         "paths_file": paths_file,
+        "paths_sha256": paths_digest,
         "inline_excerpt": inline_excerpt,
         "inline_truncated": inline_truncated,
         "file_truncated": file_truncated,
@@ -344,7 +345,8 @@ def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir
     bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir)
     return bundle["diff_path"], bundle["jscpd_summary"]
 
-def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: int, finished_at: int, res) -> store.AttemptRecord:
+def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: int, finished_at: int, res,
+                         *, review=None) -> store.AttemptRecord:
     return _pkg().store.AttemptRecord(
         step_name=step_name,
         attempt=attempt,
@@ -354,6 +356,7 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         quota_group=cand["quota_group"],
         cli_session_id=res.session_id,
         request_metadata=getattr(res, "request_metadata", ()),
+        review=review,
         exit_code=res.exit_code,
         status=res.status,
         stdout_log_path=res.stdout_log_path,

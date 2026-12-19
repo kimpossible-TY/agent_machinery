@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import evolution, harness_capture, work_items
+from . import evolution, harness_capture, review_capture, work_items
 from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
 
@@ -179,6 +179,7 @@ class AttemptRecord:
     result_json: dict | None = None
     evidence_sha256: str | None = None
     request_metadata: tuple[dict, ...] = ()
+    review: review_capture.Binding | None = None
 
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -255,6 +256,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
     _migrate_schema(conn)
+    review_capture.install(conn)
     return conn
 
 
@@ -694,6 +696,8 @@ def commit_step(
             conn.execute("UPDATE evolution_proposals SET status='delivered', updated_at=? "
                          "WHERE delivery_run_id=? AND proposal_id=?", (ts, run_id, context["evolution_proposal_id"]))
 
+    review_capture.record_step(conn, run_id, context, records, attempt_ids, event.lastrowid, ts,
+                               next_state in TERMINAL_STATES)
     return load_run(conn, run_id)
 
 
