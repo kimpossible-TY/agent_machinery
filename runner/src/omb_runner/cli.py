@@ -37,7 +37,8 @@ def _exit_code_for_state(state: str) -> int:
 def _default_run_id(task_id: str) -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     short = uuid.uuid4().hex[:6]
-    return f"run-{stamp}-{task_id}-{short}"
+    label = task_id.replace("/", "-").replace("\\", "-")[:50]
+    return f"run-{stamp}-{label}-{short}"
 
 
 def _emit(payload: dict) -> None:
@@ -133,6 +134,30 @@ def main(argv=None, *, now_fn=time.time) -> int:
                              help="Send pinned document, code and test snippets to Gemini for codebase-details ordering")
         command.add_argument("--stage", choices=sm.verification_policy.STAGES)
         command.add_argument("--preview-policy", action="store_true", help="Print the verification plan without starting a run")
+
+    p_deliver = sub.add_parser("deliver", allow_abbrev=False)
+    p_deliver.add_argument("--pr", type=int, required=True, help="GitHub pull request number")
+    p_deliver.add_argument("--repo", help="Optional local repository checkout used to resolve GitHub origin")
+    p_deliver.add_argument("--github-repo", help="Explicit GitHub owner/repo slug")
+    p_deliver.add_argument("--origin-url", help="Optional git origin URL override")
+    p_deliver.add_argument("--base-ref", default="main", help="Protected base branch name (default: main)")
+    p_deliver.add_argument("--run-id")
+    p_deliver.add_argument("--work-item-id", help="Link this delivery run to an existing PM work item")
+    p_deliver.add_argument("--catalog")
+    p_deliver.add_argument("--readiness")
+    p_deliver.add_argument("--selector-state")
+    p_deliver.add_argument("--profile", dest="requested_profile")
+    p_deliver.add_argument("--decision-file")
+    p_deliver.add_argument("--live-selector", action="store_true")
+    p_deliver.add_argument("--live-egm", action="store_true")
+    p_deliver.add_argument("--max-retries", type=int, default=2)
+    p_deliver.add_argument("--max-base-resyncs", type=int, default=2)
+    p_deliver.add_argument("--auto-merge", choices=["squash", "merge", "rebase"])
+    p_deliver.add_argument("--no-fix", action="store_true")
+    p_deliver.add_argument("--no-publish-status", action="store_true")
+    p_deliver.add_argument("--preview-policy", action="store_true")
+    p_deliver.add_argument("--authorize", action="store_true")
+    p_deliver.add_argument("--dry-run", action="store_true")
 
     p_resume = sub.add_parser("resume")
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
@@ -534,7 +559,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 return 0
 
             if args.command == "cancel":
-                summary = sm.cancel_run(conn, args.run_id, reason=args.reason, now_fn=now_fn)
+                summary = sm.cancel_run(conn, args.run_id, reason=args.reason, now_fn=now_fn, config=config)
                 _emit(summary)
                 return 0
 
@@ -568,6 +593,38 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 )
                 _emit(summary)
                 return 0
+
+            if args.command == "deliver":
+                run_id = args.run_id or _default_run_id(f"deliver-pr-{args.pr}")
+                summary = sm.start_deliver_run(
+                    conn,
+                    config,
+                    run_id=run_id,
+                    pr=args.pr,
+                    repo_root=args.repo,
+                    github_repo=args.github_repo,
+                    origin_url=args.origin_url,
+                    base_ref=args.base_ref,
+                    work_item_id=args.work_item_id,
+                    catalog_path=args.catalog,
+                    readiness_path=args.readiness,
+                    selector_state_path=args.selector_state,
+                    requested_profile=args.requested_profile,
+                    decision_file=args.decision_file,
+                    live_selector=args.live_selector,
+                    live_egm=args.live_egm,
+                    max_retries=args.max_retries,
+                    max_base_resyncs=args.max_base_resyncs,
+                    auto_merge=args.auto_merge,
+                    no_fix=args.no_fix,
+                    publish_status=not args.no_publish_status,
+                    preview_policy=args.preview_policy,
+                    authorize=args.authorize,
+                    dry_run=args.dry_run,
+                    now_fn=now_fn,
+                )
+                _emit(summary)
+                return 0 if args.preview_policy else _exit_code_for_state(summary["state"])
 
             if args.command == "verify-push":
                 result = sm.verify_push(

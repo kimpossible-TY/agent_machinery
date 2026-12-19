@@ -506,12 +506,15 @@ def _run_gui_verify(
     build_cmd = spec.get("build_cmd") or gui_cfg.get("build_cmd")
     build_log_path: Path | None = None
     if build_cmd and ctx.get("gui_built_sha") != run["current_sha"]:
+        from .. import deliver
         build_log_path = logs_dir / f"gui-{safe_role}-build.log"
         b_code, b_timeout = _pkg().integrations.run_verification_command(
             build_cmd,
             repo_root=str(repo_root),
             log_path=build_log_path,
             timeout_sec=config.default_gui_timeout_sec,
+            **({"env_overrides": deliver.sanitized_test_env_overrides(config.state_dir), "posix_shell": True}
+               if ctx.get("deliver_mode") else {}),
         )
         if b_code != 0 or b_timeout:
             results = dict(ctx.get("verification_results") or {})
@@ -612,6 +615,9 @@ def _run_gui_verify(
     env_pairs: list[tuple[str, str]] = list(session.env_overrides)
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
+    if ctx.get("deliver_mode"):
+        from .. import deliver
+        env_pairs.extend(deliver.masked_subprocess_env_overrides(config.state_dir).items())
 
     already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(ctx, spec) else {}
     target_case_ids: list[str] | None = None

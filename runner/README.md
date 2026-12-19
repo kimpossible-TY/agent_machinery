@@ -14,6 +14,7 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
 - **외부 의존성 0개 / 상주 서버 없음**: Python 3.11+ 표준 라이브러리만으로 동작하며, 1회성 실행 후 SQLite WAL에 체크포인트를 커밋하고 종료합니다.
 - **거짓 완료 차단 (Fail-Closed Gating)**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet`, 저장소 불변식 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
   - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
+  - 시작 커밋부터 현재 HEAD까지의 변경과 미커밋 변경에 모두 `write_paths`를 적용합니다. 이름 변경은 이전 경로와 새 경로를 각각 검사합니다. 디렉터리와 `.`은 실제 변경 파일로 펼쳐 비교하고 삭제한 경로가 작업 트리에도 없는지 확인합니다.
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
 - **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
   - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
@@ -407,6 +408,43 @@ runner 프로세스와 후보 테스트가 호스트의 자격 증명을 공유�
 성공·실패를 올바르게 게시하는 것을 확인합니다. 이후 일반 브랜치 push의 누적
 deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`를 끕니다.
 일반 push의 `verify-push`와 GitHub의 병합 정책은 각각 실행됩니다.
+
+#### GitHub PR 검토와 수정 (`deliver`)
+
+GitHub에 로그인한 저장소 소유자가 같은 저장소에 작성한 열린 PR만 지원합니다.
+초안은 제외합니다. `--repo`는 저장소 최상위 디렉터리이며 `origin`에는 인증 정보를
+넣지 않습니다. `--preview-policy`는 PR과 Git 객체를 읽어 기준 커밋의 정책을
+표시합니다. 검토 실행이나 상태 게시를 시작하지 않습니다.
+
+```sh
+omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" --preview-policy
+omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
+  --no-fix --max-base-resyncs 0 --authorize
+```
+
+- 위 예는 브랜치를 수정하지 않고 병합 후보를 검수해 `omb-runner/merge`를 게시합니다.
+  기준 브랜치 동기화가 필요하면 차단합니다. `--no-fix`와 `--max-retries 0`은 수정 횟수만
+  제한합니다. 쿼터 대기, 대체 실행, 실제 요금의 상한은 보장하지 않습니다.
+- `--authorize` 없이 실행하거나 `--dry-run`을 지정하면 승인 대기합니다. 동일 DB에 같은
+  PR의 진행·대기 실행이 있으면 해당 ID를 먼저 확인합니다. `resume --run-id ID` 또는
+  `approve --run-id ID --run-now`에 **같은 상태 디렉터리와 DB**를 지정합니다.
+  `--no-publish-status`는 게시를 생략합니다. 자동 병합은 기본 꺼짐이며 게시를 활성화한
+  실행에서만 `--auto-merge squash|merge|rebase`로 요청할 수 있습니다.
+- 수정을 허용하면 기준 브랜치를 PR 브랜치로 병합할 수 있습니다. 검수 실패 시
+  `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
+  동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
+  게이트 관련 파일이나 보호 명세가 바뀌면 지문과 SHA를 확인해 승인합니다.
+  검토·게시 단계는 새 후보에 대해 처음부터 진행합니다. 수정 재시도 기본값은 2회입니다.
+- 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치해야 성공을 게시합니다.
+  `publication_uncertain`이면 GitHub 상태와 병합 여부를 먼저 확인합니다. 게시 승인을
+  재개하면 현재 후보와 증거를 다시 확인하고 같은 실행의 최신 상태가 이미 있으면 건너뜁니다.
+  `DONE`과 `gate_summary.passed`, `deliver_publication`의 SHA, 게시 및 병합 여부를 따로 확인합니다.
+- 신뢰한 실행기, 카탈로그, 상태 디렉터리는 후보 checkout 밖에 둡니다. 인증 Git 전송은
+  `deliver/objects`에서만 합니다. 검증·수정 checkout은 각각 별도 Git 설정과 인덱스를
+  사용합니다. GitHub 환경 변수를 제거하고 `gh` 설정 경로를 격리합니다. 같은 OS 사용자로
+  실행하는 코드는 홈 디렉터리나 키체인에 접근할 수 있으므로 후보 테스트는 격리 환경에서
+  실행해야 합니다. 종료 시 깨끗한 등록 checkout만 정리합니다. `deliver/ID/branch-rw`에
+  미게시 커밋이나 변경이 남았다면 보존 여부를 확인한 뒤 정리합니다.
 
 #### GUI 인수가 필요한 병합 후보
 

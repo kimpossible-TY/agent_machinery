@@ -1,6 +1,7 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 import copy
 import fcntl
 import hashlib
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, merge_gui
+from . import __version__, deliver, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
@@ -61,7 +62,11 @@ from .verifiers.egm_docs import pending_egm_steps
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
-    d = config.state_dir / "runs" / run_id
+    if not run_id or run_id in (".", "..") or Path(run_id).name != run_id:
+        raise RunnerError("invalid_run_id")
+    d = config.state_dir.resolve() / "runs" / run_id
+    if d.resolve() != d or any((d / sub).is_symlink() for sub in ("logs", "reports")):
+        raise RunnerError("unsafe_run_directory")
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     return d
 
@@ -472,6 +477,7 @@ def start_run(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
+
 def _check_merge_checkout(repo: str, candidate_sha: str) -> bool:
     proc = subprocess.run(
         ["git", "--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
@@ -818,6 +824,180 @@ def start_review_run(
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
+def start_deliver_run(
+    conn,
+    config: RunnerConfig,
+    *,
+    run_id: str,
+    pr: int,
+    repo_root: str | None = None,
+    github_repo: str | None = None,
+    origin_url: str | None = None,
+    base_ref: str = "main",
+    work_item_id: str | None = None,
+    catalog_path: str | None = None,
+    readiness_path: str | None = None,
+    selector_state_path: str | None = None,
+    requested_profile: str | None = None,
+    decision_file: str | None = None,
+    live_selector: bool = False,
+    live_egm: bool = False,
+    max_retries: int = 2,
+    max_base_resyncs: int = 2,
+    auto_merge: str | None = None,
+    no_fix: bool = False,
+    publish_status: bool = True,
+    preview_policy: bool = False,
+    authorize: bool = False,
+    dry_run: bool = False,
+    now_fn=time.time,
+) -> dict:
+    """Start a first-class SQLite merge-convergence delivery run for a GitHub PR."""
+    if pr <= 0:
+        raise RunnerError("pr_number_must_be_positive")
+    if auto_merge is not None and auto_merge not in ("squash", "merge", "rebase"):
+        raise RunnerError(f"invalid_auto_merge_method:{auto_merge}")
+    if auto_merge and not publish_status:
+        raise RunnerError("auto_merge_requires_published_status")
+    if max_retries < 0:
+        raise RunnerError("max_retries_must_be_non_negative")
+    if max_base_resyncs < 0:
+        raise RunnerError("max_base_resyncs_must_be_non_negative")
+    try:
+        deliver.validate_run_id(run_id)
+        owner, repository, eff_origin, local_repo = deliver.resolve_target_repository(
+            repo_root, github_repo=github_repo, origin_url=origin_url,
+        )
+        initial = deliver.inspect_initial_pr(
+            config.state_dir,
+            pr=pr,
+            repository=repository,
+            owner=owner,
+            origin_url=eff_origin,
+            base_ref=base_ref,
+        )
+    except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(str(exc)) from exc
+
+    if preview_policy:
+        return {
+            "schema_version": 1,
+            "tool_version": __version__,
+            "mode": "deliver",
+            "pr": pr,
+            "repository": repository,
+            "base_ref": base_ref,
+            "base_sha": initial["base_sha"],
+            "head_ref": initial["head_ref"],
+            "head_sha": initial["head_sha"],
+            "policy_sha256": initial["policy_sha256"],
+            "verification_plan": initial["verification_plan"],
+        }
+
+    eff_no_fix = bool(no_fix or max_retries == 0)
+    resolved_cat, resolved_readiness, resolved_sel_state = _resolve_selector_paths(
+        config,
+        catalog_path=catalog_path,
+        readiness_path=readiness_path,
+        selector_state_path=selector_state_path,
+    )
+    if work_item_id is not None:
+        work_items.require_registered(conn, work_item_id)
+
+    objects_dir = initial["objects_dir"]
+    canonical_target = str(repo_profile.resolve_canonical_repo_root(local_repo)) if local_repo is not None else objects_dir
+    pr_resource = f"res:github-pr:{repository}#{pr}"
+    synthetic_task: dict = {
+        "task_id": f"deliver-pr-{pr}",
+        "title": f"Deliver PR #{pr}: {initial['title']}",
+        "goal": f"Fix merge-gate findings and deliver PR #{pr} ({initial['title']}) cleanly into {base_ref}",
+        "depends_on": [],
+        "acceptance": [f"All --stage merge tests and verifiers pass for PR #{pr} against {base_ref}"],
+        "verification": [],
+        "write_paths": ["."],
+        "read_paths": [],
+        "resources": [pr_resource],
+        "required_tools": ["repository", "shell"],
+        "environment": "local",
+        "preference": "balanced",
+        "role": "worker",
+        "routing_intent": "implementation",
+    }
+    if isinstance(requested_profile, str) and requested_profile.strip():
+        synthetic_task["requested_profile"] = requested_profile.strip()
+    synthetic_plan = {
+        "plan_id": f"deliver-pr-{pr}",
+        "project_root": canonical_target,
+        "goal": synthetic_task["goal"],
+        "tasks": [synthetic_task],
+    }
+
+    verification_plan = initial["verification_plan"]
+    context = _build_initial_context(
+        target_repo=canonical_target,
+        plan_path=None,
+        review_only=eff_no_fix,
+        review_base_ref=base_ref,
+        review_base_sha=initial["base_sha"],
+        acceptance_plan_path=None,
+        acceptance_results_path=None,
+        handoff_path=None,
+        selector_results_path=None,
+        allow_simulation_packet=False,
+        catalog_path=resolved_cat,
+        readiness_path=resolved_readiness,
+        selector_state_path=resolved_sel_state,
+        decision_file=decision_file,
+        live_selector=live_selector,
+        dry_run=dry_run,
+        strict_unittest_log=False,
+        require_clean_commit=True,
+        task_snapshot=synthetic_task,
+        selector_input=integrations.build_selector_input(synthetic_plan, synthetic_task),
+        blocked_quota_groups=[],
+        verification_specs=verification_plan["verification_specs"],
+        authorize_live_gui=False,
+    )
+    context.update({
+        "deliver_mode": True,
+        "deliver_no_fix": eff_no_fix,
+        "deliver_pr": pr,
+        "deliver_repository": repository,
+        "deliver_owner": owner,
+        "deliver_origin_url": eff_origin,
+        "deliver_base_ref": base_ref,
+        "deliver_head_ref": initial["head_ref"],
+        "deliver_current_head_sha": initial["head_sha"],
+        "deliver_objects_dir": objects_dir,
+        "deliver_publish_status": bool(publish_status),
+        "deliver_auto_merge": auto_merge,
+        "max_base_resyncs": max_base_resyncs,
+        "base_resync_count": 0,
+        "initial_pr_changed_paths": initial["initial_pr_changed_paths"],
+        "verification_policy": initial["policy"],
+        "verification_repo_profile": initial["profile"],
+        "verification_plan": verification_plan,
+        "explicit_verification_specs": [],
+        "verification_specs": verification_plan["verification_specs"],
+        "verification_roles": [spec["role"] for spec in verification_plan["verification_specs"]],
+        "live_egm": live_egm,
+    })
+    store.create_run(
+        conn,
+        run_id=run_id,
+        work_item_id=work_item_id,
+        plan_id=synthetic_plan["plan_id"],
+        task_id=synthetic_task["task_id"],
+        repo_root=canonical_target,
+        base_sha=initial["base_sha"],
+        context=context,
+        authorized=bool(authorize and not dry_run),
+        max_retries=0 if eff_no_fix else max_retries,
+        now=int(now_fn()),
+    )
+    return drive(conn, config, run_id, now_fn=now_fn)
+
+
 def _roles_already_assigned(ctx):
     specs = ctx.get("verification_specs", [])
     return (ctx.get("review_only")
@@ -840,22 +1020,25 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="merge_gui_required",
                                  context=ctx, now=now)
 
-    rc, status_out, err = integrations.repo_status(config, run["repo_root"])
-    if rc != 0 or not status_out or status_out.get("status") != "ok":
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="repo_status_failed",
-            context=ctx,
-            attempt_record=store.AttemptRecord(
-                step_name="init", attempt=attempt, executor="omb-common",
-                status="blocked", exit_code=rc, started_at=now, finished_at=now,
-                result_json={"error": err[:500]},
-            ),
-            now=now,
-        )
-    base_sha = status_out["result"]["head"]
+    if ctx.get("deliver_mode"):
+        base_sha = run["base_sha"]
+    else:
+        rc, status_out, err = integrations.repo_status(config, run["repo_root"])
+        if rc != 0 or not status_out or status_out.get("status") != "ok":
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="BLOCKED",
+                reason="repo_status_failed",
+                context=ctx,
+                attempt_record=store.AttemptRecord(
+                    step_name="init", attempt=attempt, executor="omb-common",
+                    status="blocked", exit_code=rc, started_at=now, finished_at=now,
+                    result_json={"error": err[:500]},
+                ),
+                now=now,
+            )
+        base_sha = status_out["result"]["head"]
 
     merge_candidate = ctx.get("merge_candidate")
     if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
@@ -910,21 +1093,26 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["resolved_catalog_path"] = effective_catalog_path
         resolved_sha = integrations.sha256_file(resolved_out_path)
 
-    if ctx.get("review_only"):
+    if ctx.get("review_only") or (ctx.get("deliver_mode") and not ctx.get("plan_path")):
         review_base_sha = ctx.get("review_base_sha") or run["base_sha"]
         return store.commit_step(
             conn,
             run_id,
             next_state="PLAN_VALIDATED",
-            reason="review_init_validated",
+            reason="deliver_init_validated" if ctx.get("deliver_mode") else "review_init_validated",
             context=ctx,
             base_sha=review_base_sha,
-            current_sha=base_sha,
+            current_sha=ctx.get("deliver_current_head_sha") or base_sha,
             resolved_catalog_sha=resolved_sha,
             attempt_record=store.AttemptRecord(
                 step_name="init", attempt=attempt, executor="omb-common",
                 status="ok", exit_code=0, started_at=now, finished_at=now,
-                result_json={"review_only": True, "review_base_sha": review_base_sha, "head": base_sha},
+                result_json={
+                    "review_only": bool(ctx.get("review_only")),
+                    "deliver_mode": bool(ctx.get("deliver_mode")),
+                    "review_base_sha": review_base_sha,
+                    "head": ctx.get("deliver_current_head_sha") or base_sha,
+                },
                 evidence_sha256=resolved_sha,
             ),
             now=now,
@@ -1000,7 +1188,8 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
     blocked_groups = set(ctx.get("blocked_quota_groups") or []) | set(sel_input.get("blocked_quota_groups") or [])
     disabled_profiles = set(ctx.get("disabled_profiles") or [])
     eligible = [p for p in catalog["profiles"] if p["availability"] == "available"
-                and p["environment"] == "local" and required_tools.issubset(p["tools"])
+                 and p["environment"] == "local" and required_tools.issubset(p["tools"])
+                 and (not ctx.get("deliver_mode") or ctx.get("review_only") or p["capability_tier"] >= 2)
                 and p["quota_group"] not in blocked_groups and p["id"] not in disabled_profiles]
 
     if not eligible:
@@ -1040,6 +1229,10 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    if ctx.get("deliver_mode") and ctx.get("live_selector") and not run["authorized"]:
+        ctx["pending_approval_step"] = "PLAN_VALIDATED"
+        return store.commit_step(conn, run_id, next_state="PAUSED_APPROVAL", reason="execution_not_authorized",
+                                 pause_reason="needs_approval", context=ctx, now=now)
     if ctx.pop("selector_diagnostic", None) is not None:
         ctx.pop("question", None)
     rdir = _run_dir(config, run_id)
@@ -1060,7 +1253,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             reason="review_policy_profiles_fixed", context=ctx, now=now,
         )
 
-    if ctx.get("review_only") and not sel_input.get("requested_profile"):
+    if (ctx.get("review_only") or (ctx.get("deliver_mode") and not ctx.get("live_selector") and not ctx.get("decision_file"))) and not sel_input.get("requested_profile"):
         candidates, err_reason = _select_review_only_candidates(ctx, sel_input)
         if err_reason:
             return store.commit_step(
@@ -1100,12 +1293,17 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
         _retain_matching_sessions(ctx, ctx.get("candidates") or [], candidates)
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
-        ctx["assessment"] = {"spec_status": "not_evaluated", "review_only": True}
+        if ctx.get("deliver_mode") and not ctx.get("review_only"):
+            ctx["assessment"] = {"spec_status": "not_evaluated", "routing_intent": "implementation", "minimum_tier": 2, "deliver_mode": True}
+            sel_reason = "deliver_worker_candidates_selected"
+        else:
+            ctx["assessment"] = {"spec_status": "not_evaluated", "review_only": True}
+            sel_reason = "review_only_model_selected"
         return store.commit_step(
             conn,
             run_id,
             next_state="MODEL_SELECTED",
-            reason="review_only_model_selected",
+            reason=sel_reason,
             context=ctx,
             selector_task_id=sel_input["task_id"],
             attempt_record=store.AttemptRecord(
@@ -1257,7 +1455,7 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     ctx = dict(run["context"])
     task = ctx["task_snapshot"]
 
-    if ctx.get("review_only"):
+    if ctx.get("review_only") and not ctx.get("deliver_mode"):
         return store.commit_step(
             conn,
             run_id,
@@ -1291,11 +1489,16 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             now=now,
         )
 
-    keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+    target_step = "DELIVER_SYNC" if ctx.get("deliver_mode") else "EXECUTING"
+    keys = (
+        list(task["resources"])
+        if ctx.get("deliver_mode")
+        else store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+    )
     ok, conflicts = store.acquire_leases(
         conn,
         run_id=run_id,
-        owner_step="EXECUTING",
+        owner_step=target_step,
         resource_keys=keys,
         now=now,
         ttl_sec=config.default_lease_ttl_sec,
@@ -1316,8 +1519,8 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     return store.commit_step(
         conn,
         run_id,
-        next_state="EXECUTING",
-        reason="authorized_and_leases_acquired",
+        next_state=target_step,
+        reason="deliver_authorized_entering_sync" if ctx.get("deliver_mode") else "authorized_and_leases_acquired",
         context=ctx,
         now=now,
     )
@@ -1614,6 +1817,10 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx = dict(run["context"])
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
+    if ctx.get("deliver_mode") and (not run["authorized"] or ctx.get("deliver_no_fix")
+            or run["repo_root"] != ctx.get("deliver_branch_worktree")):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="unexpected_deliver_worker",
+                                 context=ctx, now=now)
 
     _expire_runtime_groups(ctx, now)
     packet_path = rdir / "dispatch-candidates.json"
@@ -1691,7 +1898,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, "exec")
     try:
-        exec_profile = repo_profile.load_repo_profile(config, Path(run["repo_root"]))
+        exec_profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError):
         exec_profile = None
     effective_require_clean_commit = bool(ctx.get("require_clean_commit")) or bool(
@@ -1713,6 +1920,11 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if idx != run["context"].get("active_candidate_idx"):
         store.record_worker_selection(conn, run_id, idx)
     started_at = now
+    exec_env_overrides: tuple[tuple[str, str | None], ...] = (
+        tuple(deliver.masked_subprocess_env_overrides(config.state_dir).items())
+        if ctx.get("deliver_mode")
+        else ()
+    )
     res = run_cli(
         CliRequest(
             run_id=run_id,
@@ -1729,6 +1941,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             log_dir=str(rdir / "logs"),
             attempt=attempt,
             quota_group=cand.get("quota_group"),
+            env_overrides=exec_env_overrides,
         ),
         config,
     )
@@ -1767,6 +1980,9 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["last_exec_family"] = current.get("candidate_families", {}).get(cand["id"])
         ctx["fix_feedback"] = None
         ctx["human_note"] = None
+        if ctx.get("deliver_mode"):
+            return store.commit_step(conn, run_id, next_state="DELIVER_PUSH", reason="deliver_worker_completed",
+                                     context=ctx, attempt_record=attempt_rec, now=finished_at)
         rc_st, st_out, _ = integrations.repo_status(config, run["repo_root"])
         cur_sha = st_out["result"]["head"] if (rc_st == 0 and st_out and st_out.get("status") == "ok") else run["current_sha"]
         ctx.pop("verification_preflight", None)
@@ -2119,6 +2335,8 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
             result_kind="verifier",
             require_final_report=True,
             quota_group=cand.get("quota_group"),
+            env_overrides=(tuple(deliver.masked_subprocess_env_overrides(config.state_dir).items())
+                           if ctx.get("deliver_mode") else ()),
         ),
         config,
     )
@@ -2216,6 +2434,10 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
     if base_sha:
         command_env["OMB_DIFF_BASE"] = base_sha
     command_options = {"env_overrides": command_env} if command_env else {}
+    if ctx.get("deliver_mode"):
+        command_options.update(posix_shell=True, env_overrides={
+            **command_env, **deliver.sanitized_test_env_overrides(config.state_dir)
+        })
     for index, command in enumerate(commands):
         log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
         code, timed_out = integrations.run_verification_command(
@@ -2244,13 +2466,17 @@ _policy_snapshot = integrations.policy_snapshot
 def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
     rdir = _run_dir(config, run["run_id"])
     ledger_policy = (profile or {}).get("missing_ledger", "warn")
+    command = integrations.run_verification_command
+    if run.get("context", {}).get("deliver_mode"):
+        command = partial(command, posix_shell=True)
+        env_overrides = {**(env_overrides or {}), **deliver.sanitized_test_env_overrides(config.state_dir)}
     return repo_profile.run_invariant_rules(
         rules=matched_invariants,
         config=config,
         repo_root=run["repo_root"],
         command_prefix=f"export OMB_MISSING_LEDGER={ledger_policy} OMB_DIFF_BASE={shlex.quote(base_sha)}; ",
         log_path_fn=lambda inv_idx: rdir / "logs" / f"{log_prefix}-{inv_idx}.log",
-        run_command_fn=integrations.run_verification_command,
+        run_command_fn=command,
         env_overrides=env_overrides,
         include_log_path=True,
         gate_name="repo_invariants",
@@ -2331,7 +2557,7 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     if policy is None and not commands and not invariant_rules:
         return None
     # Python imports can otherwise create untracked files during the check.
-    preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
+    preflight_env: dict = {"PYTHONDONTWRITEBYTECODE": "1"}
     results, failures = _run_plan_commands(
         config, run, ctx, commands, f"policy-preflight-{number}",
         base_sha=base_sha if policy is not None else None, env_overrides=preflight_env,
@@ -2517,6 +2743,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             context=ctx,
             now=now,
         )
+
+    # A queued or resumed batch must not spend review credits on a superseded candidate.
+    if ctx.get("deliver_mode") and merge:
+        try:
+            moved = deliver.candidate_drift(ctx)
+        except (deliver.DeliverError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            ctx["deliver_error"] = str(exc)[:400]
+            moved = {"reason": "live_candidate_unavailable"}
+        if moved:
+            return store.commit_step(conn, run_id, next_state="BLOCKED",
+                                     reason=moved.get("reason", "base_moved_during_verification"), context=ctx, now=now)
 
     if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
             and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
@@ -3030,6 +3267,59 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     warnings = []
     advisory_unverified = {}
 
+    review_only = bool(ctx.get("review_only"))
+    deliver_mode = bool(ctx.get("deliver_mode"))
+    prepush_failures = ctx.pop("deliver_prepush_failures", None)
+    if deliver_mode and prepush_failures:
+        ctx["gate_summary"] = {
+            "passed": False,
+            "checks": {"deliver_prepush": "failed"},
+            "failures": list(prepush_failures),
+            "warnings": [],
+            "advisory_unverified": {},
+        }
+        finished_at = int(now_fn())
+        attempt_rec = store.AttemptRecord(
+            step_name="gate",
+            attempt=attempt,
+            executor="omb-common",
+            status="failed",
+            exit_code=1,
+            result_json=ctx["gate_summary"],
+            started_at=now,
+            finished_at=finished_at,
+        )
+        cur_sha = ctx.get("deliver_unpushed_fix_sha") or run["current_sha"]
+        if run["retry_count"] < run["max_retries"]:
+            ctx["fix_feedback"] = {"failures": list(prepush_failures)}
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="FIX_LOOP",
+                reason="deliver_prepush_failed_scheduling_fix",
+                context=ctx,
+                current_sha=cur_sha,
+                attempt_record=attempt_rec,
+                now=finished_at,
+            )
+        if ctx.get("deliver_publish_status", True):
+            try:
+                ctx["deliver_publication"] = deliver.publish_gate_result(
+                    config, config.state_dir, run, ctx, desired_state="failure",
+                )
+            except Exception as exc:
+                ctx["deliver_publication"] = {"status": "publish_error", "error": str(exc)[:300]}
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="gate_failed_max_retries_exceeded",
+            context=ctx,
+            current_sha=cur_sha,
+            attempt_record=attempt_rec,
+            now=finished_at,
+        )
+
     # 0. Check independent verifier results when verification specs are configured
     specs = ctx.get("verification_specs") or []
     if specs:
@@ -3066,10 +3356,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 failures.append({"gate": "merge_gui", "reason": "merge_gui_evidence_changed"})
     gate_checks["advisory_unverified"] = advisory_unverified
 
-    review_only = bool(ctx.get("review_only"))
-
     # 1. Check repo status & enforce write_paths scope
     status_changes: list[dict] = []
+    committed = {}
+    unexpected = []
     rc_st, st_out, err_st = integrations.repo_status(config, run["repo_root"])
     if rc_st != 0 or not st_out or st_out.get("status") != "ok":
         failures.append({"gate": "repo_status", "reason": "repo_status_failed", "detail": err_st[:300]})
@@ -3087,8 +3377,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 status_changes.extend({"path": path} for path in tracked if path not in known)
                 if tracked:
                     res_st["dirty"] = True
-        unexpected = []
-        if not review_only:
+        if not review_only and not deliver_mode:
+            if cur_sha != run["base_sha"]:
+                try:
+                    committed = integrations.committed_changes(run["repo_root"], run["base_sha"], cur_sha)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    failures.append({"gate": "write_scope", "reason": "committed_paths_unavailable"})
+                unexpected.extend(p for p in committed if not _path_in_allowed_writes(p, task["write_paths"]))
             for entry in status_changes:
                 p = entry.get("path")
                 if p and not _path_in_allowed_writes(p, task["write_paths"]):
@@ -3110,7 +3405,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         profile_error = exc
     require_clean_commit = (
         False
-        if review_only
+        if (review_only or deliver_mode)
         else (bool(ctx.get("require_clean_commit")) or bool((profile or {}).get("require_clean_commit")))
     )
 
@@ -3147,14 +3442,15 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
         verify_rev = cur_sha
 
-    if verify_rev and task["write_paths"]:
-        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, task["write_paths"])
+    if (not review_only and not deliver_mode and verify_rev and task["write_paths"]
+            and not unexpected and "repo_status" in gate_checks):
+        dirty_paths = {entry[k] for entry in status_changes for k in ("path", "original_path") if entry.get(k)}
+        rc_vf, vf_out, err_vf = integrations.verify_committed_scope(
+            config, run["repo_root"], verify_rev, cur_sha, task["write_paths"], committed, dirty_paths,
+        )
         gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
         if rc_vf != 0:
-            failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
-        elif require_clean_commit:
-            resolved_rev = (vf_out or {}).get("result", {}).get("revision")
-            if resolved_rev and resolved_rev != cur_sha:
+            if (vf_out or {}).get("error") == "commit_sha_mismatch_head":
                 failures.append({
                     "gate": "clean_commit",
                     "reason": "commit_sha_mismatch_head",
@@ -3163,6 +3459,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 })
                 if "clean_commit" in gate_checks:
                     gate_checks["clean_commit"]["passed"] = False
+            else:
+                failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
@@ -3205,9 +3503,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 6. Run repository invariant rules & companion path rules matched in gating scope
     touched_base_sha = ctx.get("review_base_sha") or run["base_sha"]
-    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
+    touched_paths_set = set(_git_name_only_paths(run["repo_root"], ["diff", "--no-renames", "--name-only", "-z", touched_base_sha]))
     if touched_base_sha != run["base_sha"]:
-        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
+        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--no-renames", "--name-only", "-z", run["base_sha"]]))
     for entry in status_changes:
         p = entry.get("path")
         if isinstance(p, str) and p.strip():
@@ -3307,12 +3605,26 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 }
 
     merge = ctx.get("merge_candidate")
-    if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+    if merge and not prepush_failures and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
         failures.append({"gate": "merge", "reason": "merge_candidate_changed"})
     needs_spec_approval = (not failures) and bool(modified_protected_specs) and (not spec_approved)
+    cp_check = None
+    needs_cp_approval = False
+    if deliver_mode and not failures and not needs_spec_approval and not prepush_failures:
+        cp_check = deliver.check_control_plane_changes(
+            Path(run["repo_root"]),
+            run["base_sha"],
+            cur_sha,
+            ctx.get("initial_pr_changed_paths") or [],
+            ctx.get("control_plane_approval"),
+            equivalent_shas=((merge or {}).get("head_sha"),),
+        )
+        if cp_check["requires_approval"]:
+            needs_cp_approval = True
+            gate_checks["control_plane_paths"] = cp_check
 
     ctx["gate_summary"] = {
-        "passed": (not failures) and (not needs_spec_approval),
+        "passed": (not failures) and (not needs_spec_approval) and (not needs_cp_approval),
         "checks": gate_checks,
         "failures": failures,
         "warnings": warnings,
@@ -3323,12 +3635,36 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         step_name="gate",
         attempt=attempt,
         executor="omb-common",
-        status="paused" if needs_spec_approval else ("ok" if not failures else "failed"),
+        status="paused" if (needs_spec_approval or needs_cp_approval) else ("ok" if not failures else "failed"),
         exit_code=0 if not failures else 1,
         result_json=ctx["gate_summary"],
         started_at=now,
         finished_at=finished_at,
     )
+
+    if needs_cp_approval and cp_check is not None:
+        paths_text = ", ".join(cp_check["paths"])
+        ctx["pending_approval_step"] = "GATING"
+        ctx["pending_control_plane_approval"] = {
+            "paths": cp_check["paths"],
+            "fingerprint": cp_check["fingerprint"],
+            "sha": cur_sha,
+        }
+        ctx["question"] = (
+            f"Control-plane file(s) were modified outside the initial PR diff: {paths_text}. "
+            f"Review and run `omb-runner approve --run-id {run_id} --run-now` to approve."
+        )
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="PAUSED_APPROVAL",
+            reason="control_plane_change_requires_approval",
+            context=ctx,
+            current_sha=cur_sha,
+            pause_reason="control_plane_change_requires_approval",
+            attempt_record=attempt_rec,
+            now=finished_at,
+        )
 
     if needs_spec_approval:
         paths_text = ", ".join(modified_protected_specs)
@@ -3357,6 +3693,18 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if not failures:
         ctx["pending_spec_approval"] = None
+        ctx["pending_control_plane_approval"] = None
+        if deliver_mode:
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="DELIVER_PUBLISH",
+                reason="all_gates_passed_entering_publish",
+                context=ctx,
+                current_sha=cur_sha,
+                attempt_record=attempt_rec,
+                now=finished_at,
+            )
         return store.commit_step(
             conn,
             run_id,
@@ -3380,6 +3728,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             attempt_record=attempt_rec,
             now=finished_at,
         )
+
+    if deliver_mode and ctx.get("deliver_publish_status", True):
+        try:
+            ctx["deliver_publication"] = deliver.publish_gate_result(
+                config, config.state_dir, run, ctx, desired_state="failure",
+            )
+        except Exception as exc:
+            ctx["deliver_publication"] = {"status": "publish_error", "error": str(exc)[:300]}
 
     return store.commit_step(
         conn,
@@ -3495,6 +3851,41 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     routing = ctx["fix_routing"][-1]
     if routing["action"] == "keep_session":
         ctx["retry_worker"] = routing["profile"]
+    commit_kwargs: dict = {}
+    if ctx.get("deliver_mode"):
+        head_sha = (
+            ctx.get("deliver_unpushed_fix_sha")
+            or ctx.get("deliver_current_head_sha")
+            or (ctx.get("merge_candidate") or {}).get("head_sha")
+        )
+        try:
+            branch_rw = deliver.ensure_branch_worktree(
+                config.state_dir, run["run_id"], Path(ctx["deliver_objects_dir"]), head_sha,
+            )
+        except (deliver.DeliverError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            ctx["deliver_error"] = str(exc)[:400]
+            return store.commit_step(conn, run["run_id"], next_state="BLOCKED", reason="repair_checkout_failed",
+                                     context=ctx, now=now)
+        ctx["deliver_branch_worktree"] = str(branch_rw)
+        feedback = dict(ctx.get("fix_feedback") or {})
+        for spec in ctx.get("verification_specs", []):
+            if spec.get("strategy") != "code-review-deep":
+                continue
+            report_file = verifiers.report_directory(_run_dir(config, run["run_id"]), run, spec) / "code-review-deep.md"
+            if (report_file.is_file() and report_file.resolve() == report_file and any(
+                    f.get("role") == spec["role"] and str(report_file) in (f.get("evidence") or [])
+                    for f in feedback.get("failures", []))):
+                feedback["code_review_report_path"] = str(report_file)
+                with report_file.open(encoding="utf-8", errors="replace") as report:
+                    feedback["code_review_report_excerpt"] = report.read(4000)
+        if ctx.get("deliver_pending_base_merge_sha"):
+            feedback["merge_base_instruction"] = (
+                f"Merge base commit {ctx['deliver_pending_base_merge_sha']} into HEAD cleanly "
+                f"(using `git merge`, never rebase or force-push), resolve conflicts, and commit."
+            )
+        ctx["fix_feedback"] = feedback
+        commit_kwargs["repo_root"] = str(branch_rw)
+        commit_kwargs["current_sha"] = head_sha
     return store.commit_step(
         conn,
         run["run_id"],
@@ -3503,6 +3894,304 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         context=ctx,
         retry_count=retry_count,
         now=now,
+        **commit_kwargs,
+    )
+
+
+def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
+    """A resumed approval must pass every remaining guard and command before push."""
+    now, run_id, ctx = int(now_fn()), run["run_id"], dict(run["context"])
+    try:
+        result = deliver.finalize_and_push_fix(conn, config, run, ctx)
+    except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        ctx["deliver_error"] = str(exc)[:400]
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="deliver_push_error",
+                                 context=ctx, now=int(now_fn()))
+    status = result["status"]
+    new_head = result.get("new_head_sha") or run["current_sha"]
+    ctx.pop("deliver_pending_push_sha", None)
+    pause = None
+    if status == "pushed":
+        state, reason = "DELIVER_SYNC", "deliver_fix_pushed"
+        ctx["deliver_current_head_sha"] = new_head
+        for key in ("deliver_unpushed_fix_sha", "deliver_pending_base_merge_sha",
+                    "verification_preflight", "verification_preflight_invalidated"):
+            ctx.pop(key, None)
+    elif status == "needs_approval":
+        state, reason = "PAUSED_APPROVAL", result["pause_reason"]
+        pause = reason
+        ctx["pending_approval_step"] = "DELIVER_PUSH"
+        ctx["deliver_pending_push_sha"] = new_head
+        which = "control_plane" if result["kind"] == "control_plane" else "spec"
+        ctx[f"pending_{which}_approval"] = {
+            "paths": result["paths"], "fingerprint": result["fingerprint"], "sha": new_head,
+        }
+        ctx["question"] = (f"Review {which} changes at {new_head}: {', '.join(result['paths'])}. "
+                           f"Use `omb-runner approve --run-id {run_id} --run-now` to continue checks.")
+    else:
+        state, reason = "GATING", "deliver_prepush_failed"
+        if result.get("new_head_sha") and new_head != ctx["deliver_current_head_sha"]:
+            ctx["deliver_unpushed_fix_sha"] = new_head
+        ctx["deliver_prepush_failures"] = result["failures"]
+    finished = int(now_fn())
+    record = store.AttemptRecord(
+        step_name="deliver_push", attempt=store.next_attempt_number(conn, run_id, "deliver_push"),
+        executor="omb-runner", status="paused" if pause else "ok" if status == "pushed" else "failed",
+        exit_code=0 if status == "pushed" else 1, result_json=result, started_at=now, finished_at=finished,
+    )
+    return store.commit_step(conn, run_id, next_state=state, reason=reason, pause_reason=pause, context=ctx,
+                             current_sha=new_head, attempt_record=record, now=finished)
+
+
+def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
+    now = int(now_fn())
+    run_id = run["run_id"]
+    ctx = dict(run["context"])
+    attempt = store.next_attempt_number(conn, run_id, "deliver_sync")
+    try:
+        sync_res = deliver.sync_candidate(
+            config,
+            config.state_dir,
+            run_id,
+            pr=int(ctx["deliver_pr"]),
+            repository=str(ctx["deliver_repository"]),
+            owner=str(ctx["deliver_owner"]),
+            origin_url=str(ctx["deliver_origin_url"]),
+            base_ref=str(ctx.get("deliver_base_ref") or "main"),
+            no_fix=bool(ctx.get("deliver_no_fix")),
+            authorized=bool(run["authorized"]),
+            expected_ref=ctx["deliver_head_ref"],
+            expected_head=ctx["deliver_current_head_sha"],
+            expected_base=run["base_sha"] if ctx.get("deliver_no_fix") or not ctx.get("max_base_resyncs") else None,
+        )
+    except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        finished = int(now_fn())
+        ctx["deliver_error"] = str(exc)[:400]
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="deliver_sync_error",
+            context=ctx,
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_sync", attempt=attempt, executor="omb-runner",
+                status="blocked", exit_code=1, result_json={"error": str(exc)[:500]},
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    finished = int(now_fn())
+    status = sync_res["status"]
+    if status == "ready":
+        cand = sync_res["candidate"]
+        for key in ("gate_summary", "work_item_role_checkouts", "work_item_verified_checkout",
+                    "deliver_publication", "verifier_selections", "verification_plan_error"):
+            ctx.pop(key, None)
+        ctx["verification_policy"] = sync_res["policy"]
+        ctx["verification_repo_profile"] = sync_res["profile"]
+        ctx["verification_plan"] = sync_res["verification_plan"]
+        ctx["verification_specs"] = sync_res["verification_plan"]["verification_specs"]
+        ctx["verification_roles"] = [spec["role"] for spec in ctx["verification_specs"]]
+        ctx["review_base_sha"] = cand.base
+        ctx["deliver_current_head_sha"] = cand.head
+        ctx["deliver_objects_dir"] = sync_res["objects_dir"]
+        ctx["deliver_branch_worktree"] = sync_res["branch_worktree"]
+        ctx["deliver_candidate_worktree"] = sync_res["candidate_worktree"]
+        ctx.pop("deliver_unpushed_fix_sha", None)
+        ctx.pop("deliver_pending_base_merge_sha", None)
+        ctx.pop("verification_preflight", None)
+        ctx.pop("verification_preflight_invalidated", None)
+        ctx["verification_results"] = {}
+        ctx["verifier_substeps"] = {}
+
+        merge_identity = {
+            "base_sha": cand.base,
+            "head_sha": cand.head,
+            "candidate_sha": cand.merge,
+            "policy_sha256": sync_res["policy_sha256"],
+        }
+        checks = merge_gui.check(
+            conn, config, sync_res["candidate_worktree"], merge_identity, sync_res["profile"], ctx["verification_specs"],
+        )
+        if checks:
+            ctx["merge_gui"] = checks
+            merge_identity["gui_sha256"] = integrations.canonical_digest(checks)
+        else:
+            ctx.pop("merge_gui", None)
+        ctx["merge_candidate"] = merge_identity
+        gui_blocked = any(check.get("verdict") != "pass" for check in checks.values())
+        if gui_blocked:
+            ctx["gate_summary"] = {"passed": False, "checks": {"merge_gui": checks}, "failures": [
+                {"gate": "merge_gui", "role": role, **check} for role, check in checks.items()
+                if check.get("verdict") != "pass"
+            ]}
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED" if gui_blocked else "VERIFYING",
+            reason="merge_gui_required" if gui_blocked else "deliver_candidate_synced",
+            context=ctx,
+            repo_root=sync_res["candidate_worktree"],
+            base_sha=cand.base,
+            current_sha=cand.merge,
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_sync", attempt=attempt, executor="omb-runner",
+                status="ok", exit_code=0,
+                result_json={"base_sha": cand.base, "head_sha": cand.head, "candidate_sha": cand.merge},
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    if status == "merge_conflict" and run["retry_count"] < run["max_retries"] and not ctx.get("deliver_no_fix"):
+        ctx.pop("merge_candidate", None)
+        ctx["review_base_sha"] = sync_res["base_sha"]
+        ctx["verification_policy"] = sync_res["policy"]
+        ctx["verification_repo_profile"] = sync_res["profile"]
+        ctx["deliver_current_head_sha"] = sync_res["head_sha"]
+        ctx["deliver_branch_worktree"] = sync_res["branch_worktree"]
+        ctx["deliver_pending_base_merge_sha"] = sync_res["base_sha"]
+        ctx["fix_feedback"] = {
+            "failures": [{
+                "gate": "deliver_sync",
+                "reason": "merge_conflict_with_base",
+                "base_sha": sync_res["base_sha"],
+                "head_sha": sync_res["head_sha"],
+                "detail": sync_res.get("detail", ""),
+            }],
+        }
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="FIX_LOOP",
+            reason="deliver_base_merge_conflict_scheduling_fix",
+            context=ctx,
+            repo_root=sync_res["branch_worktree"],
+            base_sha=sync_res["base_sha"],
+            current_sha=sync_res["head_sha"],
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_sync", attempt=attempt, executor="omb-runner",
+                status="failed", exit_code=1, result_json={"reason": "merge_conflict_with_base"},
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    return store.commit_step(
+        conn,
+        run_id,
+        next_state="BLOCKED",
+        reason=sync_res.get("reason") or "deliver_sync_blocked",
+        context=ctx,
+        attempt_record=store.AttemptRecord(
+            step_name="deliver_sync", attempt=attempt, executor="omb-runner",
+            status="blocked", exit_code=1, result_json={"reason": sync_res.get("reason")},
+            started_at=now, finished_at=finished,
+        ),
+        now=finished,
+    )
+
+
+def _handle_deliver_publish(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
+    now = int(now_fn())
+    run_id = run["run_id"]
+    ctx = dict(run["context"])
+    ctx.pop("deliver_error", None)
+    attempt = store.next_attempt_number(conn, run_id, "deliver_publish")
+    try:
+        checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
+                                 ctx["verification_repo_profile"], ctx["verification_specs"])
+        if checks != ctx.get("merge_gui", {}):
+            raise deliver.DeliverError("merge_gui_evidence_changed")
+        pub_res = deliver.publish_gate_result(
+            config, config.state_dir, run, ctx, desired_state="success",
+        )
+    except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        finished = int(now_fn())
+        ctx["deliver_error"] = str(exc)[:400]
+        uncertain = isinstance(exc, (deliver.GitHubTransportError, subprocess.TimeoutExpired))
+        if uncertain:
+            ctx["pending_approval_step"] = "DELIVER_PUBLISH"
+            ctx["question"] = "Check GitHub for partial publication or a completed merge before retrying publication."
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="PAUSED_APPROVAL" if uncertain else "BLOCKED",
+            pause_reason="publication_uncertain" if uncertain else None,
+            reason="deliver_publish_error",
+            context=ctx,
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+                status="paused" if uncertain else "blocked", exit_code=1, result_json={"error": str(exc)[:500]},
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    finished = int(now_fn())
+    status = pub_res["status"]
+    if status == "resync_base":
+        resyncs = int(ctx.get("base_resync_count", 0))
+        max_resyncs = int(ctx.get("max_base_resyncs", 2))
+        if resyncs < max_resyncs and not ctx.get("deliver_no_fix"):
+            ctx["base_resync_count"] = resyncs + 1
+            return store.commit_step(
+                conn,
+                run_id,
+                next_state="DELIVER_SYNC",
+                reason="base_advanced_resync",
+                context=ctx,
+                attempt_record=store.AttemptRecord(
+                    step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+                    status="ok", exit_code=0,
+                    result_json={"action": "resync_base", "live_base_sha": pub_res.get("live_base_sha")},
+                    started_at=now, finished_at=finished,
+                ),
+                now=finished,
+            )
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="base_moved_during_verification",
+            context=ctx,
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+                status="blocked", exit_code=1, result_json=pub_res,
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    if status == "published":
+        ctx["deliver_publication"] = pub_res
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="DONE",
+            reason="deliver_published_and_merged" if pub_res.get("merged") else "deliver_published",
+            context=ctx,
+            attempt_record=store.AttemptRecord(
+                step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+                status="ok", exit_code=0, result_json=pub_res,
+                started_at=now, finished_at=finished,
+            ),
+            now=finished,
+        )
+
+    return store.commit_step(
+        conn,
+        run_id,
+        next_state="BLOCKED",
+        reason=pub_res.get("reason") or "deliver_publish_blocked",
+        context=ctx,
+        attempt_record=store.AttemptRecord(
+            step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+            status="blocked", exit_code=1, result_json=pub_res,
+            started_at=now, finished_at=finished,
+        ),
+        now=finished,
     )
 
 
@@ -3510,9 +4199,12 @@ HANDLERS = {
     "INIT": _handle_init,
     "PLAN_VALIDATED": _handle_plan_validated,
     "MODEL_SELECTED": _handle_model_selected,
+    "DELIVER_SYNC": _handle_deliver_sync,
+    "DELIVER_PUSH": _handle_deliver_push,
     "EXECUTING": _handle_executing,
     "VERIFYING": _handle_verifying,
     "GATING": _handle_gating,
+    "DELIVER_PUBLISH": _handle_deliver_publish,
     "FIX_LOOP": _handle_fix_loop,
 }
 
@@ -3587,7 +4279,15 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
             while True:
                 run = store.load_run(conn, run_id)
                 if run["state"] in store.TERMINAL_OR_PAUSED:
+                    if run["state"] in store.TERMINAL_STATES:
+                        if (run.get("context") or {}).get("deliver_mode"):
+                            try:
+                                deliver.cleanup_deliver_worktrees(config.state_dir, run_id, run["context"])
+                            except Exception:
+                                pass
                     return build_summary(conn, run_id)
+                if run["owner_pid"] != pid:
+                    raise RunnerError("run_owner_changed")
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
@@ -3623,7 +4323,11 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
                               context=ctx, pause_reason=None, resume_after=None, now=now)
             return drive(conn, config, run_id, now_fn=now_fn)
 
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        keys = (
+            list(task["resources"])
+            if ctx.get("deliver_mode")
+            else store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        )
         ok, conflicts = store.acquire_leases(
             conn,
             run_id=run_id,
@@ -3633,7 +4337,7 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             ttl_sec=config.default_lease_ttl_sec,
         )
         if not ok:
-            ctx["pending_approval_step"] = target_state if target_state == "VERIFYING" else "MODEL_SELECTED"
+            ctx["pending_approval_step"] = target_state
             ctx["lease_conflicts"] = conflicts
             store.commit_step(
                 conn,
@@ -3657,6 +4361,7 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
             now=now,
         )
     return drive(conn, config, run_id, now_fn=now_fn)
+
 
 
 def approve_run(
@@ -3696,7 +4401,13 @@ def approve_run(
         raise RunnerError("not_a_pending_spec_approval")
     if pending == "PLAN_VALIDATED":
         next_state = "PLAN_VALIDATED"
-    elif pending == "GATING":
+    elif pending in ("DELIVER_PUSH", "GATING", "DELIVER_PUBLISH"):
+        if ctx.get("deliver_mode"):
+            ok, _ = store.acquire_leases(conn, run_id=run_id, owner_step=pending,
+                                         resource_keys=ctx["task_snapshot"]["resources"], now=now,
+                                         ttl_sec=config.default_lease_ttl_sec)
+            if not ok:
+                raise RunnerError("resource_lease_conflict_on_approve")
         pending_spec = ctx.get("pending_spec_approval")
         if isinstance(pending_spec, dict) and pending_spec.get("paths"):
             ctx["spec_change_approval"] = {
@@ -3710,11 +4421,29 @@ def approve_run(
             if allow_spec_successors:
                 spec_grant = spec_successors.grant(conn, config, run, ctx["spec_change_approval"])
             ctx["pending_spec_approval"] = None
-        next_state = "GATING"
+        pending_cp = ctx.get("pending_control_plane_approval")
+        if isinstance(pending_cp, dict) and pending_cp.get("paths"):
+            ctx["control_plane_approval"] = {
+                "approved": True,
+                "approved_at": now,
+                "paths": sorted(str(p) for p in pending_cp["paths"]),
+                "fingerprint": pending_cp.get("fingerprint"),
+                "sha": pending_cp.get("sha"),
+                "note": note,
+            }
+            ctx["pending_control_plane_approval"] = None
+        next_state = pending
     else:
         task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
-        target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
+        keys = (
+            list(task["resources"])
+            if ctx.get("deliver_mode")
+            else store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        )
+        if ctx.get("deliver_mode") and pending in ("MODEL_SELECTED", "DELIVER_SYNC"):
+            target_step = "DELIVER_SYNC"
+        else:
+            target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
         ok, conflicts = store.acquire_leases(
             conn,
             run_id=run_id,
@@ -3744,10 +4473,11 @@ def approve_run(
     )
     if run_now:
         return drive(conn, config, run_id, now_fn=now_fn)
+
     return build_summary(conn, run_id)
 
 
-def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time) -> dict:
+def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time, config=None) -> dict:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] in store.TERMINAL_STATES:
@@ -3764,6 +4494,13 @@ def cancel_run(conn, run_id: str, *, reason: str, now_fn=time.time) -> dict:
         resume_after=None,
         now=now,
     )
+    if config is not None and (run.get("context") or {}).get("deliver_mode"):
+        try:
+            deliver.cleanup_deliver_worktrees(
+                config.state_dir, run_id, run["context"],
+            )
+        except Exception:
+            pass
     return build_summary(conn, run_id)
 
 
@@ -3805,6 +4542,8 @@ def build_summary(conn, run_id: str) -> dict:
         "worker_result": worker_out,
         **({"verification_plan": ctx["verification_plan"]} if "verification_plan" in ctx else {}),
         **({"merge_candidate": ctx["merge_candidate"]} if "merge_candidate" in ctx else {}),
+        **({"deliver_publication": ctx["deliver_publication"]} if "deliver_publication" in ctx else {}),
+        **({"deliver_error": ctx["deliver_error"]} if ctx.get("deliver_error") else {}),
         **({"verifier_selections": ctx["verifier_selections"]} if ctx.get("verifier_selections") else {}),
         "verification_results": ctx.get("verification_results") or {},
         "gate_summary": ctx.get("gate_summary"),

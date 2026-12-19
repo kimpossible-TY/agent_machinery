@@ -191,8 +191,59 @@ def repo_status(config: RunnerConfig, repo_root: str, *, revision: str | None = 
 def verify_files(config: RunnerConfig, repo_root: str, revision: str, paths: list[str]) -> tuple[int, dict | None, str]:
     argv = [config.omb_common_bin, "verify-files", "--repo", repo_root, "--revision", revision]
     for rel in paths:
-        argv.extend(["--path", rel])
-    return _run_json_tool(argv)
+        argv.append(f"--path={rel}")
+    return _run_json_tool(argv, env={"GIT_LITERAL_PATHSPECS": "1"})
+
+
+def committed_changes(repo: str, base: str, head: str) -> dict[str, str]:
+    """Get both sides of moves and fail closed on a rewritten task base."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30, stderr=subprocess.PIPE,
+        )
+    git("merge-base", "--is-ancestor", base, head)
+    data = git("diff", "--no-renames", "--name-status", "--no-ext-diff", "--ignore-submodules=none",
+               "-z", base, head, "--")
+    parts = data.removesuffix(b"\0").split(b"\0") if data else []
+    return {os.fsdecode(name): status.decode("ascii") for status, name in zip(parts[::2], parts[1::2], strict=True)}
+
+
+def verify_committed_scope(config, repo, revision, head, scopes, changes, dirty_paths):
+    """Expand directory permissions to actual committed files. Verify removals separately."""
+    root = Path(repo)
+    try:
+        resolved = subprocess.check_output(
+            ["git", "-C", repo, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+            env=repo_profile.clean_git_env(), stderr=subprocess.PIPE, timeout=30,
+        ).decode("ascii").strip()
+        if resolved != head:
+            return 1, {"status": "error", "error": "commit_sha_mismatch_head"}, ""
+        deleted = {path for path, code in changes.items() if code == "D"}
+        for path in deleted:
+            local = root / path
+            if local.parent.resolve() != local.parent or os.path.lexists(local):
+                return 1, {"status": "error", "error": "deleted_path_still_present"}, ""
+        files = set(changes) - deleted
+        for scope in scopes:
+            local = root / scope
+            if local.is_symlink():
+                return 1, {"status": "error", "error": "symlink_write_scope"}, ""
+            if local.is_dir() or any(Path(scope) in Path(path).parents for path in deleted):
+                if any(Path(scope) == Path(p) or Path(scope) in Path(p).parents for p in dirty_paths):
+                    return 1, {"status": "error", "error": "dirty_directory_scope"}, ""
+            elif scope not in deleted:
+                files.add(scope)
+        if files:
+            code, out, err = verify_files(config, repo, resolved, sorted(files))
+            if code or not out or out.get("status") != "ok" or out.get("result", {}).get("revision") != head:
+                return code or 1, out, err
+        else:
+            out = {"status": "ok", "result": {"revision": head, "files": []}}
+        out["result"]["deleted_paths"] = sorted(deleted)
+        return 0, out, ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1, {"status": "error", "error": "cannot_verify_committed_scope"}, ""
 
 
 def test_log(config: RunnerConfig, log_path: str, exit_code: int, *, fmt: str = "unittest") -> tuple[int, dict | None, str]:
@@ -448,13 +499,17 @@ def _resolve_shell_command(command: str, *, login=True) -> list[str]:
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str] | None = None, login: bool = True, posix_shell: bool = False,
+    env_overrides: dict[str, str | None] | None = None, login: bool = True, posix_shell: bool = False,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {**repo_profile.clean_git_env(), "NO_COLOR": "1"}
+    for k, v in (env_overrides or {}).items():
+        if v is None:
+            env.pop(str(k), None)
+        else:
+            env[str(k)] = str(v)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    env = {**repo_profile.clean_git_env(), "NO_COLOR": "1", **(env_overrides or {})}
-    with log_path.open("wb") as out_f:
+    with os.fdopen(fd, "wb") as out_f:
         proc = subprocess.Popen(
             ["/bin/sh", "-c", command] if posix_shell else _resolve_shell_command(command, login=login),
             cwd=repo_root,

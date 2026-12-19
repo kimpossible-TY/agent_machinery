@@ -13,7 +13,7 @@ import sys
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
-from .. import store
+from .. import deliver, store
 
 def _pkg():
     return sys.modules[__package__]
@@ -140,6 +140,8 @@ def _run_isolated_tester_cli(
             result_kind="verifier",
             require_final_report=True,
             quota_group=cand.get("quota_group"),
+            env_overrides=(tuple(deliver.masked_subprocess_env_overrides(config.state_dir).items())
+                           if run.get("context", {}).get("deliver_mode") else ()),
         ),
         config,
     )
@@ -489,7 +491,9 @@ def _run_code_test_isolated(
             c_code, timed_out = _pkg().integrations.run_verification_command(
                 cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, posix_shell=True,
                 timeout_sec=config.default_gate_timeout_sec,
-                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
+                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha,
+                               **(deliver.sanitized_test_env_overrides(config.state_dir) if ctx.get("deliver_mode") else {})},
+                **({"posix_shell": True} if ctx.get("deliver_mode") else {}),
             )
             if not at_candidate():
                 return changed_checkout(attempt_records)

@@ -204,6 +204,9 @@ def _run_gui_design(
     env_pairs: list[tuple[str, str]] = list(session.env_overrides) if session is not None else [("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir))]
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
+    if ctx.get("deliver_mode"):
+        from .. import deliver
+        env_pairs.extend(deliver.masked_subprocess_env_overrides(config.state_dir).items())
 
     diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
     if diff_bundle is None:

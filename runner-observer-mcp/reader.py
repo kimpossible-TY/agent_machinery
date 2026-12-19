@@ -45,6 +45,7 @@ ACTIVE_STATES = frozenset({
     "PLAN_VALIDATED",
     "MODEL_SELECTED",
     "DELIVER_SYNC",
+    "DELIVER_PUSH",
     "EXECUTING",
     "VERIFYING",
     "GATING",
@@ -1267,6 +1268,8 @@ class Reader:
     def _attempt_matches_state(state: str, step: Any) -> bool:
         if state == "DELIVER_SYNC":
             return step == "deliver_sync"
+        if state == "DELIVER_PUSH":
+            return step == "deliver_push"
         if state == "DELIVER_PUBLISH":
             return step == "deliver_publish"
         if state == "EXECUTING" or state == "FIX_LOOP":

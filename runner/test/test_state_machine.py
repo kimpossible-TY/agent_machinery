@@ -68,6 +68,47 @@ def _make_decision() -> dict:
 
 
 class StateMachineIntegrationTests(unittest.TestCase):
+    def test_committed_directory_scopes_and_both_sides_of_moves(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            _init_git_repo(repo)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+            base = git("rev-parse", "HEAD")
+            git("mv", "src/app.py", "src/renamed.py")
+            git("commit", "-qm", "rename")
+            head = git("rev-parse", "HEAD")
+            cfg = RunnerConfig(state_dir=root / "state")
+            with closing(store.connect(root / "db" / "runner.sqlite3")) as conn:
+                def gate(name, scopes, declared=head):
+                    ctx = {
+                        "task_snapshot": {"write_paths": scopes, "verification": []},
+                        "last_worker_result": {"commit_sha": declared},
+                        "require_clean_commit": True,
+                    }
+                    store.create_run(conn, run_id=name, plan_id="plan", task_id="task",
+                                     repo_root=str(repo), base_sha=base, max_retries=0, context=ctx)
+                    for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+                        run = store.commit_step(conn, name, next_state=state, reason="fixture",
+                                                context=ctx, current_sha=head)
+                    state_machine._handle_gating(conn, cfg, run, lambda: 1000)
+                    return state_machine.build_summary(conn, name)["gate_summary"]
+                for name, scope in (("root", "."), ("sub", "src")):
+                    result = gate(name, [scope])
+                    self.assertTrue(result["passed"], result)
+                    evidence = result["checks"]["verify_files"]["result"]
+                    self.assertEqual(evidence["deleted_paths"], ["src/app.py"])
+                    self.assertEqual([r["path"] for r in evidence["files"]], ["src/renamed.py"])
+                result = gate("outside", ["src/renamed.py"])
+                self.assertIn("src/app.py", result["failures"][0]["paths"])
+                self.assertEqual(gate("old", ["src"], base)["failures"][0]["reason"], "commit_sha_mismatch_head")
+                (repo / "src/renamed.py").write_text("uncommitted\n")
+                git("update-index", "--assume-unchanged", "src/renamed.py")
+                result = gate("dirty", ["."])
+                self.assertFalse(result["passed"])
+                self.assertIn("verify_files", [item["gate"] for item in result["failures"]])
+
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):

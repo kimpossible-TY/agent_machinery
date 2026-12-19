@@ -143,6 +143,17 @@ def capture_review_diff(config, run, ctx, spec, run_dir, **kwargs):
         return None
 
 
+def _snapshot_file(path, content, *, verify_only):
+    """A resumed review must see the exact bytes already stored under this digest."""
+    if path.parent.resolve() != path.parent.absolute() or path.is_symlink():
+        raise ValueError("unsafe_review_snapshot")
+    if verify_only or path.exists():
+        if not path.is_file() or path.stat().st_size != len(content) or path.read_bytes() != content:
+            raise ValueError("review_snapshot_missing_or_modified")
+        return
+    write_bytes_atomic(path, content)
+
+
 def _capture_diff_bundle(
     config: RunnerConfig,
     run: dict,
@@ -150,11 +161,15 @@ def _capture_diff_bundle(
     run_dir: Path,
     *,
     diff_base_sha: str | None = None,
+    verify_only: bool = False,
 ) -> dict:
     repo = Path(run["repo_root"])
     effective_base = diff_base_sha or run["base_sha"]
-    log_dir = run_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_dir = run_dir.resolve() / "logs"
+    if run_dir.parent.is_symlink() or run_dir.is_symlink() or log_dir.is_symlink():
+        raise ValueError("unsafe_review_snapshot")
+    if not verify_only:
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     def diff_command(*options):
         return (
             ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo),
@@ -254,7 +269,7 @@ def _capture_diff_bundle(
     patch_digest = hashlib.sha256(patch_bytes).hexdigest()
     scope = _pkg().integrations.canonical_digest([spec.get("role"), effective_base])
     diff_path = log_dir / f"code-review-diff-{scope}-{patch_digest}.patch"
-    write_bytes_atomic(diff_path, patch_bytes)
+    _snapshot_file(diff_path, patch_bytes, verify_only=verify_only)
 
     inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = encoded[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", "ignore")
@@ -262,7 +277,7 @@ def _capture_diff_bundle(
     paths_bytes = json.dumps(escape_paths(changed_files), ensure_ascii=False, indent=2).encode("utf-8")
     paths_digest = hashlib.sha256(paths_bytes).hexdigest()
     paths_file = log_dir / f"changed-files-{scope}-{paths_digest}.json"
-    write_bytes_atomic(paths_file, paths_bytes)
+    _snapshot_file(paths_file, paths_bytes, verify_only=verify_only)
 
     if inline_truncated:
         truncation_banner = (
@@ -274,7 +289,7 @@ def _capture_diff_bundle(
         truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
 
     jscpd_summary = None
-    if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
+    if not verify_only and spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
         try:
             with tempfile.TemporaryDirectory(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir) as directory:
                 jscpd_out = Path(directory)
@@ -286,9 +301,15 @@ def _capture_diff_bundle(
                             and path.is_file()):
                         targets.append(str(path))
                 if targets:
+                    options = {}
+                    if run.get("context", {}).get("deliver_mode"):
+                        from .. import deliver
+                        env = {**os.environ, **deliver.sanitized_test_env_overrides(config.state_dir)}
+                        options["env"] = {k: v for k, v in env.items() if v is not None}
                     subprocess.run(
                         [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+                        **options,
                     )
                 rep = jscpd_out / "jscpd-report.json"
                 if rep.is_file():
@@ -408,6 +429,10 @@ def _run_fresh_verifier_cli(
 ) -> tuple[int, int, object]:
     started_at = int(now_fn())
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
+    env_overrides: tuple[tuple[str, str | None], ...] = ()
+    if (run.get("context") or {}).get("deliver_mode"):
+        from .. import deliver
+        env_overrides = tuple(deliver.masked_subprocess_env_overrides(config.state_dir).items())
     res = _pkg().run_cli(
         CliRequest(
             run_id=run["run_id"],
@@ -427,6 +452,7 @@ def _run_fresh_verifier_cli(
             result_kind="verifier",
             require_final_report=True,
             quota_group=cand.get("quota_group"),
+            env_overrides=env_overrides,
             egm_checked_sha=run["current_sha"] if egm_required_jobs is not None else None,
             egm_required_jobs=egm_required_jobs or (),
         ),

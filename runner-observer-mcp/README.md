@@ -10,6 +10,12 @@ and does not push or merge. The shadow evaluator does **no real wake**; every
 decision says `real_wake_claimed` is false. Receiver receipt and supervisor
 refetch are local milestones only.
 
+Delivery runs can report `DELIVER_SYNC`, `DELIVER_PUSH`, and `DELIVER_PUBLISH`.
+These states track candidate preparation, repair checks and push, and GitHub
+publication respectively. A paused publication needs operator reconciliation.
+Check the runner's publication receipt and the live PR before inferring that a
+merge took place.
+
 ## Opt-in Codex Dots bridge
 
 The separate `dots_gateway.py` adapter implements Streamable HTTP POST and

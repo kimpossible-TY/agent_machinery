@@ -33,6 +33,7 @@ def clean_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     for key in GIT_REPO_ENV_VARS:
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 

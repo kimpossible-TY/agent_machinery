@@ -18,7 +18,7 @@ from .harness_capture import digest, label, revision, _count, _obj
 
 TERMINAL = {"DONE", "BLOCKED", "FAILED", "CANCELLED"}
 STATES = TERMINAL | {"INIT", "PLAN_VALIDATED", "SCOPE_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "EXECUTING",
-                     "VERIFYING", "GATING", "DELIVER_PUBLISH", "FIX_LOOP", "AUTHORING", "ARCHITECT_REWRITE",
+                     "VERIFYING", "GATING", "DELIVER_PUSH", "DELIVER_PUBLISH", "FIX_LOOP", "AUTHORING", "ARCHITECT_REWRITE",
                      "SCOPED_FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL"}
 MODEL_STEPS = {"exec", "authoring", "architect_rewrite", "scoped_fix", "verify"}
 

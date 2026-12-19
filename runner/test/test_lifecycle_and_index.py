@@ -201,6 +201,8 @@ class LifecycleAndIndexTests(unittest.TestCase):
 
                 # Claim with current live PID -> not stalled.
                 store.claim_run_owner(conn, "run-1", pid=os.getpid(), now=1305)
+                with self.assertRaisesRegex(store.StoreError, "run_already_active"):
+                    store.claim_run_owner(conn, "run-1", pid=999999, now=1306)
                 run = store.load_run(conn, "run-1")
                 self.assertEqual(run["owner_pid"], os.getpid())
                 self.assertEqual(run["heartbeat_at"], 1305)

@@ -18,22 +18,28 @@ ACTIVE_STATES = frozenset({
     "INIT",
     "PLAN_VALIDATED",
     "MODEL_SELECTED",
+    "DELIVER_SYNC",
+    "DELIVER_PUSH",
     "EXECUTING",
     "VERIFYING",
     "GATING",
+    "DELIVER_PUBLISH",
     "FIX_LOOP",
 })
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
     "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "MODEL_SELECTED":  {"DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_SYNC":    {"VERIFYING", "FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "EXECUTING":       {"EXECUTING", "DELIVER_PUSH", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUSH":    {"DELIVER_SYNC", "GATING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "GATING":          {"DONE", "DELIVER_PUBLISH", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUBLISH": {"DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"PLAN_VALIDATED", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
-    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
+    "PAUSED_QUOTA":    {"PLAN_VALIDATED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
+    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "DELIVER_PUSH", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "CANCELLED"},
 }
 
 SCHEMA_SQL = """
@@ -338,8 +344,22 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
+    if not run_id or run_id in (".", "..") or Path(run_id).name != run_id or "\0" in run_id:
+        raise StoreError("invalid_run_id")
     canonical_repo_root = _resolve_run_canonical_repo_root(repo_root, context)
     with transaction(conn):
+        if context.get("deliver_mode"):
+            # A paused delivery can still be approved or resumed. Its short-lived
+            # resource lease alone cannot prevent a second billable review.
+            existing = conn.execute("""
+                SELECT run_id FROM runs WHERE state NOT IN ('DONE','BLOCKED','FAILED','CANCELLED')
+                  AND json_extract(context_json,'$.deliver_mode') = 1
+                  AND json_extract(context_json,'$.deliver_repository') = ?
+                  AND json_extract(context_json,'$.deliver_pr') = ?
+                LIMIT 1
+            """, (context["deliver_repository"], context["deliver_pr"])).fetchone()
+            if existing:
+                raise StoreError(f"delivery_already_pending:{existing['run_id']}")
         if work_item_id is not None:
             display = work_items.bind_display(conn, work_item_id, work_items.planner_display(context))
             context = {**context, **display}
@@ -526,6 +546,7 @@ def commit_step(
     attempt_records: list[AttemptRecord] | None = None,
     selector_task_id=_UNSET,
     bead_id=_UNSET,
+    repo_root=_UNSET,
     base_sha=_UNSET,
     current_sha=_UNSET,
     resolved_catalog_sha=_UNSET,
@@ -596,6 +617,7 @@ def commit_step(
                          (event.lastrowid, json.dumps(spec_grant)))
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
         new_bead_id = row["bead_id"] if bead_id is _UNSET else bead_id
+        new_repo_root = row["repo_root"] if repo_root is _UNSET else str(Path(repo_root).resolve())
         new_base_sha = row["base_sha"] if base_sha is _UNSET else base_sha
         new_current_sha = row["current_sha"] if current_sha is _UNSET else current_sha
         new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
@@ -612,6 +634,7 @@ def commit_step(
             UPDATE runs SET
               selector_task_id = ?,
               bead_id = ?,
+              repo_root = ?,
               base_sha = ?,
               current_sha = ?,
               resolved_catalog_sha = ?,
@@ -629,6 +652,7 @@ def commit_step(
             (
                 new_selector_task_id,
                 new_bead_id,
+                new_repo_root,
                 new_base_sha,
                 new_current_sha,
                 new_resolved_sha,
@@ -670,6 +694,9 @@ def claim_run_owner(
 ) -> None:
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
+        current = conn.execute("SELECT owner_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if current and is_pid_alive(current["owner_pid"]):
+            raise StoreError("run_already_active")
         conn.execute(
             "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
             (int(pid), ts, run_id),
@@ -686,16 +713,16 @@ def touch_run_heartbeat(
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, run_id),
+            "UPDATE runs SET heartbeat_at = ? WHERE run_id = ? AND owner_pid = ?",
+            (ts, run_id, int(pid)),
         )
 
 
 def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ?",
-            (run_id,),
+            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ? AND owner_pid = ?",
+            (run_id, os.getpid()),
         )
 
 
