@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import io
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from omb_runner import state_machine, store
+from omb_runner import harness_data, state_machine, store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
@@ -330,6 +330,18 @@ print(json.dumps({{
                 self.assertEqual(code_ok, 0, msg=res_ok)
                 self.assertEqual(res_ok["state"], "DONE")
                 self.assertEqual(res_ok["retry_count"], 1)
+                with closing(store.connect(db_path)) as db:
+                    stream = list(harness_data.events(db, run_id="run-fix-1"))
+                self.assertEqual(stream[0]["data"]["selection_request"]["profile"], "agy-neon-high")
+                self.assertFalse(stream[0]["data"]["selection_request"]["live_requested"])
+                steps = [a for e in stream for a in e["data"].get("attempts", [])]
+                workers = [a for a in steps if a["step"] == "exec"]
+                self.assertEqual([a["role"] for a in workers], ["implementation", "repair"])
+                self.assertEqual([a["requests"][0]["resumed"] for a in workers], [False, True])
+                self.assertTrue(all(a["requests"][0]["usage"] is None for a in workers))
+                self.assertEqual([a["gate_passed"] for a in steps if a["role"] == "gate"], [False, True])
+                self.assertEqual(stream[-1]["data"]["state"], "DONE")
+                self.assertNotIn("conv-agy-fix-1", json.dumps(stream))
 
                 calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
                 self.assertEqual(len(calls), 2)

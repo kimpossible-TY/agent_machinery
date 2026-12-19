@@ -41,6 +41,7 @@ class CliResult:
     stderr_log_path: str
     error_detail: str | None
     retry_after_sec: int | None
+    request_metadata: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)

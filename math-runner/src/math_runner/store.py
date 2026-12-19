@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import time
 
+from . import harness_capture
 from .catalog_schema import json_text
 
 ALL_STATES = frozenset({
@@ -191,6 +192,7 @@ class AttemptRecord:
     stderr_log_path: str | None = None
     result_json: dict | None = None
     evidence_sha256: str | None = None
+    request_metadata: tuple[dict, ...] = ()
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -209,7 +211,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA)
     return conn
 
 
@@ -272,6 +274,9 @@ def create_run(
                 ts,
             ),
         )
+        harness_capture.created(conn, run_id, context, ts, repo_root, base_sha256,
+                                authorized=authorized, max_retries=max_retries, scope=scope_mode,
+                                target=str(target_file))
     return load_run(conn, run_id)
 
 
@@ -421,7 +426,7 @@ def commit_step(
         if attempt_records:
             records.extend(attempt_records)
 
-        attempt_id = None
+        attempt_ids = []
         for rec in records:
             cur = conn.execute(
                 """
@@ -450,14 +455,14 @@ def commit_step(
                     rec.finished_at,
                 ),
             )
-            attempt_id = cur.lastrowid
+            attempt_ids.append(cur.lastrowid)
 
-        conn.execute(
+        event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, ts, from_state, next_state, reason, attempt_id),
+            (run_id, ts, from_state, next_state, reason, attempt_ids[-1] if attempt_ids else None),
         )
 
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
@@ -511,6 +516,11 @@ def commit_step(
             ),
         )
 
+        harness_capture.transition(
+            conn, run_id, context, ts, event.lastrowid, from_state, next_state, reason, records, attempt_ids,
+            candidate=new_current_sha, retries=new_retry_count, catalog=new_resolved_sha,
+            selector_task=new_selector_task_id, authorized=new_authorized, verified=new_verified_sha,
+        )
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
 

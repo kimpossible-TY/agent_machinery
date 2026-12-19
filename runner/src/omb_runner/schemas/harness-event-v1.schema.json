@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Machinery local harness event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "stream_id", "cursor", "event_id", "kind", "occurred_at", "run_id", "transition_seq", "data"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "source": {"enum": ["omb", "math"]},
+    "stream_id": {"$ref": "#/$defs/id"},
+    "cursor": {"type": "integer", "minimum": 1},
+    "event_id": {"$ref": "#/$defs/id"},
+    "kind": {"type": "string"},
+    "occurred_at": {"$ref": "#/$defs/count"},
+    "run_id": {"$ref": "#/$defs/label"},
+    "transition_seq": {"$ref": "#/$defs/optionalCount"},
+    "data": {"type": "object"}
+  },
+  "oneOf": [
+    {"properties": {"kind": {"const": "run.created"}, "transition_seq": {"const": 0}, "run_id": {"type": "string"}, "data": {"$ref": "#/$defs/creation"}}},
+    {"properties": {"kind": {"const": "run.transition"}, "transition_seq": {"type": "integer", "minimum": 1}, "run_id": {"type": "string"}, "data": {"$ref": "#/$defs/transition"}}},
+    {"properties": {"kind": {"const": "run.feedback"}, "transition_seq": {"type": "null"}, "run_id": {"type": "string"}, "data": {"$ref": "#/$defs/feedback"}}},
+    {"properties": {"kind": {"const": "work_item.linked"}, "source": {"const": "omb"}, "transition_seq": {"type": "null"}, "run_id": {"type": "string"}, "data": {"$ref": "#/$defs/link"}}},
+    {"properties": {"kind": {"enum": ["work_item.started", "work_item.checked", "work_item.goal_reached", "work_item.reopened"]}, "source": {"const": "omb"}, "transition_seq": {"type": "null"}, "run_id": {"type": "null"}, "data": {"$ref": "#/$defs/goal"}}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "count": {"type": "integer", "minimum": 0},
+    "optionalCount": {"type": ["integer", "null"], "minimum": 0},
+    "label": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$"},
+    "sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "revision": {"type": ["string", "null"], "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "labels": {"type": "array", "items": {"$ref": "#/$defs/label"}},
+    "model": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$"},
+    "verdict": {"enum": ["pass", "fail", "unverified", "blocked", null]},
+    "harness": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "code_sha256", "policy_sha256", "stage"],
+      "properties": {
+        "version": {"type": "string"},
+        "code_sha256": {"$ref": "#/$defs/sha256"},
+        "policy_sha256": {"$ref": "#/$defs/sha256"},
+        "stage": {"enum": ["slice", "pr", "merge", null]}
+      }
+    },
+    "selectionRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["live_requested", "decision_file_supplied", "profile", "executor", "model", "preference", "required_tools"],
+      "properties": {
+        "live_requested": {"type": ["boolean", "null"]},
+        "decision_file_supplied": {"type": ["boolean", "null"]},
+        "profile": {"$ref": "#/$defs/label"},
+        "executor": {"$ref": "#/$defs/label"},
+        "model": {"$ref": "#/$defs/model"},
+        "preference": {"$ref": "#/$defs/label"},
+        "required_tools": {"$ref": "#/$defs/labels"}
+      }
+    },
+    "creation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["harness", "project_key", "task_id", "plan_id", "task_sha256", "authorized", "max_retries", "base_revision", "mode", "scope", "dry_run", "intent", "selection_request", "experiment_id", "variant", "case_id", "compile_requested"],
+      "properties": {
+        "harness": {"$ref": "#/$defs/harness"},
+        "project_key": {"$ref": "#/$defs/sha256"},
+        "task_id": {"$ref": "#/$defs/label"},
+        "plan_id": {"$ref": "#/$defs/label"},
+        "task_sha256": {"$ref": "#/$defs/sha256"},
+        "authorized": {"type": "boolean"},
+        "max_retries": {"$ref": "#/$defs/count"},
+        "base_revision": {"$ref": "#/$defs/revision"},
+        "mode": {"enum": ["implementation", "review", "authoring", "repair"]},
+        "scope": {"$ref": "#/$defs/label"},
+        "dry_run": {"type": "boolean"},
+        "intent": {"$ref": "#/$defs/label"},
+        "selection_request": {"$ref": "#/$defs/selectionRequest"},
+        "experiment_id": {"$ref": "#/$defs/label"},
+        "variant": {"$ref": "#/$defs/label"},
+        "case_id": {"$ref": "#/$defs/label"},
+        "compile_requested": {"type": ["boolean", "null"]}
+      }
+    },
+    "transition": {
+      "type": "object", "additionalProperties": false,
+      "required": ["harness", "from_state", "state", "retry_count", "signal", "reason_sha256", "dry_run", "authorized", "candidate_dirty", "candidate_revision", "verified_revision", "selector_task_id", "catalog_sha256", "selection_request", "selector_policy", "simulation", "intent", "complexity_tier", "impact_tier", "minimum_tier", "fix_minimum_tier_override", "requires_gui", "candidate_order", "verification", "checks", "attempts"],
+      "properties": {
+        "harness": {"$ref": "#/$defs/harness"},
+        "from_state": {"$ref": "#/$defs/state"},
+        "state": {"$ref": "#/$defs/state"},
+        "retry_count": {"$ref": "#/$defs/count"},
+        "signal": {"enum": ["quota_429", "auth_error", "timed_out", "transient_error", "invalid_output", "nonzero_exit", "write_boundary_violation", "needs_input", "preflight_rejected", "approval", "policy_preflight_failed", "candidate_recheck_failed", "spec_change_requires_approval", "escalate", "downgrade", "retry", "paused_quota", "paused_approval", "cancelled", "gate_failed", "selection_failed", "other_failure", null]},
+        "reason_sha256": {"$ref": "#/$defs/sha256"},
+        "dry_run": {"type": "boolean"},
+        "authorized": {"type": "boolean"},
+        "candidate_dirty": {"type": ["boolean", "null"]},
+        "candidate_revision": {"$ref": "#/$defs/revision"},
+        "verified_revision": {"$ref": "#/$defs/revision"},
+        "selector_task_id": {"$ref": "#/$defs/label"},
+        "selection_request": {"$ref": "#/$defs/selectionRequest"},
+        "catalog_sha256": {"$ref": "#/$defs/sha256"},
+        "selector_policy": {"$ref": "#/$defs/label"},
+        "simulation": {"type": ["boolean", "null"]},
+        "intent": {"$ref": "#/$defs/label"},
+        "complexity_tier": {"$ref": "#/$defs/optionalCount"},
+        "impact_tier": {"$ref": "#/$defs/optionalCount"},
+        "minimum_tier": {"$ref": "#/$defs/optionalCount"},
+        "fix_minimum_tier_override": {"$ref": "#/$defs/optionalCount"},
+        "requires_gui": {"type": ["boolean", "null"]},
+        "candidate_order": {"$ref": "#/$defs/labels"},
+        "verification": {"type": "array", "items": {"$ref": "#/$defs/verification"}},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+        "attempts": {"type": "array", "items": {"$ref": "#/$defs/attempt"}}
+      }
+    },
+    "state": {"enum": ["INIT", "PLAN_VALIDATED", "SCOPE_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "FIX_LOOP", "AUTHORING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED", "DONE"]},
+    "verification": {
+      "type": "object", "additionalProperties": false, "required": ["role", "strategy", "required", "profile", "allowed_tiers", "required_tools"],
+      "properties": {
+        "role": {"$ref": "#/$defs/label"},
+        "strategy": {"$ref": "#/$defs/label"},
+        "required": {"type": "boolean"},
+        "profile": {"$ref": "#/$defs/label"},
+        "allowed_tiers": {"type": "array", "items": {"$ref": "#/$defs/count"}},
+        "required_tools": {"$ref": "#/$defs/labels"}
+      }
+    },
+    "check": {
+      "type": "object", "additionalProperties": false, "required": ["role", "verdict", "checkout_revision", "checked_revision"],
+      "properties": {
+        "role": {"$ref": "#/$defs/label"},
+        "verdict": {"$ref": "#/$defs/verdict"},
+        "checkout_revision": {"$ref": "#/$defs/revision"},
+        "checked_revision": {"$ref": "#/$defs/revision"}
+      }
+    },
+    "attempt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "step", "role", "number", "executor", "profile", "model", "quota_group_key", "status", "exit_code", "started_at", "finished_at", "worker_status", "reported_verdict", "checked_revision", "gate_passed", "failed_checks", "command_evidence", "failed_stage", "defects", "compile_passed", "compiled_sha256", "evidence_sha256", "requests"],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "step": {"$ref": "#/$defs/label"},
+        "role": {"enum": ["setup", "selection", "implementation", "authoring", "repair", "verification", "gate", "other"]},
+        "number": {"$ref": "#/$defs/count"},
+        "executor": {"$ref": "#/$defs/label"},
+        "profile": {"$ref": "#/$defs/label"},
+        "quota_group_key": {"$ref": "#/$defs/sha256"},
+        "model": {"$ref": "#/$defs/model"},
+        "status": {"$ref": "#/$defs/label"},
+        "exit_code": {"type": ["integer", "null"]},
+        "started_at": {"$ref": "#/$defs/count"},
+        "finished_at": {"$ref": "#/$defs/optionalCount"},
+        "worker_status": {"enum": ["completed", "needs_input", "blocked", null]},
+        "reported_verdict": {"$ref": "#/$defs/verdict"},
+        "checked_revision": {"$ref": "#/$defs/revision"},
+        "gate_passed": {"type": ["boolean", "null"]},
+        "command_evidence": {"type": "array", "items": {"$ref": "#/$defs/command"}},
+        "failed_checks": {"$ref": "#/$defs/labels"},
+        "failed_stage": {"enum": ["typst-lint", "math-lexicon", "section-check", "reader-check", "document-check", "typst-compile", null]},
+        "defects": {"$ref": "#/$defs/optionalCount"},
+        "compile_passed": {"type": ["boolean", "null"]},
+        "compiled_sha256": {"$ref": "#/$defs/sha256"},
+        "evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "requests": {"type": "array", "items": {"$ref": "#/$defs/request"}}
+      }
+    },
+    "command": {
+      "type": "object", "additionalProperties": false,
+      "required": ["command_sha256", "reused", "exit_code", "timed_out", "test_status", "test_count"],
+      "properties": {
+        "command_sha256": {"$ref": "#/$defs/sha256"},
+        "reused": {"type": "boolean"},
+        "exit_code": {"type": ["integer", "null"]},
+        "timed_out": {"type": ["boolean", "null"]},
+        "test_status": {"enum": ["passed", "failed", "unverified", null]},
+        "test_count": {"$ref": "#/$defs/optionalCount"}
+      }
+    },
+    "request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["step", "status", "exit_code", "prompt_sha256", "prompt_bytes", "requested_effort", "resumed", "read_only", "usage"],
+      "properties": {
+        "step": {"$ref": "#/$defs/label"},
+        "status": {"$ref": "#/$defs/label"},
+        "exit_code": {"type": ["integer", "null"]},
+        "prompt_sha256": {"$ref": "#/$defs/sha256"},
+        "prompt_bytes": {"$ref": "#/$defs/count"},
+        "requested_effort": {"$ref": "#/$defs/label"},
+        "resumed": {"type": "boolean"},
+        "read_only": {"type": "boolean"},
+        "usage": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/usage"}]}
+      }
+    },
+    "usage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "coverage", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens", "reasoning_tokens", "reported_cost_usd", "reported_steps"],
+      "properties": {
+        "source": {"enum": ["codex", "opencode"]},
+        "coverage": {"enum": ["full_stream", "partial_stream"]},
+        "input_tokens": {"$ref": "#/$defs/optionalCount"},
+        "output_tokens": {"$ref": "#/$defs/optionalCount"},
+        "cached_input_tokens": {"$ref": "#/$defs/optionalCount"},
+        "reported_steps": {"type": "integer", "minimum": 1},
+        "cache_write_tokens": {"$ref": "#/$defs/optionalCount"},
+        "reasoning_tokens": {"$ref": "#/$defs/optionalCount"},
+        "reported_cost_usd": {"type": ["number", "null"], "minimum": 0}
+      }
+    },
+    "link": {
+      "type": "object", "additionalProperties": false, "required": ["work_item_id"],
+      "properties": {"work_item_id": {"$ref": "#/$defs/label"}}
+    },
+    "goal": {
+      "type": "object", "additionalProperties": false,
+      "required": ["work_item_id", "work_item_cursor", "candidate_revision", "required_roles", "criterion", "status", "evidence"],
+      "properties": {
+        "work_item_id": {"$ref": "#/$defs/label"},
+        "work_item_cursor": {"$ref": "#/$defs/count"},
+        "candidate_revision": {"$ref": "#/$defs/revision"},
+        "required_roles": {"$ref": "#/$defs/labels"},
+        "criterion": {"$ref": "#/$defs/label"},
+        "status": {"enum": ["pass", "fail", "blocked", "unverified", "no_evidence", null]},
+        "evidence": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["run_id", "transition_seq", "criterion"],
+          "properties": {"run_id": {"$ref": "#/$defs/label"}, "transition_seq": {"$ref": "#/$defs/optionalCount"}, "criterion": {"$ref": "#/$defs/label"}}
+        }}
+      }
+    },
+    "feedback": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target_event_id", "candidate_revision", "origin", "verdict", "category", "evidence_sha256"],
+      "properties": {
+        "target_event_id": {"$ref": "#/$defs/id"},
+        "candidate_revision": {"$ref": "#/$defs/revision"},
+        "origin": {"enum": ["user", "held_out", "post_release"]},
+        "verdict": {"enum": ["pass", "fail", "unverified"]},
+        "category": {"enum": ["requirements", "routing", "context", "implementation", "verification", "environment", "other", null]},
+        "evidence_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

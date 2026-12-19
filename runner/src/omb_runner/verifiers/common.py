@@ -332,6 +332,7 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         model=cand["model"],
         quota_group=cand["quota_group"],
         cli_session_id=res.session_id,
+        request_metadata=getattr(res, "request_metadata", ()),
         exit_code=res.exit_code,
         status=res.status,
         stdout_log_path=res.stdout_log_path,

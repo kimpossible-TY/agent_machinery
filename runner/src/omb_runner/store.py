@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import work_items
+from . import harness_capture, work_items
 from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
 
@@ -172,6 +172,7 @@ class AttemptRecord:
     stderr_log_path: str | None = None
     result_json: dict | None = None
     evidence_sha256: str | None = None
+    request_metadata: tuple[dict, ...] = ()
 
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -246,7 +247,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL + work_items.SCHEMA)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA)
     _migrate_schema(conn)
     return conn
 
@@ -305,18 +306,21 @@ def register_work_item(
         )
 
 
-def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str) -> None:
+def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str, *, now=None) -> None:
     """Attach an explicitly identified run, including shared verification runs."""
     if not conn.in_transaction:
         with transaction(conn):
-            link_work_item(conn, work_item_id, run_id)
+            link_work_item(conn, work_item_id, run_id, now=now)
         return
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO work_item_runs (work_item_id, run_id) VALUES (?, ?) "
         "ON CONFLICT(work_item_id, run_id) DO NOTHING",
         (work_item_id, run_id),
     )
     work_items.bind(conn, work_item_id, run_id)
+    if inserted.rowcount:
+        harness_capture.append(conn, "work_item.linked", int(time.time()) if now is None else now,
+                               {"work_item_id": harness_capture.label(work_item_id)}, run_id=run_id)
 
 
 def create_run(
@@ -364,8 +368,10 @@ def create_run(
                 ts,
             ),
         )
+        harness_capture.created(conn, run_id, context, ts, canonical_repo_root, base_sha,
+                                authorized=authorized, max_retries=max_retries, task=task_id, plan=plan_id)
         if work_item_id is not None:
-            link_work_item(conn, work_item_id, run_id)
+            link_work_item(conn, work_item_id, run_id, now=ts)
     return load_run(conn, run_id)
 
 
@@ -546,7 +552,7 @@ def commit_step(
         if attempt_records:
             records.extend(attempt_records)
 
-        attempt_id = None
+        attempt_ids = []
         for rec in records:
             cur = conn.execute(
                 """
@@ -575,14 +581,14 @@ def commit_step(
                     rec.finished_at,
                 ),
             )
-            attempt_id = cur.lastrowid
+            attempt_ids.append(cur.lastrowid)
 
         event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, ts, from_state, next_state, reason, attempt_id),
+            (run_id, ts, from_state, next_state, reason, attempt_ids[-1] if attempt_ids else None),
         )
 
         if spec_grant is not None:
@@ -639,6 +645,11 @@ def commit_step(
             ),
         )
 
+        harness_capture.transition(
+            conn, run_id, context, ts, event.lastrowid, from_state, next_state, reason, records, attempt_ids,
+            candidate=new_current_sha, retries=new_retry_count, catalog=new_resolved_sha,
+            selector_task=new_selector_task_id, authorized=new_authorized,
+        )
         if from_state == "VERIFYING" and context.get("verification_results"):
             results = work_items.eligible_results(context, new_current_sha)
             if results:

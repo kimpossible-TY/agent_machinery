@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Machinery historical runner projection v1",
+  "description": "A snapshot of pre-instrumentation records, never a live event. Resolve harness-event-v1.schema.json from the same directory.",
+  "oneOf": [
+    {"$ref": "#/$defs/run"},
+    {"$ref": "#/$defs/work"}
+  ],
+  "$defs": {
+    "label": {"$ref": "harness-event-v1.schema.json#/$defs/label"},
+    "labels": {"$ref": "harness-event-v1.schema.json#/$defs/labels"},
+    "revision": {"$ref": "harness-event-v1.schema.json#/$defs/revision"},
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "optionalHash": {"$ref": "harness-event-v1.schema.json#/$defs/sha256"},
+    "count": {"$ref": "harness-event-v1.schema.json#/$defs/count"},
+    "optionalCount": {"$ref": "harness-event-v1.schema.json#/$defs/optionalCount"},
+    "flag": {"type": ["boolean", "null"]},
+    "coverage": {"enum": ["no_model_attempt", "not_requested", "all", "some", "none"]},
+    "run": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "kind", "source", "source_key", "record_id", "run_id", "project_key", "task_id", "plan_id", "work_item_ids", "scope", "created_at", "updated_at", "state", "retry_count", "max_retries", "authorized", "base_revision", "candidate_revision", "verified_revision", "catalog_sha256", "last_context", "transitions", "attempts", "quality"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "kind": {"const": "run.history"},
+        "source": {"enum": ["omb", "math"]},
+        "source_key": {"$ref": "#/$defs/hash"},
+        "record_id": {"$ref": "#/$defs/hash"},
+        "run_id": {"$ref": "#/$defs/label", "type": "string"},
+        "project_key": {"$ref": "#/$defs/hash"},
+        "task_id": {"$ref": "#/$defs/label"},
+        "plan_id": {"$ref": "#/$defs/label"},
+        "work_item_ids": {"$ref": "#/$defs/labels", "uniqueItems": true},
+        "scope": {"$ref": "#/$defs/label"},
+        "created_at": {"$ref": "#/$defs/count"},
+        "updated_at": {"$ref": "#/$defs/count"},
+        "state": {"$ref": "harness-event-v1.schema.json#/$defs/state"},
+        "retry_count": {"$ref": "#/$defs/count"},
+        "max_retries": {"$ref": "#/$defs/count"},
+        "authorized": {"type": "boolean"},
+        "base_revision": {"$ref": "#/$defs/revision"},
+        "candidate_revision": {"$ref": "#/$defs/revision"},
+        "verified_revision": {"$ref": "#/$defs/optionalHash"},
+        "catalog_sha256": {"$ref": "#/$defs/optionalHash"},
+        "last_context": {"$ref": "#/$defs/context"},
+        "transitions": {"type": "array", "items": {"$ref": "#/$defs/transition"}},
+        "attempts": {"type": "array", "items": {"$ref": "#/$defs/entry"}},
+        "quality": {"$ref": "#/$defs/quality"}
+      }
+    },
+    "quality": {
+      "type": "object", "additionalProperties": false,
+      "required": ["issues", "cohort", "gate_evidence", "final_advisory", "simulation_observed", "gate_baseline", "model_attempts", "token_coverage", "cost_coverage"],
+      "properties": {
+        "issues": {"$ref": "#/$defs/labels", "uniqueItems": true},
+        "cohort": {"enum": ["terminal", "nonterminal", "dry_or_simulated", "unconfirmed_execution", "conflict"]},
+        "gate_evidence": {"enum": ["not_done", "unproven", "matched_clean", "matched_dirty", "matched_file"]},
+        "final_advisory": {"enum": ["has_unverified", "none_reported", "not_recorded", "not_applicable"]},
+        "model_attempts": {"$ref": "#/$defs/count"},
+        "token_coverage": {"$ref": "#/$defs/coverage"},
+        "cost_coverage": {"$ref": "#/$defs/coverage"},
+        "simulation_observed": {"type": "boolean"},
+        "gate_baseline": {"type": "boolean"}
+      },
+      "if": {"properties": {"gate_baseline": {"const": true}}},
+      "then": {"properties": {"cohort": {"const": "terminal"}, "issues": {"maxItems": 0}, "gate_evidence": {"enum": ["matched_clean", "matched_file"]}, "simulation_observed": {"const": false}}}
+    },
+    "context": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "task_sha256", "policy_sha256", "stage", "requested_profile", "intent", "live_requested", "decision_file_supplied", "dry_run"],
+      "properties": {
+        "mode": {"enum": ["implementation", "review", "authoring", "repair", null]},
+        "task_sha256": {"$ref": "#/$defs/optionalHash"},
+        "policy_sha256": {"$ref": "#/$defs/optionalHash"},
+        "stage": {"$ref": "#/$defs/label"},
+        "requested_profile": {"$ref": "#/$defs/label"},
+        "intent": {"$ref": "#/$defs/label"},
+        "live_requested": {"$ref": "#/$defs/flag"},
+        "decision_file_supplied": {"$ref": "#/$defs/flag"},
+        "dry_run": {"$ref": "#/$defs/flag"}
+      }
+    },
+    "transition": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seq", "at", "from_state", "state", "direct_attempt_id", "signal", "reason_sha256"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "at": {"$ref": "#/$defs/count"},
+        "from_state": {"$ref": "#/$defs/label"},
+        "state": {"$ref": "#/$defs/label"},
+        "direct_attempt_id": {"$ref": "#/$defs/optionalCount"},
+        "signal": {"$ref": "harness-event-v1.schema.json#/$defs/transition/properties/signal"},
+        "reason_sha256": {"$ref": "#/$defs/hash"}
+      }
+    },
+    "entry": {
+      "type": "object", "additionalProperties": false,
+      "required": ["transition_seq", "link", "attempt", "log_status", "usage", "selection", "unverified_count", "gate"],
+      "properties": {
+        "transition_seq": {"$ref": "#/$defs/optionalCount"},
+        "link": {"enum": ["direct", "inferred_batch", "unlinked"]},
+        "attempt": {"$ref": "harness-event-v1.schema.json#/$defs/attempt", "properties": {"requests": {"maxItems": 0}}},
+        "log_status": {"enum": ["not_applicable", "not_requested", "unsupported", "not_recorded", "ambiguous", "unsafe", "missing", "unreadable", "empty", "outside_window", "changed", "no_usage", "full_stream", "partial_stream"]},
+        "usage": {"anyOf": [{"type": "null"}, {"$ref": "harness-event-v1.schema.json#/$defs/usage"}]},
+        "unverified_count": {"$ref": "#/$defs/optionalCount"},
+        "gate": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["candidate_revision", "candidate_dirty", "advisory_roles"],
+          "properties": {
+            "candidate_revision": {"$ref": "#/$defs/revision"},
+            "candidate_dirty": {"$ref": "#/$defs/flag"},
+            "advisory_roles": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/labels"}]}
+          }
+        },
+        "selection": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/selection"}]}
+      },
+      "allOf": [
+        {"if": {"properties": {"link": {"const": "unlinked"}}}, "then": {"properties": {"transition_seq": {"type": "null"}}}, "else": {"properties": {"transition_seq": {"type": "integer", "minimum": 1}}}},
+        {"if": {"properties": {"log_status": {"enum": ["full_stream", "partial_stream"]}}}, "then": {"properties": {"usage": {"type": "object"}}}, "else": {"properties": {"usage": {"type": "null"}}}}
+      ]
+    },
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["policy", "simulation", "intent", "minimum_tier", "complexity_tier", "impact_tier", "requires_gui", "candidate_order"],
+      "properties": {
+        "policy": {"$ref": "#/$defs/label"},
+        "simulation": {"$ref": "#/$defs/flag"},
+        "intent": {"$ref": "#/$defs/label"},
+        "minimum_tier": {"$ref": "#/$defs/optionalCount"},
+        "complexity_tier": {"$ref": "#/$defs/optionalCount"},
+        "impact_tier": {"$ref": "#/$defs/optionalCount"},
+        "requires_gui": {"$ref": "#/$defs/flag"},
+        "candidate_order": {"$ref": "#/$defs/labels"}
+      }
+    },
+    "work": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "kind", "source", "source_key", "record_id", "work_item_id", "cursor", "seq", "at", "action", "candidate_revision", "criterion", "status", "required_roles", "evidence", "issues"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "kind": {"const": "work_item.history"},
+        "source": {"const": "omb"},
+        "source_key": {"$ref": "#/$defs/hash"},
+        "record_id": {"$ref": "#/$defs/hash"},
+        "work_item_id": {"$ref": "#/$defs/label"},
+        "cursor": {"$ref": "#/$defs/count"},
+        "seq": {"$ref": "#/$defs/count"},
+        "at": {"$ref": "#/$defs/count"},
+        "action": {"$ref": "#/$defs/label"},
+        "candidate_revision": {"$ref": "#/$defs/revision"},
+        "criterion": {"$ref": "#/$defs/label"},
+        "status": {"$ref": "harness-event-v1.schema.json#/$defs/goal/properties/status"},
+        "required_roles": {"$ref": "#/$defs/labels"},
+        "issues": {"$ref": "#/$defs/labels"},
+        "evidence": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["run_id", "transition_seq", "resolved", "criterion"],
+          "properties": {
+            "run_id": {"$ref": "#/$defs/label"},
+            "transition_seq": {"$ref": "#/$defs/optionalCount"},
+            "resolved": {"type": "boolean"},
+            "criterion": {"$ref": "#/$defs/label"}
+          }
+        }}
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 """SWE-agent style In-Memory Span-Splicing ACI with ~50ms Stage-1 AST/authoring preflight."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import difflib
 import os
 from pathlib import Path
@@ -967,6 +967,9 @@ def execute_span_repair_aci(
                 attempt=attempt,
             )
             legacy_res = run_cli(legacy_req, config, now_fn=now_fn)
+            # Both requests belong to the same repair attempt. Preserve the
+            # read-only request even if the compatibility retry fails.
+            legacy_res = replace(legacy_res, request_metadata=res.request_metadata + legacy_res.request_metadata)
             sha_legacy = sha256_file(target_path) if target_path.is_file() else sha_before
             if legacy_res.status == "ok" and sha_legacy != sha_before and target_path.is_file():
                 disk_text = target_path.read_text(encoding="utf-8")

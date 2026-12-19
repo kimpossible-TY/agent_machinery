@@ -1,6 +1,7 @@
 """Process-isolated CLI runner with timeout group kill and 429/auth classification."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import subprocess
 import time
 
+from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
@@ -69,6 +71,13 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
+    meta = harness_capture.request_metadata(req)
+    result = _run_cli(req, config, meta, now_fn)
+    meta.update(status=result.status, exit_code=result.exit_code)
+    return replace(result, request_metadata=(meta,))
+
+
+def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -155,6 +164,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
             exit_code = proc.returncode
 
     stdout_tail = _read_tail(stdout_path)
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     parent = failure = None

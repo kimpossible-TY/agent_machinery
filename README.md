@@ -49,6 +49,7 @@ A Python standard-library-first monorepo for deterministic coding-agent orchestr
 | Directory | Package / CLI | Purpose |
 | --- | --- | --- |
 | [`runner/`](./runner/README.md) | `omb-runner` | Deterministic coding-agent execution & verification state machine (Python 3.11+ stdlib + SQLite WAL) |
+| [Harness data](./runner/HARNESS_DATA.md) | `harness-data` | Local events, outcome labels and [historical snapshots with quality checks](./runner/HARNESS_HISTORY.md) for OMB and Math Runner |
 | [`model-selector/`](./model-selector/README.md) | `model_selector` | Policy-driven model routing, readiness state, and quota-group fallback |
 | [`common-tools/`](./common-tools/README.md) | `omb-common` | Shared read-only gating utilities (`repo-status`, `verify-files`, `test-log`, `acceptance-check`) |
 | [`math-runner/`](./math-runner/README.md) | `math-runner` | Deterministic Typst math authoring, 4-stage gating, and scoped repair loop |

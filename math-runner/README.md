@@ -4,6 +4,11 @@ Standalone pure-Python (`python3 -B` stdlib) + SQLite WAL deterministic state ma
 
 Installed on `PATH` at `~/.local/bin/math-runner` → `$AGENT_MACHINERY_ROOT/math-runner/bin/math-runner`.
 
+Stateful runs record [Harness events v1](../runner/HARNESS_DATA.md) in the Math Runner SQLite database.
+From the repository root, use `runner/bin/harness-data --db math-runner/state/math_runner.sqlite3 status`
+to check collection coverage. Read-only `gate` and `review` commands do not emit run events.
+For runs predating instrumentation, see [historical snapshots and quality checks](../runner/HARNESS_HISTORY.md).
+
 Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes:
 - Zero `task-planner` `plan.json` boilerplate, zero git worktree overhead, zero software-engineering personas, zero resident daemon.
 - Orchestrates all three math verification engines directly:

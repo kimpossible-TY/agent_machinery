@@ -16,6 +16,7 @@ import time
 import tempfile
 from typing import BinaryIO
 
+from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
 from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
@@ -396,6 +397,13 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    meta = harness_capture.request_metadata(req)
+    result = _run_cli(req, config, meta)
+    meta.update(status=result.status, exit_code=result.exit_code)
+    return replace(result, request_metadata=(meta,))
+
+
+def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -571,6 +579,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
 
     stdout_tail = _read_tail(stdout_path)
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None

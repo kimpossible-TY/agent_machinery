@@ -1,5 +1,10 @@
 # omb-runner 0.6.0
 
+새 실행과 상태 전이는 기존 SQLite DB에 [Harness 기록 v1](HARNESS_DATA.md)으로 함께 저장합니다.
+`runner/bin/harness-data --db runner/state/runner.sqlite3 status`로 수집 범위를 확인할 수 있습니다.
+사후 평가와 PM 목표 도달, 실행 종료는 각각 별도 이벤트입니다.
+[과거 이력 복원과 품질 점검](HARNESS_HISTORY.md)은 `harness-data --db DB backfill`에서 지원합니다.
+
 ### 작업 목록에 표시할 한글 문구
 
 Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)과 `display_summary`(한글 포함 200자 이내 한 줄)를 작성합니다. v1은 두 필드를 함께 생략할 수 있습니다. 실행 전 작업 등록 시 `work-item register`에도 `--plan PLAN --task-id TASK`를 추가할 수 있습니다. 기존 등록 인수는 유지합니다. `start`와 독립 `review`에 `--plan PLAN --task-id TASK`를 전달합니다. 등록된 `work_item_id`를 함께 사용하면 최초 문구를 저장하며 이후 ID만 넘기는 검토도 이를 상속합니다. 같은 작업에 서로 다른 문구를 주면 실행을 만들지 않습니다. `status --run-id`, `work-item status --id`, `work-item list`로 문구를 조회합니다. 표시 문구에 프롬프트, 경로, 인증 정보는 적지 않습니다.

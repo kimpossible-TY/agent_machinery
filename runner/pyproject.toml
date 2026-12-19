@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 omb-runner = "omb_runner.cli:main"
+harness-data = "omb_runner.harness_data:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
