@@ -1,0 +1,42 @@
+# Harbor v2 JobConfig: 1-Task Smoke Test (all 3 arms)
+# Verifies Docker container setup, omb-runner installation, and Harbor scoring before the 15-task pilot.
+
+schema_version: 2
+job_name: omb-swebench-verified-3arm-smoke
+jobs_dir: eval-harbor/jobs_out
+n_samples: 1
+n_concurrent_trials: 1
+
+environment:
+  type: docker
+  delete: true
+
+datasets:
+  - name: swebench-verified
+    version: "1.0"
+    n_tasks: 1
+
+agents:
+  - name: codex
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      reasoning_effort: high
+
+  - import_path: omb_harbor.agent:OmbRunnerAgent
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      arm: fixed
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+
+  - import_path: omb_harbor.agent:OmbRunnerAgent
+    model_name: openai/gpt-6.3-astra
+    kwargs:
+      arm: routed
+      catalog_mode: local
+      enable_opencode: true
+      reasoning_effort: high
+      verify_deep_code: true
+      verify_code_test: true
+      live_selector: true
