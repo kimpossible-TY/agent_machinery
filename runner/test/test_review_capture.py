@@ -447,6 +447,37 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(self.latest()["base_sha"], older_head)
         self.assertIsNone(self.latest()["previous_id"])
 
+    def test_agy_quota_log_contributes_only_to_reported_usage_across_resume(self):
+        def measured(req, cfg):
+            result = self.cli(req, cfg)
+            path = self.root / f"{req.step_name}-{req.attempt}.log"
+            path.write_text(json.dumps({
+                "status": "SUCCESS" if result.status == "ok" else "ERROR", "conversation_id": "private",
+                "response": "private", "num_turns": 2, "usage": {"input_tokens": 7, "output_tokens": 2,
+                "cache_read_tokens": 21, "thinking_tokens": 1, "total_tokens": 9},
+            }))
+            harness_capture.observe_usage(result.request_metadata[0], req.executor, path,
+                                          interrupted=result.exit_code != 0)
+            return result
+
+        self.status = {("synth", 1): "quota_429"}
+        with patch.object(verifiers, "run_cli", side_effect=measured):
+            run = self.verify(self.start("metered", executor="agy"))
+            paused = self.verify(run)
+            self.assertEqual(paused["state"], "PAUSED_QUOTA")
+            self.now = paused["resume_after"]
+            self.assertEqual(self.verify(self.advance(paused, "VERIFYING"))["state"], "GATING")
+        self.assertEqual(self.rows("""SELECT usage_source,coverage,input_tokens,reported_cost_usd
+                                     FROM review_attempts WHERE status='quota_429'"""),
+                         [("agy", "partial_stream", 7, None)])
+        usage = review_report.report(self.conn)["by_executor"]["agy"]
+        self.assertEqual(usage["coverage"], {"partial_stream": 1, "full_stream": 3})
+        self.assertEqual(usage["measures"]["input_tokens"]["reported"], 28)
+        self.assertIsNone(usage["measures"]["input_tokens"]["total"])
+        self.assertEqual(usage["measures"]["cached_input_tokens"]["reported"], 84)
+        self.assertEqual(usage["measures"]["reported_cost_usd"]["missing_fraction"], 1)
+        self.assertIsNone(usage["measures"]["reported_cost_usd"]["reported"])
+
     def test_cli_usage_includes_unmetered_execution_repairs_failures_and_partial_streams(self):
         end = self.verify(self.start("usage", executor="agy"))
         fixing = self.advance(end, "FIX_LOOP")

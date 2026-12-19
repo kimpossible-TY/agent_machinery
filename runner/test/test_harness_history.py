@@ -263,6 +263,22 @@ class HistoricalCapture(unittest.TestCase):
         self.assertEqual(runs[0]["quality"]["token_coverage"], "none")
         self.assertEqual(runs[0]["attempts"][-1]["usage"]["input_tokens"], 0)
 
+    def test_agy_backfill_preserves_tokens_and_never_infers_price_from_usage(self):
+        path, _ = self.log_attempt(executor="agy")
+        path.write_text(json.dumps(dict(conversation_id=SECRET, status="SUCCESS", num_turns=7, response=SECRET,
+            usage=dict(input_tokens=97, output_tokens=19, cache_read_tokens=300, thinking_tokens=11,
+                       total_tokens=116))))
+        os.utime(path, (110, 110))
+        report, runs, _ = self.publish("--with-usage")
+        self.validate_schema(runs)
+        self.assertEqual(report["model_attempts"]["full_tokens"], 1)
+        self.assertEqual(report["model_attempts"]["full_cost"], 0)
+        attempt = runs[0]["attempts"][-1]
+        self.assertEqual(attempt["attempt"]["requests"], [])
+        self.assertEqual(attempt["usage"]["source"], "agy")
+        self.assertEqual(attempt["usage"]["cached_input_tokens"], 300)
+        self.assertIsNone(attempt["usage"]["reported_cost_usd"])
+
     def test_multi_model_run_requires_every_attempt_for_complete_coverage(self):
         self.ready()
         path = self.root / "runs/r/logs/exec-attempt-1.stdout.log"

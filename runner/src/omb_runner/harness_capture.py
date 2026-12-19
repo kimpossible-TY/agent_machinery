@@ -94,11 +94,12 @@ def request_metadata(req):
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
 MAX_USAGE_ROWS = 100_000
+USAGE_SOURCES = ("codex", "opencode", "agy")
 
 
 def observe_usage(meta, executor, stdout_path, *, interrupted=False):
     """Sum only native accounting events, never model-generated text or estimates."""
-    if executor not in ("codex", "opencode"):
+    if executor not in USAGE_SOURCES:
         return
     try:
         flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
@@ -111,7 +112,38 @@ def observe_usage(meta, executor, stdout_path, *, interrupted=False):
         pass  # An unavailable log is not evidence of zero usage.
 
 
+def _agy_usage(log, size, interrupted):
+    """`agy --output-format json` reports one aggregate for the entire request."""
+    if not 0 < size <= min(MAX_LINE_BYTES, MAX_LOG_BYTES):
+        return None
+    raw = log.read(size + 1)
+    if len(raw) != size:
+        return None
+    try:
+        event = _obj(json.loads(raw))
+    except (ValueError, RecursionError):
+        return None
+    # Exclude subcommands (including `agy usage`) and model-produced JSON.
+    # Never recurse into response, structured_output or diagnostics.
+    if ("command" in event or event.get("status") not in ("SUCCESS", "ERROR")
+            or not isinstance(event.get("conversation_id"), str)
+            or _count(event.get("num_turns")) is None or not isinstance(event.get("response"), str)):
+        return None
+    native = _obj(event.get("usage"))
+    tokens = dict(input_tokens=_count(native.get("input_tokens")),
+                  output_tokens=_count(native.get("output_tokens")),
+                  cached_input_tokens=_count(native.get("cache_read_tokens")),
+                  reasoning_tokens=_count(native.get("thinking_tokens")))
+    if all(value is None for value in tokens.values()):
+        return None
+    partial = interrupted or event["status"] != "SUCCESS" or bool(event.get("error"))
+    return dict(source="agy", coverage="partial_stream" if partial else "full_stream",
+                reported_steps=1, cache_write_tokens=None, reported_cost_usd=None, **tokens)
+
+
 def _accounting(log, executor, size, interrupted):
+    if executor == "agy":
+        return _agy_usage(log, size, interrupted)
     complete = not interrupted and size <= MAX_LOG_BYTES
     remaining = min(size, MAX_LOG_BYTES)
     rows = []
@@ -282,7 +314,7 @@ def _request(value):
         return None
     raw = _obj(req.get("usage"))
     usage = None
-    if (raw.get("source") in ("codex", "opencode") and _count(raw.get("reported_steps"))
+    if (raw.get("source") in USAGE_SOURCES and _count(raw.get("reported_steps"))
             and raw.get("coverage") in ("partial_stream", "full_stream")):
         usage = {k: _count(raw.get(k)) for k in ("input_tokens", "output_tokens", "cached_input_tokens",
                                                 "cache_write_tokens", "reasoning_tokens", "reported_steps")}

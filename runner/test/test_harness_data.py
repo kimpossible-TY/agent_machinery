@@ -302,6 +302,65 @@ Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps(dict(status='comple
         self.assertEqual(request["usage"]["input_tokens"], 15)
         self.assertIsNone(request["usage"]["reported_cost_usd"])
 
+    def test_agy_cli_reports_one_native_usage_total_without_response_or_cost(self):
+        worker = self.root / "mock-agy"
+        worker.write_text(f"""#!{sys.executable} -B
+import json
+print(json.dumps(dict(conversation_id={SECRET!r}, status="SUCCESS", duration_seconds=2, num_turns=8,
+    response='{{"usage":{{"input_tokens":987654}}}}',
+    structured_output=dict(status="completed", changed_files=[], commit_sha=None,
+                           test_summary={SECRET!r}, remaining_issues=[], question=None),
+    usage=dict(input_tokens=125, output_tokens=18, thinking_tokens=10, cache_read_tokens=500,
+               total_tokens=143, cost=999, extra={SECRET!r}))))
+""")
+        worker.chmod(0o700)
+        req = CliRequest("r", "exec", str(self.root), "agy", "test-model", "high", SECRET,
+                         log_dir=str(self.root / "logs"))
+        result = run_cli(req, RunnerConfig(state_dir=self.root, agy_bin=str(worker)))
+        self.assertEqual(result.status, "ok")
+        self.start()
+        for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            self.step(state)
+        self.step("GATING", attempt_record=store.AttemptRecord(
+            "exec", 1, "ok", 1, 2, executor="agy", model="test-model", request_metadata=result.request_metadata,
+            result_json=result.structured_output))
+        events = self.cli("export")
+        self.assert_contract(events)
+        request, = events[-1]["data"]["attempts"][0]["requests"]
+        self.assertEqual(request["usage"], dict(source="agy", reported_steps=1, coverage="full_stream",
+                         input_tokens=125, output_tokens=18, cached_input_tokens=500, reasoning_tokens=10,
+                         cache_write_tokens=None, reported_cost_usd=None))
+        self.assertIn("agy", json.loads(SCHEMA.read_bytes())["$defs"]["usage"]["properties"]["source"]["enum"])
+
+    def test_agy_usage_rejects_non_native_truncated_and_ambiguous_output(self):
+        path = self.root / "agy.log"
+        event = dict(conversation_id="test", num_turns=1, status="ERROR", response="", error="quota",
+                     usage=dict(input_tokens=9, output_tokens=0, cache_read_tokens=True, thinking_tokens=-1))
+
+        def measure(text, interrupted=False):
+            path.write_text(text)
+            meta = {"usage": None}
+            capture.observe_usage(meta, "agy", path, interrupted=interrupted)
+            return meta["usage"]
+
+        raw = json.dumps(event)
+        partial = measure(raw)
+        self.assertEqual(partial["coverage"], "partial_stream")
+        self.assertEqual((partial["input_tokens"], partial["output_tokens"]), (9, 0))
+        for field in ("reasoning_tokens", "cached_input_tokens", "cache_write_tokens", "reported_cost_usd"):
+            self.assertIsNone(partial[field])
+        good = json.dumps(dict(event, status="SUCCESS", error=None))
+        self.assertEqual(measure(good, True)["coverage"], "partial_stream")
+        for invalid in (raw[:-1], raw + "\n" + raw, json.dumps({"usage": event["usage"]}),
+                        json.dumps(dict(event, command={"name": "usage"})),
+                        json.dumps(dict(event, usage=None, response=raw, structured_output=event)),
+                        json.dumps(dict(event, usage={"input_tokens": 2**63})), "[]"):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(measure(invalid))
+        for limit in ("MAX_LINE_BYTES", "MAX_LOG_BYTES"):
+            with patch.object(capture, limit, len(raw) - 1):
+                self.assertIsNone(measure(raw))
+
     def test_unknown_invalid_and_partial_accounting(self):
         path = self.root / "out"
         meta = {"usage": None}

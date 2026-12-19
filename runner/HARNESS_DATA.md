@@ -109,7 +109,12 @@ MATH=math-runner/state/math_runner.sqlite3
 - `command_evidence`에 검증 명령의 지문, 실제 종료 코드, 타임아웃, 테스트 로그 판정과 테스트 수를 기록한다.
   종료 코드 0이더라도 테스트가 전부 생략되면 미검증일 수 있다. `reused=true`는 앞선 사전 검증 결과의 재사용이다.
   검증 명령이 없거나 관측하지 못한 경우를 통과로 환산하지 않는다.
-- `usage`는 Codex의 `turn.completed`와 OpenCode의 `step_finish`에서 직접 보고된 값이다.
+- `usage`는 Codex의 `turn.completed`, OpenCode의 `step_finish`, Antigravity(`agy`)의
+  최상위 JSON `usage`에서 직접 보고된 값이다. `agy`는 한 요청의 합계를 한 번만 기록한다
+  (`reported_steps=1`). `cache_read_tokens`는 `cached_input_tokens`, `thinking_tokens`는
+  `reasoning_tokens`에 대응한다. 캐시 쓰기와 금액은 미보고다. 요청이 중단되거나
+  `ERROR`로 끝나면 보고된 토큰을 `partial_stream`으로 남긴다. 1 MiB를 넘는 단일 응답,
+  잘린 JSON, 여러 응답이 섞인 로그는 집계하지 않는다.
   입력·출력·캐시 읽기·쓰기·추론 토큰의 포함 관계는 실행기별로 다르다. 다섯 값을 단순 합산하지 않는다.
   OpenCode의 `reported_cost_usd`는 CLI 보고액이다. 실제 결제액은 별도로 확인한다.
   다른 도구, 미보고·잘못된 값은 null이다. 누락을 0으로 대체하거나 다른 세션의 비용을 배분하지 않는다.

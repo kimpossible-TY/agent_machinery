@@ -127,7 +127,8 @@ OUT=runner/state/harness-history
 | `model_attempts.full_cost` | 그중 전체 스트림에서 금액을 읽은 시도 수. 0으로 보고된 금액 포함 |
 | `run_usage` | 전체 실행의 토큰·비용 기록 범위. `gate_baseline_usage`는 게이트 기준을 만족한 실행에 한정 |
 
-`attempts[].usage`에는 Codex와 OpenCode가 직접 보고한 값만 있다.
+`attempts[].usage`에는 Codex, OpenCode, Antigravity(`agy`)가 직접 보고한 값만 있다.
+`agy`의 입력·출력·캐시 읽기·추론 토큰은 [실시간 수집과 같은 규칙](HARNESS_DATA.md#성공-판정과-비용)으로 읽는다.
 부분 집계는 `partial_stream`, 미지원 실행기는 `unsupported`, 사용량 이벤트가 없으면 `no_usage` 등으로 구분한다.
 미보고 값은 null이다. 과거 요청 본문과 요청별 경계는 복원할 수 없어 `attempt.requests`는 빈 배열이다.
 하나의 시도에 여러 CLI 요청이 있었다면 DB에 연결된 로그에 한정된 수치다.

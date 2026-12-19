@@ -50,7 +50,7 @@ def _logs(root, run_id, row, enabled, duplicates):
     if not enabled:
         return "not_requested", None
     executor = row["executor"]
-    if executor not in ("codex", "opencode"):
+    if executor not in capture.USAGE_SOURCES:
         return "unsupported", None
     path = row["stdout_log_path"]
     if not path:
