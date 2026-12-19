@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, deliver, merge_gui
+from . import __version__, deliver, evolution, merge_gui
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .verifiers.common import _matches_revision, escape_paths, record_transient_failure
@@ -341,6 +341,7 @@ def start_run(
     live_selector: bool = False,
     live_egm: bool = False,
     authorized: bool = False,
+    evolution_proposal_id: str | None = None,
     dry_run: bool = False,
     max_retries: int = 2,
     strict_unittest_log: bool = False,
@@ -453,6 +454,8 @@ def start_run(
 
     context.update(work_items.planner_display(task))
     context["live_egm"] = live_egm
+    if evolution_proposal_id:
+        context["evolution_proposal_id"] = evolution_proposal_id
     if verification_plan is not None:
         context["verification_policy"] = policy
         context["verification_repo_profile"] = profile
@@ -4280,6 +4283,10 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                 run = store.load_run(conn, run_id)
                 if run["state"] in store.TERMINAL_OR_PAUSED:
                     if run["state"] in store.TERMINAL_STATES:
+                        try:
+                            evolution.record_run_observations(conn, config, run_id, now=int(now_fn()))
+                        except Exception:
+                            pass
                         if (run.get("context") or {}).get("deliver_mode"):
                             try:
                                 deliver.cleanup_deliver_worktrees(config.state_dir, run_id, run["context"])

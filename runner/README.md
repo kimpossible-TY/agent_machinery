@@ -446,6 +446,25 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
   실행해야 합니다. 종료 시 깨끗한 등록 checkout만 정리합니다. `deliver/ID/branch-rw`에
   미게시 커밋이나 변경이 남았다면 보존 여부를 확인한 뒤 정리합니다.
 
+#### 반복 작업 개선 제안 (`evolve`)
+
+종료한 실행에서 반복 명령의 연산 종류, 검수 결함 분류, 수리 시 등급 상승을 로컬에
+집계합니다. `evolve status`는 제안을 갱신하며, `--mirror-db FILE`을 명시한 경우에만
+읽기 전용 미러도 사용합니다. 중복 실행을 제거합니다. `total_wasted_tokens`는 보고된
+재시도 입출력 토큰의 하한입니다. 누락이 있어도 합계가 0일 수 있습니다.
+
+```sh
+omb-runner evolve status --surface common-tools
+omb-runner evolve propose --proposal-id "$id" --target-repo "$repo"
+omb-runner evolve apply --proposal-id "$id" --target-repo "$repo" --authorize
+```
+
+`evolution/ID/`의 계획과 예시를 먼저 확인합니다. `ready` 제안만 새로 승인할 수 있으며
+승인한 작업은 `omb-evolve/…` 브랜치와 고유 worktree에서 일반 `start` 절차를 거칩니다.
+진행 중인 실행은 ID로 재개합니다. `delivered`는 그 작업이 `DONE`에 도달했음을 뜻합니다.
+원격 게시와 정책 적용은 별도입니다. 제안을 기각하려면 `evolve dismiss --proposal-id ID
+--reason REASON`을 사용합니다.
+
 #### GUI 인수가 필요한 병합 후보
 
 기준 커밋의 `verification_policy.stages.merge.rules`에 해당 작업의 경로와 필수 역할을

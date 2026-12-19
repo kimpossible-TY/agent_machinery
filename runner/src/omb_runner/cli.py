@@ -17,6 +17,7 @@ from .egm_search import RevisionSearch, prefetch_candidates
 from .egm_semantic import prioritize
 from .catalog_schema import json_text
 from . import acceptance_coverage, semantic
+from . import evolution
 from . import lifecycle
 from . import state_machine as sm
 from . import store, work_items
@@ -158,6 +159,35 @@ def main(argv=None, *, now_fn=time.time) -> int:
     p_deliver.add_argument("--preview-policy", action="store_true")
     p_deliver.add_argument("--authorize", action="store_true")
     p_deliver.add_argument("--dry-run", action="store_true")
+
+    p_evolve = sub.add_parser("evolve", allow_abbrev=False)
+    evolve_sub = p_evolve.add_subparsers(dest="evolve_command", required=True)
+    p_ev_status = evolve_sub.add_parser("status", allow_abbrev=False)
+    p_ev_status.add_argument("--surface", choices=["all", "common-tools", "repo-invariant", "linter", "model-selector"], default="all")
+    p_ev_status.add_argument("--status", dest="proposal_status")
+    p_ev_status.add_argument("--mirror-db")
+    p_ev_status.add_argument("--no-mirror", action="store_true")
+
+    p_ev_propose = evolve_sub.add_parser("propose", allow_abbrev=False)
+    p_ev_propose.add_argument("--proposal-id", required=True)
+    p_ev_propose.add_argument("--target-repo", default=str(Path(__file__).resolve().parents[3]))
+    p_ev_propose.add_argument("--mirror-db")
+    p_ev_propose.add_argument("--no-mirror", action="store_true")
+
+    p_ev_apply = evolve_sub.add_parser("apply", allow_abbrev=False)
+    p_ev_apply.add_argument("--proposal-id", required=True)
+    p_ev_apply.add_argument("--target-repo", default=str(Path(__file__).resolve().parents[3]))
+    p_ev_apply.add_argument("--catalog")
+    p_ev_apply.add_argument("--readiness")
+    p_ev_apply.add_argument("--decision-file")
+    p_ev_apply.add_argument("--live-selector", action="store_true")
+    p_ev_apply.add_argument("--mirror-db")
+    p_ev_apply.add_argument("--no-mirror", action="store_true")
+    p_ev_apply.add_argument("--authorize", action="store_true")
+
+    p_ev_dismiss = evolve_sub.add_parser("dismiss", allow_abbrev=False)
+    p_ev_dismiss.add_argument("--proposal-id", required=True)
+    p_ev_dismiss.add_argument("--reason", required=True)
 
     p_resume = sub.add_parser("resume")
     g_resume = p_resume.add_mutually_exclusive_group(required=True)
@@ -626,6 +656,56 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 _emit(summary)
                 return 0 if args.preview_policy else _exit_code_for_state(summary["state"])
 
+            if args.command == "evolve":
+                mirror_path = None
+                if getattr(args, "mirror_db", None) and not args.no_mirror:
+                    mirror_path = Path(args.mirror_db)
+                if args.evolve_command == "status":
+                    proposals = evolution.list_proposals(
+                        conn,
+                        mirror_db_path=mirror_path,
+                        surface=args.surface,
+                        status=args.proposal_status,
+                    )
+                    _emit({
+                        "schema_version": 1,
+                        "tool_version": __version__,
+                        "count": len(proposals),
+                        "proposals": proposals,
+                    })
+                    return 0
+                if args.evolve_command == "propose":
+                    packet = evolution.generate_proposal_packet(
+                        conn,
+                        config,
+                        args.proposal_id,
+                        target_repo=args.target_repo,
+                        mirror_db_path=mirror_path,
+                        now=int(now_fn()),
+                    )
+                    _emit(packet)
+                    return 0
+                if args.evolve_command == "apply":
+                    result = evolution.apply_proposal(
+                        conn,
+                        config,
+                        args.proposal_id,
+                        target_repo=args.target_repo,
+                        authorize=args.authorize,
+                        live_selector=args.live_selector,
+                        decision_file=args.decision_file,
+                        catalog_path=args.catalog,
+                        readiness_path=args.readiness,
+                        mirror_db_path=mirror_path,
+                        now_fn=now_fn,
+                    )
+                    _emit(result)
+                    return _exit_code_for_state(result["status"])
+                if args.evolve_command == "dismiss":
+                    updated = evolution.dismiss_proposal(conn, args.proposal_id, reason=args.reason, now=int(now_fn()))
+                    _emit(updated)
+                    return 0
+
             if args.command == "verify-push":
                 result = sm.verify_push(
                     conn,
@@ -637,7 +717,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 )
                 _emit(result)
                 return 0 if result["passed"] else 1
-    except (sm.RunnerError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
+    except (sm.RunnerError, evolution.EvolutionError, store.StoreError, ValueError, OSError, sqlite3.Error) as exc:
         _emit({"schema_version": 1, "tool_version": __version__, "status": "error", "error": str(exc)})
         return 2
     return 2

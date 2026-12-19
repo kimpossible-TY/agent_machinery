@@ -556,7 +556,7 @@ class DeliverLoopTests(unittest.TestCase):
                 self.assertIsNone(rec["GITHUB_TOKEN"])
                 self.assertTrue(rec["GH_CONFIG_DIR"].endswith("empty-gh-config"))
 
-    def test_deliver_deep_review_fail_triggers_internal_fix_loop_push_reverify(self):
+    def test_deliver_deep_review_fail_triggers_internal_fix_loop_push_reverify_and_records_friction(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             gh = FakeGitHubFixture(root)
@@ -596,6 +596,20 @@ class DeliverLoopTests(unittest.TestCase):
             for rec in env_records:
                 self.assertIsNone(rec["GH_TOKEN"])
                 self.assertIsNone(rec["GITHUB_TOKEN"])
+
+            # Phase 2 automatically recorded deep_review_blocker observation
+            with closing(store.connect(db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT kind, target_surface, signature_key, pr_number FROM friction_observations WHERE run_id = ?",
+                    (out["run_id"],),
+                ).fetchall()
+            self.assertTrue(any(
+                r["kind"] == "deep_review_blocker"
+                and r["target_surface"] == "repo-invariant"
+                and "schema-contract-mismatch" in r["signature_key"]
+                and r["pr_number"] == 14
+                for r in rows
+            ))
 
     def test_deliver_pauses_before_push_on_unapproved_control_plane_edit(self):
         with tempfile.TemporaryDirectory() as td:

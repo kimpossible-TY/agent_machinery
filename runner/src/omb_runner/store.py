@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import harness_capture, work_items
+from . import evolution, harness_capture, work_items
 from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
 
@@ -253,7 +253,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
     _migrate_schema(conn)
     return conn
 
@@ -390,6 +390,15 @@ def create_run(
         )
         harness_capture.created(conn, run_id, context, ts, canonical_repo_root, base_sha,
                                 authorized=authorized, max_retries=max_retries, task=task_id, plan=plan_id)
+        if proposal := context.get("evolution_proposal_id"):
+            claimed = conn.execute("""
+                UPDATE evolution_proposals SET status='approved',delivery_run_id=?,updated_at=?
+                WHERE proposal_id=? AND status IN ('ready','approved')
+                  AND (delivery_run_id IS NULL OR delivery_run_id IN (
+                      SELECT run_id FROM runs WHERE state IN ('FAILED','CANCELLED','BLOCKED')))
+            """, (run_id, ts, proposal))
+            if not claimed.rowcount:
+                raise StoreError("proposal_not_available")
         if work_item_id is not None:
             link_work_item(conn, work_item_id, run_id, now=ts)
     return load_run(conn, run_id)
@@ -681,6 +690,9 @@ def commit_step(
                 work_items.record_results(conn, run_id, new_current_sha, records, results, previous, ts)
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+        if next_state == "DONE" and context.get("evolution_proposal_id"):
+            conn.execute("UPDATE evolution_proposals SET status='delivered', updated_at=? "
+                         "WHERE delivery_run_id=? AND proposal_id=?", (ts, run_id, context["evolution_proposal_id"]))
 
     return load_run(conn, run_id)
 
