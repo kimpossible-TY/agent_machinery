@@ -28,7 +28,7 @@ def effective_agent_cost(
         p_in = float(entry["prompt_per_1m"])
         p_out = float(entry["completion_per_1m"])
         p_cr = float(entry.get("cache_read_per_1m", p_in))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not all(math.isfinite(x) and x >= 0.0 for x in (p_in, p_out, p_cr)):
         return None

@@ -161,6 +161,29 @@ class MergeGuiTest(unittest.TestCase):
         (self.folder / "artifact-id").write_text("sha256:" + "c" * 64)
         self.assertEqual(self.blocked(self.sha), "gui_artifact_id_mismatch")
 
+    def test_mirror_cannot_supply_its_own_trust_anchor(self):
+        from omb_runner import merge_gui
+        from omb_runner.config import RunnerConfig
+
+        self.sign(self.report)
+        trust = self.state.parent / "local"
+        (trust / "merge-gui").mkdir(parents=True)
+        spec = dict(role="dogfood-eater", strategy="gui-external", acceptance_plan_path="plan.json")
+        def verify():
+            checks = merge_gui.check(None, RunnerConfig.from_env(state_dir=self.state), str(self.repo),
+                                     dict(base_sha=self.base_sha, candidate_sha=self.sha), {}, [spec],
+                                     trusted_state_dir=trust)
+            return checks["dogfood-eater"]
+
+        self.assertEqual(verify()["reason"], "missing_gui_evidence")
+        signers = (self.state / "merge-gui/allowed_signers").read_text()
+        (trust / "merge-gui/allowed_signers").write_text(signers.replace("dogfood-eater", "other"))
+        self.assertEqual(verify()["reason"], "untrusted_gui_evidence")
+        (trust / "merge-gui/allowed_signers").write_text(signers)
+        self.assertEqual(verify()["verdict"], "pass")
+        spec["runner_gui_profile"] = "test"
+        self.assertEqual(verify()["reason"], "untrusted_gui_mirror")
+
     def test_signed_but_incomplete_or_wrong(self):
         row = self.report["cases"][0]
         for change in [dict(unverified_items=["open"]), dict(verdict="fail"), dict(evidence_verified=False), dict(revision="a"*40),

@@ -9,6 +9,27 @@ from omb_runner import store
 
 
 class StoreTests(unittest.TestCase):
+    def test_non_utf8_git_path_survives_sqlite_checkpoint(self):
+        import os
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        context = {"verifier_substeps": {"code-review-deep": {
+            "review_identity": ["base", "head", bad]}}}
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "state" / "runner.sqlite3"
+            with closing(store.connect(db_path)) as conn:
+                store.create_run(
+                    conn, run_id="run-bad", plan_id="plan-1", task_id="t1",
+                    repo_root=directory, base_sha="abc123", context=context,
+                    authorized=True, now=1000,
+                )
+                store.commit_step(conn, "run-bad", next_state="PLAN_VALIDATED",
+                                  reason="ok", context=context, now=1002)
+                loaded = store.load_run(conn, "run-bad")
+                identity = loaded["context"]["verifier_substeps"]["code-review-deep"]["review_identity"]
+                self.assertEqual(identity[2], bad)
+                self.assertEqual(os.fsencode(identity[2]), b"bad-\xff.py")
+
     def test_db_permissions_and_atomic_transitions(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "state" / "runner.sqlite3"

@@ -106,6 +106,7 @@ class PublicPortabilityTests(unittest.TestCase):
             mock.patch("omb_runner.integrations.os.access", return_value=True),
         ):
             self.assertEqual(_resolve_shell_command("echo hi"), ["/bin/zsh", "-lc", "echo hi"])
+            self.assertEqual(_resolve_shell_command("echo hi", login=False), ["/bin/zsh", "-c", "echo hi"])
 
         with (
             mock.patch("omb_runner.integrations.os.path.isfile", side_effect=lambda p: p == "/bin/bash"),
@@ -118,6 +119,15 @@ class PublicPortabilityTests(unittest.TestCase):
             mock.patch("omb_runner.integrations.os.access", return_value=False),
         ):
             self.assertEqual(_resolve_shell_command("echo hi"), ["/bin/sh", "-c", "echo hi"])
+
+    def test_isolated_command_waits_for_background_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "out"
+            for posix in (True, False):
+                result = run_verification_command("(sleep 0.15 && echo final) &", repo_root=root,
+                                                  log_path=log, timeout_sec=5, posix_shell=posix)
+                self.assertEqual(result, (0, False))
+                self.assertEqual(log.read_text().strip(), "final")
 
     def test_run_verification_command_executes_portably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

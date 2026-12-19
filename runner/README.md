@@ -1,5 +1,14 @@
 # omb-runner 0.6.0
 
+새 실행과 상태 전이는 기존 SQLite DB에 [Harness 기록 v1](HARNESS_DATA.md)으로 함께 저장합니다.
+`runner/bin/harness-data --db runner/state/runner.sqlite3 status`로 수집 범위를 확인할 수 있습니다.
+사후 평가와 PM 목표 도달, 실행 종료는 각각 별도 이벤트입니다.
+[과거 이력 복원과 품질 점검](HARNESS_HISTORY.md)은 `harness-data --db DB backfill`에서 지원합니다.
+심층 코드 리뷰는 [회차·시도별 사용량과 Finder Shadow 비교](REVIEW_DATA.md)를
+`runner/bin/harness-data --db runner/state/runner.sqlite3 reviews`로 조회합니다.
+회차 수집은 기본으로 켜져 있고, 순위 비교는 `OMB_FINDER_SHADOW=1`로 선택합니다.
+두 기능 모두 실제 검토 순서와 전체 검토 의무를 유지합니다.
+
 ### 작업 목록에 표시할 한글 문구
 
 Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)과 `display_summary`(한글 포함 200자 이내 한 줄)를 작성합니다. v1은 두 필드를 함께 생략할 수 있습니다. 실행 전 작업 등록 시 `work-item register`에도 `--plan PLAN --task-id TASK`를 추가할 수 있습니다. 기존 등록 인수는 유지합니다. `start`와 독립 `review`에 `--plan PLAN --task-id TASK`를 전달합니다. 등록된 `work_item_id`를 함께 사용하면 최초 문구를 저장하며 이후 ID만 넘기는 검토도 이를 상속합니다. 같은 작업에 서로 다른 문구를 주면 실행을 만들지 않습니다. `status --run-id`, `work-item status --id`, `work-item list`로 문구를 조회합니다. 표시 문구에 프롬프트, 경로, 인증 정보는 적지 않습니다.
@@ -9,11 +18,12 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
 - **외부 의존성 0개 / 상주 서버 없음**: Python 3.11+ 표준 라이브러리만으로 동작하며, 1회성 실행 후 SQLite WAL에 체크포인트를 커밋하고 종료합니다.
 - **거짓 완료 차단 (Fail-Closed Gating)**: `EXECUTING → DONE` 전이를 코드로 금지하며, 독립 검수(`VERIFYING`)와 `GATING`(`omb-common repo-status`, `verify-files`, `test-log`, `acceptance-check`, `pm-packet`, 저장소 불변식 및 `verification` 명령)을 모두 통과해야 `DONE`이 됩니다.
   - `--require-clean-commit` 또는 저장소 프로필의 `"require_clean_commit": true`를 설정하면 워커가 `write_paths`를 커밋해 `dirty=false`이고 `current_sha != base_sha`인 새 커밋을 생성해야 `GATING`을 통과합니다(커밋 바이트 일치 `verify-files` 및 `verify-push` 연결 보장).
+  - 시작 커밋부터 현재 HEAD까지의 변경과 미커밋 변경에 모두 `write_paths`를 적용합니다. 이름 변경은 이전 경로와 새 경로를 각각 검사합니다. 디렉터리와 `.`은 실제 변경 파일로 펼쳐 비교하고 삭제한 경로가 작업 트리에도 없는지 확인합니다.
   - `test-log`는 Python `unittest`뿐 아니라 단일 실행 `vitest` 및 `node --test` 명령에도 적용되어 0건/전부 skip/잘림/복수 요약 통과를 차단합니다.
-- **브랜치 전체 통합 검수 & 무손실 Diff 전달 (0.6.0)**:
+- **브랜치 전체 통합 검수와 패치 스냅샷 (0.6.0)**:
   - `omb-runner start --review-base <REF>` 또는 별도 `plan.json` 없는 읽기 전용 `omb-runner review --repo <PATH> --base <REF>`로 단일 커밋이 아닌 **전체 브랜치 누적 diff(`merge-base..HEAD`)**를 기준으로 `code-review-deep` / `code-test-isolated`를 실행할 수 있습니다.
   - 등록된 PM 작업의 `work_item_id`를 Planner task에 넣으면 `start`가 해당 실행을 작업에 연결합니다. 독립 리뷰에는 `review --repo <PATH> --plan <PLAN> --task-id <TASK>`로 같은 task를 지정하거나 `--work-item-id <ID>`를 전달합니다. 리뷰의 기준 브랜치와 검증 옵션은 기존 방식으로 지정합니다. 두 출처의 ID가 다르면 실행 전에 오류를 반환합니다. ID를 생략하면 실행은 작업 연결 없이 기록됩니다.
-  - `logs/code-review-diff.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
+  - `logs/code-review-diff-<역할과 기준 SHA의 해시>-<패치 해시>.patch`는 최대 2 MiB, 인라인 발췌는 24 KiB입니다. 미추적 파일은 파일별 최대 64 KiB까지 담습니다. 잘림 경고와 별도 전체 경로 목록을 확인하고 원본 파일까지 직접 검토합니다.
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
@@ -299,21 +309,48 @@ omb-runner review --repo "$repo" --base origin/main --stage pr
 파일럿에서 검수 역할별 모델 선택은 model-selector에 위임합니다.
 검수 명세의 `selection`에는 `required_tools`와 `allowed_tiers`를 지정합니다.
 병합 deep review에는 동일한 형식의 `merge_review_selection`을 사용합니다.
-selector는 카탈로그의 역할별 후보 목록에 기존 OpenGateway 가격 순위와 가용성을 적용한 뒤
-허용 등급과 도구 조건을 충족하는 후보만 반환합니다. 사용 가능한 후보가 없으면 대기 또는
-차단되며, 실제 호출 프로필은 실행 이력에서 확인할 수 있습니다. 기존 고정 프로필 명세도 지원합니다.
+Selector는 역할과 가용성, 허용 등급, 도구를 확인하고 [분야별 배정표](../model-selector/docs/MODEL_CANDIDATES.md)에 따라 후보를 정렬합니다.
+작업의 `routing_intent`가 검수에도 전달됩니다. 단독 검수에서는 `--routing-intent math`처럼
+분야를 지정하거나 `--plan`과 `--task-id`로 작업을 연결할 수 있습니다. 분야가 없으면
+Selector가 `--goal` 또는 계획에 적힌 작업 목표에서 분야를 추론합니다. 자동 생성된 파일 목록은
+추론에 쓰지 않습니다. 보호된 병합 후보는 기준 커밋의 정책을 따르며 분야 재지정을 허용하지 않습니다.
 
-EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다.
+기본 카탈로그에서 고정 프로필이나 별도 제약이 없는 일반 검수, 격리 테스트 및 EGM은
+Tier 2·3을 사용하고, 심층 코드 리뷰는 Tier 3을 사용합니다. 저장소에서 명시한
+`selection`은 재시도에도 그대로 유지합니다. 후보가 소진되면 대기하거나 차단합니다.
+`status --history`의 `verifier_selections`에는 후보 순서가, 실행 이력에는 실제 호출한
+프로필이 기록됩니다.
+
+| 단계 | 기본 배정 |
+| --- | --- |
+| 일반 테스트 및 문서 감사 | Ember |
+| 격리 테스트 및 일반 코드 리뷰 | DeepSeek Eco |
+| EGM 이해도·스타일 | Ember |
+| EGM 전체 방향·구조 | Neon |
+| EGM 설계 | Sol |
+| EGM 구현 준비·코드 대조 | DeepSeek Eco, 수학은 Sol |
+| 심층 코드 리뷰의 정확성·회귀 / 설계·중복 | Finder 1은 Sol, Finder 2는 Neon |
+| EGM 및 심층 코드 리뷰 종합 판정 | 기본 Sol, 분석·GUI는 Neon |
+
+수학 작업의 테스트와 일반 검수는 Sol을 우선합니다. 구현자를 아는 경우 일반 검수와
+종합 판정에는 다른 모델 계열을 우선합니다. 각 Finder와 EGM 렌즈는 독립적인
+컨텍스트에서 실행합니다. 두 Finder가 모두 지적과 미검증 항목 없이 통과하고
+diff가 잘리지 않았을 때만 심층 코드 리뷰의 종합 호출을 생략할 수 있습니다.
+
+EGM 검수 명세의 `lens_profiles`로 렌즈와 종합 검수의 모델을 지정할 수 있습니다. `selection`을 함께 지정하면 고정하지 않은 단계만 Selector에 위임합니다. 역할 전체를 고정하는 `profile`과 `selection`은 함께 쓸 수 없습니다.
+`selection`을 명시하면 고정 렌즈도 해당 역할의 후보 목록에 속하고 허용 등급과 필수 도구 조건을 충족해야 합니다.
+카탈로그가 자동으로 추가한 기본 `selection`은 고정하지 않은 단계에만 적용됩니다.
+고정 렌즈의 로컬 가용성, 모델 일치 여부와 쿼터는 두 경우 모두 확인합니다.
 아래 명세에서 `comprehension`과 `synth`는 역할의 기본 프로필을 사용합니다.
 
 ```json
 {
   "role": "docs-auditor",
   "strategy": "egm-docs",
-  "profile": "opencode-deepseek-ultrafast",
+  "profile": "opencode-deepseek-eco",
   "target_files": ["docs/design.md"],
   "lenses": ["comprehension", "codebase-details"],
-  "lens_profiles": {"codebase-details": "codex-sol"}
+  "lens_profiles": {"codebase-details": "codex-sol-62"}
 }
 ```
 
@@ -321,6 +358,7 @@ OpenCode의 `codebase-details` 렌즈는 기본 CLI 마감에 도달하면 부�
 검수 대상 SHA가 일치하고 근거와 파일 위치가 포함된 Blocker 또는 Major 지적을 담은 최종 `fail`
 판정이 있고 필수 하위 작업 지정이 없으면, 이를 로그에 먼저 저장한 뒤 독립 CLI 프로세스 그룹을 종료합니다.
 `codebase_required_jobs`에 필수 하위 작업의 설명을 문자열 배열로 지정할 수 있습니다.
+정상 종료 시에도 OpenCode의 상위 세션을 메모리로 내보내 지정한 하위 작업이 최종 보고 전에 성공했는지 확인합니다. 세션을 내보낼 수 없거나 완료 근거가 없으면 해당 검수를 통과시키지 않습니다.
 그 작업을 실제로 시작했고 마감 시 기다리고 있으면 최대 120초를 한 번 추가합니다.
 마감까지 판정을 확정하지 못하면 기존 지적을 보존하고 검수를 `unverified`로 기록합니다.
 
@@ -375,6 +413,62 @@ runner 프로세스와 후보 테스트가 호스트의 자격 증명을 공유�
 deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`를 끕니다.
 일반 push의 `verify-push`와 GitHub의 병합 정책은 각각 실행됩니다.
 
+#### GitHub PR 검토와 수정 (`deliver`)
+
+GitHub에 로그인한 저장소 소유자가 같은 저장소에 작성한 열린 PR만 지원합니다.
+초안은 제외합니다. `--repo`는 저장소 최상위 디렉터리이며 `origin`에는 인증 정보를
+넣지 않습니다. `--preview-policy`는 PR과 Git 객체를 읽어 기준 커밋의 정책을
+표시합니다. 검토 실행이나 상태 게시를 시작하지 않습니다.
+
+```sh
+omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" --preview-policy
+omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
+  --no-fix --max-base-resyncs 0 --authorize
+```
+
+- 위 예는 브랜치를 수정하지 않고 병합 후보를 검수해 `omb-runner/merge`를 게시합니다.
+  기준 브랜치 동기화가 필요하면 차단합니다. `--no-fix`와 `--max-retries 0`은 수정 횟수만
+  제한합니다. 쿼터 대기, 대체 실행, 실제 요금의 상한은 보장하지 않습니다.
+- `--authorize` 없이 실행하거나 `--dry-run`을 지정하면 승인 대기합니다. 동일 DB에 같은
+  PR의 진행·대기 실행이 있으면 해당 ID를 먼저 확인합니다. `resume --run-id ID` 또는
+  `approve --run-id ID --run-now`에 **같은 상태 디렉터리와 DB**를 지정합니다.
+  `--no-publish-status`는 게시를 생략합니다. 자동 병합은 기본 꺼짐이며 게시를 활성화한
+  실행에서만 `--auto-merge squash|merge|rebase`로 요청할 수 있습니다.
+- 수정을 허용하면 기준 브랜치를 PR 브랜치로 병합할 수 있습니다. 검수 실패 시
+  `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
+  동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
+  게이트 관련 파일이나 보호 명세가 바뀌면 지문과 SHA를 확인해 승인합니다.
+  검토·게시 단계는 새 후보에 대해 처음부터 진행합니다. 수정 재시도 기본값은 2회입니다.
+- 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치해야 성공을 게시합니다.
+  `publication_uncertain`이면 GitHub 상태와 병합 여부를 먼저 확인합니다. 게시 승인을
+  재개하면 현재 후보와 증거를 다시 확인하고 같은 실행의 최신 상태가 이미 있으면 건너뜁니다.
+  `DONE`과 `gate_summary.passed`, `deliver_publication`의 SHA, 게시 및 병합 여부를 따로 확인합니다.
+- 신뢰한 실행기, 카탈로그, 상태 디렉터리는 후보 checkout 밖에 둡니다. 인증 Git 전송은
+  `deliver/objects`에서만 합니다. 검증·수정 checkout은 각각 별도 Git 설정과 인덱스를
+  사용합니다. GitHub 환경 변수를 제거하고 `gh` 설정 경로를 격리합니다. 같은 OS 사용자로
+  실행하는 코드는 홈 디렉터리나 키체인에 접근할 수 있으므로 후보 테스트는 격리 환경에서
+  실행해야 합니다. 종료 시 깨끗한 등록 checkout만 정리합니다. `deliver/ID/branch-rw`에
+  미게시 커밋이나 변경이 남았다면 보존 여부를 확인한 뒤 정리합니다.
+
+#### 반복 작업 개선 제안 (`evolve`)
+
+종료한 실행에서 반복 명령의 연산 종류, 검수 결함 분류, 수리 시 등급 상승을 로컬에
+집계합니다. `evolve status`는 제안을 갱신하며, `--mirror-db FILE`을 명시한 경우에만
+읽기 전용 미러도 사용합니다. 중복 실행을 제거합니다. `total_wasted_tokens`는 보고된
+재시도 입출력 토큰의 하한입니다. 누락이 있어도 합계가 0일 수 있습니다.
+
+```sh
+omb-runner evolve status --surface common-tools
+omb-runner evolve propose --proposal-id "$id" --target-repo "$repo"
+omb-runner evolve apply --proposal-id "$id" --target-repo "$repo" --authorize
+```
+
+`evolution/ID/`의 계획과 예시를 먼저 확인합니다. `ready` 제안만 새로 승인할 수 있으며
+승인한 작업은 `omb-evolve/…` 브랜치와 고유 worktree에서 일반 `start` 절차를 거칩니다.
+진행 중인 실행은 ID로 재개합니다. `delivered`는 그 작업이 `DONE`에 도달했음을 뜻합니다.
+원격 게시와 정책 적용은 별도입니다. 제안을 기각하려면 `evolve dismiss --proposal-id ID
+--reason REASON`을 사용합니다.
+
 #### GUI 인수가 필요한 병합 후보
 
 기준 커밋의 `verification_policy.stages.merge.rules`에 해당 작업의 경로와 필수 역할을
@@ -405,7 +499,8 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 이미 기준 커밋에 정책이 있으면 등록으로 덮어쓸 수 없습니다. 기준이 바뀌면 등록은 만료됩니다.
 
 **별도 Runner 검수**를 사용하는 Lagrangian은 위 `gui-external` 역할에
-`"runner_gui_profile": "agy-hydrogen-high"`를 지정합니다. 이 경우 서명 키를 사용하지 않습니다.
+검수 프로필을 기준 정책에 고정합니다. 아래는 `"runner_gui_profile": "agy-neon-high"`를
+지정한 예입니다. 이 경우 서명 키를 사용하지 않습니다.
 신뢰된 운영 환경에서 기준 정책의 계획을 추출하고 후보 빌드의 실제 엔진 파일을 지정합니다.
 후보 코드와 테스트에서 운영 DB, 검수 기록, 등록 디렉터리를 수정할 수 없도록 격리합니다.
 검수 프로필과 카탈로그, GUI 도구는 검수 담당자가 관리합니다.
@@ -414,7 +509,7 @@ deep review를 줄이려면 해당 저장소의 `require_branch_review_on_push`�
 git -C "$checkout" show "$policy_commit:.github/acceptance/paged-reader.json" > "$plan"
 omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$base_sha" \
   --run-id "$review_id" --verify-gui-background --gui-backend cua \
-  --profile agy-hydrogen-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
+  --profile agy-neon-high --acceptance-plan "$plan" --gui-artifact-path "$engine"
 ```
 
 실제 제공 중인 엔진과 빌드 해시가 일치하는지 확인한 뒤 검수 담당자가
@@ -522,6 +617,8 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 
 `--verify-spec`의 `strategy` 또는 CLI 단축 플래그로 다음 전략을 실행하며, 산출물은 `$STATE_DIR/runs/<run_id>/reports/`에 저장됩니다.
 
+심층 코드 리뷰·격리 테스트·EGM 문서 검수는 각 역할의 원본을 `reports/snapshots/` 아래에 따로 보관합니다. 전략별 공용 경로에는 기본 역할(각각 `code-reviewer`, `code-tester`, `docs-auditor`)이 기록하고, 기본 역할이 없으면 선언 순서상 해당 전략의 첫 역할이 기록합니다.
+
 - **`code-review-deep` (`--verify-deep-code`)**: fresh-context 병렬 Finder 2개(`finder1` 정확성·회귀, `finder2` 재사용·설계 + 선택적 참고용 `jscpd`)를 독립 실행한 뒤 부모 `synthesizer`가 중복 제거·최종 판정합니다. 결과를 `reports/code-review-deep.md`(`review_status=complete|incomplete`)에 기록하며, Finder/Synthesizer 누락 시 `pass` 처리하지 않습니다(`unverified` → 실패/차단).
 - **`code-test-isolated` (`--verify-code-test`, 선택적 `--test-cmd`, `--copy-ignored-path`)**: 임시 `git worktree`에 현재 작업 상태(미커밋 변경 및 `--copy-ignored-path`/`copy_ignored_paths`로 지정한 사전 빌드 바이너리 포함)를 복제한 뒤 fresh-context 테스터 CLI로 사용자 기대 결과·경계·회귀 테스트를 `test/**`/`tests/**` 아래에 작성·실행합니다. 실행 전후 SHA-256 스냅샷으로 **제품 소스 및 복사된 바이너리 무변경을 물리적으로 강제**하고(`tester_modified_product_source` 시 즉시 `unverified` 실격), `omb-runner`가 테스트 명령을 독립 재실행(`unittest`/`vitest`/`node --test`는 `omb-common test-log`로 0건·전부 skip·잘림 차단)합니다. 결과는 `reports/code-test-report.md`와 `git apply` 가능한 `reports/code-tester-tests.patch`(새 패치가 없는 재시도 시 이전 패치 제거)로 보존하고 worktree는 항상 정리해 본 저장소를 오염시키지 않습니다.
 - **`egm-docs` (`--verify-egm-docs <REL_PATH>`, `--egm-preset light|feature_spec|implementation|full`)**: `OMB_EGM_PLUGIN_ROOT` 지정 경로에서 공식 페르소나와 표준을 읽습니다. 미지정 시 `~/.codex/plugins/cache/openai-curated-remote/egm/` 아래 0.1.1, 0.2.0 순으로 탐색합니다. 해당 파일을 로드해 stateless Goldfish 렌즈로 병렬 감사하고 `reports/comprehension_report.md`, `reports/goldfish_review_report.md`를 생성합니다. `comprehension` 렌즈는 문서 표준·보조 컨텍스트·목표를 엄격히 격리하며, 렌즈 실패 시 1회 재시도 후 `not run`이면 `verdict="unverified"`로 기록합니다.
@@ -550,7 +647,7 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 cd "$AGENT_MACHINERY_ROOT/model-selector"
 PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
   --readiness .state/readiness.local.json \
-  --event set-availability --profile codex-sol \
+  --event set-availability --profile codex-sol-62 \
   --availability available --verified-by operator
 ```
 
@@ -616,3 +713,14 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 소급 반영에는 깨끗한 후보의 preflight, 실제 시도와 해당 SHA의 검증 결과가 필요합니다.
 각 역할의 검수 전후에 같은 커밋과 깨끗한 작업 트리를 확인합니다. 구버전 실행에
 저장소 확인 기록이 없으면 기존 preflight를 사용하며, 명시적인 확인 실패는 재연결해도 반영하지 않습니다.
+
+### 격리 테스트의 XML 출력
+
+`code-test-isolated` 명세에 `"report_paths": ["reports/junit.xml"]`처럼
+테스트 명령이 생성할 XML 파일의 상대 경로를 지정할 수 있습니다.
+Git이 무시하고 재실행 전까지 존재하지 않던 일반 파일만 허용합니다.
+테스트 경로, 기존 제품 파일, 복사한 입력, 실행 파일과 심볼릭 링크는 제외할 수 없습니다.
+
+보호된 병합의 자동 검수는 `fallback_only` 경로를 제외합니다. 일반 후보가 모두
+쿼터 대기 중이면 가장 이른 복구 시각에 다시 확인하고, 적격 후보가 없으면 차단합니다.
+이 제한은 명시적 프로필 고정이나 일반 작업 배정의 대체 순서를 변경하지 않습니다.

@@ -140,11 +140,14 @@ class ReaderStudioTest(unittest.TestCase):
 
         self.run_for("review", A)
         self.result("review", "code", A)
+        import hashlib
+        empty = hashlib.sha256(b"").hexdigest()
         clean = (0, {"result": {"head": A, "dirty": False}}, "")
         for name, after in [
             ("dirty", (0, {"result": {"head": A, "dirty": True}}, "")),
             ("moved", (0, {"result": {"head": B, "dirty": False}}, "")),
             ("unknown", (1, None, "status failed")),
+            ("hidden", clean),
             ("clean", clean),
         ]:
             self.run_for(name, A)
@@ -152,11 +155,11 @@ class ReaderStudioTest(unittest.TestCase):
                 run = store.load_run(conn, name)
                 run["context"].update(task_snapshot={}, work_item_verified_checkout=A,
                                       verification_preflight={"candidate_sha": A, "dirty": False,
-                                                              "fingerprint": "fixture"},
+                                                              "fingerprint": empty},
                                       verification_policy={},
                                       verification_specs=[dict(role="gui", strategy="gui-background",
                                                                read_only=False, resources=[])])
-                with (patch.object(state_machine, "_policy_snapshot", return_value="fixture"),
+                with (patch.object(state_machine, "_policy_snapshot", side_effect=[empty, empty, "hidden" if name == "hidden" else empty]),
                       patch.object(state_machine.integrations, "repo_status", side_effect=[clean, after]),
                       patch.object(state_machine.verifiers, "run_specialized_verifier", verify)):
                     state_machine._handle_verifying(conn, RunnerConfig(), run, lambda: 12)

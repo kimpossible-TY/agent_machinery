@@ -4,6 +4,11 @@ Standalone pure-Python (`python3 -B` stdlib) + SQLite WAL deterministic state ma
 
 Installed on `PATH` at `~/.local/bin/math-runner` → `$AGENT_MACHINERY_ROOT/math-runner/bin/math-runner`.
 
+Stateful runs record [Harness events v1](../runner/HARNESS_DATA.md) in the Math Runner SQLite database.
+From the repository root, use `runner/bin/harness-data --db math-runner/state/math_runner.sqlite3 status`
+to check collection coverage. Read-only `gate` and `review` commands do not emit run events.
+For runs predating instrumentation, see [historical snapshots and quality checks](../runner/HARNESS_HISTORY.md).
+
 Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes:
 - Zero `task-planner` `plan.json` boilerplate, zero git worktree overhead, zero software-engineering personas, zero resident daemon.
 - Orchestrates all three math verification engines directly:
@@ -75,7 +80,9 @@ math-runner run <file.typ> \
 - **Without `--prompt` / `--prompt-file`**: starts directly at `GATING` on existing `<file.typ>` and routes repairs through `ARCHITECT_REWRITE` (`expand_structure`) or `SCOPED_FIX_LOOP` (`patch_local`) via `aci.py` if defects are found.
 - **Routing**:
   - Direct local CLI mode for interactive sessions: `--cli codex|agy|opencode [--model <id>]`
-  - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or default catalog+readiness fallback order (`codex-sol` → `agy-neon-high` → `opencode-neon-high` → `agy-hydrogen-high` → `opencode-deepseek`), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
+  - Automatic catalog runs refresh their candidates on resume so recovered providers can rejoin. Older catalogless runs using the implicit Sol 6.1 default migrate to Sol 6.2 with a fresh session. Explicit CLI and profile choices retain their own routing rules. For older Selector runs missing the original tier and fallback authorization, request a new assignment before dispatch. Readiness files must pass Model Selector validation, including owner-only file permissions.
+  - The local catalog sets `require_verified_math_profiles` so only available routes enter the deterministic math queue. Use `codex-sol-62` or `codex-sol-62-deep` for Sol 6.2.
+  - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or the catalog’s `routing_preferences.math` order (Sol 6.2 → Neon → DeepSeek Eco → Ember, with verified paid fallback profiles last), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
 
 ### 3. Lifecycle Management
 

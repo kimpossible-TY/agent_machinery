@@ -7,9 +7,11 @@ import shlex
 import sys
 
 from ..config import RunnerConfig
+from .common import _matches_revision, report_directory, review_fingerprint
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
+from ..catalog_schema import EGM_LENSES, supports_step
 
 def _pkg():
     return sys.modules[__package__]
@@ -18,15 +20,7 @@ EGM_PRESETS: dict[str, list[str]] = {
     "light": ["comprehension", "codebase-details"],
     "feature_spec": ["zoom-out", "comprehension", "design", "structural", "style"],
     "implementation": ["comprehension", "implementation-readiness", "codebase-details", "style"],
-    "full": [
-        "zoom-out",
-        "comprehension",
-        "design",
-        "structural",
-        "style",
-        "implementation-readiness",
-        "codebase-details",
-    ],
+    "full": list(EGM_LENSES),
 }
 
 EGM_LENS_MAP: dict[str, tuple[str, str | None]] = {
@@ -90,6 +84,13 @@ def _discover_egm_context(repo: Path, target_paths: list[Path], explicit_ctx: li
                 seen[str(resolved)] = resolved
     return [seen[k] for k in sorted(seen)]
 
+def pending_egm_steps(spec, sub):
+    lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
+    settled = set(sub.get("lenses", {})) | set(sub.get("not_run", []))
+    pending = [lens for lens in lenses if lens not in settled]
+    return pending or ([] if sub.get("not_run") else ["synth"])
+
+
 def _run_egm_docs(
     conn,
     config: RunnerConfig,
@@ -105,7 +106,7 @@ def _run_egm_docs(
     role = spec["role"]
     repo = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
-    egm_report_dir = run_dir / "reports" / "egm"
+    egm_report_dir = report_directory(run_dir, run, spec) / "egm"
     egm_report_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     comp_report_path = egm_report_dir / "comprehension_report.md"
     final_report_path = egm_report_dir / "goldfish_review_report.md"
@@ -125,61 +126,105 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return [], "done", None
 
-    target_paths: list[Path] = []
-    for rel in spec["target_files"]:
-        resolved = _pkg()._resolve_repo_relative_file(repo, rel)
-        if resolved is None:
-            results = dict(ctx.get("verification_results") or {})
-            results[role] = {
-                "role": role,
-                "verdict": "unverified",
-                "findings": [f"invalid or missing EGM target file: {rel}"],
-                "checked_sha": run["current_sha"],
-                "evidence": [],
-                "unverified_items": [f"egm_target_missing:{rel}"],
-                "next_action": "fix target_files path",
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
-        target_paths.append(resolved)
-
     lenses = spec.get("lenses") or EGM_PRESETS[spec.get("preset", "light")]
-    goldfish_ctx_paths = _pkg()._discover_egm_context(
-        repo,
-        target_paths,
-        spec.get("goldfish_context", []),
-        ctx["task_snapshot"].get("read_paths", []),
-    )
+    template_names = {name for lens in lenses for name in EGM_LENS_MAP[lens] if name}
+    template_names.add("agents/synthesizer.md")
 
-    substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {"lenses": {}, "lens_retries": {}, "not_run": []})
-    lenses_done = dict(sub.get("lenses") or {})
-    lens_retries = dict(sub.get("lens_retries") or {})
-    not_run = list(sub.get("not_run") or [])
-    partial_lenses = dict(sub.get("partial_lenses") or {})
-    deadline_failure = None
+    def resolve_targets():
+        return [_pkg()._resolve_repo_relative_file(repo, rel) for rel in spec["target_files"]]
 
-    uncompleted = [l for l in lenses if l not in lenses_done and l not in not_run]
-    attempt_records: list[_pkg().store.AttemptRecord] = []
+    def read_inputs():
+        targets = resolve_targets()
+        if None in targets:
+            return None, [], [], {}
+        try:
+            context = _pkg()._discover_egm_context(
+                repo, targets, spec.get("goldfish_context", []), ctx["task_snapshot"].get("read_paths", []))
+            files = [(str(path), _pkg().integrations.sha256_file(path)) for path in [*targets, *context]]
+            tree = review_fingerprint(run, run_dir, config)
+            if tree is None:
+                return None, [], [], {}
+            templates = {name: (egm_root / name).read_text(encoding="utf-8", errors="replace")
+                         for name in template_names}
+            identity = [run["current_sha"], spec, files, tree, templates]
+            return _pkg().integrations.canonical_digest(identity), targets, context, templates
+        except (OSError, UnicodeError):
+            return None, [], [], {}
+
+    def invalid_inputs(records):
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["EGM input changed, missing or unreadable"],
+            "evidence": [], "unverified_items": list(spec["target_files"]),
+            "next_action": "check target files and re-run EGM review",
+        }
+        return records, "done", None
+
     lens_profiles = spec.get("lens_profiles", {})
 
+    def lens_candidate(lens):
+        return pick_candidate_fn(ctx, {**spec, "substep": lens, "profile": lens_profiles.get(lens, spec.get("profile"))})
+
+    substeps = dict(ctx.get("verifier_substeps") or {})
+    sub = dict(substeps.get(role) or {})
+    scheduled_steps = set(pending_egm_steps(spec, sub))
+    sub["lenses"] = {name: report for name, report in (sub.get("lenses") or {}).items()
+                     if _matches_revision(report, run, ctx)}
+    substeps[role] = sub
+    ctx["verifier_substeps"] = substeps
+    def needs_selection_refresh():
+        reopened = set(pending_egm_steps(spec, sub)) - scheduled_steps
+        return "selection" in spec and bool(reopened - lens_profiles.keys())
+
+    if needs_selection_refresh():
+        return [], "retry", None
+    if None in resolve_targets() or any(not (egm_root / name).is_file() for name in template_names):
+        return invalid_inputs([])
+    # Changed inputs reopen all lenses, even if the old synthesis route is cooling.
+    if any(step != "synth" and lens_candidate(step) is None for step in pending_egm_steps(spec, sub)):
+        return [], "no_candidate", None
+
+    digest, target_paths, goldfish_ctx_paths, templates = read_inputs()
+    if digest is None:
+        return invalid_inputs([])
+    if sub.get("input_digest") != digest:
+        sub = {"input_digest": digest}
+        comp_report_path.unlink(missing_ok=True)
+        (egm_report_dir / "document_references.json").unlink(missing_ok=True)
+    lenses_done = sub.setdefault("lenses", {})
+    substeps[role] = sub
+    if needs_selection_refresh():
+        return [], "retry", None
+    lens_retries = dict(sub.get("lens_retries") or {})
+    not_run = list(sub.get("not_run") or [])
+    partial_lenses = {name: report for name, report in (sub.get("partial_lenses") or {}).items()
+                      if report.get("checked_sha") == run["current_sha"]}
+    deadline_failure = None
+
+    uncompleted = [lens for lens in pending_egm_steps(spec, sub) if lens != "synth"]
+    attempt_records: list[_pkg().store.AttemptRecord] = []
     if uncompleted:
-        candidates = {}
-        for lens in uncompleted:
-            profile = lens_profiles.get(lens, spec.get("profile"))
-            if profile not in candidates:
-                candidates[profile] = pick_candidate_fn(ctx, {**spec, "profile": profile})
-            if candidates[profile] is None:
-                return attempt_records, "no_candidate", None
+        candidates = {lens: lens_candidate(lens) for lens in uncompleted}
+        if (candidates.get("codebase-details") and not supports_step(
+                candidates["codebase-details"], "codebase-details", spec.get("codebase_required_jobs"))):
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": ["Required codebase jobs need an eligible OpenCode verifier."],
+                "evidence": [], "unverified_items": list(spec["codebase_required_jobs"]),
+                "next_action": "Check the OpenCode profile, tier and readiness.",
+            }
+            return [], "done", None
+        if any(cand is None for cand in candidates.values()):
+            return attempt_records, "no_candidate", None
 
         jobs = []
         target_list_str = "\n".join(f"- {p}" for p in target_paths)
         ctx_list_str = "\n".join(f"- {p}" for p in goldfish_ctx_paths) or "- (none)"
 
         for lens in uncompleted:
-            cand = candidates[lens_profiles.get(lens, spec.get("profile"))]
+            cand = candidates[lens]
             persona_rel, std_rel = EGM_LENS_MAP[lens]
-            persona_text = (egm_root / persona_rel).read_text(encoding="utf-8", errors="replace")
+            persona_text = templates[persona_rel]
             if lens == "comprehension":
                 # Strict isolation: NO document standard, NO goldfish_context, NO task.goal!
                 prompt = "\n\n".join([
@@ -191,7 +236,7 @@ def _run_egm_docs(
                     f"Output ONLY a raw JSON object matching: {_pkg()._verifier_schema_hint()}",
                 ])
             else:
-                std_text = (egm_root / std_rel).read_text(encoding="utf-8", errors="replace") if std_rel else "(No extra standard)"
+                std_text = templates[std_rel] if std_rel else "(No extra standard)"
                 required_jobs = spec.get("codebase_required_jobs", []) if lens == "codebase-details" else []
                 job_instructions = []
                 if lens == "codebase-details" and spec.get("codebase_search", True):
@@ -301,15 +346,18 @@ def _run_egm_docs(
         needs_retry = False
         for lens, att, cand, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:egm:{lens}", att, cand, st, fn, res))
-            if res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY):
+            if ((res.status == "ok" or res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY))
+                    and not _matches_revision(res.structured_output, run, ctx)):
+                not_run.append(lens)
+            elif res.error_detail in (EGM_DEADLINE_FAIL, EGM_REPORT_READY):
                 deadline_failure = {
                     **res.structured_output,
                     "evidence": [*res.structured_output["evidence"], res.stdout_log_path, res.stderr_log_path],
                 }
                 lenses_done[lens] = deadline_failure
-            elif res.error_detail == EGM_DEADLINE_UNVERIFIED:
+            elif res.error_detail in (EGM_DEADLINE_UNVERIFIED, "egm_required_jobs_unverified"):
                 not_run.append(lens)
-                if res.structured_output:
+                if res.structured_output and res.structured_output.get("checked_sha") == run["current_sha"]:
                     partial_lenses[lens] = res.structured_output
             elif res.status == "ok":
                 lenses_done[lens] = res.structured_output
@@ -342,6 +390,9 @@ def _run_egm_docs(
 
         if needs_retry and deadline_failure is None:
             return attempt_records, "retry", None
+
+    if read_inputs()[0] != digest:
+        return invalid_inputs(attempt_records)
 
     unfinished = [lens for lens in lenses if lens not in lenses_done]
     status_rows = []
@@ -387,12 +438,16 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    # Persist completed work and refresh live routes before synthesis.
+    if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
+        return attempt_records, "retry", None
+
     # Synthesize all completed lenses
-    cand = pick_candidate_fn(ctx, {**spec, "profile": lens_profiles.get("synth", spec.get("profile"))})
+    cand = lens_candidate("synth")
     if cand is None:
         return attempt_records, "no_candidate", None
 
-    synth_persona = (egm_root / "agents" / "synthesizer.md").read_text(encoding="utf-8", errors="replace")
+    synth_persona = templates["agents/synthesizer.md"]
     synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:egm:synth")
     synth_prompt = "\n\n".join([
         f"Mode: REVIEW\nTargetFiles: {', '.join(spec['target_files'])} (checked_sha={run['current_sha']})",
@@ -410,8 +465,8 @@ def _run_egm_docs(
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})
-    if res.status != "ok":
-        err = res.error_detail or res.status
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
+        err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
         final_report_path.write_text(
             f"# Goldfish Review Report\n\n**Target:** `{', '.join(spec['target_files'])}` (`{run['current_sha']}`)\n\n"
             f"## Reviewer Status\n\n| Reviewer | Status |\n| --- | --- |\n{status_rows}\n\nSynthesizer failed: {err}\n",
@@ -429,6 +484,8 @@ def _run_egm_docs(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    if read_inputs()[0] != digest:
+        return invalid_inputs(attempt_records)
     synth_out = dict(res.structured_output)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     final_report_path.write_text(

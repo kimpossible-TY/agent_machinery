@@ -3,21 +3,11 @@ import json
 from pathlib import Path, PurePosixPath
 import sys
 
-from .egm_docs import EGM_LENS_MAP, EGM_PRESETS
+from ..catalog_schema import VERIFIER_STRATEGIES as VALID_STRATEGIES, EGM_LENSES
+from .egm_docs import EGM_PRESETS
 
 def _pkg():
     return sys.modules[__package__]
-
-VALID_STRATEGIES = frozenset({
-    "standard",
-    "code-review-deep",
-    "code-test-isolated",
-    "egm-docs",
-    "gui-external",
-    "gui-background",
-    "gui-live",
-    "gui-design",
-})
 
 DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
 
@@ -149,6 +139,10 @@ def normalize_verification_specs(
         if not isinstance(role, str) or not role.strip():
             raise VerifierSpecError("verifier_role_must_be_nonempty_string")
         role = role.strip()
+        if role in (".", "..") or any(c in role for c in ("/", "\\", "\0")):
+            raise VerifierSpecError("invalid_verifier_role_path")
+        if ":" in role:
+            raise VerifierSpecError("verifier_role_contains_step_separator")
         if role in seen:
             raise VerifierSpecError(f"duplicate_verifier_role:{role}")
         seen.add(role)
@@ -201,7 +195,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError("invalid_verifier_allowed_tiers")
             if not isinstance(tools, list) or any(not isinstance(t, str) or not t.strip() for t in tools):
                 raise VerifierSpecError("invalid_verifier_required_tools")
-            if profile or item.get("lens_profiles"):
+            if profile or (strategy != "egm-docs" and item.get("lens_profiles")):
                 raise VerifierSpecError("cannot_mix_verifier_selection_and_pins")
             normalized["selection"] = {"required_tools": list(tools), "allowed_tiers": list(tiers)}
 
@@ -224,6 +218,15 @@ def normalize_verification_specs(
             if tcmds is not None:
                 if not isinstance(tcmds, list) or any(not isinstance(c, str) or not c.strip() for c in tcmds):
                     raise VerifierSpecError("code_test_isolated_invalid_test_commands")
+            reports = item.get("report_paths", [])
+            if not isinstance(reports, list) or any(
+                not isinstance(r, str) or not r.endswith(".xml") or PurePosixPath(r).is_absolute()
+                or PurePosixPath(r).as_posix() != r or {"..", ".git"}.intersection(PurePosixPath(r).parts)
+                or "\0" in r for r in reports
+            ):
+                raise VerifierSpecError("code_test_isolated_invalid_report_paths")
+            if reports:
+                normalized["report_paths"] = reports
             cignored = item.get("copy_ignored_paths", [])
             if not isinstance(cignored, list) or any(
                 not isinstance(p, str) or not p.strip() or PurePosixPath(p.strip()).is_absolute() or ".." in PurePosixPath(p.strip()).parts
@@ -251,7 +254,7 @@ def normalize_verification_specs(
                 raise VerifierSpecError(f"invalid_egm_preset:{preset}")
             lenses = item.get("lenses")
             if lenses is not None:
-                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENS_MAP for lens in lenses):
+                if not isinstance(lenses, list) or not lenses or any(not isinstance(lens, str) or lens not in EGM_LENSES for lens in lenses):
                     raise VerifierSpecError("invalid_egm_lenses")
                 if len(set(lenses)) != len(lenses):
                     raise VerifierSpecError("duplicate_egm_lenses")

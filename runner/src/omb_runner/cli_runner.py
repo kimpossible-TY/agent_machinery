@@ -5,21 +5,25 @@ import ctypes
 from dataclasses import replace
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import time
+import tempfile
 from typing import BinaryIO
 
+from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
+from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
+from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
 from .config import RunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
-TAIL_BYTES = 65536
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -130,80 +134,72 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
     return None
 
 
-def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
-    if not path.is_file():
-        return ""
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        if size > max_bytes:
-            stream.seek(size - max_bytes)
-        return stream.read(max_bytes).decode("utf-8", errors="replace")
-
-
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
     if nice_level > 0 and os.path.isfile(NICE_BIN) and os.access(NICE_BIN, os.X_OK):
         return [NICE_BIN, "-n", str(nice_level), *argv]
     return list(argv)
 
 
-def _host_memory_pressure_level() -> int | None:
-    """Return macOS kernel VM pressure level (1=normal, 2=warn, 4=critical) or None."""
-    if sys.platform != "darwin":
-        return None
+def _linux_memory_pressure_level(
+    critical_avail_mb: int = 3072,
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Return Linux memory pressure level (1=normal, 2=warn, 4=critical) from /proc/meminfo."""
     try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        val = ctypes.c_int(0)
-        size = ctypes.c_size_t(ctypes.sizeof(val))
-        rc = libc.sysctlbyname(
-            b"kern.memorystatus_vm_pressure_level",
-            ctypes.byref(val),
-            ctypes.byref(size),
-            None,
-            0,
-        )
-        if rc != 0:
+        if meminfo_path.is_symlink() or not meminfo_path.is_file():
             return None
-        return int(val.value)
-    except (OSError, AttributeError, ValueError):
+        with meminfo_path.open("rb") as fh:
+            raw = fh.read(16384).decode("utf-8", errors="replace")
+    except OSError:
         return None
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) < 2:
+                return None
+            try:
+                avail_kb = int(parts[1])
+            except ValueError:
+                return None
+            if avail_kb < 0:
+                return None
+            avail_mb = avail_kb / 1024.0
+            if avail_mb < critical_avail_mb:
+                return MEMORY_PRESSURE_CRITICAL_LEVEL
+            if avail_mb < critical_avail_mb * 1.5:
+                return 2
+            return 1
+    return None
+
+
+def _host_memory_pressure_level(linux_critical_mem_available_mb: int = 3072) -> int | None:
+    """Return host memory pressure level (1=normal, 2=warn, 4=critical) or None."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val = ctypes.c_int(0)
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            rc = libc.sysctlbyname(
+                b"kern.memorystatus_vm_pressure_level",
+                ctypes.byref(val),
+                ctypes.byref(size),
+                None,
+                0,
+            )
+            if rc != 0:
+                return None
+            return int(val.value)
+        except (OSError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        return _linux_memory_pressure_level(linux_critical_mem_available_mb)
+    return None
 
 
 def _process_group_rss_mb(pid: int) -> float | None:
     """Return aggregate resident memory (MB) across the process group of `pid`."""
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return None
+    # start_new_session makes the original PID the PGID even after leader exit.
+    pgid = pid
     try:
         completed = subprocess.run(
             ["/bin/ps", "-o", "rss=", "-g", str(pgid)],
@@ -241,7 +237,7 @@ def _wait_with_memory_guard(
     """
     if max_rss_mb <= 0 and report_ready is None:
         try:
-            return proc.wait(timeout=timeout_sec), None, None
+            return _wait_group(proc, timeout_sec), None, None
         except subprocess.TimeoutExpired:
             return None, "timeout", None
 
@@ -253,7 +249,7 @@ def _wait_with_memory_guard(
         if remaining <= 0:
             return None, "timeout", None
         try:
-            return proc.wait(timeout=min(step, remaining)), None, None
+            return _wait_group(proc, min(step, remaining)), None, None
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 return None, "timeout", None
@@ -287,6 +283,40 @@ def _log_review_deadline(stream: BinaryIO, event: str, **details) -> None:
     line = json.dumps({"event": event, "timestamp": time.time(), **details})
     stream.write(f"[omb-runner] {line}\n".encode())
     stream.flush()
+
+
+EGM_EXPORT_LIMIT = 8 * 1024 * 1024
+
+
+def _export_completed_jobs(progress, config, cmd, env):
+    # OpenCode run omits synthetic completion events. Keep the standalone
+    # session export private and bound both the process and the JSON input.
+    sid = progress.session_id
+    if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
+        return set()
+    try:
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(
+                [config.opencode_bin, "session", "export", "--standalone", sid],
+                cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            ) as proc:
+                code, reason, _ = _wait_with_memory_guard(
+                    proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
+                    report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
+                )
+                if reason:
+                    _terminate_process_group(proc)
+                    return set()
+                if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
+                    return set()
+            output.seek(0)
+            data = output.read(EGM_EXPORT_LIMIT + 1)
+            if len(data) <= EGM_EXPORT_LIMIT:
+                return completed_review_jobs(progress, json.loads(data))
+    except (ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        pass
+    return set()
 
 
 def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> dict | None:
@@ -401,6 +431,13 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    meta = harness_capture.request_metadata(req)
+    result = _run_cli(req, config, meta)
+    meta.update(status=result.status, exit_code=result.exit_code)
+    return replace(result, request_metadata=(meta,))
+
+
+def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -418,6 +455,8 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     log_dir = Path(req.log_dir) if req.log_dir else (config.state_dir / "runs" / req.run_id / "logs")
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
+    if req.result_kind == "verifier":
+        safe_step = f"{safe_step[:110]}-{hashlib.sha256(req.step_name.encode()).hexdigest()}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
@@ -440,16 +479,24 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     env = {**os.environ}
     if cmd.env_overrides:
         for k, v in cmd.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
     if req.env_overrides:
         for k, v in req.env_overrides:
-            env[str(k)] = str(v)
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
+    for key in ("OMB_REVIEW_CAPTURE", "OMB_FINDER_SHADOW"):
+        env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     if config.block_on_critical_memory_pressure:
-        pressure = _host_memory_pressure_level()
+        pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
         if pressure is not None and pressure >= MEMORY_PRESSURE_CRITICAL_LEVEL:
             with stderr_path.open("ab") as err_f:
                 err_f.write(
@@ -495,7 +542,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    # Prompt builders escape non-UTF-8 paths to ASCII; the
+                    # surrogateescape fallback preserves any stray path
+                    # bytes instead of failing the spawn encoding.
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
@@ -504,8 +554,18 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 and req.executor == "opencode" and req.read_only and not req.resume_session_id
             )
 
+            last_snapshot = None
+
             def capture_egm_failure() -> bool:
-                nonlocal review_deadline_report
+                nonlocal review_deadline_report, last_snapshot
+                try:
+                    info = stdout_path.stat()
+                except OSError:
+                    return False
+                stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+                if stamp == last_snapshot:
+                    return False
+                last_snapshot = stamp
                 review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                 return review_deadline_report is not None
 
@@ -561,9 +621,56 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
 
     stdout_tail = _read_tail(stdout_path)
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    progress = None
+    final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
+    if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
+        # Bind the output and child evidence to the same complete parent message.
+        progress = read_review_progress(stdout_path, final=True, legacy_finish=not (watch_egm or req.egm_required_jobs), failed=exit_code != 0)
+        session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
+        if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
+            stdout_tail = _read_tail(stdout_path, 1024 * 1024)
+            # Non-streaming OpenCode versions return a single JSON envelope.
+            try:
+                envelope = json.loads(stdout_tail)
+            except (ValueError, RecursionError):
+                envelope = None
+                if exit_code != 0:
+                    plain = plain_diagnostics(stdout_tail)
+                    progress.provider_error = (
+                        ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
+                        else progress.provider_error)
+            if isinstance(envelope, dict):
+                # Same diagnostic/completion rules as the JSONL path:
+                # a truthy-error envelope is a provider failure, a lone
+                # stream-typed event is incomplete, and only a typeless
+                # single-object response takes the legacy parse path.
+                # ("error": null on a verdict is not a diagnostic.)
+                kind = classify_single_envelope(envelope, failed=exit_code != 0)
+                if kind == "diagnostic":
+                    progress.provider_error = json.dumps(envelope, ensure_ascii=False)
+                elif kind == "incomplete":
+                    progress.provider_error = (
+                        (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
+                elif exit_code == 0 and not req.egm_required_jobs:
+                    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    elif req.executor == "opencode" and req.result_kind == "worker":
+        parent, output, failure = (
+            (req.resume_session_id, "", None) if timed_out else
+            worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        )
+        session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
+        session_id = parent or session_id
+        plain = _diagnostic_tail(stdout_path)
+        # An incomplete-log marker must not mask plain-text provider
+        # diagnostics (e.g. a bare HTTP 429 line) on stdout.
+        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
+        if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
+            structured = None
+    else:
+        session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(
@@ -599,6 +706,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         if req.result_kind == "verifier"
         else validate_worker_result(structured)
     )
+
+    if progress is not None:
+        # Exclude stdout report text. Providers may emit only stderr on failure,
+        # even after the parent session has started.
+        combined_tail = progress.provider_error or ""
+        # Missing required EGM evidence takes precedence over startup stderr noise.
+        if exit_code != 0 or structured is None or not req.egm_required_jobs:
+            combined_tail += "\n" + _diagnostic_tail(stdout_path) + "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None):
@@ -638,6 +753,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 retry_after_sec=None,
             )
 
+    if progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None:
+        # Successful process exit with incomplete EGM evidence is not a
+        # provider failure, even if the reviewed content quotes an API error.
+        return CliResult(
+            status="invalid_output", exit_code=exit_code, session_id=session_id,
+            structured_output=None, stdout_log_path=str(stdout_path), stderr_log_path=str(stderr_path),
+            error_detail="egm_required_jobs_unverified", retry_after_sec=None,
+        )
+
     if exit_code != 0:
         return CliResult(
             status="nonzero_exit",
@@ -663,6 +787,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
 
     if req.result_kind == "verifier":
+        if req.egm_required_jobs:
+            finished = _export_completed_jobs(progress, config, cmd, env) if progress else set()
+            if not set(req.egm_required_jobs).issubset(finished) or structured["checked_sha"] != req.egm_checked_sha:
+                return CliResult(
+                    status="invalid_output", exit_code=exit_code, session_id=session_id,
+                    structured_output=structured, stdout_log_path=str(stdout_path),
+                    stderr_log_path=str(stderr_path), error_detail="egm_required_jobs_unverified",
+                    retry_after_sec=None,
+                )
         return CliResult(
             status="ok",
             exit_code=exit_code,

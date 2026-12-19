@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import io
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from omb_runner import state_machine, store
+from omb_runner import harness_data, state_machine, store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
@@ -68,6 +68,47 @@ def _make_decision() -> dict:
 
 
 class StateMachineIntegrationTests(unittest.TestCase):
+    def test_committed_directory_scopes_and_both_sides_of_moves(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / "repo"
+            _init_git_repo(repo)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+            base = git("rev-parse", "HEAD")
+            git("mv", "src/app.py", "src/renamed.py")
+            git("commit", "-qm", "rename")
+            head = git("rev-parse", "HEAD")
+            cfg = RunnerConfig(state_dir=root / "state")
+            with closing(store.connect(root / "db" / "runner.sqlite3")) as conn:
+                def gate(name, scopes, declared=head):
+                    ctx = {
+                        "task_snapshot": {"write_paths": scopes, "verification": []},
+                        "last_worker_result": {"commit_sha": declared},
+                        "require_clean_commit": True,
+                    }
+                    store.create_run(conn, run_id=name, plan_id="plan", task_id="task",
+                                     repo_root=str(repo), base_sha=base, max_retries=0, context=ctx)
+                    for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "GATING"):
+                        run = store.commit_step(conn, name, next_state=state, reason="fixture",
+                                                context=ctx, current_sha=head)
+                    state_machine._handle_gating(conn, cfg, run, lambda: 1000)
+                    return state_machine.build_summary(conn, name)["gate_summary"]
+                for name, scope in (("root", "."), ("sub", "src")):
+                    result = gate(name, [scope])
+                    self.assertTrue(result["passed"], result)
+                    evidence = result["checks"]["verify_files"]["result"]
+                    self.assertEqual(evidence["deleted_paths"], ["src/app.py"])
+                    self.assertEqual([r["path"] for r in evidence["files"]], ["src/renamed.py"])
+                result = gate("outside", ["src/renamed.py"])
+                self.assertIn("src/app.py", result["failures"][0]["paths"])
+                self.assertEqual(gate("old", ["src"], base)["failures"][0]["reason"], "commit_sha_mismatch_head")
+                (repo / "src/renamed.py").write_text("uncommitted\n")
+                git("update-index", "--assume-unchanged", "src/renamed.py")
+                result = gate("dirty", ["."])
+                self.assertFalse(result["passed"])
+                self.assertIn("verify_files", [item["gate"] for item in result["failures"]])
+
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -92,7 +133,9 @@ class StateMachineIntegrationTests(unittest.TestCase):
         with patch.object(state_machine.integrations, "repo_status", return_value=(
             0, {"status": "ok", "result": {"head": run["current_sha"], "dirty": False, "changes": []}}, "",
         )):
-            state_machine._handle_gating(conn, config, run, lambda: 1000)
+            # The fixture uses a synthetic SHA and a non-Git temporary directory.
+            with patch.object(state_machine, "_git_name_only_paths", return_value=[]):
+                state_machine._handle_gating(conn, config, run, lambda: 1000)
         return state_machine.build_summary(conn, run["run_id"])
 
     def test_pass_with_unverified_items_is_advisory_and_reaches_done(self):
@@ -139,7 +182,7 @@ class StateMachineIntegrationTests(unittest.TestCase):
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            rpath = _seed_readiness(root, ["codex-sol"])
+            rpath = _seed_readiness(root, ["codex-sol-62"])
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps(_make_decision()), encoding="utf-8")
 
@@ -328,6 +371,18 @@ print(json.dumps({{
                 self.assertEqual(code_ok, 0, msg=res_ok)
                 self.assertEqual(res_ok["state"], "DONE")
                 self.assertEqual(res_ok["retry_count"], 1)
+                with closing(store.connect(db_path)) as db:
+                    stream = list(harness_data.events(db, run_id="run-fix-1"))
+                self.assertEqual(stream[0]["data"]["selection_request"]["profile"], "agy-neon-high")
+                self.assertFalse(stream[0]["data"]["selection_request"]["live_requested"])
+                steps = [a for e in stream for a in e["data"].get("attempts", [])]
+                workers = [a for a in steps if a["step"] == "exec"]
+                self.assertEqual([a["role"] for a in workers], ["implementation", "repair"])
+                self.assertEqual([a["requests"][0]["resumed"] for a in workers], [False, True])
+                self.assertTrue(all(a["requests"][0]["usage"] is None for a in workers))
+                self.assertEqual([a["gate_passed"] for a in steps if a["role"] == "gate"], [False, True])
+                self.assertEqual(stream[-1]["data"]["state"], "DONE")
+                self.assertNotIn("conv-agy-fix-1", json.dumps(stream))
 
                 calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
                 self.assertEqual(len(calls), 2)

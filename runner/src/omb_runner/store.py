@@ -7,7 +7,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import work_items
+from . import evolution, harness_capture, review_capture, work_items
+from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
@@ -17,22 +18,28 @@ ACTIVE_STATES = frozenset({
     "INIT",
     "PLAN_VALIDATED",
     "MODEL_SELECTED",
+    "DELIVER_SYNC",
+    "DELIVER_PUSH",
     "EXECUTING",
     "VERIFYING",
     "GATING",
+    "DELIVER_PUBLISH",
     "FIX_LOOP",
 })
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
-    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "MODEL_SELECTED":  {"DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_SYNC":    {"VERIFYING", "FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "EXECUTING":       {"EXECUTING", "DELIVER_PUSH", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUSH":    {"DELIVER_SYNC", "GATING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "GATING":          {"DONE", "DELIVER_PUBLISH", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUBLISH": {"DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
-    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
+    "PAUSED_QUOTA":    {"PLAN_VALIDATED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
+    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "DELIVER_PUSH", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "CANCELLED"},
 }
 
 SCHEMA_SQL = """
@@ -171,6 +178,8 @@ class AttemptRecord:
     stderr_log_path: str | None = None
     result_json: dict | None = None
     evidence_sha256: str | None = None
+    request_metadata: tuple[dict, ...] = ()
+    review: review_capture.Binding | None = None
 
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -245,8 +254,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL + work_items.SCHEMA)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
     _migrate_schema(conn)
+    review_capture.install(conn)
     return conn
 
 
@@ -287,7 +297,7 @@ def register_work_item(
         isinstance(item, str) and item.strip() for item in acceptance
     ):
         raise StoreError("work item requires non-empty acceptance criteria")
-    metadata = (project_id, title, json.dumps(acceptance, ensure_ascii=False))
+    metadata = (project_id, title, json_text(acceptance))
     with nullcontext() if conn.in_transaction else transaction(conn):
         existing = conn.execute(
             "SELECT project_id, title, acceptance_json FROM work_items WHERE work_item_id = ?",
@@ -304,18 +314,21 @@ def register_work_item(
         )
 
 
-def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str) -> None:
+def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str, *, now=None) -> None:
     """Attach an explicitly identified run, including shared verification runs."""
     if not conn.in_transaction:
         with transaction(conn):
-            link_work_item(conn, work_item_id, run_id)
+            link_work_item(conn, work_item_id, run_id, now=now)
         return
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO work_item_runs (work_item_id, run_id) VALUES (?, ?) "
         "ON CONFLICT(work_item_id, run_id) DO NOTHING",
         (work_item_id, run_id),
     )
     work_items.bind(conn, work_item_id, run_id)
+    if inserted.rowcount:
+        harness_capture.append(conn, "work_item.linked", int(time.time()) if now is None else now,
+                               {"work_item_id": harness_capture.label(work_item_id)}, run_id=run_id)
 
 
 def create_run(
@@ -333,12 +346,26 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
+    if not run_id or run_id in (".", "..") or Path(run_id).name != run_id or "\0" in run_id:
+        raise StoreError("invalid_run_id")
     canonical_repo_root = _resolve_run_canonical_repo_root(repo_root, context)
     with transaction(conn):
+        if context.get("deliver_mode"):
+            # A paused delivery can still be approved or resumed. Its short-lived
+            # resource lease alone cannot prevent a second billable review.
+            existing = conn.execute("""
+                SELECT run_id FROM runs WHERE state NOT IN ('DONE','BLOCKED','FAILED','CANCELLED')
+                  AND json_extract(context_json,'$.deliver_mode') = 1
+                  AND json_extract(context_json,'$.deliver_repository') = ?
+                  AND json_extract(context_json,'$.deliver_pr') = ?
+                LIMIT 1
+            """, (context["deliver_repository"], context["deliver_pr"])).fetchone()
+            if existing:
+                raise StoreError(f"delivery_already_pending:{existing['run_id']}")
         if work_item_id is not None:
             display = work_items.bind_display(conn, work_item_id, work_items.planner_display(context))
             context = {**context, **display}
-        encoded = json.dumps(context, ensure_ascii=False)
+        encoded = json_text(context)
         conn.execute(
             """
             INSERT INTO runs (
@@ -363,9 +390,31 @@ def create_run(
                 ts,
             ),
         )
+        harness_capture.created(conn, run_id, context, ts, canonical_repo_root, base_sha,
+                                authorized=authorized, max_retries=max_retries, task=task_id, plan=plan_id)
+        if proposal := context.get("evolution_proposal_id"):
+            claimed = conn.execute("""
+                UPDATE evolution_proposals SET status='approved',delivery_run_id=?,updated_at=?
+                WHERE proposal_id=? AND status IN ('ready','approved')
+                  AND (delivery_run_id IS NULL OR delivery_run_id IN (
+                      SELECT run_id FROM runs WHERE state IN ('FAILED','CANCELLED','BLOCKED')))
+            """, (run_id, ts, proposal))
+            if not claimed.rowcount:
+                raise StoreError("proposal_not_available")
         if work_item_id is not None:
-            link_work_item(conn, work_item_id, run_id)
+            link_work_item(conn, work_item_id, run_id, now=ts)
     return load_run(conn, run_id)
+
+
+def record_worker_selection(conn: sqlite3.Connection, run_id: str, index: int) -> None:
+    """Publish the rechecked worker before entering the blocking CLI call."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=json_set(context_json, '$.active_candidate_idx', ?) "
+            "WHERE run_id=? AND state='EXECUTING'", (index, run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("worker no longer executing")
 
 
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
@@ -487,9 +536,9 @@ def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def _serialize_result_json(result: dict | None) -> str | None:
     if result is None:
         return None
-    raw = json.dumps(result, ensure_ascii=False)
-    if len(raw.encode("utf-8")) > 65536:
-        raw = json.dumps({"truncated": True, "keys": sorted(result.keys())}, ensure_ascii=False)
+    raw = json_text(result)
+    if len(raw.encode("utf-8", "surrogateescape")) > 65536:
+        raw = json_text({"truncated": True, "keys": sorted(result.keys())})
     return raw
 
 
@@ -508,6 +557,7 @@ def commit_step(
     attempt_records: list[AttemptRecord] | None = None,
     selector_task_id=_UNSET,
     bead_id=_UNSET,
+    repo_root=_UNSET,
     base_sha=_UNSET,
     current_sha=_UNSET,
     resolved_catalog_sha=_UNSET,
@@ -518,7 +568,7 @@ def commit_step(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded_ctx = json.dumps(context, ensure_ascii=False)
+    encoded_ctx = json_text(context)
     with transaction(conn):
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
@@ -534,7 +584,7 @@ def commit_step(
         if attempt_records:
             records.extend(attempt_records)
 
-        attempt_id = None
+        attempt_ids = []
         for rec in records:
             cur = conn.execute(
                 """
@@ -563,14 +613,14 @@ def commit_step(
                     rec.finished_at,
                 ),
             )
-            attempt_id = cur.lastrowid
+            attempt_ids.append(cur.lastrowid)
 
         event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, ts, from_state, next_state, reason, attempt_id),
+            (run_id, ts, from_state, next_state, reason, attempt_ids[-1] if attempt_ids else None),
         )
 
         if spec_grant is not None:
@@ -578,6 +628,7 @@ def commit_step(
                          (event.lastrowid, json.dumps(spec_grant)))
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
         new_bead_id = row["bead_id"] if bead_id is _UNSET else bead_id
+        new_repo_root = row["repo_root"] if repo_root is _UNSET else str(Path(repo_root).resolve())
         new_base_sha = row["base_sha"] if base_sha is _UNSET else base_sha
         new_current_sha = row["current_sha"] if current_sha is _UNSET else current_sha
         new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
@@ -594,6 +645,7 @@ def commit_step(
             UPDATE runs SET
               selector_task_id = ?,
               bead_id = ?,
+              repo_root = ?,
               base_sha = ?,
               current_sha = ?,
               resolved_catalog_sha = ?,
@@ -611,6 +663,7 @@ def commit_step(
             (
                 new_selector_task_id,
                 new_bead_id,
+                new_repo_root,
                 new_base_sha,
                 new_current_sha,
                 new_resolved_sha,
@@ -627,6 +680,11 @@ def commit_step(
             ),
         )
 
+        harness_capture.transition(
+            conn, run_id, context, ts, event.lastrowid, from_state, next_state, reason, records, attempt_ids,
+            candidate=new_current_sha, retries=new_retry_count, catalog=new_resolved_sha,
+            selector_task=new_selector_task_id, authorized=new_authorized,
+        )
         if from_state == "VERIFYING" and context.get("verification_results"):
             results = work_items.eligible_results(context, new_current_sha)
             if results:
@@ -634,7 +692,12 @@ def commit_step(
                 work_items.record_results(conn, run_id, new_current_sha, records, results, previous, ts)
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+        if next_state == "DONE" and context.get("evolution_proposal_id"):
+            conn.execute("UPDATE evolution_proposals SET status='delivered', updated_at=? "
+                         "WHERE delivery_run_id=? AND proposal_id=?", (ts, run_id, context["evolution_proposal_id"]))
 
+    review_capture.record_step(conn, run_id, context, records, attempt_ids, event.lastrowid, ts,
+                               next_state in TERMINAL_STATES)
     return load_run(conn, run_id)
 
 
@@ -647,6 +710,9 @@ def claim_run_owner(
 ) -> None:
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
+        current = conn.execute("SELECT owner_pid FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if current and is_pid_alive(current["owner_pid"]):
+            raise StoreError("run_already_active")
         conn.execute(
             "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
             (int(pid), ts, run_id),
@@ -663,16 +729,16 @@ def touch_run_heartbeat(
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, run_id),
+            "UPDATE runs SET heartbeat_at = ? WHERE run_id = ? AND owner_pid = ?",
+            (ts, run_id, int(pid)),
         )
 
 
 def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ?",
-            (run_id,),
+            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ? AND owner_pid = ?",
+            (run_id, os.getpid()),
         )
 
 

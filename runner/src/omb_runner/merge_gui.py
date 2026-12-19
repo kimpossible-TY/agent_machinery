@@ -79,7 +79,7 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     return data, report
 
 
-def check(conn, config, repo, identity, profile, specs):
+def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None):
     checks = {}
     for spec in specs:
         if not spec.get("required", True) or spec.get("strategy") not in ("gui-external", "gui-background", "gui-live"):
@@ -87,7 +87,8 @@ def check(conn, config, repo, identity, profile, specs):
         role = spec["role"]
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                checks[role] = _verify(conn, config, repo, identity, profile, spec, Path(tmp))
+                checks[role] = _verify(conn, config, repo, identity, profile, spec, Path(tmp),
+                                       trusted_state_dir=trusted_state_dir)
         except FileNotFoundError:
             checks[role] = {"reason": "missing_gui_evidence_or_verifier"}
         except (OSError, ValueError, store.RunNotFoundError, subprocess.SubprocessError):
@@ -95,7 +96,7 @@ def check(conn, config, repo, identity, profile, specs):
     return checks
 
 
-def _verify(conn, config, repo, identity, profile, spec, tmp):
+def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_dir=None):
     role = spec["role"]
     sha = identity["candidate_sha"]
     path = spec.get("acceptance_plan_path") or (profile.get("gui_test") or {}).get("acceptance_plan_path")
@@ -111,12 +112,16 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
     if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
         return {"reason": "invalid_base_gui_contract"}
     root = config.state_dir.resolve() / "merge-gui"
+    # A remote mirror can supply signed reports, never its own trust anchors.
+    trust = (trusted_state_dir or config.state_dir).resolve() / "merge-gui"
+    if trust.is_relative_to(repo) or (trusted_state_dir is not None and spec.get("runner_gui_profile")):
+        return {"reason": "untrusted_gui_mirror"}
     folder = root / sha / role
     inputs = [folder / "artifact-id"]
     if spec.get("runner_gui_profile"):
         inputs.append(folder / "source-run-id")
     else:
-        inputs.extend([root / "allowed_signers", folder / "results.json", folder / "results.json.sig"])
+        inputs.extend([trust / "allowed_signers", folder / "results.json", folder / "results.json.sig"])
     if root.is_relative_to(repo) or any(p.resolve() != p for p in inputs):
         return {"reason": "untrusted_gui_input_path"}
     if not all(p.is_file() for p in inputs):
@@ -144,7 +149,7 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
         data = (folder / "results.json").read_bytes()
         signature = folder / "results.json.sig"
         verified = subprocess.run(
-            ["ssh-keygen", "-Y", "verify", "-f", str(root / "allowed_signers"),
+            ["ssh-keygen", "-Y", "verify", "-f", str(trust / "allowed_signers"),
              "-I", role, "-n", "omb-merge-gui", "-s", str(signature)],
             input=data, capture_output=True, timeout=15, cwd=tmp,
         )

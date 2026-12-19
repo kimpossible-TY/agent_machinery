@@ -67,6 +67,149 @@ class CodeTestIsolatedTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_explicit_ignored_input_covers_excluded_cache(self):
+        from omb_runner.verifiers.common import ignored_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / ".cache" / "binary"
+            binary.parent.mkdir()
+            binary.write_bytes(b"original")
+            before = ignored_snapshot(root, [".cache/binary"])
+            binary.write_bytes(b"changed")
+            self.assertNotEqual(before, ignored_snapshot(root, [".cache/binary"]))
+            self.assertEqual(_snapshot_worktree_files(root), {})
+
+    def test_changed_link_must_stay_in_both_checkouts(self):
+        from omb_runner.verifiers.code_test import _unsafe_test_links
+        with tempfile.TemporaryDirectory() as directory:
+            root, repo = Path(directory) / "test", Path(directory) / "repo"
+            root.mkdir()
+            repo.mkdir()
+            (repo / "escape").symlink_to("..")
+            for target in ("local", "escape/file", "../file", str(root / "file"), "link"):
+                (root / "link").symlink_to(target)
+                unsafe = _unsafe_test_links(root, repo, ["link"], _snapshot_worktree_files(root))
+                self.assertEqual(unsafe, [] if target == "local" else ["link"], target)
+                (root / "link").unlink()
+
+    def test_code_test_isolated_unsafe_nonutf8_link_report_is_utf8(self):
+        # Probe: some filesystems (APFS) reject non-UTF-8 names outright.
+        with tempfile.TemporaryDirectory() as probe:
+            try:
+                fd = os.open(os.path.join(os.fsencode(probe), b"link-\xff"), os.O_CREAT | os.O_WRONLY)
+                os.close(fd)
+            except OSError:
+                self.skipTest("filesystem rejects non-UTF-8 names")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            spec = root / "test-spec.json"
+            spec.write_text(json.dumps([{
+                "role": "code-tester", "strategy": "code-test-isolated",
+                "test_commands": ["true"],
+            }]))
+            rpath = _seed_readiness(root, ["agy-neon-high"])
+            plan_path = root / "plan.json"
+            plan_path.write_text(json.dumps({
+                "schema_version": 1, "plan_id": "ct-unsafe", "project_root": str(repo),
+                "goal": "Fix add",
+                "tasks": [{
+                    "task_id": "t1", "title": "Fix add", "goal": "Fix add",
+                    "depends_on": [],
+                    "acceptance": ["add works"], "verification": ["true"],
+                    "write_paths": ["src/app.py"], "read_paths": ["test/test_basic.py"],
+                    "resources": [], "required_tools": ["repository", "shell"],
+                    "environment": "local", "requested_profile": "agy-neon-high", "role": "worker",
+                }],
+            }), encoding="utf-8")
+            mock_agy = _write_exec(root / "mock-agy", """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
+if "\\ub3c5\\ub9bd \\ucf54\\ub4dc \\ud14c\\uc2a4\\ud130" in prompt:
+    link = os.path.join(os.fsencode("test"), b"escape-\\xff")
+    os.symlink(os.fsencode("/etc/passwd"), link)
+    out = {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None,
+           "evidence": [], "unverified_items": [], "next_action": None}
+else:
+    Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    out = {"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None,
+           "test_summary": "ok", "remaining_issues": [], "question": None}
+print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
+""")
+            old_agy = os.environ.get("OMB_AGY_BIN")
+            os.environ["OMB_AGY_BIN"] = mock_agy
+            try:
+                sdir = root / "rstate"
+                code, res = self._run_cli([
+                    "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
+                    "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                    "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-unsafe", "--max-retries", "0",
+                ])
+                self.assertEqual((code, res["state"]), (1, "BLOCKED"), res)
+                self.assertIn("code-tester", res["verification_results"], res)
+                self.assertEqual(res["verification_results"]["code-tester"]["verdict"], "unverified")
+                report = (sdir / "runs" / "run-ct-unsafe" / "reports" / "code-test-report.md").read_text(encoding="utf-8")
+                self.assertIn("unsafe_test_links", report)
+                self.assertIn("escape-\\xff", report)
+                self.assertFalse((sdir / "runs" / "run-ct-unsafe" / "reports" / "code-tester-tests.patch").exists())
+            finally:
+                if old_agy is None:
+                    os.environ.pop("OMB_AGY_BIN", None)
+                else:
+                    os.environ["OMB_AGY_BIN"] = old_agy
+
+    def test_patch_roundtrip_detects_executable_bit(self):
+        from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "test.sh"
+            script.write_bytes(b"exit 0")
+            script.chmod(0o644)
+            before = {"test.sh": _test_entry(script)}
+            snap = _snapshot_worktree_files(root)
+            script.chmod(0o755)
+            self.assertNotEqual(snap, _snapshot_worktree_files(root))
+            patch_file = root / "mode.patch"
+            overrides = {"GIT_DIR": str(root / "foreign.git"), "GIT_WORK_TREE": str(root)}
+            with patch.dict(os.environ, overrides), patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+                self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            git_calls = [call for call in calls.call_args_list if call.args[0][0] == "git"]
+            self.assertEqual([call.args[0][1] for call in git_calls], ["diff", "apply"])
+            for call in git_calls:
+                self.assertTrue(overrides.keys().isdisjoint(call.kwargs["env"]))
+                self.assertGreater(call.kwargs["timeout"], 0)
+            script.chmod(0o644)
+            subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
+            self.assertTrue(script.stat().st_mode & 0o100)
+
+    def test_patch_roundtrip_preserves_link_targets(self):
+        from omb_runner.verifiers.code_test import _export_unified_test_patch, _test_entry
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("old", "new"):
+                (root / name).mkdir()
+            link = root / "link"
+            link.symlink_to("old")
+            before = {"link": _test_entry(link)}
+            link.unlink()
+            link.symlink_to("new")
+            (root / "added").symlink_to("missing")
+            patch_file = root / "changes.patch"
+            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "color.ui",
+                                         "GIT_CONFIG_VALUE_0": "always"}):
+                self.assertTrue(_export_unified_test_patch(before, root, ["link", "added"], patch_file))
+            self.assertNotIn(b"\x1b", patch_file.read_bytes())
+            link.unlink()
+            link.symlink_to("old")
+            (root / "added").unlink()
+            subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
+            self.assertEqual(link.readlink(), Path("new"))
+            self.assertEqual((root / "added").readlink(), Path("missing"))
+
     def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
         for sub in ("test", "tests", "__tests__"):
             with self.subTest(sub=sub):
@@ -135,6 +278,7 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 subprocess.run(["git", "commit", "-q", "-m", "add package"], cwd=repo, check=True)
                 rpath = _seed_readiness(root, ["agy-neon-high"])
                 plan_path = root / "plan.json"
+                base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
                 command = "python3 -B -m unittest discover -s tools/pkg/tests -v"
                 plan_path.write_text(json.dumps({
                     "schema_version": 1, "plan_id": "nested", "project_root": str(repo),
@@ -150,6 +294,8 @@ class CodeTestIsolatedTests(unittest.TestCase):
                 test_text = (
                     "import unittest\nfrom pathlib import Path\nclass AnswerTests(unittest.TestCase):\n"
                     "    def test_answer(self):\n"
+                    "        import os\n"
+                    f"        self.assertEqual(os.environ.get('OMB_DIFF_BASE'), {base!r})\n"
                     "        self.assertEqual(Path('tools/pkg/web/app.js').read_text().strip(), 'export const answer = 42;')\n"
                     "    @unittest.skip('optional environment integration')\n"
                     "    def test_optional(self):\n        pass\n"
@@ -212,6 +358,16 @@ print(json.dumps({{"conversation_id": "nested", "structured_output": out}}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
+            (repo / ".gitignore").write_text("reports/*.xml\n")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "ignore reports"], cwd=repo, check=True)
+            spec = root / "test-spec.json"
+            spec.write_text(json.dumps([{
+                "role": "code-tester", "strategy": "code-test-isolated",
+                "report_paths": ["reports/junit.xml"],
+                "test_commands": ["mkdir -p reports && echo '<testsuite/>' > reports/junit.xml && "
+                                  "PYTHONPATH=src python3 -B -m unittest discover -s test -v"],
+            }]))
             rpath = _seed_readiness(root, ["agy-neon-high"])
 
             plan_path = root / "plan.json"
@@ -252,6 +408,8 @@ with open({str(cwds_log)!r}, "a") as f:
 if "독립 코드 테스터" in prompt:
     # Verify uncommitted worker edit is visible inside the isolated worktree!
     assert "return a + b" in Path("src/app.py").read_text(encoding="utf-8")
+    Path("reports").mkdir(exist_ok=True)
+    Path("reports/junit.xml").write_text("<testsuite/>")
     Path("test/test_adversarial.py").write_text(
         "import unittest\\nfrom app import add\\n\\nclass AdvTest(unittest.TestCase):\\n"
         "    def test_negative(self):\\n        self.assertEqual(add(-4, 1), -3)\\n"
@@ -273,7 +431,7 @@ print(json.dumps({{"conversation_id": "conv-ct", "structured_output": out}}))
                     "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                    "--verify-code-test", "--authorize", "--run-id", "run-ct-1",
+                    "--verify-spec", str(spec), "--authorize", "--run-id", "run-ct-1",
                 ])
                 self.assertEqual(code, 0, msg=res)
                 self.assertEqual(res["state"], "DONE")
@@ -553,7 +711,7 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            rpath = _seed_readiness(root, ["codex-sol", "agy-neon-high"], now=1000)
+            rpath = _seed_readiness(root, ["codex-sol-62", "agy-neon-high"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({
@@ -597,8 +755,12 @@ args = sys.argv[1:]
 prompt = sys.stdin.read()
 out_path = Path(args[args.index("-o") + 1])
 if "독립 코드 테스터" in prompt:
-    sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 300\\n")
-    sys.exit(1)
+    Path("test/test_fallback.py").write_text(
+        "import unittest\\nfrom app import add\\nclass FB(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(add(10, -3), 7)\\n",
+        encoding="utf-8",
+    )
+    out_path.write_text(json.dumps({"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["fallback ok"], "unverified_items": [], "next_action": None}))
+    sys.exit(0)
 Path("src/app.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
 out_path.write_text(json.dumps({"status": "completed", "changed_files": ["src/app.py"], "commit_sha": None, "test_summary": "ok", "remaining_issues": [], "question": None}))
 print(json.dumps({"type": "thread.started", "thread_id": "thr-ct"}))
@@ -612,14 +774,8 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = next((a[len("--print="):] for a in args if a.startswith("--print=")), "")
 assert "독립 코드 테스터" in prompt
-Path("test/test_fallback.py").write_text(
-    "import unittest\\nfrom app import add\\nclass FB(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(add(10, -3), 7)\\n",
-    encoding="utf-8",
-)
-print(json.dumps({
-    "conversation_id": "conv-fb",
-    "structured_output": {"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["fallback ok"], "unverified_items": [], "next_action": None},
-}))
+sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 300\\n")
+sys.exit(1)
 """,
             )
             old_codex = os.environ.get("OMB_CODEX_BIN")
@@ -642,6 +798,13 @@ print(json.dumps({
                 ], now_val=1000)
                 self.assertEqual(c1, 0, msg=r1)
                 self.assertEqual(r1["state"], "DONE")
+                from contextlib import closing
+                from omb_runner import store
+                with closing(store.connect(db_path)) as conn:
+                    attempts = store.list_step_attempts(conn, "run-ct-429")
+                self.assertEqual([(a["executor"], a["status"]) for a in attempts
+                                  if a["step_name"] == "verify:code-tester:isolated"],
+                                 [("agy", "quota_429"), ("codex", "ok")])
                 wt_root = sdir / "runs" / "run-ct-429" / "worktrees"
                 self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
             finally:
@@ -736,6 +899,19 @@ print(json.dumps({{"conversation_id": "conv-ign", "structured_output": out}}))
                 self.assertEqual(c1, 0, msg=r1)
                 self.assertEqual(r1["state"], "DONE")
                 self.assertEqual(r1["verification_results"]["code-tester"]["verdict"], "pass")
+
+                for index, target in enumerate(("src/app.py", "test/test_basic.py", str(bin_path))):
+                    rc, result = self._run_cli([
+                        "--db", str(db_path), "--state-dir", str(sdir),
+                        "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
+                        "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
+                        "--verify-code-test", "--copy-ignored-path", "prebuilt/helper-bin",
+                        "--test-cmd", f"echo changed >> '{target}'",
+                        "--authorize", "--max-retries", "0", "--run-id", f"run-ct-change-{index}",
+                    ])
+                    self.assertEqual(rc, 1, result)
+                    self.assertEqual(result["verification_results"]["code-tester"]["verdict"], "unverified")
+                bin_path.write_text("#!/bin/sh\necho PREBUILT_OK\n", encoding="utf-8")
 
                 # 2. Tampering with mirrored ignored binary is caught by SHA-256 immutability gate!
                 tamper_flag.write_text("1", encoding="utf-8")
@@ -930,7 +1106,10 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
     def test_snapshot_worktree_files_ignores_ephemeral_caches_and_tracks_product_files(self):
         with tempfile.TemporaryDirectory() as directory:
             wt = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
             tracked_files = [
+                ".cache/product/data.json",
+                ".coverage.product",
                 "src/app.py",
                 "package.json",
                 "package-lock.json",
@@ -938,7 +1117,6 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                 "src/coverage_helper.py",
             ]
             ignored_files = [
-                ".git/HEAD",
                 "__pycache__/app.cpython-312.pyc",
                 "src/app.pyc",
                 ".DS_Store",
@@ -958,11 +1136,12 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text(f"content:{rel}\n", encoding="utf-8")
 
+            subprocess.run(["git", "add", "-f", "--", *tracked_files], cwd=wt, check=True)
             snap = _snapshot_worktree_files(wt)
             self.assertEqual(sorted(snap.keys()), sorted(tracked_files))
 
     def test_code_test_isolated_ignores_ephemeral_caches_but_blocks_product_edits(self):
-        for tamper in (False, True):
+        for tamper in ("", "product", "tester-head", "command-head", "tester-index", "command-index"):
             with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 repo = root / "repo"
@@ -1022,7 +1201,13 @@ if "독립 코드 테스터" in prompt:
         "    def test_sum(self):\\n        self.assertEqual(add(2, 3), 5)\\n",
         encoding="utf-8",
     )
-    if {tamper!r}:
+    if {tamper!r} == "tester-index":
+        import subprocess
+        subprocess.run(["git", "update-index", "--chmod=+x", "package.json"], check=True)
+    if {tamper!r} == "tester-head":
+        import subprocess
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "move HEAD"], check=True)
+    if {tamper!r} == "product":
         Path("package.json").write_text('{{"name": "tampered"}}\\n', encoding="utf-8")
     out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
 else:
@@ -1033,16 +1218,27 @@ print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
                 )
                 sdir = root / "rstate"
                 run_id = f"run-ct-cache-{'tamper' if tamper else 'clean'}"
+                # An unmatched glob expands literally in /bin/sh but fails under default zsh.
+                command = "printf '%s' missing-*.zzz >/dev/null && PYTHONPATH=src python3 -B -m unittest discover -s test -v"
+                if tamper == "command-index":
+                    command = "git update-index --chmod=+x package.json && " + command
+                if tamper == "command-head":
+                    command = "git commit -q --allow-empty -m moved && " + command
                 with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
                     code, res = self._run_cli([
                         "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                         "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                         "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", run_id,
+                        "--verify-code-test", "--test-cmd", command, "--authorize", "--max-retries", "0", "--run-id", run_id,
                     ])
                 report_text = (sdir / "runs" / run_id / "reports" / "code-test-report.md").read_text(encoding="utf-8")
                 vr = res["verification_results"]["code-tester"]
-                if tamper:
+                if tamper.endswith(("-head", "-index")):
+                    self.assertEqual(code, 1, msg=res)
+                    self.assertEqual(res["state"], "BLOCKED")
+                    self.assertEqual(vr["verdict"], "unverified")
+                    self.assertIn("checkout_changed_or_unavailable", vr["findings"])
+                elif tamper:
                     self.assertEqual(code, 1, msg=res)
                     self.assertEqual(res["state"], "BLOCKED")
                     self.assertEqual(vr["verdict"], "unverified")

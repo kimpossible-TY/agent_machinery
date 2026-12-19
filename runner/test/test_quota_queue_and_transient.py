@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,7 @@ with events.open("a", encoding="utf-8") as f:
 time.sleep(0.15)
 with events.open("a", encoding="utf-8") as f:
     f.write(f"END {{time.time():.6f}} {{tag}}\\n")
+print(json.dumps({{"type": "step_start", "sessionID": "ses_q"}}))
 print(json.dumps({{
     "type": "text",
     "sessionID": "ses_q",
@@ -52,6 +54,7 @@ print(json.dumps({{
         "question": None,
     }})}}
 }}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses_q", "part": {{"reason": "stop"}}}}))
 PY
 """,
         )
@@ -186,6 +189,10 @@ exit 1""",
             after2 = state_machine._handle_executing(conn, cfg, after1, lambda: 1002)
             self.assertEqual(after2["state"], "EXECUTING")
             self.assertEqual(after2["context"]["active_candidate_idx"], 1)
+            restarted = {**after2["context"], "active_candidate_idx": 0}
+            self.assertEqual(state_machine._pick_next_candidate(restarted)[0], 1)
+            pin = {"role": "code-reviewer", "profile": cands[0]["id"]}
+            self.assertEqual(state_machine._pick_verifier_candidate(restarted, pin), cands[0])
             self.assertEqual(after2["context"].get("blocked_quota_groups", []), [])
             mock_readiness.assert_not_called()
 
@@ -207,6 +214,57 @@ exit 1""",
         with patch.dict(os.environ, {"OMB_MAX_TIMEOUT_FALLBACKS": "-1"}):
             with self.assertRaises(ValueError):
                 RunnerConfig.from_env(state_dir=self.root / "state")
+
+    def test_initial_selector_quota_resume_reenters_plan_before_execution(self):
+        conn = store.connect(self.root / "initial.sqlite3")
+        self.addCleanup(conn.close)
+        ctx = {"task_snapshot": {}, "selector_input": {"task_id": "t", "goal": "math"},
+               "catalog_path": "catalog.json", "selector_state_path": "sel.db"}
+        store.create_run(conn, run_id="initial", plan_id="p", task_id="t", repo_root=str(self.root),
+                         base_sha="b" * 40, max_retries=2, now=1000, context=ctx)
+        run = store.commit_step(conn, "initial", next_state="PLAN_VALIDATED", reason="fixture", context=ctx, now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        with patch.object(state_machine.integrations, "recommend_model", return_value=(
+            2, {"status": "unavailable", "quota_resets": [1500]}, "",
+        )):
+            after = state_machine._handle_plan_validated(conn, cfg, run, lambda: 1000)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1500))
+        with patch.object(state_machine, "drive"):
+            state_machine.resume_run(conn, cfg, "initial", now_fn=lambda: 1500)
+        self.assertEqual(store.load_run(conn, "initial")["state"], "PLAN_VALIDATED")
+
+    def test_selector_timeout_returns_a_recordable_failure(self):
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        ctx = {"catalog_path": "catalog", "readiness_path": "ready"}
+        tools = state_machine.integrations
+        with patch.object(tools.subprocess, "run", side_effect=subprocess.TimeoutExpired("selector", 60)):
+            for response in (tools.check_candidates(cfg, "packet", "catalog", None, 1000),
+                             tools.fixed_review_snapshot(cfg, ctx, 1000, "output")):
+                self.assertEqual(response, (124, None, "json_tool_timeout"))
+
+    def test_auth_failure_waits_for_later_worker_group(self):
+        conn = store.connect(self.root / "auth.sqlite3")
+        self.addCleanup(conn.close)
+        cands = [dict(id=g, executor="agy", model="test", effort="high", environment="local", quota_group=g)
+                 for g in ("a", "b")]
+        run = store.create_run(conn, run_id="auth", plan_id="p", task_id="t", repo_root=str(self.root),
+                               base_sha="b" * 40, max_retries=2, now=1000, context={
+            "task_snapshot": {"goal": "g", "write_paths": [], "acceptance": ["ok"], "verification": []},
+            "selector_input": {"goal": "g"}, "catalog_path": "catalog.json", "candidates": cands,
+            "runtime_cooldowns": {"a": 1100, "b": 1200}, "blocked_quota_groups": ["a", "b"],
+        })
+        for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+            run = store.commit_step(conn, "auth", next_state=st, reason="fixture", context=run["context"], now=1000)
+        cfg = RunnerConfig(state_dir=self.root / "state")
+        failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=[
+            (0, {"candidates": cands[:1]}, ""),
+            (0, {"candidates": cands[1:]}, ""),
+        ]), patch.object(
+            state_machine, "run_cli", return_value=failed,
+        ):
+            after = state_machine._handle_executing(conn, cfg, run, lambda: 1100)
+        self.assertEqual((after["state"], after["resume_after"]), ("PAUSED_QUOTA", 1200))
 
     def test_executing_timeout_falls_back_prefers_diff_executor_on_zero_output_and_caps(self):
         conn = store.connect(self.root / "runner-timeout.sqlite3")
@@ -287,7 +345,7 @@ exit 1""",
         )
 
         cfg = RunnerConfig(state_dir=self.root / "state", max_timeout_fallbacks=2)
-        with patch.object(state_machine.integrations, "check_candidates", return_value=(0, {"candidates": cands}, "")), \
+        with patch.object(state_machine.integrations, "check_candidates", side_effect=lambda cfg, packet, *_: (0, json.loads(packet.read_text()), "")), \
              patch.object(state_machine.integrations, "update_readiness") as mock_readiness:
             # 1st timeout: 0-byte hang on opencode-ergo -> skips ahead to different executor (agy-neon-high).
             with patch.object(state_machine, "run_cli", return_value=zero_timeout_res):
@@ -299,7 +357,7 @@ exit 1""",
                 [c["id"] for c in after1["context"]["candidates"]],
                 ["opencode-ergo", "agy-neon-high", "opencode-hydrogen-high"],
             )
-            self.assertIn("opencode-ergo", after1["context"]["disabled_profiles"])
+            self.assertIn("opencode-ergo", after1["context"]["exhausted_workers"])
             mock_readiness.assert_not_called()
 
             # 2nd timeout: partial output on agy-neon-high -> falls back to remaining opencode-hydrogen-high.
@@ -373,7 +431,10 @@ exit 1""",
         )
         self.assertTrue(needs_retry1)
         self.assertEqual(ctx["verifier_timeout_fallbacks"], {"code-reviewer": 1})
-        self.assertIn("opencode-ergo", ctx["disabled_profiles"])
+        self.assertIn("opencode-ergo", ctx["verifier_exclusions"]["code-reviewer"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), cands[1])
+        other = dict(spec, role="docs-auditor", profile=cands[0]["id"])
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, other), cands[0])
         self.assertNotIn("code-reviewer", ctx["verification_results"])
 
         # 2nd timeout -> fallback cap reached -> records blocked verifier result instead of looping.
@@ -383,6 +444,165 @@ exit 1""",
         self.assertFalse(needs_retry2)
         self.assertEqual(ctx["verification_results"]["code-reviewer"]["verdict"], "blocked")
         self.assertEqual(ctx["verification_results"]["code-reviewer"]["findings"], ["cli_timeout_expired"])
+
+
+class MergeGateRegressionTests(unittest.TestCase):
+    """Regressions for PR #14 merge-gate findings (diagnostics, parts, collisions)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _write_events(self, events):
+        path = self.root / "stdout.log"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return path
+
+    def test_parent_startup_error_before_step_start_is_preserved(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        events = [
+            {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ]
+        path = self._write_events(events)
+        self.assertIn("429", read_review_progress(path, final=True).provider_error)
+        self.assertIn("429", worker_output(path)[2])
+
+        child_events = [
+            {"type": "error", "sessionID": "child", "message": "429 rate limited"},
+            {"type": "step_start", "sessionID": "parent"},
+        ]
+        path = self._write_events(child_events)
+        self.assertIsNone(read_review_progress(path, final=True).provider_error)
+        # Child 429 is not attributed; the step_start-only stream is
+        # nevertheless started-and-unfinished, so worker_output reports
+        # it incomplete (without the child's diagnostic text).
+        child_failure = worker_output(path)[2]
+        self.assertTrue(child_failure)
+        self.assertNotIn("429", child_failure)
+
+    def test_lone_startup_error_without_step_start_is_preserved_by_both_paths(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        path = self._write_events([
+            {"type": "error", "sessionID": "parent", "message": "429 rate limited"},
+        ])
+        self.assertIn("429", read_review_progress(path, final=True).provider_error)
+        self.assertIn("429", worker_output(path)[2])
+
+    def test_child_error_with_sessionid_alias_is_not_attributed_to_parent(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        path = self._write_events([
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "error", "sessionId": "child", "message": "429 rate limited"},
+            {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m", "reason": "stop"}},
+        ])
+        self.assertIsNone(read_review_progress(path, final=True).provider_error)
+        self.assertIsNone(worker_output(path)[2])
+
+    def test_verifier_lone_429_startup_error_classifies_as_quota_not_nonzero(self):
+        script = _write_exec_script(
+            self.root / "fake-verifier-429",
+            """printf '%s\n' '{"type":"error","sessionID":"ses_parent","error":{"message":"429 Too Many Requests"}}'
+exit 1""",
+        )
+        req = CliRequest(
+            run_id="r-verifier-429", step_name="code-review-deep.finder1", repo_root=str(self.root),
+            executor="opencode", model="opencode/test", effort="default", prompt="review",
+            result_kind="verifier", require_final_report=True,
+        )
+        res = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "sv", opencode_bin=str(script)))
+        self.assertEqual(res.status, "quota_429")
+
+    def test_single_error_envelope_preserves_provider_diagnostic(self):
+        from omb_runner.adapters.opencode import worker_output
+
+        path = self.root / "stdout.log"
+        path.write_text(json.dumps({"type": "error", "sessionID": "parent", "message": "401 unauthorized"}),
+                        encoding="utf-8")
+        parent, output, failure = worker_output(path)
+        self.assertEqual(parent, "parent")
+        self.assertEqual(output, "")
+        self.assertIn("401", failure)
+
+    def test_final_text_parts_are_not_merged(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+
+        result = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "last part", "remaining_issues": [], "question": None}
+        req = CliRequest(run_id="r", step_name="work", repo_root=str(self.root), executor="opencode",
+                         model="opencode/test", effort="default", prompt="test")
+        stream = "\n".join(json.dumps(e) for e in [
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p1", "messageID": "m", "text": '{"status": "completed", "test_summary": "trunc'}},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p2", "messageID": "m", "text": json.dumps(result)}},
+        ])
+        self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
+
+        report = {"role": "reviewer", "verdict": "pass", "findings": [], "checked_sha": None,
+                  "evidence": [], "unverified_items": [], "next_action": None}
+        path = self._write_events([
+            {"type": "step_start", "sessionID": "parent"},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p1", "messageID": "m", "text": json.dumps(report)}},
+            {"type": "text", "sessionID": "parent",
+             "part": {"id": "p2", "messageID": "m", "text": '{"verdict": "pass", "findings": ['}},
+            {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m", "reason": "stop"}},
+        ])
+        progress = read_review_progress(path, final=True)
+        self.assertFalse(progress.report_is_current)
+        self.assertNotEqual(progress.report, report)
+
+    def test_plain_stdout_429_survives_incomplete_log_failure(self):
+        script = _write_exec_script(
+            self.root / "fake-plain-429",
+            """printf '%s\\n' 'Error: HTTP 429 Too Many Requests'
+printf '%s\\n' '{"type":"text","sessionID":"parent","part":'
+exit 1""",
+        )
+        req = CliRequest(
+            run_id="r-plain", step_name="exec", repo_root=str(self.root), executor="opencode",
+            model="amazon-bedrock/global.amazon.ergo-1.0", effort="default", prompt="hello",
+            quota_group="aws-bedrock",
+        )
+        res = cli_runner.run_cli(req, RunnerConfig(state_dir=self.root / "s1", opencode_bin=str(script)))
+        self.assertEqual(res.status, "quota_429")
+
+    def test_selector_outputs_protect_configured_db_path_and_sidecars(self):
+        run_dir = self.root / "run2"
+        run_dir.mkdir()
+        db_path = run_dir / "resolved-catalog.json"
+        cfg = RunnerConfig(state_dir=self.root / "state-db", db_path=db_path)
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, {}, cfg)
+        wal = Path(str(run_dir / "planning-catalog.json") + "-wal")
+        cfg_retry = RunnerConfig(state_dir=self.root / "state-db2", db_path=wal)
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, {}, cfg_retry)
+
+    def test_selector_outputs_protect_results_and_sqlite_sidecars(self):
+        run_dir = self.root / "run"
+        run_dir.mkdir()
+        ctx = {"acceptance_results_path": str(run_dir / "selector-input.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        ctx = {"handoff_path": str(run_dir / "dispatch-candidates.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        ctx = {"selector_results_path": str(run_dir / "resolved-catalog.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
+        # A SQLite sidecar of a protected input must not be an output either.
+        ctx = {"selector_state_path": str(run_dir / "resolved-catalog.json")}
+        sidecar_ctx = {"readiness_path": str(run_dir / "planning-catalog.json-wal")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, sidecar_ctx)
+        self.assertFalse((run_dir / "selector-input.json").exists())
 
 
 if __name__ == "__main__":

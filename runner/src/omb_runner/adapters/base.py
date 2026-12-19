@@ -4,6 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
+from ..opencode_stream import extract_session_id_from_obj
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class CliRequest:
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
+    require_final_report: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class CliResult:
     stderr_log_path: str
     error_detail: str | None
     retry_after_sec: int | None
+    request_metadata: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,7 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
     return looks_like_worker_result(obj)
 
 
-def try_decode_json_dict(value) -> dict | None:
+def try_decode_json_dict(value, *, single_object=False) -> dict | None:
     if isinstance(value, dict):
         return value
     if not isinstance(value, str):
@@ -99,6 +102,16 @@ def try_decode_json_dict(value) -> dict | None:
             return parsed
     except ValueError:
         pass
+    if single_object:
+        # Allow surrounding prose without accepting a nested example from
+        # malformed JSON, multiple reports or repeated decoder scans.
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end < start or "[" in text[:start] or "]" in text[end + 1:]:
+            return None
+        try:
+            return json.loads(text[start:end + 1])
+        except ValueError:
+            return None
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(text):
         if ch != "{":
@@ -109,20 +122,4 @@ def try_decode_json_dict(value) -> dict | None:
                 return obj
         except ValueError:
             continue
-    return None
-
-
-def extract_session_id_from_obj(obj) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for nested_key in ("thread", "session", "conversation", "metadata"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            sid = extract_session_id_from_obj(nested)
-            if sid:
-                return sid
     return None

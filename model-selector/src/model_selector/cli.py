@@ -6,13 +6,16 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 from . import floors
-from .core import InvalidInput, eligible, route, validate, verifier_candidates
+from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, paths_conflict
+from .readiness_schema import with_cooldowns as _with_cooldowns
+from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
 from .decision import evaluate
-from .opengateway import load_or_refresh_pricing, ranking_summary
-from .readiness import load_readiness, resolve_catalog, update_readiness, write_json_atomic
+from .opengateway import collect_tracked_model_ids, is_cache_fresh, load_pricing_cache, load_or_refresh_pricing, ranking_summary
+from .readiness import _require_nonneg_int, _require_nonempty_str, load_readiness, resolve_catalog, update_readiness, write_json_atomic
 from .review_queue import checksum, review_queue, valid_assignment
 
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -21,13 +24,24 @@ _FALSY = frozenset({"0", "false", "no", "off"})
 def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no_pricing=False, now=None):
     if no_pricing or os.environ.get("MODEL_SELECTOR_OPENGATEWAY_PRICING", "1").strip().lower() in _FALSY:
         return None
+    tracked = collect_tracked_model_ids(catalog)
+    if len(tracked) < 2:
+        return None  # A single provider model cannot change relative price order.
     if pricing_cache_arg:
         cache_path = Path(pricing_cache_arg)
-    elif readiness_path and now is None:
+    elif readiness_path:
         cache_path = Path(readiness_path).parent / "opengateway_pricing.local.json"
     else:
         return None
-    return load_or_refresh_pricing(cache_path, catalog=catalog, now=now, write_atomic=write_json_atomic)
+    snapshot = load_pricing_cache(cache_path)
+    clock = int(time.time()) if now is None else now
+    return _usable_prices(snapshot, clock, tracked)
+
+
+def _usable_prices(snapshot, clock, tracked):
+    if not is_cache_fresh(snapshot, clock, tracked):
+        return None
+    return snapshot
 
 
 def load(path):
@@ -37,9 +51,56 @@ def load(path):
     return value
 
 
-def current_candidates(task, catalog, candidates, assessment):
+def _packet_cooldowns(packet):
+    groups = packet.get("runtime_cooldowns", {})
+    if not isinstance(groups, dict):
+        raise InvalidInput("runtime_cooldowns must be an object")
+    for group, until in groups.items():
+        _require_nonempty_str(group, "quota_group")
+        _require_nonneg_int(until, "blocked_until")
+    return groups.items()
+
+
+def _deadlines(readiness, candidates, now):
+    """Use only cooldowns on the supplied profiles, from one validated snapshot."""
+    deadlines = {}
+    if readiness:
+        for c in candidates:
+            until = max(readiness[section].get(c[key], {}).get("blocked_until") or 0
+                        for section, key in (("profiles", "id"), ("quota_groups", "quota_group")))
+            if until > now:
+                deadlines[c["id"]] = until
+    return deadlines
+
+
+def assignment_intent(task, catalog, assessment):
+    return assessment.get("routing_intent") or task_intent(task, catalog)
+
+
+def _math_outages(task, assessment, assigned, raw_catalog, readiness, routes, now):
+    # Ignore timers only. Loss of identity, tools, tier or verification must
+    # not promote a paid route when an assigned worker is no longer eligible.
+    cooling = _deadlines(readiness, raw_catalog["profiles"], now)
+    recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values(), default=now))
+    profiles = {p["id"]: p for p in recovered["profiles"]}
+    saved = {c["id"] for c in routes}
+    routes = [*routes, *(public_profile(profiles[pid]) for pid in set(assigned) - saved if pid in profiles)]
+    eligible_routes = current_candidates(task, recovered, routes, assessment)
+    return (set(assigned) - profiles.keys()) | {c["id"] for c in routes if c not in eligible_routes}
+
+
+def _same_route(profile, candidate):
+    return all(profile[key] == candidate.get(key) for key in
+               ("id", "executor", "model", "effort", "environment", "quota_group"))
+
+
+def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=(), preferred=None):
     validate(task, catalog)
     minimum = assessment.get("minimum_tier", 0)
+    if fallback_ids:
+        strings(fallback_ids, "assigned_fallback_ids")
+        if assignment_intent(task, catalog, assessment) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
+            fallback_ids = ()
     if not task.get("requested_profile"):
         context = floors.assess(task)
         minimum = max(minimum, context["impact"], context["complexity"])
@@ -47,7 +108,8 @@ def current_candidates(task, catalog, candidates, assessment):
             # An older recommendation cannot silently skip the new review.
             return []
     profiles = {p["id"]: p for p in eligible(task, catalog)
-                if not task.get("requested_profile") or p["id"] == task["requested_profile"]}
+                if not task.get("requested_profile") or p["id"] == task["requested_profile"]
+                or (p["id"] in fallback_ids and not p.get("fallback_only"))}
     current = []
     for candidate in candidates:
         profile = profiles.get(candidate["id"])
@@ -55,17 +117,73 @@ def current_candidates(task, catalog, candidates, assessment):
             continue
         if assessment.get("requires_gui") and "gui" not in profile["tools"]:
             continue
-        if all(profile[key] == candidate.get(key) for key in
-               ("id", "executor", "model", "effort", "environment", "quota_group")):
+        if _same_route(profile, candidate):
             current.append(candidate)
-    return current
+    pin = task.get("requested_profile")
+    return dispatch_order(current, profiles.values(), pin, preferred)
 
 
-def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None):
+def _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest):
+    """Keep immutable authorization in SQLite and expose cooling math peers separately."""
+    assessment = result["assessment"]
+    peers = result["fallbacks"]
+    ids = [p["id"] for p in peers] if assignment_intent(task, catalog, assessment) == "math" else []
+    active = current_candidates(task, catalog, peers, assessment, fallback_ids=ids)
+    available = {**result, "fallbacks": active}
+    if ids and readiness:
+        cooling = _deadlines(readiness, peers, now)
+        if cooling:
+            recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()))
+            eligible_peers = current_candidates(task, recovered, peers, assessment, fallback_ids=ids)
+            deferred = [p for p in eligible_peers if p["id"] in cooling]
+            if deferred:
+                available.update(deferred_fallbacks=deferred, fallback_order=ids,
+                                 quota_resets=sorted({cooling[p["id"]] for p in deferred}))
+    if assignment_intent(task, catalog, assessment) == "math":
+        allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
+        # Older rows only recorded a selection followed by ordered peers.
+        order = result.get("candidate_order", [result["selection"]["id"], *ids])
+        paid = {p["id"] for p in catalog["profiles"] if p.get("fallback_only")}
+        pin = task.get("requested_profile")
+        order = sorted((pid for pid in order if pid in allowed), key=lambda pid: (pid != pin, pid in paid))
+        available["candidate_order"] = order
+        ready = {c["id"]: c for c in [result["selection"], *active]}
+        ranked = [ready[pid] for pid in order if pid in ready]
+        available["selection"], available["fallbacks"] = ranked[0], ranked[1:]
+        if "fallback_order" in available:
+            available["fallback_order"] = [pid for pid in order if pid != ranked[0]["id"]]
+    if "review_checksum" in available:
+        available["review_checksum"] = checksum(digest, available)
+    return available
+
+
+def _check_resolved_output(output, *inputs):
+    if not output:
+        return
+    # Reject symlink outputs here, before any pricing fetch or write, so
+    # callers never spend an external lookup on an unwritable target.
+    if Path(output).is_symlink():
+        raise InvalidInput("resolved_output_symlink_rejected")
+    if paths_conflict(Path(output), [Path(source) for source in inputs if source]):
+        raise InvalidInput("resolved_output_conflicts_with_input")
+
+
+def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
+    now = int(time.time()) if now is None else now
+    raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
-    digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if resolved_output:
+        db = state.resolve()
+        _check_resolved_output(resolved_output, db,
+                               key_file or Path.home() / ".config/model-selector/gemini-api-key")
+        write_json_atomic(Path(resolved_output), catalog)
+    # A task_id derived from a non-UTF-8 file name cannot be bound in
+    # SQLite; escape it once (same scheme for every caller) so the
+    # stored key, digest and returned identity agree.
+    task = {**task, "task_id": escape_id_text(task["task_id"])}
+    digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
     fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
@@ -84,14 +202,52 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                         "reason_codes": ["stored_assignment_metadata_mismatch"], "execution_authorized": False}
             # Preserve assignment identity, but never silently run a now unavailable profile.
             selected = result["selection"]
+            if not any(_same_route(p, selected) for p in catalog["profiles"]):
+                return {"task_id": task["task_id"], "status": "needs_review",
+                        "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
             assessment = result.get("assessment", {
                 "spec_status": "not_evaluated" if result.get("reason_codes") == ["user_selected_profile"]
                                else "previous_policy"
             })
-            current = current_candidates(task, catalog, [selected, *result["fallbacks"]], assessment)
+            fallback_ids = [p["id"] for p in result["fallbacks"]] if assignment_intent(task, catalog, assessment) == "math" else []
+            pool = [selected, *result["fallbacks"]]
+            outages = []
+            if not task.get("requested_profile") and assignment_intent(task, catalog, assessment) == "math":
+                outages = _math_outages(task, assessment, {c["id"] for c in pool}, raw_catalog, readiness, pool, now)
+                if outages:
+                    pool = math_retry_pool(pool, catalog["profiles"], outages)
+                    ids = {c["id"] for c in pool}
+                    result = {**result, "fallbacks": [c for c in pool if c != selected],
+                              "candidate_order": [pid for pid in result.get("candidate_order", [c["id"] for c in pool])
+                                                  if pid in ids]}
+            current = current_candidates(task, catalog, pool, assessment,
+                                         fallback_ids=fallback_ids)
             if selected not in current:
+                pin = task.get("requested_profile")
+                if (pin and readiness) or assignment_intent(task, catalog, assessment) == "math":
+                    cooling = _deadlines(readiness, pool, now)
+                    recovered = (resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
+                                 if cooling else catalog)
+                    peers = current_candidates(task, recovered, pool, assessment, fallback_ids=fallback_ids)
+                    if pin:
+                        peers = [c for c in peers if c == selected]
+                    elif selected not in peers and selected in pool and selected["id"] not in outages:
+                        peers = []
+                    ready = [c for c in current if c in peers]
+                    if ready:
+                        primary = ready[0]
+                        rotated = {**result, "reused": True, "assessment": assessment,
+                                   "selection": primary, "fallbacks": [c for c in pool if c in peers and c != primary],
+                                   "candidate_order": [pid for pid in result.get("candidate_order", [c["id"] for c in pool])
+                                                       if any(c["id"] == pid for c in peers)]}
+                        return _available_assignment(rotated, task, catalog, raw_catalog, readiness, now, digest)
+                    resets = sorted({cooling[c["id"]] for c in peers if c["id"] in cooling})
+                    if resets:
+                        return {"task_id": task["task_id"], "status": "unavailable",
+                                "reason_codes": ["stored_assignment_cooling"], "quota_resets": resets}
                 return {"task_id": task["task_id"], "status": "needs_review", "reason_codes": ["stored_assignment_no_longer_available"], "previous_selection": selected}
-            return {**result, "reused": True, "assessment": assessment, "fallbacks": current[1:]}
+            return _available_assignment({**result, "reused": True, "assessment": assessment},
+                                         task, catalog, raw_catalog, readiness, now, digest)
         result = route(task, catalog)
         if result["status"] == "needs_decision":
             if live:
@@ -109,10 +265,41 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                     }
                 if not live:
                     result["simulation"] = True
+        if result["status"] == "unavailable" and readiness and (task.get("requested_profile") or task_intent(task, catalog)):
+            cooling = _deadlines(readiness, catalog["profiles"], now)
+            for deadline in sorted(set(cooling.values())):
+                recovered = resolve_catalog(raw_catalog, readiness, now=deadline)
+                # Replay the same local decision, without another API call or assignment.
+                status = route(task, recovered, response)["status"]
+                if status == "needs_decision":
+                    risk = floors.assess(task)
+                    minimum = max(1, risk["impact"], risk["complexity"])
+                    if not any(c["capability_tier"] >= minimum for c in eligible(task, recovered)):
+                        continue
+                if status in ("assigned", "needs_decision"):
+                    result["quota_resets"] = [deadline]
+                    break
         if result["status"] == "assigned":
+            math = assignment_intent(task, catalog, result.get("assessment", {})) == "math"
+            if math and readiness:
+                cooling = _deadlines(readiness, catalog["profiles"], now)
+                if cooling:
+                    recovered = resolve_catalog(raw_catalog, readiness, now=max(cooling.values()), pricing=pricing)
+                    # Rank recovered candidates under the already approved assessment.
+                    pool = eligible(task, recovered)
+                    sort_candidates(pool, task, recovered)
+                    fallback_ids = [p["id"] for p in pool if not p.get("fallback_only")]
+                    ranked = current_candidates(task, recovered, [public_profile(p) for p in pool],
+                                                result["assessment"], fallback_ids=fallback_ids)
+                    result["candidate_order"] = [p["id"] for p in ranked]
+                    result["fallbacks"] = [p for p in ranked if p["id"] != result["selection"]["id"]]
+            if math:
+                result.setdefault("candidate_order", [c["id"] for c in [result["selection"], *result["fallbacks"]]])
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
             db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
+            if math:
+                return _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest)
         return result
 
 
@@ -121,12 +308,14 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     rec = sub.add_parser("recommend", allow_abbrev=False)
+    rec.add_argument("--cooling-group", nargs=2, action="append", default=[])
     rec.add_argument("--task", required=True)
     rec.add_argument("--catalog", required=True)
     group = rec.add_mutually_exclusive_group()
     group.add_argument("--decision-file", help="Offline fixture; output is marked simulation")
     group.add_argument("--live", action="store_true", help="Send goal, acceptance and required_tools to Gemini")
     rec.add_argument("--key-file", help="Private key file for --live; GEMINI_API_KEY takes precedence")
+    rec.add_argument("--resolved-output", help="Write the effective catalog used for this recommendation")
     rec.add_argument("--state", default=".state/assignments.sqlite3")
     rec.add_argument("--readiness", help="Optional dynamic readiness overlay JSON")
     rec.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
@@ -139,12 +328,29 @@ def main(argv=None):
     queue.add_argument("--order", choices=("lower_mass", "down_kl"), default="lower_mass")
     queue.add_argument("--fixtures", action="store_true", help="Show only simulated assignments")
 
+    snapshot = sub.add_parser("math-readiness", help="Resolve math timers and availability from one validated snapshot")
+    snapshot.add_argument("--readiness")
+    snapshot.add_argument("--now", required=True, type=int)
+    snapshot.add_argument("--catalog", help="Catalog to resolve (requires --output)")
+    snapshot.add_argument("--output", help="Resolved snapshot path (requires --catalog)")
+
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
+    verify.add_argument("--protected-merge", action="store_true",
+                        help="Exclude fallback-only billing routes from delegated merge review")
+    verify.add_argument("--codebase-required-jobs", action="store_true")
+    verify.add_argument("--strategy", default="standard")
+    domain = verify.add_mutually_exclusive_group()
+    domain.add_argument("--routing-intent", help="Original work domain, e.g. math or analysis")
+    domain.add_argument("--goal-stdin", action="store_true", help="Infer the domain locally from a goal on stdin")
+    verify.add_argument("--worker-model")
+    verify.add_argument("--worker-family")
+    verify.add_argument("--worker-profile", help="Prefer an independent family for the verdict")
     verify.add_argument("--tool", action="append", default=[])
     verify.add_argument("--tier", type=int, action="append", required=True)
     verify.add_argument("--catalog", required=True)
     verify.add_argument("--readiness")
+    verify.add_argument("--cooling-group", nargs=2, action="append", default=[])
     verify.add_argument("--blocked-group", action="append", default=[])
     verify.add_argument("--disabled-profile", action="append", default=[])
     verify.add_argument("--pricing-cache")
@@ -154,8 +360,8 @@ def main(argv=None):
     check.add_argument("--packet", required=True)
     check.add_argument("--catalog", required=True)
     check.add_argument("--readiness")
-    check.add_argument("--pricing-cache")
-    check.add_argument("--no-opengateway-pricing", action="store_true")
+    check.add_argument("--pricing-cache", help="Accepted for compatibility; ignored (check-candidates performs no pricing I/O)")
+    check.add_argument("--no-opengateway-pricing", action="store_true", help="Accepted for compatibility; ignored (check-candidates performs no pricing I/O)")
     check.add_argument("--now", type=int)
 
     res = sub.add_parser("resolve-catalog")
@@ -164,6 +370,7 @@ def main(argv=None):
     res.add_argument("--pricing-cache", help="Optional OpenGateway live pricing cache JSON")
     res.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     res.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
+    res.add_argument("--planning-output", help="Separate feasibility snapshot after temporary cooldowns expire")
     res.add_argument("--output", help="Optional file path to atomically write resolved catalog JSON")
 
     sync_og = sub.add_parser("sync-opengateway-pricing", help="Fetch/cache live OpenGateway pricing and print effective-cost ranking")
@@ -185,30 +392,103 @@ def main(argv=None):
     upd.add_argument("--now", type=int, help="Optional Unix epoch timestamp")
 
     args = parser.parse_args(argv)
+    if args.command == "math-readiness" and bool(args.catalog) != bool(args.output):
+        snapshot.error("--catalog and --output must be supplied together")
     try:
         if args.command == "review-queue":
             result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
+        if args.command == "math-readiness":
+            _check_resolved_output(args.output, args.catalog, args.readiness)
+            state = (load_readiness(Path(args.readiness)) if args.readiness else
+                     {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
+            timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
+                                if (row.get("blocked_until") or 0) > args.now}
+                      for section in ("profiles", "quota_groups")}
+            if args.catalog:
+                raw = load(args.catalog)
+                after = max([args.now, *timers["profiles"].values(), *timers["quota_groups"].values()])
+                recovered = resolve_catalog(raw, state, now=after)
+                write_json_atomic(Path(args.output), recovered)
+            timers["disabled"] = [pid for pid, row in state["profiles"].items()
+                                  if row.get("availability") == "unavailable"]
+            print(json.dumps(timers))
+            return 0
         if args.command == "verifier-candidates":
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
-            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)) if args.readiness else None,
-                                      now=args.now, pricing=pricing)
-            result = verifier_candidates(catalog, args.role, args.tool, args.tier,
-                                         blocked_groups=args.blocked_group, disabled_profiles=args.disabled_profile)
+            readiness = load_readiness(Path(args.readiness)) if args.readiness else None
+            now = int(time.time()) if args.now is None else args.now
+            readiness = _with_cooldowns(readiness, args.cooling_group, now)
+            catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
+            intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
+
+            def select(resolved):
+                excluded = list(args.disabled_profile)
+                if args.protected_merge:
+                    excluded.extend(p["id"] for p in resolved["profiles"] if p.get("fallback_only"))
+                return verifier_candidates(resolved, args.role, args.tool, args.tier,
+                                           strategy=args.strategy, routing_intent=intent,
+                                           worker_model=args.worker_model, worker_family=args.worker_family,
+                                           worker_profile=args.worker_profile, required_jobs=args.codebase_required_jobs,
+                                           blocked_groups=args.blocked_group, disabled_profiles=excluded)
+
+            result = select(catalog)
+            cooling = _deadlines(readiness, catalog["profiles"], now)
+            if cooling:
+                # Re-evaluate all other restrictions with only the timers expired.
+                recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values())))
+                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
+                                        "quota_group": c["quota_group"]}
+                                       for c in recovered["candidates"] if c["id"] in cooling]
             print(json.dumps(result))
             return 0
         if args.command == "check-candidates":
+            now = int(time.time()) if args.now is None else args.now
             packet = load(args.packet)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
-            catalog = resolve_catalog(raw_cat, load_readiness(Path(args.readiness))
-                                      if args.readiness else None, now=args.now, pricing=pricing)
-            current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"])
-            print(json.dumps({"candidates": current, "execution_authorized": False}))
+            # Dispatch rechecks eligibility in the assigned order without pricing I/O.
+            readiness = load_readiness(Path(args.readiness)) if args.readiness else None
+            readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
+            catalog = resolve_catalog(raw_cat, readiness, now=now)
+            assigned = set(packet.get("assigned_worker_ids", [])) | {c["id"] for c in packet["candidates"]}
+            disabled = set(packet.get("disabled_profiles", [])) & assigned
+            if assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
+                routes = [*packet.get("assigned_workers", []), *packet["candidates"]]
+                if not packet["task"].get("requested_profile"):
+                    disabled.update(_math_outages(packet["task"], packet["assessment"], assigned,
+                                                   raw_cat, readiness, routes, now))
+                packet["candidates"] = math_retry_pool(
+                    [c for c in packet["candidates"] if c["id"] not in disabled],
+                    catalog["profiles"], disabled, packet["task"].get("requested_profile"))
+            else:
+                packet["candidates"] = [c for c in packet["candidates"] if c["id"] not in disabled]
+            current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
+                                         fallback_ids=packet.get("assigned_fallback_ids", []),
+                                         preferred=packet.get("preferred_worker"))
+            active_ids = {c["id"] for c in current}
+            families = {p["id"]: p["family"] for p in catalog["profiles"]
+                        if p["id"] in active_ids and isinstance(p.get("family"), str)}
+            result = {"candidates": current, "execution_authorized": False, "candidate_families": families}
+            if packet.get("include_quota_resets"):
+                cooling = _deadlines(readiness, packet["candidates"], now)
+                if cooling:
+                    recovered = resolve_catalog(raw_cat, readiness, now=max(cooling.values()))
+                    peers = current_candidates(packet["task"], recovered, packet["candidates"], packet["assessment"],
+                                               fallback_ids=packet.get("assigned_fallback_ids", []))
+                    result["cooldowns"] = [{"id": c["id"], "quota_group": c["quota_group"],
+                                            "until": cooling[c["id"]]} for c in peers if c["id"] in cooling]
+                    result["quota_resets"] = sorted({row["until"] for row in result["cooldowns"]})
+                else:
+                    result["quota_resets"] = []
+            print(json.dumps(result))
             return 0
         if args.command == "recommend":
+            price_path = args.pricing_cache or (Path(args.readiness).parent / "opengateway_pricing.local.json"
+                                                if args.readiness else None)
+            _check_resolved_output(args.resolved_output, args.task, args.catalog, args.decision_file,
+                                   args.readiness, price_path)
             raw_cat = load(args.catalog)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
@@ -219,16 +499,25 @@ def main(argv=None):
                 Path(args.state),
                 args.live,
                 args.key_file,
-                readiness=readiness_data,
+                readiness=_with_cooldowns(readiness_data, args.cooling_group, args.now),
                 now=args.now,
-                pricing=pricing,
+                pricing=pricing, resolved_output=args.resolved_output,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
+            price_path = args.pricing_cache or Path(args.readiness).parent / "opengateway_pricing.local.json"
+            _check_resolved_output(args.output, args.catalog, args.readiness, price_path, args.planning_output)
+            _check_resolved_output(args.planning_output, args.catalog, args.readiness, price_path)
             raw_cat = load(args.catalog)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
-            resolved = resolve_catalog(raw_cat, load_readiness(Path(args.readiness)), now=args.now, pricing=pricing)
+            readiness = load_readiness(Path(args.readiness))
+            clock = int(time.time()) if args.now is None else args.now
+            resolved = resolve_catalog(raw_cat, readiness, now=clock, pricing=pricing)
+            if args.planning_output:
+                timers = _deadlines(readiness, resolved["profiles"], clock)
+                feasible = resolve_catalog(raw_cat, readiness, now=max(timers.values(), default=clock), pricing=pricing)
+                write_json_atomic(Path(args.planning_output), feasible)
             if args.output:
                 write_json_atomic(Path(args.output), resolved)
             print(json.dumps(resolved, ensure_ascii=False, indent=2))
@@ -241,12 +530,14 @@ def main(argv=None):
                 else (Path(args.readiness).parent / "opengateway_pricing.local.json"
                       if args.readiness else Path(".state/opengateway_pricing.local.json"))
             )
+            _check_resolved_output(cache_path, args.catalog, args.readiness)
             snapshot = load_or_refresh_pricing(
                 cache_path,
                 catalog=raw_cat,
                 force_refresh=args.force,
                 write_atomic=write_json_atomic,
             )
+            snapshot = _usable_prices(snapshot, int(time.time()), collect_tracked_model_ids(raw_cat))
             resolved = resolve_catalog(
                 raw_cat,
                 load_readiness(Path(args.readiness)) if args.readiness else None,
@@ -256,7 +547,7 @@ def main(argv=None):
                 "status": "ok" if snapshot is not None else "unavailable",
                 "cache_path": str(cache_path),
                 "fetched_at": snapshot.get("fetched_at") if snapshot else None,
-                "implementation_order": resolved.get("routing_preferences", {}).get("implementation", []),
+                "implementation_order": (resolved.get("routing_preferences") or {}).get("implementation", []),
                 "ranking": ranking_summary(resolved, snapshot),
             }, ensure_ascii=False, indent=2))
             return 0 if snapshot is not None else 2
@@ -273,11 +564,20 @@ def main(argv=None):
                 source_run_id=args.source_run_id,
                 reason=args.reason,
             )
-            print(json.dumps({"status": "ok", "schema_version": 1, "updated_at": updated["updated_at"]}, ensure_ascii=False, indent=2))
+            print(json.dumps({
+                "status": "ok",
+                "schema_version": 1,
+                "updated_at": updated["updated_at"],
+                "availability_seq": updated.get("availability_seq"),
+                "applied": updated.get("applied", True),
+                "stale": updated.get("stale", False),
+            }, ensure_ascii=False, indent=2))
             return 0
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error):
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         # Avoid echoing JSON inputs, paths, or upstream responses into bot transcripts.
-        print(json.dumps({"status": "error", "reason_codes": ["invalid_input_state_or_provider_failure"]}))
+        busy = args.command == "update-readiness" and isinstance(exc, TimeoutError) and str(exc) == "readiness_lock_timeout"
+        reason = "readiness_lock_timeout" if busy else "invalid_input_state_or_provider_failure"
+        print(json.dumps({"status": "error", "reason_codes": [reason]}))
         return 1
 
 

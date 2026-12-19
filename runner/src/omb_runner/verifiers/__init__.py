@@ -1,5 +1,9 @@
 """Specialized verification strategies for omb-runner (`code-review-deep`, `code-test-isolated`, `egm-docs`, `gui-background`, `gui-live`, `gui-external`, `gui-design`)."""
+import logging
+
 from ..adapters import CliRequest
+from ..catalog_schema import write_bytes_atomic
+from .common import report_directory
 from ..cli_runner import run_cli
 from ..config import RunnerConfig
 from .. import gui_backends
@@ -44,8 +48,11 @@ from .common import (
     _run_fresh_verifier_cli,
     _snapshot_worktree_files,
     _verifier_schema_hint,
+    escape_nonutf8_text,
+    escape_path_text,
+    escape_paths,
 )
-from .code_review import _run_code_review_deep
+from .code_review import _run_code_review_deep, prepare_deep_review
 from .code_test import (
     _export_unified_test_patch,
     _is_allowed_test_path,
@@ -83,29 +90,39 @@ def run_specialized_verifier(
     pick_candidate_fn,
     next_attempt_fn,
     now_fn,
+    prepared=None,
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     strategy = spec.get("strategy", "standard")
-    if strategy == "code-review-deep":
-        return _run_code_review_deep(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
-    if strategy == "code-test-isolated":
-        return _run_code_test_isolated(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
-    if strategy == "egm-docs":
-        return _run_egm_docs(
-            conn, config, run, ctx, spec,
-            pick_candidate_fn=pick_candidate_fn,
-            next_attempt_fn=next_attempt_fn,
-            now_fn=now_fn,
-        )
+    report_strategies = {
+        "code-review-deep": (_run_code_review_deep, "code-reviewer", ["code-review-deep.md"]),
+        "code-test-isolated": (_run_code_test_isolated, "code-tester", ["code-test-report.md", "code-tester-tests.patch"]),
+        "egm-docs": (_run_egm_docs, "docs-auditor", ["egm/goldfish_review_report.md",
+                                                    "egm/comprehension_report.md", "egm/document_references.json"]),
+    }
+    if strategy in report_strategies:
+        verify, default_role, files = report_strategies[strategy]
+        options = {"prepared": prepared} if prepared is not None else {}
+        outcome = verify(conn, config, run, ctx, spec, pick_candidate_fn=pick_candidate_fn,
+                         next_attempt_fn=next_attempt_fn, now_fn=now_fn, **options)
+        # Keep legacy dashboard paths for one owner per strategy. Evidence always points
+        # to the role-specific snapshot, never to the latest display copy.
+        roles = [v["role"] for v in ctx.get("verification_specs", []) if v.get("strategy") == strategy]
+        owner = default_role
+        if default_role not in roles:
+            owner = roles[0] if roles else spec["role"]
+        if outcome[1] == "done" and spec["role"] == owner:
+            root = config.state_dir / "runs" / run["run_id"]
+            snapshot = report_directory(root, run, spec)
+            for name in files:
+                source, latest = snapshot / name, root / "reports" / name
+                try:
+                    if source.is_file():
+                        write_bytes_atomic(latest, source.read_bytes())
+                    else:
+                        latest.unlink(missing_ok=True)
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).warning("Cannot refresh dashboard copy %s: %s", name, exc)
+        return outcome
     if strategy == "gui-external":
         return _run_gui_external(config, run, ctx, spec)
     if strategy in ("gui-background", "gui-live"):

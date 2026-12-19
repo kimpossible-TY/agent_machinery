@@ -11,8 +11,12 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+review = ["tiktoken==0.14.0"]
+
 [project.scripts]
 omb-runner = "omb_runner.cli:main"
+harness-data = "omb_runner.harness_data:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

@@ -9,6 +9,9 @@ from pathlib import Path
 import sqlite3
 import time
 
+from . import harness_capture
+from .catalog_schema import json_text
+
 ALL_STATES = frozenset({
     "INIT",
     "SCOPE_VALIDATED",
@@ -189,6 +192,7 @@ class AttemptRecord:
     stderr_log_path: str | None = None
     result_json: dict | None = None
     evidence_sha256: str | None = None
+    request_metadata: tuple[dict, ...] = ()
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -207,7 +211,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA)
     return conn
 
 
@@ -244,7 +248,7 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded = json.dumps(context, ensure_ascii=False)
+    encoded = json_text(context)
     with transaction(conn):
         conn.execute(
             """
@@ -270,6 +274,9 @@ def create_run(
                 ts,
             ),
         )
+        harness_capture.created(conn, run_id, context, ts, repo_root, base_sha256,
+                                authorized=authorized, max_retries=max_retries, scope=scope_mode,
+                                target=str(target_file))
     return load_run(conn, run_id)
 
 
@@ -350,9 +357,9 @@ def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def _serialize_result_json(result: dict | None) -> str | None:
     if result is None:
         return None
-    raw = json.dumps(result, ensure_ascii=False)
-    if len(raw.encode("utf-8")) > 65536:
-        raw = json.dumps({"truncated": True, "keys": sorted(result.keys())}, ensure_ascii=False)
+    raw = json_text(result)
+    if len(raw.encode("utf-8", "surrogateescape")) > 65536:
+        raw = json_text({"truncated": True, "keys": sorted(result.keys())})
     return raw
 
 
@@ -380,7 +387,7 @@ def commit_step(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded_ctx = json.dumps(context, ensure_ascii=False)
+    encoded_ctx = json_text(context)
     with transaction(conn):
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
@@ -419,7 +426,7 @@ def commit_step(
         if attempt_records:
             records.extend(attempt_records)
 
-        attempt_id = None
+        attempt_ids = []
         for rec in records:
             cur = conn.execute(
                 """
@@ -448,19 +455,20 @@ def commit_step(
                     rec.finished_at,
                 ),
             )
-            attempt_id = cur.lastrowid
+            attempt_ids.append(cur.lastrowid)
 
-        conn.execute(
+        event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, ts, from_state, next_state, reason, attempt_id),
+            (run_id, ts, from_state, next_state, reason, attempt_ids[-1] if attempt_ids else None),
         )
 
         new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
         new_base_sha = row["base_sha256"] if base_sha256 is _UNSET else base_sha256
-        new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
+        new_resolved_sha = (context.get("resolved_catalog_sha", row["resolved_catalog_sha"])
+                            if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
         new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
         new_pause_reason = (
             (None if next_state not in PAUSED_STATES else row["pause_reason"])
@@ -508,6 +516,11 @@ def commit_step(
             ),
         )
 
+        harness_capture.transition(
+            conn, run_id, context, ts, event.lastrowid, from_state, next_state, reason, records, attempt_ids,
+            candidate=new_current_sha, retries=new_retry_count, catalog=new_resolved_sha,
+            selector_task=new_selector_task_id, authorized=new_authorized, verified=new_verified_sha,
+        )
         if next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
 

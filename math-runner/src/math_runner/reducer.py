@@ -1020,7 +1020,7 @@ def reduce_repair_outcome(
             reset_recheck_window=True,
         )
 
-    if cli_status == "quota_429":
+    if cli_status == "quota_429" or (cli_status == "auth_error" and not has_fallback_candidate and resume_after is not None):
         if has_fallback_candidate:
             return TransitionDecision(
                 next_state=current_state,
@@ -1028,9 +1028,11 @@ def reduce_repair_outcome(
                 repair_tier=current_tier,
                 target_subsection=step_subsection,
             )
+        if resume_after is None:
+            return TransitionDecision(next_state="BLOCKED", reason="no_eligible_candidate", reset_recheck_window=True)
         return TransitionDecision(
             next_state="PAUSED_QUOTA",
-            reason="quota_429_all_candidates_exhausted",
+            reason="quota_429_all_candidates_exhausted" if cli_status == "quota_429" else "quota_exhausted_after_auth_error",
             repair_tier=current_tier,
             target_subsection=step_subsection,
             pause_reason="quota_exhausted",

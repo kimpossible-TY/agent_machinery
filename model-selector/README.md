@@ -78,13 +78,13 @@ Fresh rubric assignments report `assessment.spec_status = "sufficient"`, `minimu
 
 ### Resume
 
-The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. Losing eligibility produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks retain their original order and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
+The SQLite row stores the original task digest and assignment. During resume, the selected identity must still meet the current hard constraints. For automatic math requests, an eligible assigned peer can temporarily take over while the original selection cools. The response lists cooling alternatives in `deferred_fallbacks`. If all eligible routes are cooling, or the explicit pin is cooling, wait for the earliest `quota_resets` in the `unavailable / stored_assignment_cooling` response. For automatic math assignments, a readiness outage of any assigned profile allows only previously assigned regular alternatives, including waiting for their cooldowns. It cannot promote a paid fallback. Losing the original route identity or having no authorized recovery path produces `needs_review / stored_assignment_no_longer_available`. The returned fallbacks preserve order within each current payment class and are filtered using the current catalog and supplied readiness. Original rows, including v1/v2/v3 policy versions and usage counters, remain available for audit. Legacy automatic assignments report `spec_status = "previous_policy"`; inferred GUI and tier constraints can only be rechecked when recorded by the original policy. A changed task input requires a revised task ID.
 
 Immediately before each worker attempt the runner calls `check-candidates` with the current catalog, configured readiness and saved requirements. It also applies its run-local quota blocks and disabled profiles. Its local worker adapters accept local profiles. Cloud work needs a cloud executor.
 
 ## Integration and next steps
 
-PM invokes the CLI and consumes `selection`, `fallbacks`, and `reason_codes`. It preserves
+PM invokes the CLI and consumes `selection`, `fallbacks`, `candidate_order`, `deferred_fallbacks`, `quota_resets`, and `reason_codes`. It preserves
 the Planner DAG and checks shared file/window conflicts. `agent-desktop` parallel capability
 is not artificially serialized by this selector. MCP adapter, catalog discovery, per-task
 OpenMausBot model application, outcome recording, and failure reclassification remain
@@ -133,12 +133,40 @@ or demote failing credentials (`--event auth_error --profile ...`). Promoting a 
 
 ## Installed model candidates
 
-See [local model candidates](docs/MODEL_CANDIDATES.md) for the local model-list
-inventory (updated 2026-11-20 for the 15-profile Gemini Hydrogen + Neon scheme,
-with Flash, Argon, `hydrogen-xhigh`, and Carbon excluded), supported intents,
-shared `google-primary` quota handling, refresh command, and readiness boundaries
-(validated with offline Decisions fixtures and local model lists; see
-[LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) for earlier API authentication
-evidence). `config/catalog.local.json` holds candidate profiles with
-`availability: unknown` until verified profiles are marked `available`; the
-smoke-test examples remain unchanged.
+See [local model candidates](docs/MODEL_CANDIDATES.md) for the four model families,
+task and verifier routing, and readiness checks. The local catalog uses Ember 1.1,
+DeepSeek V4.1 Flash Eco, GPT-6.2 Sol and Gemini 4 Neon. Each route starts with
+`availability: unknown`. Run the inventory check and verify the relevant execution
+path before activating a profile. Offline fixtures use separate catalogs.
+
+## Runner/Math-Runner call contracts
+
+These flags are the shared contract between the standalone runners and this CLI; keep
+this section in sync when their meaning changes.
+
+- `math-readiness [--catalog CATALOG --output PATH] --now EPOCH [--readiness PATH]`:
+  resolves active profile/quota timers and `disabled` (profiles whose readiness
+  availability is `unavailable`) from one validated readiness snapshot and prints
+  JSON. `--catalog` and `--output` must be supplied together; when given, `--output`
+  receives the catalog resolved at the latest active timer (the first moment every
+  temporary cooldown has expired). The Runner's fixed-review snapshot
+  (`integrations.fixed_review_snapshot`) is the production caller: it passes its
+  normalized catalog plus the shared readiness file. Note the `disabled` semantics
+  differ by caller: `math-readiness` itself lists every `unavailable` profile,
+  while the Runner additionally requires a profile to be `available` in the
+  resolved catalog before it may join the fixed review pool, so `unknown`
+  profiles never enter that pool through this path.
+- `resolve-catalog --planning-output PATH`: in addition to `--output` (the catalog
+  effective at `--now`), writes a separate feasibility snapshot resolved at the
+  latest active cooldown deadline. Planning sees which routes would be eligible
+  once temporary timers expire; dispatch still uses the effective catalog.
+- `recommend --resolved-output PATH`: writes the effective catalog actually used
+  for the recommendation (readiness + pricing overlays applied) before any
+  assignment is stored. The path must not collide with the task, catalog,
+  decision file, readiness, pricing cache, selector state DB (including its
+  `-wal`/`-shm`/`-journal` siblings) or the key file, and must not be a symlink.
+- `--cooling-group GROUP UNTIL` (repeatable, on `recommend` and
+  `verifier-candidates`): overlays a runtime (in-memory) cooldown that is not yet
+  persisted in the readiness file, as `blocked_until` for that quota group.
+  Persisted timers come from `--readiness`; `--cooling-group` only adds runtime
+  timers owned by the calling runner for the current run.

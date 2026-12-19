@@ -311,11 +311,11 @@ def compute_artifact_id(path: Path) -> str:
         entries.sort(key=lambda p: p.relative_to(resolved).as_posix())
         for item in entries:
             rel = item.relative_to(resolved).as_posix()
-            h.update(rel.encode("utf-8"))
+            h.update(rel.encode("utf-8", errors="surrogateescape"))
             h.update(b"\0")
             if item.is_symlink():
                 h.update(b"symlink:")
-                h.update(os.readlink(item).encode("utf-8"))
+                h.update(os.readlink(item).encode("utf-8", errors="surrogateescape"))
             elif item.is_file():
                 h.update(b"file:")
                 with item.open("rb") as stream:

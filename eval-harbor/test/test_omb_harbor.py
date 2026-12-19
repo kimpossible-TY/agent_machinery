@@ -1,0 +1,354 @@
+"""Unit tests for eval-harbor (plan_bridge, compare_results, Harbor integration)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+EVAL_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = EVAL_ROOT / "src"
+SCRIPTS_ROOT = EVAL_ROOT / "scripts"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+if str(SCRIPTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_ROOT))
+
+import compare_results  # noqa: E402
+import extract_results  # noqa: E402
+from omb_harbor import runtime, trial_summary  # noqa: E402
+from omb_harbor.plan_bridge import (  # noqa: E402
+    build_catalog_from_local,
+    build_container_catalog,
+    build_harbor_plan,
+    build_omb_runner_command,
+    strip_provider_prefix,
+)
+
+
+class PlanBridgeTests(unittest.TestCase):
+    def test_strip_provider_prefix(self) -> None:
+        self.assertEqual(strip_provider_prefix("openai/gpt-6.3-astra"), "gpt-6.3-astra")
+        self.assertEqual(strip_provider_prefix("gpt-6.3-astra"), "gpt-6.3-astra")
+        self.assertEqual(strip_provider_prefix(None, default="gpt-6-luna"), "gpt-6-luna")
+
+    def test_build_harbor_plan_has_required_v1_fields(self) -> None:
+        plan = build_harbor_plan(
+            instruction="Fix ZeroDivisionError in django/db/models/aggregates.py\nDetails here.",
+            repo_path="/testbed",
+            task_id="HARBOR-FIXED",
+            requested_profile="codex-fixed",
+        )
+        self.assertEqual(plan["schema_version"], 1)
+        self.assertEqual(plan["project_root"], "/testbed")
+        self.assertEqual(len(plan["tasks"]), 1)
+        task = plan["tasks"][0]
+        self.assertEqual(task["task_id"], "HARBOR-FIXED")
+        self.assertEqual(task["requested_profile"], "codex-fixed")
+        self.assertEqual(task["write_paths"], ["."])
+        self.assertIn("ZeroDivisionError", task["title"])
+        self.assertIn("Details here.", task["goal"])
+
+    def test_build_container_catalog_fixed_and_routed(self) -> None:
+        cat_f, ready_f, req_f = build_container_catalog(
+            arm="fixed", fixed_model="openai/gpt-6.3-astra", effort="high"
+        )
+        self.assertEqual(req_f, "codex-fixed")
+        self.assertEqual(len(cat_f["profiles"]), 1)
+        self.assertEqual(cat_f["profiles"][0]["model"], "gpt-6.3-astra")
+        self.assertEqual(ready_f["profiles"]["codex-fixed"], {})
+        self.assertEqual(cat_f["profiles"][0]["availability"], "available")
+
+        cat_r, ready_r, req_r = build_container_catalog(
+            arm="routed",
+            tier1_model="gpt-6-luna",
+            tier2_model="gpt-6.1-terra",
+            tier3_model="gpt-6.3-astra",
+        )
+        self.assertIsNone(req_r)
+        self.assertEqual([p["id"] for p in cat_r["profiles"]], ["codex-tier1", "codex-tier2", "codex-tier3"])
+        self.assertEqual([p["capability_tier"] for p in cat_r["profiles"]], [1, 2, 3])
+        self.assertEqual(set(ready_r["profiles"].keys()), {"codex-tier1", "codex-tier2", "codex-tier3"})
+
+    def test_build_catalog_from_real_local_catalog_keeps_codex_and_opencode(self) -> None:
+        local_cat = EVAL_ROOT.parent / "model-selector" / "config" / "catalog.local.json"
+        cat, ready, req = build_catalog_from_local(
+            catalog_path=local_cat,
+            allowed_executors=("codex", "opencode"),
+        )
+        self.assertIsNone(req)
+        executors = {p["executor"] for p in cat["profiles"]}
+        self.assertEqual(executors, {"codex", "opencode"})
+        self.assertNotIn("agy", executors)
+        # All routing_preferences entries must refer only to kept profile IDs
+        kept_ids = {p["id"] for p in cat["profiles"]}
+        self.assertEqual(set(ready["profiles"].keys()), kept_ids)
+        for role, ids in cat["routing_preferences"].items():
+            self.assertTrue(ids, f"role {role} should retain at least one candidate")
+            self.assertTrue(set(ids).issubset(kept_ids))
+        self.assertIn("opencode-ember", cat["routing_preferences"]["implementation"])
+
+    def test_overlay_preserves_operator_cooldown_and_excludes_run_ids(self):
+        sys.path.insert(0, str(EVAL_ROOT.parent / "model-selector/src"))
+        self.addCleanup(sys.path.pop, 0)
+        from model_selector.readiness_schema import validate_readiness
+        from model_selector.catalog_schema import validate_catalog
+
+        path = EVAL_ROOT.parent / "model-selector/config/catalog.local.json"
+        for arm in ("fixed", "routed"):
+            catalog, ready, _ = build_container_catalog(arm=arm)
+            validate_catalog(catalog)
+            validate_readiness(ready)
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay = Path(tmp) / "overlay.json"
+            profile = build_catalog_from_local(catalog_path=path)[0]["profiles"][0]
+            pid, group = profile["id"], profile["quota_group"]
+            data = dict(schema_version=1, updated_at=100, profiles={pid: {"availability": "unavailable"}},
+                        quota_groups={group: dict(blocked_until=1234, source_run_id="private", reason="private")})
+            overlay.write_text(json.dumps(data))
+            overlay.chmod(0o600)
+            catalog, ready, _ = build_catalog_from_local(catalog_path=path, readiness_path=overlay)
+            validate_catalog(catalog)
+            validate_readiness(ready)
+            self.assertEqual(ready["quota_groups"], {group: {"blocked_until": 1234}})
+            self.assertEqual(ready["profiles"][pid]["availability"], "unavailable")
+            self.assertEqual(catalog["profiles"][0]["availability"], profile["availability"])
+            overlay.write_text("{}")
+            with self.assertRaises(ValueError):
+                build_catalog_from_local(catalog_path=path, readiness_path=overlay)
+
+    def test_build_omb_runner_command_places_state_dir_before_start(self) -> None:
+        cmd = build_omb_runner_command(
+            plan_path="/tmp/plan.json",
+            task_id="HARBOR-ROUTED",
+            repo_path="/testbed",
+            state_dir="/tmp/state",
+            readiness_path="/tmp/readiness.json",
+            catalog_path="/tmp/catalog.json",
+            verify_deep_code=True,
+            verify_code_test=True,
+            live_selector=True,
+        )
+        self.assertLess(cmd.index("--state-dir"), cmd.index("start"))
+        self.assertIn("--authorize", cmd)
+        self.assertIn("--verify-deep-code", cmd)
+        self.assertIn("--verify-code-test", cmd)
+        self.assertIn("--live-selector", cmd)
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_fixed_trial_with_real_staged_tools_and_fixture_executor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tools = root / "tools"
+            runtime.stage(EVAL_ROOT.parent, tools)
+            files = [p.relative_to(tools).as_posix() for p in tools.rglob("*") if p.is_file()]
+            self.assertFalse(any(part in p for p in files for part in (
+                "/state/", "/.state/", "/validation/", ".sqlite", "auth.json", ".env", "/.venv/")))
+            repo = root / "bench"
+            repo.mkdir()
+            env = dict(PATH=os.environ["PATH"], HOME=str(root), OMB_IGNORE_HOST_ENV="1",
+                       AGENT_MACHINERY_ROOT=str(tools), MODEL_SELECTOR_OPENGATEWAY_PRICING="0",
+                       OMB_PYTHON_BIN=sys.executable, OMB_TASK_PLANNER_BIN=str(root / "planner"),
+                       OMB_CODEX_BIN=str(root / "fixture-codex"), OMB_JSCPD_BIN=str(root / "missing"),
+                       OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE="0")
+            (root / "planner").write_text(
+                '#!/bin/sh\nexport PYTHONPATH="$AGENT_MACHINERY_ROOT/task-planner/src"\n'
+                'exec "$OMB_PYTHON_BIN" -B -P -m task_planner.cli "$@"\n')
+            (root / "planner").chmod(0o700)
+            (root / "fixture-codex").write_text(f"#!{sys.executable} -B\n" + """
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+if 'worker-result' in sys.argv[sys.argv.index('--output-schema')+1]:
+    Path('example.txt').write_text('two\\n')
+    result = dict(status='completed', changed_files=['example.txt'], commit_sha=None,
+                  test_summary='fixture', remaining_issues=[], question=None)
+else:
+    role = 'code-tester' if '독립 코드 테스터' in prompt else 'code-reviewer'
+    result = dict(role=role, verdict='pass', findings=[], checked_sha=None, evidence=['fixture'],
+                  unverified_items=[], next_action=None)
+Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps(result))
+print(json.dumps({'type':'turn.completed'}))
+""")
+            (root / "fixture-codex").chmod(0o700)
+            (repo / "example.txt").write_text("one\n")
+            for cmd in (["init", "-q"], ["add", "."], ["-c", "user.name=Fixture", "-c",
+                        "user.email=test@example.org", "commit", "-qm", "base"]):
+                subprocess.run(["git", *cmd], cwd=repo, env=env, check=True)
+            cat, ready, profile = build_container_catalog(arm="fixed")
+            plan = build_harbor_plan(instruction="Set example.txt to two.", repo_path=str(repo),
+                                     requested_profile=profile)
+            for name, data in (("plan", plan), ("catalog", cat), ("readiness", ready)):
+                (root / name).write_text(json.dumps(data))
+                (root / name).chmod(0o600)
+            cmd = build_omb_runner_command(plan_path=str(root / "plan"), task_id="HARBOR-001",
+                                            repo_path=str(repo), state_dir=str(root / "state"),
+                                            readiness_path=str(root / "readiness"), catalog_path=str(root / "catalog"))
+            res = subprocess.run([sys.executable, "-I", str(tools / "runner/bin/omb-runner"), *cmd[1:],
+                                  "--max-retries", "0"], cwd=repo, env=env, capture_output=True, text=True, timeout=90)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            summary = trial_summary.summarize(root / "state", "fixed", "fixture", res.returncode)
+            self.assertEqual(summary["omb_state"], "DONE")
+            self.assertEqual(summary["selected_profile"], profile)
+            self.assertEqual((repo / "example.txt").read_text(), "two\n")
+            self.assertEqual(set(json.loads(res.stdout)["verification_results"]), {"code-reviewer", "code-tester"})
+
+    def test_cloud_plan_is_opt_in_and_rejects_unsafe_shell_values(self):
+        script = str(SCRIPTS_ROOT / "run_on_gcp_vm.sh")
+        cmd = ["bash", script, "smoke", "--project", "example-project", "--dry-run"]
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        self.assertIn("OpenCode Auth: disabled", result.stdout)
+        for key in ("--zone", "--name", "--n-concurrent"):
+            self.assertEqual(subprocess.run([*cmd, key, "a'; exit 0"], capture_output=True).returncode, 2)
+
+    def test_job_archive_rejects_links_and_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, typ in [("run/link", tarfile.SYMTYPE), ("run/../bad", tarfile.REGTYPE),
+                              ("other/file", tarfile.REGTYPE)]:
+                with tarfile.open(root / "bad.tar.gz", "w:gz") as tf:
+                    info = tarfile.TarInfo(name)
+                    info.type = typ
+                    tf.addfile(info)
+                with self.assertRaises(ValueError):
+                    extract_results.extract(root / "bad.tar.gz", root / "run")
+                self.assertFalse((root / "run").exists())
+            with tarfile.open(root / "good.tar.gz", "w:gz") as tf:
+                tf.addfile(tarfile.TarInfo("run/task/result.json"))
+            extract_results.extract(root / "good.tar.gz", root / "run")
+            self.assertTrue((root / "run/task/result.json").is_file())
+
+
+class CompareResultsTests(unittest.TestCase):
+    def _write_trial(
+        self,
+        root: Path,
+        trial_dir_name: str,
+        *,
+        task_name: str,
+        agent_name: str,
+        model_name: str,
+        reward: float,
+        cost_usd: float | None = None,
+        omb_summary: dict | None = None,
+    ) -> None:
+        tdir = root / trial_dir_name
+        tdir.mkdir(parents=True, exist_ok=True)
+        result = {
+            "task_name": task_name,
+            "started_at": "2026-12-14T10:00:00Z",
+            "finished_at": "2026-12-14T10:02:00Z",
+            "agent_info": {"name": agent_name, "model_info": {"name": model_name}},
+            "agent_result": {"cost_usd": cost_usd, "metadata": {}},
+            "verifier_result": {"rewards": {"reward": reward}},
+            "exception_info": None,
+        }
+        (tdir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        if omb_summary is not None:
+            adir = tdir / "agent"
+            adir.mkdir(exist_ok=True)
+            (adir / "omb-harbor-summary.json").write_text(
+                json.dumps(omb_summary), encoding="utf-8"
+            )
+
+    def test_summary_and_paired_discordant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            # Task 1: Baseline false-done (failed), omb-fixed recovered via fix loop (passed)
+            self._write_trial(
+                job, "t1_a", task_name="django__1", agent_name="codex",
+                model_name="gpt-6.3-astra", reward=0.0, cost_usd=1.20,
+            )
+            self._write_trial(
+                job, "t1_b", task_name="django__1", agent_name="omb-runner",
+                model_name="gpt-6.3-astra", reward=1.0, cost_usd=1.50,
+                omb_summary={"arm": "fixed", "omb_state": "DONE", "retry_count": 1},
+            )
+            # Task 2: Both pass; omb-routed blocked (not reported done -> 0% false-done)
+            self._write_trial(
+                job, "t2_a", task_name="django__2", agent_name="codex",
+                model_name="gpt-6.3-astra", reward=1.0, cost_usd=0.80,
+            )
+            self._write_trial(
+                job, "t2_b", task_name="django__2", agent_name="omb-runner",
+                model_name="gpt-6.3-astra", reward=1.0, cost_usd=0.90,
+                omb_summary={"arm": "fixed", "omb_state": "DONE", "retry_count": 0},
+            )
+            self._write_trial(
+                job, "t2_c", task_name="django__2", agent_name="omb-runner",
+                model_name="gpt-6.3-astra", reward=0.0, cost_usd=0.30,
+                omb_summary={"arm": "routed", "omb_state": "BLOCKED", "retry_count": 2},
+            )
+
+            records = compare_results.load_trial_records(job)
+            summary = {row["arm"]: row for row in compare_results.summarize_by_arm(records)}
+            self.assertAlmostEqual(summary["codex:gpt-6.3-astra"]["pass_rate"], 50.0)
+            self.assertAlmostEqual(summary["codex:gpt-6.3-astra"]["false_done_rate"], 50.0)
+            self.assertAlmostEqual(summary["omb-runner:fixed"]["pass_rate"], 100.0)
+            self.assertAlmostEqual(summary["omb-runner:fixed"]["false_done_rate"], 0.0)
+            self.assertEqual(summary["omb-runner:fixed"]["fix_loop_recovered"], 1)
+            self.assertAlmostEqual(summary["omb-runner:routed"]["false_done_rate"], 0.0)
+
+            paired = compare_results.compute_paired_discordant(
+                records, "codex:gpt-6.3-astra", "omb-runner:fixed"
+            )
+            self.assertEqual(paired, {"paired_tasks": 2, "both_pass": 1, "both_fail": 0, "a_only": 0, "b_only": 1})
+            report = compare_results.format_markdown_report(records)
+            self.assertIn("Paired Discordant Counts", report)
+
+
+@unittest.skipUnless(importlib.util.find_spec("harbor") is not None, "harbor not installed in this python")
+class HarborIntegrationTests(unittest.TestCase):
+    def test_routed_agent_never_reads_home_credentials_by_default(self):
+        from omb_harbor.agent import OmbRunnerAgent, OmbRunnerOptions
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp}, clear=True):
+            path = Path(tmp) / ".local/share/opencode/auth.json"
+            path.parent.mkdir(parents=True)
+            path.write_text("{}")
+            agent = SimpleNamespace(options=OmbRunnerOptions(arm="routed", enable_opencode=True),
+                                    exec_as_root=AsyncMock(), _get_env=lambda key: key)
+            environment = AsyncMock()
+            asyncio.run(OmbRunnerAgent.configure(agent, environment))
+            environment.upload_file.assert_not_awaited()
+            environment.upload_dir.assert_not_awaited()
+            env = OmbRunnerAgent._runtime_env(agent)
+            self.assertNotIn("OPENGATEWAY_API_KEY", env)
+            self.assertNotIn("GEMINI_API_KEY", env)
+            self.assertNotIn("AWS_ACCESS_KEY_ID", env)
+            os.environ["OMB_HARBOR_AUTH_DIR"] = str(path.parent)
+            asyncio.run(OmbRunnerAgent.configure(agent, environment))
+            environment.upload_file.assert_awaited_once_with(path, "/root/.local/share/opencode/auth.json")
+
+    def test_job_configs_validate_against_harbor_schema(self) -> None:
+        import yaml
+        from harbor.agents.factory import AgentFactory
+        from harbor.models.job.config import JobConfig
+        from omb_harbor.agent import OmbRunnerAgent
+
+        self.assertEqual(OmbRunnerAgent.name(), "omb-runner")
+        with tempfile.TemporaryDirectory() as tmp:
+            for cfg_name in ("pilot_swebench_3arm.yaml", "smoke_swebench_1task.yaml"):
+                raw = yaml.safe_load((EVAL_ROOT / "jobs" / cfg_name).read_text(encoding="utf-8"))
+                cfg = JobConfig.model_validate(raw)
+                self.assertEqual(len(cfg.agents), 3)
+                self.assertEqual(cfg.datasets[0].name, "swebench-verified")
+                self.assertEqual(cfg.datasets[0].version, "1.0")
+                for agent_cfg in cfg.agents:
+                    if agent_cfg.import_path:
+                        agent = AgentFactory.create_agent_from_config(agent_cfg, logs_dir=Path(tmp))
+                        self.assertEqual(agent.name(), "omb-runner")
+
+
+if __name__ == "__main__":
+    unittest.main()

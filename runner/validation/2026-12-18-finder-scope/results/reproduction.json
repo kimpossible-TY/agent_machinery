@@ -1,0 +1,13 @@
+{
+  "provenance": {
+    "PLAN.md": "c4ea469ab29b8969b2c5cfa6c93250f0a6d88772a93e5ced3f802a067ca0d641",
+    "extract.py": "5bf96b1070cc4a966d7ebe8f05fd58d7c36b24eb4bec5da3f31427429836c37e",
+    "policies.py": "addcbb8ee8c7722797e60f0ff59af1d82ccb45e26a49a912c44da60d08e280b9",
+    "replay.json": "4afd555f7482357e02d722e0ede7d758b5a9503381ebb4e6447699c2bb5155db",
+    "review_graph.py": "c15d10e27de7b233677dab955cf4abb882ca7163f947a4e6246bea22f78cd509",
+    "review_tokens.py": "a33e4568c41a3f911c84e5cd9343a30f34d2e9b538177063ad62c0d930e8522c",
+    "sources.py": "57219f9c1b47bb2f27cd8cd82499954bfa2600499508df8b0903297817575de9",
+    "study.py": "459dce13edd307f3ed271ad996c670240e17afe88d322dc24a17a5ca75a75ca5"
+  },
+  "selection_sha256": "11f0e6101c2ed5594c34f1e85d3fac15526d8dd0caf214869c6843f1478dfc6f"
+}

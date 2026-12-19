@@ -6,7 +6,9 @@ import re
 import sys
 
 from ..adapters import CliRequest
+from ..catalog_schema import write_json_atomic
 from ..config import RunnerConfig
+from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import gui_backends, store
 
 def _pkg():
@@ -69,23 +71,15 @@ def _run_gui_external(
     reports_dir = config.state_dir / "runs" / run["run_id"] / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     handoff_file = reports_dir / "gui-handoff.json"
-    handoff_file.write_text(
-        json.dumps(
-            {
-                "run_id": run["run_id"],
-                "task_id": run["task_id"],
-                "repo_root": run["repo_root"],
-                "current_sha": run["current_sha"],
-                "role": role,
-                "resources": spec.get("resources", []),
-                "acceptance_plan_path": ap,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    write_json_atomic(handoff_file, {
+        "run_id": run["run_id"],
+        "task_id": run["task_id"],
+        "repo_root": run["repo_root"],
+        "current_sha": run["current_sha"],
+        "role": role,
+        "resources": spec.get("resources", []),
+        "acceptance_plan_path": ap,
+    })
     return [], "paused_approval", "awaiting_external_gui_verification"
 
 def _safe_gui_token(value: str) -> str:
@@ -155,7 +149,7 @@ def _prepare_bound_acceptance_plan(
 
     if needs_rewrite:
         effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_json_atomic(effective_path, bound_plan)
     else:
         effective_path = plan_src
 
@@ -298,7 +292,7 @@ def _build_gui_verifier_prompt(
         f"- Goal: {task.get('goal')}",
         f"- Revision SHA: {run['current_sha']}",
         f"- Artifact ID: {artifact_id or '(not specified)'}",
-        f"- Changed files ({len(changed_files)}): {', '.join(changed_files[:30]) or '(working tree snapshot)'}",
+        f"- Changed files ({len(changed_files)}): {', '.join(_pkg().escape_paths(changed_files[:30])) or '(working tree snapshot)'}",
         "- Acceptance criteria:",
     ]
     for item in task.get("acceptance") or []:
@@ -462,26 +456,18 @@ def _run_gui_verify(
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
         handoff_file = reports_dir / "gui-live-handoff.json"
-        handoff_file.write_text(
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "task_id": run["task_id"],
-                    "repo_root": run["repo_root"],
-                    "current_sha": run["current_sha"],
-                    "role": role,
-                    "backend": requested_backend,
-                    "resources": spec.get("resources", []),
-                    "acceptance_plan_path": str(plan_src) if plan_src else None,
-                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
-                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        write_json_atomic(handoff_file, {
+            "run_id": run_id,
+            "task_id": run["task_id"],
+            "repo_root": run["repo_root"],
+            "current_sha": run["current_sha"],
+            "role": role,
+            "backend": requested_backend,
+            "resources": spec.get("resources", []),
+            "acceptance_plan_path": str(plan_src) if plan_src else None,
+            "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
+            "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
+        })
         return [], "paused_approval", "awaiting_live_gui_authorization"
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
@@ -520,12 +506,15 @@ def _run_gui_verify(
     build_cmd = spec.get("build_cmd") or gui_cfg.get("build_cmd")
     build_log_path: Path | None = None
     if build_cmd and ctx.get("gui_built_sha") != run["current_sha"]:
+        from .. import deliver
         build_log_path = logs_dir / f"gui-{safe_role}-build.log"
         b_code, b_timeout = _pkg().integrations.run_verification_command(
             build_cmd,
             repo_root=str(repo_root),
             log_path=build_log_path,
             timeout_sec=config.default_gui_timeout_sec,
+            **({"env_overrides": deliver.sanitized_test_env_overrides(config.state_dir), "posix_shell": True}
+               if ctx.get("deliver_mode") else {}),
         )
         if b_code != 0 or b_timeout:
             results = dict(ctx.get("verification_results") or {})
@@ -608,6 +597,10 @@ def _run_gui_verify(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
+    if diff_bundle is None:
+        return [], "done", None
+    changed_files = diff_bundle["changed_files"]
     session = backend.prepare_session(
         config,
         run_id=run_id,
@@ -622,6 +615,9 @@ def _run_gui_verify(
     env_pairs: list[tuple[str, str]] = list(session.env_overrides)
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
+    if ctx.get("deliver_mode"):
+        from .. import deliver
+        env_pairs.extend(deliver.masked_subprocess_env_overrides(config.state_dir).items())
 
     already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(ctx, spec) else {}
     target_case_ids: list[str] | None = None
@@ -634,8 +630,6 @@ def _run_gui_verify(
         else:
             target_case_ids = all_case_ids
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
-    changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
     prompt = _pkg()._build_gui_verifier_prompt(
@@ -676,6 +670,7 @@ def _run_gui_verify(
             log_dir=str(logs_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
             env_overrides=tuple(env_pairs),
         ),
@@ -686,34 +681,26 @@ def _run_gui_verify(
     after_snap = _pkg()._snapshot_worktree_files(repo_root)
     attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
-        return attempt_records, "retry", None
-    if res.status == "transient_error":
-        transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-        key = f"{role}:{cand['id']}"
-        prev_retries = int(transient_retries.get(key, 0))
-        if prev_retries < 1:
-            transient_retries[key] = prev_retries + 1
-            ctx["verifier_transient_retries"] = transient_retries
-        else:
-            disabled = list(ctx.get("disabled_profiles", []))
-            if cand["id"] not in disabled:
-                disabled.append(cand["id"])
-            ctx["disabled_profiles"] = disabled
+    modified_repo_paths, retry = gui_attempt_status(
+        config, run_id, ctx, role, cand, res, finished_at, before_snap, after_snap)
+    if retry:
         return attempt_records, "retry", None
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
             "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
+            "findings": [(res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"],
             "checked_sha": run["current_sha"],
             "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path, str(session.audit_log_path)) if p],
             "unverified_items": [role],
             "next_action": "inspect GUI verifier CLI logs",
         }
+        if modified_repo_paths:
+            results[role]["verdict"] = "unverified"
+            results[role]["findings"].append(f"gui_tester_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
+            results[role]["unverified_items"].append(f"{role}:repo_immutability")
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
@@ -724,15 +711,10 @@ def _run_gui_verify(
     llm_verdict = out.get("verdict", "unverified")
 
     # Hard Gate 1: Repo immutability check
-    modified_repo_paths: list[str] = []
-    for rel in sorted(set(before_snap.keys()) | set(after_snap.keys())):
-        if before_snap.get(rel) != after_snap.get(rel):
-            modified_repo_paths.append(rel)
-
     hard_unverified = False
     if modified_repo_paths:
         hard_unverified = True
-        findings.append(f"gui_tester_modified_repo:{', '.join(modified_repo_paths[:20])}")
+        findings.append(f"gui_tester_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
         unverified_items.append(f"{role}:repo_immutability")
 
     # Hard Gate 2: Backend trace audit (policy enforcement + anti-fabrication check)
@@ -811,10 +793,7 @@ def _run_gui_verify(
 
                 if not deferred_case_ids and not failed_case_ids:
                     # All required cases passed in Tier 1 -> run full acceptance-check immediately.
-                    unified_results_path.write_text(
-                        json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8",
-                    )
+                    write_json_atomic(unified_results_path, tier_data)
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
@@ -853,10 +832,7 @@ def _run_gui_verify(
                     current_sha=run["current_sha"],
                     artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
                 )
-                unified_results_path.write_text(
-                    json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
+                write_json_atomic(unified_results_path, merged)
                 for row in merged.get("cases") or []:
                     if isinstance(row, dict) and row.get("status") == "failed":
                         failed_case_ids.append(str(row.get("id")))
@@ -919,7 +895,7 @@ def _run_gui_verify(
     ]
     if unverified_items:
         report_lines.extend(["", "## Unverified / Deferred Items", *[f"- {u}" for u in unverified_items]])
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
 
     results = dict(ctx.get("verification_results") or {})
     results[role] = {

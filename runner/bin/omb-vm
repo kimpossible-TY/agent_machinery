@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+PY_BIN="${OMB_PYTHON_BIN:-}"
+if [ -z "${PY_BIN}" ]; then
+  if [ -x /opt/homebrew/bin/python3 ]; then
+    PY_BIN=/opt/homebrew/bin/python3
+  else
+    PY_BIN="$(command -v python3)"
+  fi
+fi
+SCRIPT_PATH="$("${PY_BIN}" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+RUNNER_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
+export PYTHONPATH="${RUNNER_ROOT}/src:${PYTHONPATH:-}"
+exec "${PY_BIN}" -B -m omb_runner.remote_vm "$@"

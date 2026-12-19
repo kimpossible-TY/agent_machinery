@@ -5,6 +5,13 @@ import os
 from pathlib import Path
 
 from ..config import RunnerConfig
+from ..opencode_stream import (
+    _is_diagnostic_event,
+    _object,
+    classify_single_envelope,
+    parse_envelope_output,
+    worker_output,
+)
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -22,38 +29,153 @@ _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
 class OpenCodeReviewProgress:
     session_id: str | None = None
     waiting_jobs: dict[str, str] = field(default_factory=dict)
+    pending_at_report: set[str] = field(default_factory=set)
     launched_jobs: dict[str, str] = field(default_factory=dict)
     report: dict | None = None
+    report_message_id: str | None = None
     report_timestamp: int | None = None
     report_is_current: bool = False
+    provider_error: str | None = None
 
 
-def _object(value) -> dict:
-    return value if isinstance(value, dict) else {}
+EGM_EVENT_LIMIT = 8 * 1024 * 1024
+EGM_LOG_LIMIT = 64 * 1024 * 1024
+EGM_RECORD_LIMIT = 100_000
 
 
-def read_review_progress(path: Path) -> OpenCodeReviewProgress:
+def _overflow_progress(stream, size, parent, final, failed=False):
+    """Recover only provider diagnostics from bounded complete JSONL records."""
+    result = OpenCodeReviewProgress()
+    if not final:
+        return result
+    window = 256 * 1024
+    retry_only = True
+    text_since_failure = False
+    stream.seek(0)
+    if not parent:
+        pre_start = []
+        for line in stream.read(min(size, window)).split(b"\n")[:-1]:
+            try:
+                event = _object(json.loads(line))
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            sid = extract_session_id_from_obj(event)
+            if event.get("type") == "step_start" and sid:
+                parent = sid
+                for esid, text, ekind in pre_start:
+                    if esid in (None, parent):
+                        if ekind != "retry":
+                            retry_only = False
+                        result.provider_error = ((result.provider_error or "") + "\n" + text)[-65536:]
+                break
+            if _is_diagnostic_event(event, failed=failed):
+                pre_start.append((sid, json.dumps(event, ensure_ascii=False), event.get("type")))
+    if not parent:
+        # No step_start in the opening window: startup diagnostics are
+        # preserved like worker_output does (shared attribution rule).
+        # Events carrying another session id are still never promoted
+        # once a parent is known; here none was ever established.
+        if pre_start:
+            result.provider_error = "\n".join(text for _, text, _ in pre_start)[-65536:]
+        return result
+    start = max(0, size - window)
+    stream.seek(start)
+    for line in stream.read(size - start).split(b"\n")[int(bool(start)):]:
+        try:
+            event = _object(json.loads(line))
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if parent and extract_session_id_from_obj(event) not in (None, parent):
+            continue
+        if _is_diagnostic_event(event, failed=failed):
+            if event.get("type") != "retry":
+                retry_only = False
+            text_since_failure = False
+            result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
+        elif event.get("type") == "step_start":
+            result.provider_error = None
+            retry_only = True
+            text_since_failure = False
+        elif event.get("type") == "text" and isinstance(_object(event.get("part")).get("text"), str):
+            text_since_failure = True
+        elif event.get("type") == "step_finish":
+            finish = event.get("part") if isinstance(event.get("part"), dict) else event
+            if finish.get("reason") == "stop" and retry_only and text_since_failure:
+                result.provider_error = None
+    return result
+
+
+def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
+    invalid_stream = False
     chunks: list[str] = []
+    message_size = job_size = 0
     message_id = None
+    part_id = None
+    pre_parent_errors: list[tuple] = []
+    provider_retry_only = True
+    text_since_failure = False
     with path.open("rb") as stream:
-        remaining = os.fstat(stream.fileno()).st_size
+        remaining = size = os.fstat(stream.fileno()).st_size
+        if remaining > EGM_LOG_LIMIT:
+            return _overflow_progress(stream, size, None, final, failed)
+        records = 0
         while remaining > 0:
-            line = stream.readline(remaining)
-            if not line.endswith(b"\n"):
+            records += 1
+            if records > EGM_RECORD_LIMIT:
+                return _overflow_progress(stream, size, progress.session_id, final, failed)
+            line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            if len(line) > EGM_EVENT_LIMIT:
+                return _overflow_progress(stream, size, progress.session_id, final, failed)
+            if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
+            if not line.strip():
+                continue
             try:
                 event = json.loads(line)
-            except (ValueError, UnicodeError):
+            except (ValueError, UnicodeError, RecursionError):
+                invalid_stream = True
                 continue
             if not isinstance(event, dict):
+                invalid_stream = True
                 continue
-            kind, sid = event.get("type"), event.get("sessionID")
-            if not progress.session_id and kind == "step_start" and isinstance(sid, str):
+            kind, sid = event.get("type"), extract_session_id_from_obj(event)
+            diagnostic = _is_diagnostic_event(event, failed=failed)
+            established = bool(progress.session_id)
+            if not established and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
-            if not progress.session_id or sid != progress.session_id:
+                # Provider failures may precede the first step_start. Keep
+                # those belonging to this parent (or unattributed), but
+                # never let a child session's error authorize a quota pause
+                # or establish the parent identity.
+                matching = [(text, ekind) for esid, text, ekind in pre_parent_errors if esid in (None, sid)]
+                pre_parent_errors = []
+                if matching:
+                    provider_retry_only = all(ekind == "retry" for _, ekind in matching)
+                    progress.provider_error = ("\n".join(text for text, _ in matching))[-65536:]
+            elif not established and diagnostic:
+                pre_parent_errors.append((sid, json.dumps(event, ensure_ascii=False), kind))
+                if sum(len(text) for _, text, _ in pre_parent_errors) > 65536:
+                    pre_parent_errors = pre_parent_errors[-1:]
+                continue
+            if sid and not progress.session_id:
+                continue
+            if progress.session_id and sid != progress.session_id and (sid or not diagnostic):
+                continue
+            if diagnostic and not kind:
+                kind = "error"
+            if kind in ("error", "retry"):
+                if kind != "retry":
+                    provider_retry_only = False
+                text_since_failure = False
+                progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
+            elif kind == "step_start" and established:
+                progress.provider_error = None
+                provider_retry_only = True
+                text_since_failure = False
+            if invalid_stream or not progress.session_id:
                 continue
             if kind == "background_wait":
                 jobs = event.get("jobs")
@@ -62,12 +184,21 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                     if isinstance(job, dict) and job.get("kind") == "subagent"
                     and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
                 } if isinstance(jobs, list) else {}
+                for child in progress.waiting_jobs.keys() - progress.pending_at_report:
+                    job_size += len(child) + 1
+                if job_size > EGM_EVENT_LIMIT:
+                    return _overflow_progress(stream, size, progress.session_id, final, failed)
+                progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
             part = event.get("part")
+            legacy = legacy_finish and kind == "step_finish" and part is None and bool(message_id)
+            if legacy:
+                part = {"messageID": message_id, "reason": "stop"}
             if kind in ("step_start", "tool_use", "retry", "error"):
                 chunks.clear()
                 message_id = None
+                part_id = None
                 progress.report_is_current = False
             if not isinstance(part, dict):
                 continue
@@ -77,26 +208,108 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
                 child = metadata.get("sessionID")
                 title = _object(state.get("input")).get("description")
                 if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
-                    progress.launched_jobs.setdefault(child, title)
+                    if child not in progress.launched_jobs:
+                        job_size += len(child) + len(title) + 1
+                        if job_size > EGM_EVENT_LIMIT:
+                            return _overflow_progress(stream, size, progress.session_id, final, failed)
+                        progress.launched_jobs[child] = title
             if kind == "text" and isinstance(part.get("text"), str):
+                text_since_failure = True
                 progress.report_is_current = False
-                if part.get("messageID") != message_id:
+                # Fragments join only within the same part; a new part in
+                # the same message replaces, never extends, the prior part.
+                new_part = part.get("id") if isinstance(part.get("id"), str) else None
+                if part.get("messageID") != message_id or new_part != part_id:
                     chunks.clear()
                     message_id = part.get("messageID")
+                    part_id = new_part
+                message_size = (message_size if chunks else 0) + len(part["text"]) + 1
+                if message_size > EGM_EVENT_LIMIT:
+                    return _overflow_progress(stream, size, progress.session_id, final, failed)
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
+                    if provider_retry_only and text_since_failure and "".join(chunks).strip():
+                        # Recovered retry: text was emitted after it and
+                        # the step completed, so it must not poison quota
+                        # classification even if the text is not valid JSON.
+                        progress.provider_error = None
+                        text_since_failure = False
                     try:
-                        report = json.loads("".join(chunks))
-                    except ValueError:
+                        text = "".join(chunks).strip()
+                        report = try_decode_json_dict(text, single_object=not legacy)
+                    except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):
+                        progress.pending_at_report.clear()
+                        progress.report_message_id = message_id
                         progress.report = report
                         progress.report_timestamp = event.get("timestamp")
                         progress.report_is_current = True
                 chunks.clear()
                 message_id = None
+                part_id = None
+    if not progress.session_id and not progress.provider_error:
+        # Shared startup-attribution rule (see worker_output): when no
+        # step_start ever establishes a parent session, diagnostics that
+        # preceded it cannot be child-session failures (children only
+        # exist after a parent step starts), so the buffered startup
+        # failures are the provider error. Once a parent is established,
+        # child-session diagnostics are excluded by exact id above.
+        if pre_parent_errors:
+            progress.provider_error = "\n".join(text for _, text, _ in pre_parent_errors)[-65536:]
+    if invalid_stream:
+        return OpenCodeReviewProgress(provider_error=progress.provider_error)
     return progress
+
+
+def completed_review_jobs(progress, transcript):
+    """Only parent-session completion notices before the final answer count."""
+    sid = progress.session_id
+    if not sid or not progress.report_message_id:
+        return set()
+    transcript = _object(transcript)
+    messages = transcript.get("messages")
+    if _object(transcript.get("info")).get("id") != sid or not isinstance(messages, list):
+        return set()
+    done = set()
+    found = False
+    for entry in messages:
+        message = _object(entry)
+        info = _object(message.get("info")) or message
+        if info.get("id") == progress.report_message_id:
+            if found or (info.get("type") or info.get("role")) != "assistant":
+                return set()
+            found = True
+            continue
+        if found:
+            if (info.get("type") or info.get("role")) == "assistant":
+                return set()
+            continue
+        if info.get("type") != "synthetic" and info.get("role") != "synthetic":
+            continue
+        metadata = _object(info.get("metadata"))
+        child = metadata.get("childID")
+        if metadata.get("source") != "subagent" or not isinstance(child, str):
+            continue
+        # Outstanding descendants can leave the envelope running even after
+        # the immediate child has finished. Only the envelope can attest state.
+        prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
+        text = info.get("text")
+        title = progress.launched_jobs.get(child)
+        body = ""
+        closing = "</background-result>"
+        if isinstance(text, str) and text.rstrip().endswith(closing):
+            for header in (prefix + ">", f'{prefix} description="{title}">'):
+                if text.startswith(header):
+                    body = text.rstrip()[len(header):-len(closing)].strip()
+                    break
+        if metadata.get("state") == "completed" and body and body != "Subagent completed without a text response.":
+            done.add(child)
+        else:
+            done.discard(child)
+    return {title for child, title in progress.launched_jobs.items()
+            if found and child in done and child not in progress.pending_at_report}
 
 
 def _read_json_dict(config_path: Path) -> dict | None:
@@ -270,50 +483,10 @@ class OpencodeAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        session_id = None
-        structured = None
-
-        try:
-            whole = json.loads(stdout_tail.strip())
-        except ValueError:
-            whole = None
-        objs = [whole] if isinstance(whole, dict) else []
-        if not objs:
-            for raw_line in stdout_tail.splitlines():
-                line = raw_line.strip()
-                if line.startswith("{"):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        objs.append(obj)
-
-        text_by_msg: dict[str, list[str]] = {}
-        for obj in objs:
-            sid = extract_session_id_from_obj(obj)
-            if sid:
-                session_id = sid
-            if looks_like_expected_result(obj, req.result_kind):
-                structured = obj
-                continue
-            part = obj.get("part")
-            if isinstance(part, dict):
-                ptext = part.get("text")
-                if isinstance(ptext, str):
-                    mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    text_by_msg.setdefault(mid, []).append(ptext)
-                candidate = try_decode_json_dict(ptext)
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-            for key in ("structured_output", "text", "content", "message", "result"):
-                candidate = try_decode_json_dict(obj.get(key))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-
-        if structured is None:
-            for chunks in text_by_msg.values():
-                candidate = try_decode_json_dict("".join(chunks))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-        return session_id, structured
+        return parse_envelope_output(
+            stdout_tail,
+            resume_session_id=req.resume_session_id,
+            extract_session_id=extract_session_id_from_obj,
+            try_decode=try_decode_json_dict,
+            matches=lambda obj: looks_like_expected_result(obj, req.result_kind),
+        )

@@ -1,0 +1,59 @@
+"""Shared process-group wait/termination policy tests (runner copy)."""
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from omb_runner import integrations
+from omb_runner.process_groups import terminate_process_group, wait_group
+
+
+class ProcessGroupPolicyTests(unittest.TestCase):
+    def _spawn(self, script):
+        return subprocess.Popen(
+            ["/bin/sh", "-c", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+
+    def test_terminate_kills_background_group_members(self):
+        proc = self._spawn("sleep 30 & wait")
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                    break
+                except ProcessLookupError:
+                    time.sleep(0.02)
+            started = time.monotonic()
+            terminate_process_group(proc, grace_sec=2)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertIsNotNone(proc.poll())
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(proc.pid, 0)
+        finally:
+            if proc.poll() is None:
+                terminate_process_group(proc, grace_sec=1)
+
+    def test_wait_group_returns_after_background_writer_exits(self):
+        proc = self._spawn("sleep 0.3 & exit 0")
+        code = wait_group(proc, timeout=10)
+        self.assertEqual(code, 0)
+
+    def test_verification_command_waits_for_background_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "out.log"
+            started = time.monotonic()
+            code, timed_out = integrations.run_verification_command(
+                "sleep 0.3 & printf done", repo_root=folder, log_path=log,
+                timeout_sec=15, posix_shell=True,
+            )
+            self.assertEqual((code, timed_out), (0, False))
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+
+
+if __name__ == "__main__":
+    unittest.main()

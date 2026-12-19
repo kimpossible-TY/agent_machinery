@@ -244,14 +244,277 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertEqual(evidence["exit_code"], 0)
         self.assertIn("matched-pr", Path(evidence["log_path"]).read_text(encoding="utf-8"))
 
-    def test_timeout_fallback_reuses_preflight_and_can_report_a_defect(self):
-        command = "echo matched-pr"
-        self.set_policy(pr_commands=[command])
-        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
-        catalog = json.loads(catalog_path.read_text())
+    def use_local_routes(self):
+        source = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(source.read_text())
         for profile in catalog["profiles"]:
             profile["availability"] = "available"
         self.catalog.write_text(json.dumps(catalog))
+
+    def test_escalation_keeps_paid_fallback_last_and_reuses_eligible_reviewers(self):
+        self.use_local_routes()
+        by_id = {p["id"]: p for p in json.loads(self.catalog.read_text())["profiles"]}
+        eco, neon, paid, sol = (by_id[k] for k in (
+            "opencode-deepseek-eco", "agy-neon-xhigh", "opencode-openai-sol", "codex-sol-62-deep"))
+        spec = {"role": "code-reviewer", "selection": {}}
+        response = {"candidates": [sol, eco]}
+        ctx = {"catalog_path": str(self.catalog), "candidates": [eco, neon, paid],
+               "last_exec_profile_id": eco["id"], "verifier_selections": {"code-reviewer": response}}
+        pinned = dict(ctx, selector_input={"requested_profile": eco["id"]})
+        self.assertIsNone(state_machine._escalate_exec_candidates(pinned))
+        self.assertEqual(pinned["candidates"], [eco, neon, paid])
+        for retry in (1, 2):
+            ctx["timeout_fallbacks"] = 1
+            history = [{"step_name": "verify:code-reviewer", "profile_id": sol["id"], "status": "ok",
+                        **{k: sol[k] for k in ("model", "executor", "quota_group")}}]
+            with patch.object(store, "list_step_attempts", return_value=history), patch.object(
+                store, "commit_step", side_effect=lambda *a, **kw: kw,
+            ):
+                ctx = state_machine._handle_fix_loop(None, None, {
+                    "run_id": "fixture", "retry_count": retry, "context": ctx,
+                }, lambda: 1000)["context"]
+            self.assertEqual(ctx.get("timeout_fallbacks", 0), 0)
+            self.assertEqual(ctx["candidates"], [neon, eco, paid])
+            response["candidates"] = [eco, sol]
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
+        response["candidates"] = [eco]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), eco)
+
+    def test_timeout_and_same_family_recheck_preserve_primary_tiers(self):
+        self.use_local_routes()
+        by_id = {p["id"]: p for p in json.loads(self.catalog.read_text())["profiles"]}
+        eco, neon, paid, sol = (by_id[k] for k in (
+            "opencode-deepseek-eco", "agy-neon-xhigh", "opencode-openai-sol", "codex-sol-62-deep"))
+        role = "code-reviewer"
+        ctx = {"catalog_path": str(self.catalog), "last_exec_profile_id": eco["id"],
+               "previous_reviewers": {role: {"default": eco}},
+               "verifier_selections": {role: {"candidates": [sol, eco, paid], "same_worker_family": [eco["id"]]}}}
+        self.assertEqual(state_machine._timeout_order(ctx, [sol, neon, paid], "codex"), [neon, sol, paid])
+        spec = {"role": role, "selection": {}}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), sol)
+        ctx["last_exec_profile_id"] = "codex-sol-62"
+        ctx["previous_reviewers"][role]["default"] = sol
+        ctx["verifier_selections"][role]["same_worker_family"] = [sol["id"], paid["id"]]
+        ctx["verifier_selections"][role]["candidates"] = [eco, sol, neon, paid]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), neon)
+        ctx["previous_reviewers"][role]["finder1"] = sol
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), sol)
+        ctx["previous_reviewers"][role]["finder1"] = dict(sol, model="old")
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="finder1")), eco)
+
+    def test_standalone_review_rejects_pin_with_delegated_selection(self):
+        spec = self.root / "verify.json"
+        spec.write_text(json.dumps([{"role": "code-reviewer", "strategy": "standard", "required": True,
+                                     "selection": {"required_tools": ["shell"], "allowed_tiers": [3]}}]))
+        with redirect_stdout(io.StringIO()) as stdout:
+            code = cli.main(["--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                             "--base", "main", "--profile", "missing", "--verify-spec", str(spec)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot_mix_requested_profile_and_verifier_selection", stdout.getvalue())
+
+    def test_policy_selection_conflicts_with_review_pin(self):
+        self.set_policy(pr_commands=["true"])
+        path = self.state / "repo-profiles/repo.json"
+        profile = json.loads(path.read_text())
+        profile["verification_policy"]["stages"]["pr"]["verifiers"] = [
+            {"role": "code-reviewer", "selection": {"required_tools": ["shell"], "allowed_tiers": [3]}}]
+        path.write_text(json.dumps(profile))
+        code, result = self.review("--profile", "codex-sol-62", "--preview-policy")
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot_mix_requested_profile_and_verifier_selection", str(result))
+
+    def test_verifier_passes_readiness_clock_and_role_exclusions(self):
+        ctx = {"catalog_path": str(self.catalog), "readiness_path": str(self.root / "ready.json")}
+        spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2], "required_tools": ["shell"]}}
+        ctx["verifier_exclusions"] = {"code-reviewer": ["timed-out"], "other": ["eligible"]}
+        with patch.object(state_machine.integrations, "_run_json_tool") as tool:
+            state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
+        args = tool.call_args.args[0]
+        self.assertEqual(args[args.index("--disabled-profile") + 1], "timed-out")
+        self.assertNotIn("eligible", args)
+        self.assertEqual(args[args.index("--readiness") + 1], ctx["readiness_path"])
+        self.assertEqual(args[args.index("--now") + 1], "1000")
+
+    def test_review_artifacts_match_through_directory_alias(self):
+        alias = self.root / "alias"
+        real = self.root / "state-root"
+        real.mkdir()
+        alias.symlink_to(real, target_is_directory=True)
+        generated = state_machine.integrations.generated_review_path
+        self.assertTrue(generated(real / "runs/log", alias / "runs", alias / "db"))
+        self.assertTrue(generated(real / "db-wal", alias / "runs", alias / "db"))
+        self.assertFalse(generated(real / "source.py", alias / "runs", alias / "db"))
+
+    def test_cached_assignment_without_intent_uses_original_planner_goal(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "selector_input": {"goal": "PDE solver"},
+               "assessment": {"spec_status": "sufficient"}}
+        spec = {"role": "code-reviewer", "selection": {"allowed_tiers": [2, 3], "required_tools": ["shell"]}}
+        rc, out, err = state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["routing_intent"], "math")
+        self.assertEqual(out["candidates"][0]["model"], "gpt-6.2-sol")
+
+    def test_protected_merge_waits_instead_of_selecting_paid_sol(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "merge_candidate": {"candidate_sha": "a" * 40},
+               "blocked_quota_groups": ["chatgpt-primary", "google-primary"],
+               "runtime_cooldowns": {"chatgpt-primary": 1800, "google-primary": 1500}}
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep",
+                "selection": {"allowed_tiers": [3], "required_tools": ["repository", "shell"]}}
+        rc, out, err = state_machine.integrations.verifier_candidates(RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["candidates"], [])
+        self.assertEqual({item["until"] for item in out["cooldowns"]}, {1500, 1800})
+
+    def test_preexisting_verifier_quota_pauses_only_for_eligible_tiers(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({
+            "schema_version": 1, "updated_at": 1000, "profiles": {},
+            "quota_groups": {key: {"blocked_until": deadline} for key, deadline in [
+                ("meta-api", 1020), ("opengateway", 1030), ("google-primary", 1500),
+                ("chatgpt-primary", 1800), ("openai-api", 2000)]},
+        }))
+        readiness.chmod(0o600)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.object(verifiers, "run_cli") as launch:
+            code, result = self.review("--verify-deep-code", now_fn=lambda: 1000)
+        launch.assert_not_called()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1500)
+
+    def test_preexisting_egm_cooldown_uses_only_trackable_profiles(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        plugin = self.root / "egm"
+        (plugin / "agents").mkdir(parents=True)
+        (plugin / "resources/document_standards").mkdir(parents=True)
+        for template in (*verifiers.EGM_LENS_MAP["codebase-details"], "agents/synthesizer.md"):
+            (plugin / template).write_text(template)
+        spec = self.root / "required.json"
+        spec.write_text(json.dumps([{
+            "role": "docs-auditor", "strategy": "egm-docs", "target_files": ["code.py"],
+            "lenses": ["codebase-details"], "codebase_required_jobs": ["Check API"],
+        }]))
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({
+            "schema_version": 1, "updated_at": 1000, "profiles": {},
+            "quota_groups": {key: {"blocked_until": deadline} for key, deadline in [
+                ("meta-api", 1400), ("opengateway", 1300), ("google-primary", 1500),
+                ("openai-api", 2000)]},
+        }))
+        readiness.chmod(0o600)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.dict(os.environ, {"OMB_EGM_PLUGIN_ROOT": str(plugin)}), patch.object(verifiers, "run_cli") as launch:
+            code, result = self.review("--verify-spec", str(spec), now_fn=lambda: 1000)
+        launch.assert_not_called()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1300)
+
+    def test_review_infers_domain_from_explicit_or_planner_goal_only(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        sha = self.git("rev-parse", "HEAD")
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({"tasks": [{"task_id": "T", "goal": "저장소 구조 분석"}]}))
+
+        def verify(request, config):
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "checked_sha": sha, "verdict": "pass",
+                "findings": [], "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        for args, intent, model in [
+            (["--goal", "수렴성을 증명해줘"], "math", "gpt-6.2-sol"),
+            (["--plan", str(plan), "--task-id", "T"], "analysis", "gemini-4-neon-high"),
+            (["--goal", "수학", "--routing-intent", "analysis"], "analysis", "gemini-4-neon-high"),
+            ([], None, "opengateway/deepseek/deepseek-v4.1-flash-eco"),
+        ]:
+            with self.subTest(args=args), patch.object(state_machine, "run_cli", side_effect=verify) as launch:
+                code, result = self.review("--verify-role", "code-reviewer", *args)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["verifier_selections"]["code-reviewer"].get("routing_intent"), intent)
+                self.assertEqual(launch.call_args.args[0].model, model)
+
+    def test_deep_review_distinct_finders_and_tier_scoped_quota_retry(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        sha = self.git("rev-parse", "HEAD")
+        calls = []
+
+        def verify(request, config):
+            part = request.step_name.split(":")[-1]
+            calls.append((part, request.model))
+            if part == "finder2" and request.quota_group == "google-primary":
+                return CliResult("quota_429", 1, None, None, "", "", "limited", 300)
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "checked_sha": sha, "verdict": "pass",
+                "findings": ["NIT: code.py:1"] if part == "finder1" else [],
+                "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        with patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1"}), patch.object(
+            verifiers, "run_cli", side_effect=verify,
+        ):
+            code, result = self.review("--verify-deep-code")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(calls, [
+            ("finder1", "gpt-6.2-sol"), ("finder2", "gemini-4-neon-xhigh"),
+            ("finder2", "gpt-6.2-sol"), ("synth", "gpt-6.2-sol"),
+        ])
+        choice = result["verifier_selections"]["code-reviewer"]
+        self.assertTrue(all(p["capability_tier"] == 3 and p["quota_group"] != "google-primary"
+                            for p in choice["candidates"]))
+
+    def test_egm_full_routes_and_math_override_via_selector_cli(self):
+        self.use_local_routes()
+        self.set_policy(pr_commands=["true"])
+        plugin = self.root / "egm"
+        for pair in verifiers.EGM_LENS_MAP.values():
+            for rel in filter(None, pair):
+                target = plugin / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(rel)
+        (plugin / "agents/synthesizer.md").write_text("Synth")
+        sha = self.git("rev-parse", "HEAD")
+        calls = {}
+
+        def verify(request, config):
+            part = request.step_name.split(":")[-1]
+            calls[part] = request.model
+            if part == "comprehension":
+                self.assertNotIn("GoldfishContext", request.prompt)
+                self.assertNotIn("Target Standard", request.prompt)
+                self.assertNotIn("hidden goal", request.prompt)
+            return CliResult("ok", 0, None, {
+                "role": "docs-auditor", "checked_sha": sha, "verdict": "pass", "findings": [],
+                "evidence": ["code.py:1"], "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        for intent, implementation in [("implementation", "opengateway/deepseek/deepseek-v4.1-flash-eco"),
+                                       ("math", "gpt-6.2-sol")]:
+            calls.clear()
+            with patch.dict(os.environ, {"OMB_EGM_PLUGIN_ROOT": str(plugin)}), patch.object(
+                verifiers, "run_cli", side_effect=verify,
+            ):
+                code, result = self.review("--verify-egm-docs", "code.py", "--egm-preset", "full",
+                                           "--routing-intent", intent, "--goal", "hidden goal")
+            self.assertEqual(code, 0, result)
+            self.assertEqual(calls, {
+                "zoom-out": "gemini-4-neon-high", "structural": "gemini-4-neon-high",
+                "style": "meta/muse-ember-1.1", "comprehension": "meta/muse-ember-1.1",
+                "design": "gpt-6.2-sol", "codebase-details": implementation,
+                "implementation-readiness": implementation, "synth": "gpt-6.2-sol",
+            })
+
+    def test_timeout_fallback_reuses_preflight_and_can_report_a_defect(self):
+        command = "echo matched-pr"
+        self.set_policy(pr_commands=[command])
+        self.use_local_routes()
         spec = self.root / "review.json"
         spec.write_text(json.dumps([{
             "role": "code-reviewer", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
@@ -316,13 +579,286 @@ class PolicyPreflightTests(unittest.TestCase):
             dict(evidence, invariant_results=[dict(check, timed_out=True)]), "base", "head",
         ))
 
+    def test_egm_unverified_codebase_lens_does_not_restrict_remaining_roles(self):
+        spec = {"role": "docs-auditor", "selection": {}, "codebase_required_jobs": ["check"],
+                "strategy": "egm-docs", "lenses": ["codebase-details", "style"]}
+        ctx = {"verifier_selections": {"docs-auditor": {"cooldowns": [
+            {"until": 1500, "executor": "opencode"}, {"until": 1200, "executor": "codex"},
+        ]}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
+        ctx["verifier_substeps"] = {"docs-auditor": {"not_run": ["codebase-details"]}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1200, 1500])
+
+    def test_review_without_readiness_rejects_wrong_rank_type(self):
+        catalog = json.loads(self.catalog.read_text())
+        catalog["profiles"][0]["usage_rank"] = "1"
+        self.catalog.write_text(json.dumps(catalog))
+        self.assertEqual(state_machine._select_review_only_candidates({"catalog_path": str(self.catalog)}, {}),
+                         ([], "review_catalog_invalid"))
+
+    def test_standalone_schemas_match_selector(self):
+        root = Path(__file__).resolve().parents[2]
+        for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py",
+                         "opencode_stream.py", "route_binding.py"):
+            source = (root / "model-selector/src/model_selector" / filename).read_bytes()
+            for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
+                self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
+        self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
+                         (root / "runner/src/omb_runner/process_groups.py").read_bytes())
+
+    def test_fixed_review_rejects_invalid_catalog_rows(self):
+        rows = json.loads(self.catalog.read_text())["profiles"]
+        self.assertTrue(state_machine._normalized_review_catalog({"profiles": rows}))
+        legacy = dict(rows[0], capability_tier=3)
+        normalized = state_machine._normalized_review_catalog({"profiles": [legacy]})
+        self.assertEqual(normalized["profiles"][0]["capability_tier"], 3)
+        legacy.pop("tools", None)
+        for pin in ({"profile": legacy["id"]}, {"lens_profiles": {"style": legacy["id"]}}):
+            fixed = state_machine._normalized_review_catalog({"profiles": [legacy]}, fixed_specs=[pin])
+            self.assertEqual(fixed["profiles"][0]["tools"], [])
+            self.assertFalse(state_machine._normalized_review_catalog(
+                {"profiles": [legacy]}, fixed_specs=[dict(pin, selection={})]))
+        partial = dict(rows[0], usage_rank=0, latency_rank=0, priority=0)
+        for bad in (None, [], [None], [{}], [partial], rows * 2, [dict(rows[0], tools=[{}])]):
+            self.assertFalse(state_machine._normalized_review_catalog({"profiles": bad}))
+
+    def test_gui_preference_cannot_promote_paid_fallback(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "catalog.json"
+            paid = {"id": "paid", "quota_group": "api", "fallback_only": True}
+            normal = {"id": "normal", "quota_group": "local"}
+            path.write_text(json.dumps({"profiles": [normal, paid],
+                                        "routing_preferences": {"gui_verification": ["paid"]}}))
+            ctx = {"catalog_path": str(path), "candidates": [paid, normal]}
+            spec = {"strategy": "gui-background"}
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
+            ctx["selector_input"] = {"requested_profile": "normal"}
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
+            ctx["verifier_profile_id"] = "paid"
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), normal)
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, profile="paid")), paid)
+            ctx["blocked_quota_groups"] = ["local"]
+            self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec), paid)
+
+    def test_unrecoverable_pin_cannot_wait_for_style_fallback(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "selection": {},
+                "lenses": ["style", "codebase-details"], "codebase_required_jobs": ["check"],
+                "lens_profiles": {"codebase-details": "removed"}}
+        ctx = {"verifier_selections": {"docs": {
+            "candidates": [{"id": "style", "quota_group": "a", "executor": "codex"}],
+            "cooldowns": [{"id": "other", "executor": "opencode", "until": 1500}]}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_recover_only_after_auth_failure_is_reverified(self):
+        from types import SimpleNamespace
+        from omb_runner.readiness_schema import restore_verified_profiles, update_readiness
+        ctx = {"disabled_profiles": ["unrelated"]}
+        verifiers._record_quota_or_auth(None, "test", ctx, {"id": "peer"},
+                                        SimpleNamespace(status="auth_error"), 1100)
+        path = self.root / "reverified.json"
+        for verified, expected in ((1000, ["unrelated", "peer"]), (1200, ["unrelated"])):
+            update_readiness(path, event="set-availability", profile_id="peer",
+                             availability="available", verified_by="operator", now=verified)
+            restore_verified_profiles(ctx, path, 1300)
+            self.assertEqual(ctx["disabled_profiles"], expected)
+
+    def test_same_second_reverification_restores_by_event_order(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "same-second.json"
+        update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        ctx = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx, path, "peer", 1000)
+        # Operator re-verifies in the same wall-clock second, after the failure.
+        update_readiness(path, event="set-availability", profile_id="peer",
+                         availability="available", verified_by="operator", now=1000)
+        restore_verified_profiles(ctx, path, 1000)
+        self.assertEqual(ctx["disabled_profiles"], [])
+        self.assertEqual(ctx["auth_failed_at"], {})
+        # Opposite order: verification before the failure (failure write did
+        # not land) must not be restored by the equal timestamp alone.
+        ctx2 = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx2, path, "peer", 1000)  # captures the verify seq
+        restore_verified_profiles(ctx2, path, 1000)
+        self.assertEqual(ctx2["disabled_profiles"], ["peer"])
+
+    def test_auth_failure_records_lock_committed_sequence_not_reread_verification(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "auth-order.json"
+        failure = update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        ctx = {"disabled_profiles": ["peer"]}
+        # Operator re-verifies after the locked failure write but before
+        # note_auth_failure consumes the writer's returned sequence.
+        update_readiness(path, event="set-availability", profile_id="peer",
+                         availability="available", verified_by="operator", now=1000)
+        note_auth_failure(ctx, path, "peer", 1000, result=failure)
+        self.assertEqual(ctx["auth_failed_seq"]["peer"], failure["availability_seq"])
+        restore_verified_profiles(ctx, path, 1000)
+        self.assertEqual(ctx["disabled_profiles"], [])
+
+    def test_stale_auth_error_does_not_capture_newer_verification_sequence(self):
+        from omb_runner.readiness_schema import (
+            note_auth_failure, restore_verified_profiles, update_readiness)
+        path = self.root / "stale-auth.json"
+        verified = update_readiness(path, event="set-availability", profile_id="peer",
+                                    availability="available", verified_by="operator", now=1100)
+        stale = update_readiness(path, event="auth_error", profile_id="peer", now=1000)
+        self.assertEqual((stale["applied"], stale["stale"]), (False, True))
+        self.assertEqual(stale["availability_seq"], verified["availability_seq"])
+        ctx = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx, path, "peer", 1000, result=stale)
+        self.assertNotIn("peer", ctx.get("auth_failed_seq", {}))
+        restore_verified_profiles(ctx, path, 1200)
+        self.assertEqual(ctx["disabled_profiles"], [])
+        # Even on write failure (result=None), a strictly newer verification
+        # must not be captured as auth_failed_seq.
+        ctx_fallback = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx_fallback, path, "peer", 1000, result=None)
+        self.assertNotIn("peer", ctx_fallback.get("auth_failed_seq", {}))
+        restore_verified_profiles(ctx_fallback, path, 1200)
+        self.assertEqual(ctx_fallback["disabled_profiles"], [])
+
+    def test_legacy_timers_keep_explicit_blocks(self):
+        ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],
+               "task_snapshot": {"blocked_quota_groups": ["never"]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            from omb_runner.readiness_schema import update_readiness
+            update_readiness(path, event="quota_429", quota_group="a", blocked_until=1200, now=1000)
+            ctx["readiness_path"] = str(path)
+            state_machine._expire_runtime_groups(ctx, 1201)
+        self.assertEqual(ctx["runtime_cooldowns"], {"b": 1500})
+        self.assertEqual(ctx["blocked_quota_groups"], ["b", "never"])
+
+    def test_group_extension_supersedes_worker_and_review_timers(self):
+        row = {"id": "peer", "quota_group": "shared", "until": 1100}
+        response = {"candidates": [], "cooldowns": [row], "quota_resets": [1100]}
+        ctx = {"runtime_cooldowns": {"shared": 1200}, "verifier_selections": {"review": response}}
+        self.assertEqual(state_machine._worker_resets(ctx, response, 1000), [1200])
+        self.assertEqual(state_machine._verifier_resets(ctx, [{"role": "review", "selection": {}}], 1000), [1200])
+
+    def test_deferred_pin_waits_for_both_profile_and_group(self):
+        spec = {"role": "reviewer", "profile": "standard"}
+        ctx = {"candidates": [{"id": "standard", "quota_group": "shared", "model": "fresh"}],
+               "fixed_review_profiles": {"standard": {"id": "standard", "quota_group": "shared", "model": "fresh"}}, "fixed_review_catalog": str(self.catalog),
+               "fixed_review_timers": {"standard": 1600}, "runtime_cooldowns": {"shared": 1500},
+               "blocked_quota_groups": ["shared"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1600])
+        ctx["blocked_quota_groups"] = []
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
+        ctx["fixed_review_timers"] = {}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, spec)["model"], "fresh")
+        ctx["fixed_review_profiles"]["standard"]["model"] = "replacement"
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, spec))
+
+    def test_lens_pin_keeps_delegation_for_unpinned_jobs(self):
+        spec = {"role": "docs-auditor", "strategy": "egm-docs", "lens_profiles": {"style": "fixed"},
+                "codebase_required_jobs": ["check"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "catalog.json"
+            path.write_text(json.dumps({"verifier_routes": {"docs-auditor": {"egm-docs": []}}}))
+            spec, = state_machine._with_verifier_defaults([spec], path)
+        fixed = {"id": "fixed", "quota_group": "a", "executor": "codex"}
+        jobs = {"id": "jobs", "quota_group": "b", "executor": "opencode"}
+        ctx = {"candidates": [fixed], "verifier_selections": {"docs-auditor": {"candidates": [fixed, jobs]}}}
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="codebase-details")), jobs)
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, dict(spec, substep="style", profile="fixed")), fixed)
+
+        ctx["verifier_selections"]["docs-auditor"]["candidates"] = [jobs]
+        style = dict(spec, substep="style", profile="fixed")
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
+        self.assertEqual(state_machine._step_resets(ctx, style, 1000), set())
+        ctx.update(fixed_review_profiles={"fixed": fixed}, fixed_lens_eligible={"docs-auditor": []},
+                   fixed_review_catalog=str(path))
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, style), fixed)
+        style.pop("default_selection")
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
+        style["selection"] = {"required_tools": ["repository"], "allowed_tiers": [2]}
+        ctx["fixed_review_missing_defaults"] = ["fixed"]
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, {"role": "docs", "profile": "fixed"}), fixed)
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, {"role": "docs"}))
+        ctx["fixed_lens_eligible"]["docs-auditor"].append("fixed")
+        self.assertEqual(state_machine._pick_verifier_candidate(ctx, style), fixed)
+        ctx["fixed_review_ineligible"] = ["fixed"]
+        self.assertIsNone(state_machine._pick_verifier_candidate(ctx, style))
+
+    def test_wrong_executor_pin_cannot_wait_on_other_lens(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "lenses": ["style", "codebase-details"],
+                "codebase_required_jobs": ["review"], "lens_profiles": {"style": "busy", "codebase-details": "wrong"}}
+        ctx = {"candidates": [{"id": "busy", "quota_group": "a", "executor": "opencode"},
+                              {"id": "wrong", "quota_group": "b", "executor": "codex"}],
+               "runtime_cooldowns": {"a": 1500}, "blocked_quota_groups": ["a"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_pinned_egm_waits_for_preset_then_synth_only(self):
+        spec = {"role": "docs", "strategy": "egm-docs", "preset": "light",
+                "profile": "primary", "lens_profiles": {"synth": "final"}}
+        ctx = {"candidates": [{"id": "primary", "quota_group": "a"}, {"id": "final", "quota_group": "b"}],
+               "runtime_cooldowns": {"a": 1500, "b": 1700}, "blocked_quota_groups": ["a", "b"]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        spec["lenses"] = ["comprehension"]
+        ctx["verifier_substeps"] = {"docs": {"lenses": {"comprehension": {}}}}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
+        ctx["blocked_quota_groups"] = ["b"]
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1700])
+
+    def test_optional_cooling_egm_yields_to_required_deep_review(self):
+        egm = {"role": "docs", "strategy": "egm-docs", "required": False, "profile": "sol"}
+        deep = {"role": "reviewer", "strategy": "code-review-deep", "profile": "neon"}
+        ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"},
+                              {"id": "neon", "quota_group": "google"}],
+               "blocked_quota_groups": ["chatgpt"], "runtime_cooldowns": {"chatgpt": 1400}}
+        self.assertEqual(state_machine._runnable_verifiers(ctx, [egm, deep], 1000), [deep])
+        self.assertEqual(state_machine._runnable_verifiers(ctx, [egm], 1000), [egm])
+
+    def test_pinned_verifier_only_waits_for_its_own_group(self):
+        spec = {"role": "reviewer", "profile": "sol"}
+        ctx = {"candidates": [{"id": "sol", "quota_group": "chatgpt"}],
+               "blocked_quota_groups": ["chatgpt", "meta"], "runtime_cooldowns": {"chatgpt": 1400, "meta": 1200},
+               "quota_resets": [1200, 1400]}
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1400])
+        ctx["disabled_profiles"] = ["sol"]
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_runtime_cooldowns_only_pause_authorized_verifiers(self):
+        self.use_local_routes()
+        ctx = {"catalog_path": str(self.catalog), "quota_resets": [1200, 1500],
+               "blocked_quota_groups": ["chatgpt-primary", "opengateway"],
+               "runtime_cooldowns": {"chatgpt-primary": 1200, "opengateway": 1500}}
+        spec = {"role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]}}
+        rc, response, err = state_machine.integrations.verifier_candidates(
+            RunnerConfig(state_dir=self.state), ctx, spec, now=1000)
+        self.assertEqual(rc, 0, err)
+        ctx["verifier_selections"] = {"code-tester": response}
+        ctx["disabled_profiles"] = [c["id"] for c in response["candidates"]]
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [1500])
+        ctx["disabled_profiles"].extend(c["id"] for c in response["cooldowns"])
+        self.assertEqual(state_machine._verifier_resets(ctx, [spec], 1000), [])
+
+    def test_auth_failure_waits_for_other_eligible_cooling_verifier(self):
+        self.set_policy(pr_commands=["true"])
+        self.use_local_routes()
+        spec = self.root / "tester.json"
+        spec.write_text(json.dumps([{
+            "role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
+        }]))
+        readiness = self.root / "ready.json"
+        readiness.write_text(json.dumps({"schema_version": 1, "updated_at": 1000, "profiles": {},
+                                         "quota_groups": {"opengateway": {"blocked_until": 1500}}}))
+        readiness.chmod(0o600)
+        failed = CliResult("auth_error", 1, None, None, "", "", "auth", None)
+        with patch.object(state_machine, "_resolve_selector_paths", return_value=(
+            str(self.catalog), str(readiness), str(self.root / "selector.db"),
+        )), patch.object(state_machine, "run_cli", return_value=failed) as launch:
+            code, result = self.review("--verify-spec", str(spec), now_fn=lambda: 1000)
+        launch.assert_called_once()
+        self.assertEqual(code, 10, result)
+        self.assertEqual(result["resume_after"], 1500)
+
     def test_selector_quota_exhaustion_never_launches_premium(self):
         self.set_policy(pr_commands=["true"])
-        catalog_path = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
-        catalog = json.loads(catalog_path.read_text())
-        for profile in catalog["profiles"]:
-            profile["availability"] = "available"
-        self.catalog.write_text(json.dumps(catalog))
+        self.use_local_routes()
         spec = self.root / "tester.json"
         spec.write_text(json.dumps([{
             "role": "code-tester", "selection": {"required_tools": ["shell"], "allowed_tiers": [2]},
@@ -333,9 +869,10 @@ class PolicyPreflightTests(unittest.TestCase):
             code, result = self.review("--verify-spec", str(spec))
         self.assertEqual(code, 10, result)
         self.assertEqual(result["state"], "PAUSED_QUOTA")
-        model.assert_called_once()
-        self.assertEqual(model.call_args.args[0].quota_group, "opengateway")
+        self.assertEqual([call.args[0].quota_group for call in model.call_args_list],
+                         ["meta-api", "opengateway"])
 
+        catalog = json.loads(self.catalog.read_text())
         for profile in catalog["profiles"]:
             if profile["capability_tier"] == 2:
                 profile["availability"] = "unavailable"

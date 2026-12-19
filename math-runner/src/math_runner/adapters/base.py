@@ -6,6 +6,7 @@ import json
 from typing import Protocol
 
 from ..config import MathRunnerConfig
+from ..opencode_stream import extract_session_id_from_obj
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class CliResult:
     stderr_log_path: str
     error_detail: str | None
     retry_after_sec: int | None
+    request_metadata: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,28 +170,4 @@ def try_decode_json_dict(value) -> dict | None:
                 return obj
         except ValueError:
             continue
-    return None
-
-
-def extract_session_id_from_obj(obj) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in (
-        "session_id",
-        "sessionId",
-        "sessionID",
-        "thread_id",
-        "threadId",
-        "conversation_id",
-        "conversationId",
-    ):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for nested_key in ("thread", "session", "conversation", "metadata"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            sid = extract_session_id_from_obj(nested)
-            if sid:
-                return sid
     return None

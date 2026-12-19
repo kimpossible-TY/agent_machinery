@@ -18,7 +18,12 @@ from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification
 
 
 class EgmLensProfilesTest(unittest.TestCase):
+    def test_role_cannot_alias_deep_step(self):
+        with self.assertRaisesRegex(VerifierSpecError, "step_separator"):
+            normalize_verification_specs(raw_specs=[{"role": "audit"}, {"role": "audit:finder1"}])
+
     def setUp(self):
+        self.enterContext(patch("omb_runner.verifiers.egm_docs.review_fingerprint", return_value="tree"))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -190,7 +195,7 @@ class EgmLensProfilesTest(unittest.TestCase):
                 for line in (1, 2)]
         for options, enabled in (({"live_selector": True}, False), ({"live_egm": True}, True),
                                  ({"live_egm": True, "dry_run": True}, False),
-                                 ({"live_egm": True, "merge_candidate": {"sha": "a"*40}}, False)):
+                                 ({"live_egm": True, "merge_candidate": {"candidate_sha": "a"*40}}, False)):
             with self.subTest(options=options):
                 self.ctx = {"task_snapshot": self.ctx["task_snapshot"], "candidates": self.ctx["candidates"],
                             **options}
@@ -225,7 +230,9 @@ class EgmLensProfilesTest(unittest.TestCase):
         self.assertEqual(list(self.ctx["verifier_substeps"]["docs-auditor"]["lenses"]), ["codebase-details"])
 
         with patch.object(verifiers, "_run_fresh_verifier_cli") as launch:
-            self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+            with patch("omb_runner.verifiers.egm_docs.review_fingerprint") as fingerprint:
+                self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+                fingerprint.assert_not_called()
         launch.assert_not_called()
 
         self.ctx["blocked_quota_groups"] = []
@@ -233,6 +240,14 @@ class EgmLensProfilesTest(unittest.TestCase):
             records, outcome, _ = self._run_egm()
         self.assertEqual(outcome, "done")
         self.assertEqual([(row.profile_id, row.attempt) for row in records], [("review-cheap", 2), ("synthesis", 1)])
+
+    def test_edited_input_reopens_lenses_when_synthesis_is_cooling(self):
+        self.ctx["blocked_quota_groups"] = ["synthesis"]
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(len(self._run_egm()[0]), 2)
+            self.assertEqual(self._run_egm()[0], [])
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("changed")
+            self.assertEqual(len(self._run_egm()[0]), 2)
 
     def test_timed_out_lens_retries_once_and_stays_unverified(self):
         with patch.object(
@@ -250,10 +265,103 @@ class EgmLensProfilesTest(unittest.TestCase):
         report = Path(result["evidence"][0]).read_text(encoding="utf-8")
         self.assertIn("| `comprehension` | not run |", report)
 
+    def test_selector_may_fill_unpinned_lenses(self):
+        self.raw_spec.pop("profile")
+        self.raw_spec["selection"] = {"required_tools": ["shell"], "allowed_tiers": [2, 3]}
+        spec, = normalize_verification_specs(raw_specs=[self.raw_spec])
+        self.assertEqual(spec["lens_profiles"]["synth"], "synthesis")
+        self.assertEqual(spec["selection"], self.raw_spec["selection"])
+
+    def test_missing_document_precedes_cooldown(self):
+        self.ctx["blocked_quota_groups"] = [row["quota_group"] for row in self.ctx["candidates"]]
+        (Path(self.run_row["repo_root"]) / "guide.md").unlink()
+        self.assertEqual(self._run_egm()[1], "done")
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
+
+    def test_deleted_context_preserves_lens_attempts(self):
+        self.raw_spec.update(lenses=["comprehension"], lens_profiles={})
+        def remove_context(*args, **kwargs):
+            (Path(self.run_row["repo_root"]) / "background.md").unlink()
+            return self._result()
+        with patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=remove_context):
+            records, outcome, _ = self._run_egm()
+        self.assertEqual((len(records), outcome), (1, "done"))
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
+
+    def test_changed_document_reopens_delegation_before_pinned_synthesis(self):
+        self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")
+        self.raw_spec.pop("profile")
+        self.raw_spec.update(lenses=["comprehension"], lens_profiles={"synth": "synthesis"},
+                             selection={"allowed_tiers": [2, 3], "required_tools": ["shell"]})
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": self.ctx["candidates"]}}
+        self.ctx.update(fixed_review_profiles={c["id"]: c for c in self.ctx["candidates"]},
+                        fixed_review_catalog=self.ctx["catalog_path"],
+                        fixed_lens_eligible={"docs-auditor": ["synthesis"]})
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(self._run_egm()[1], "retry")
+            response = self.ctx["verifier_selections"].pop("docs-auditor")
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("Revised")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.ctx["verifier_selections"]["docs-auditor"] = response
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:comprehension"], 2)
+
+    def test_recheck_lenses_after_uncommitted_document_change(self):
+        self.ctx["catalog_path"] = str(self.config.state_dir / "catalog.json")
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            self.assertEqual(self._run_egm()[1], "retry")
+            (Path(self.run_row["repo_root"]) / "guide.md").write_text("Revised")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:comprehension"], 2)
+            standard = self.config.egm_plugin_root / EGM_LENS_MAP["codebase-details"][1]
+            standard.write_text("Updated standard")
+            self.assertEqual(self._run_egm()[1], "retry")
+            self.assertEqual(self.attempts["verify:docs-auditor:egm:codebase-details"], 3)
+            self.assertEqual(self._run_egm()[1], "done")
+
+    def test_required_jobs_only_run_on_eligible_opencode_profiles(self):
+        self.raw_spec.update(lenses=["codebase-details"], lens_profiles={}, codebase_required_jobs=["Check references"])
+        with patch.object(verifiers, "_run_fresh_verifier_cli") as launch:
+            self._run_egm()
+            launch.assert_not_called()
+        self.assertEqual(self.ctx["verification_results"]["docs-auditor"]["verdict"], "unverified")
+        primary = self.ctx["candidates"][0]
+        alternate = dict(primary, id="alternate", executor="opencode")
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": [primary, alternate]}}
+        spec = dict(self.raw_spec, selection={}, substep="codebase-details")
+        self.assertEqual(state_machine._pick_verifier_candidate(self.ctx, spec), alternate)
+
+    def test_required_opencode_job_waits_for_quota_with_other_executors_available(self):
+        self.raw_spec.pop("profile")
+        self.raw_spec.update(lenses=["codebase-details"], lens_profiles={}, codebase_required_jobs=["Check"],
+                             selection={"allowed_tiers": [2, 3], "required_tools": ["shell"]})
+        primary = self.ctx["candidates"][0]
+        alternate = dict(primary, id="alternate", executor="opencode", quota_group="limited")
+        self.ctx["verifier_selections"] = {"docs-auditor": {"candidates": [primary, alternate]}}
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result("quota_429")) as launch:
+            self.assertEqual(self._run_egm()[1], "retry")
+            with patch("omb_runner.verifiers.egm_docs.review_fingerprint") as fingerprint:
+                self.assertEqual(self._run_egm(), ([], "no_candidate", None))
+                fingerprint.assert_not_called()
+            launch.assert_called_once()
+        self.assertGreater(min(self.ctx["quota_resets"]), 100)
+        self.assertNotIn("docs-auditor", self.ctx.get("verification_results", {}))
+        self.ctx["blocked_quota_groups"] = []
+        with patch.object(verifiers, "_run_fresh_verifier_cli", return_value=self._result()):
+            records, outcome, _ = self._run_egm()
+            self.assertEqual(outcome, "retry")
+            self.assertEqual([r.profile_id for r in records], ["alternate"])
+            refreshed = dict(primary, id="recovered")
+            self.ctx["verifier_selections"]["docs-auditor"]["candidates"] = [refreshed, alternate]
+            records, outcome, _ = self._run_egm()
+        self.assertEqual(outcome, "done")
+        self.assertEqual([r.profile_id for r in records], ["recovered"])
+
     def test_codebase_deadline_report_bypasses_retry_and_synthesis(self):
         for verdict, status, detail in (
             ("fail", "ok", EGM_DEADLINE_FAIL),
             ("unverified", "timed_out", EGM_DEADLINE_UNVERIFIED),
+            ("unverified", "invalid_output", "egm_required_jobs_unverified"),
         ):
             with self.subTest(verdict=verdict):
                 self.ctx.pop("verifier_substeps", None)
