@@ -169,7 +169,14 @@ print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
             script.chmod(0o755)
             self.assertNotEqual(snap, _snapshot_worktree_files(root))
             patch_file = root / "mode.patch"
-            self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            overrides = {"GIT_DIR": str(root / "foreign.git"), "GIT_WORK_TREE": str(root)}
+            with patch.dict(os.environ, overrides), patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+                self.assertTrue(_export_unified_test_patch(before, root, ["test.sh"], patch_file))
+            git_calls = [call for call in calls.call_args_list if call.args[0][0] == "git"]
+            self.assertEqual([call.args[0][1] for call in git_calls], ["diff", "apply"])
+            for call in git_calls:
+                self.assertTrue(overrides.keys().isdisjoint(call.kwargs["env"]))
+                self.assertGreater(call.kwargs["timeout"], 0)
             script.chmod(0o644)
             subprocess.run(["git", "apply", str(patch_file)], cwd=root, check=True)
             self.assertTrue(script.stat().st_mode & 0o100)
@@ -266,6 +273,7 @@ print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
                 subprocess.run(["git", "commit", "-q", "-m", "add package"], cwd=repo, check=True)
                 rpath = _seed_readiness(root, ["agy-neon-high"])
                 plan_path = root / "plan.json"
+                base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
                 command = "python3 -B -m unittest discover -s tools/pkg/tests -v"
                 plan_path.write_text(json.dumps({
                     "schema_version": 1, "plan_id": "nested", "project_root": str(repo),
@@ -281,6 +289,8 @@ print(json.dumps({"conversation_id": "conv-unsafe", "structured_output": out}))
                 test_text = (
                     "import unittest\nfrom pathlib import Path\nclass AnswerTests(unittest.TestCase):\n"
                     "    def test_answer(self):\n"
+                    "        import os\n"
+                    f"        self.assertEqual(os.environ.get('OMB_DIFF_BASE'), {base!r})\n"
                     "        self.assertEqual(Path('tools/pkg/web/app.js').read_text().strip(), 'export const answer = 42;')\n"
                     "    @unittest.skip('optional environment integration')\n"
                     "    def test_optional(self):\n        pass\n"
@@ -1126,7 +1136,7 @@ print(json.dumps({"conversation_id": "conv-js", "structured_output": out}))
             self.assertEqual(sorted(snap.keys()), sorted(tracked_files))
 
     def test_code_test_isolated_ignores_ephemeral_caches_but_blocks_product_edits(self):
-        for tamper in (False, True):
+        for tamper in ("", "product", "tester-head", "command-head", "tester-index", "command-index"):
             with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 repo = root / "repo"
@@ -1186,7 +1196,13 @@ if "독립 코드 테스터" in prompt:
         "    def test_sum(self):\\n        self.assertEqual(add(2, 3), 5)\\n",
         encoding="utf-8",
     )
-    if {tamper!r}:
+    if {tamper!r} == "tester-index":
+        import subprocess
+        subprocess.run(["git", "update-index", "--chmod=+x", "package.json"], check=True)
+    if {tamper!r} == "tester-head":
+        import subprocess
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "move HEAD"], check=True)
+    if {tamper!r} == "product":
         Path("package.json").write_text('{{"name": "tampered"}}\\n', encoding="utf-8")
     out = {{"role": "code-tester", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
 else:
@@ -1197,16 +1213,27 @@ print(json.dumps({{"conversation_id": "conv-cache", "structured_output": out}}))
                 )
                 sdir = root / "rstate"
                 run_id = f"run-ct-cache-{'tamper' if tamper else 'clean'}"
+                # An unmatched glob expands literally in /bin/sh but fails under default zsh.
+                command = "printf '%s' missing-*.zzz >/dev/null && PYTHONPATH=src python3 -B -m unittest discover -s test -v"
+                if tamper == "command-index":
+                    command = "git update-index --chmod=+x package.json && " + command
+                if tamper == "command-head":
+                    command = "git commit -q --allow-empty -m moved && " + command
                 with patch.dict(os.environ, {"OMB_AGY_BIN": mock_agy}):
                     code, res = self._run_cli([
                         "--db", str(root / "runner.sqlite3"), "--state-dir", str(sdir),
                         "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                         "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                        "--verify-code-test", "--authorize", "--max-retries", "0", "--run-id", run_id,
+                        "--verify-code-test", "--test-cmd", command, "--authorize", "--max-retries", "0", "--run-id", run_id,
                     ])
                 report_text = (sdir / "runs" / run_id / "reports" / "code-test-report.md").read_text(encoding="utf-8")
                 vr = res["verification_results"]["code-tester"]
-                if tamper:
+                if tamper.endswith(("-head", "-index")):
+                    self.assertEqual(code, 1, msg=res)
+                    self.assertEqual(res["state"], "BLOCKED")
+                    self.assertEqual(vr["verdict"], "unverified")
+                    self.assertIn("checkout_changed_or_unavailable", vr["findings"])
+                elif tamper:
                     self.assertEqual(code, 1, msg=res)
                     self.assertEqual(res["state"], "BLOCKED")
                     self.assertEqual(vr["verdict"], "unverified")
