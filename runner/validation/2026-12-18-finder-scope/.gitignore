@@ -1,0 +1,8 @@
+# Keep detailed exports and per-transition identifiers local.
+results/*.csv
+!results/auc.csv
+!results/cohort.csv
+!results/fixed_scopes.csv
+!results/loop_summary.csv
+!results/paired.csv
+!results/sparsity.csv
