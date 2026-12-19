@@ -49,8 +49,10 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 self.assertIn("StrictHostKeyChecking=yes", args[args.index("-e") + 1])
                 if "--files-from=-" in args:
                     for item in call.kwargs["input"].split(b"\0"):
-                        self.assertTrue(not item or item.startswith((b"src/", b"bin/", b"config/")))
+                        self.assertTrue(item in (b"", b"common_tools.py", b"catalog.json") or
+                                        item.startswith((b"src/", b"bin/", b"config/")))
                 self.assertNotIn("auth.json", str(call))
+            self.assertIn(b"common_tools.py", b"".join(call.kwargs.get("input", b"") for call in command.call_args_list))
             self.assertNotIn("auth login", str(remote.call_args_list))
 
     def test_dirty_sync_preserves_index_without_ignored_state_or_destructive_resets(self):
@@ -77,8 +79,9 @@ class RemoteVmDispatchTests(unittest.TestCase):
             (local / "visible").write_text("new")
             (local / "state").mkdir()
             (local / "state/private.db").write_text("secret")
+            (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
             cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
-                                 remote_machinery_root=str(vm.LOCAL_MACHINERY_ROOT))
+                                 remote_machinery_root=str(root / "tools"))
 
             def offline_ssh(_cfg, _ip, command, **kwargs):
                 env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",

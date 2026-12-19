@@ -794,17 +794,23 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
             if planner:
                 continue
             raise FileNotFoundError(src)
-        parts = ["src", "bin"] + (["config"] if subdir == "model-selector" else [])
-        files = []
-        for part in parts:
-            for item in (src / part).rglob("*"):
-                if not item.is_file() or item.resolve() != item or "__pycache__" in item.parts:
-                    continue
-                if item.name.startswith(".") or (part != "bin" and item.suffix not in {".py", ".json", ".md"}):
-                    continue
-                if part == "config" and item.name != "catalog.local.json":
-                    continue
-                files.append(os.fsencode(item.relative_to(src)))
+        files = {
+            "runner": [b"bin/omb-runner", b"bin/harness-data"],
+            "common-tools": [b"common_tools.py", b"catalog.json", b"bin/omb-common"],
+            "model-selector": [b"config/catalog.local.json"],
+            "task-planner": [],
+        }[subdir]
+        for name in files:
+            source = src / os.fsdecode(name)
+            if source.resolve() != source or not source.is_file():
+                raise ValueError("missing or unsafe runtime file")
+        for item in (src / "src").rglob("*"):
+            if not item.is_file() or item.resolve() != item or "__pycache__" in item.parts:
+                continue
+            if (any(p.startswith(".") for p in item.relative_to(src).parts)
+                    or not (item.suffix == ".py" or (item.parent.name == "schemas" and item.suffix == ".json"))):
+                continue
+            files.append(os.fsencode(item.relative_to(src)))
         if not files:
             raise ValueError("no runtime files to sync")
         subprocess.run(["rsync", "-az", "--from0", "--files-from=-", "-e", ssh_rsh,
@@ -826,12 +832,17 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
             check=True,
         )
 
+    # The sibling planner's developer launcher requires a host-specific .venv.
+    # Both shell launchers use $0 to find their package; symlinks break that.
     _remote_checked(cfg, ip, (
-        "set -eu; "
+        "set -eu; umask 077; "
         f"ln -sf {cfg.remote_machinery_root}/runner/bin/omb-runner ~/.local/bin/omb-runner; "
-        f"ln -sf {cfg.remote_machinery_root}/common-tools/bin/omb-common ~/.local/bin/omb-common; "
-        f"if [ -f {cfg.remote_workspaces_root}/task-planner/bin/task-planner ]; then "
-        f"ln -sf {cfg.remote_workspaces_root}/task-planner/bin/task-planner ~/.local/bin/task-planner; fi"
+        "install_entry() { t=$(mktemp ~/.local/bin/omb.XXXXXXXX); "
+        "printf '%s\\n' '#!/bin/sh' \"$2\" > \"$t\"; chmod 700 \"$t\"; mv -fT \"$t\" \"$1\"; }; "
+        f"install_entry ~/.local/bin/omb-common 'exec {cfg.remote_machinery_root}/common-tools/bin/omb-common \"$@\"'; "
+        f"if [ -f {cfg.remote_workspaces_root}/task-planner/src/task_planner/cli.py ]; then "
+        f"install_entry ~/.local/bin/task-planner 'PYTHONPATH={cfg.remote_workspaces_root}/task-planner/src "
+        "exec python3 -P -B -m task_planner.cli \"$@\"'; fi"
     ))
     return 0
 
