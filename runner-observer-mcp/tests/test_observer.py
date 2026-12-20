@@ -269,6 +269,17 @@ class Case1McpContractTest(ObserverTestBase):
         self.assertEqual(result["structuredContent"]["schema_version"], 1)
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
 
+    def test_deliver_length_run_id_is_listed_and_retrievable(self) -> None:
+        run_id = "deliver-" + "a" * 143
+        self.add_run(run_id, canonical=self.root, current_sha=SHA_A)
+        self.assertEqual(self.reader().list_runs("lagrangian")["items"][0]["run_id"], run_id)
+        result = server_mod.RpcServer(self.config).handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_run", "arguments": {"run_id": run_id}},
+        })
+        self.assertEqual(result["result"]["structuredContent"]["item"]["run_id"], run_id)
+        self.assertEqual(server_mod.GET_RUN_SCHEMA["properties"]["run_id"]["maxLength"], len(run_id))
+
     def test_identity_paths_sql_and_unknown_arguments_are_rejected(self) -> None:
         self.add_run("run-a", canonical=self.root, current_sha=SHA_A)
         server = server_mod.RpcServer(self.config)

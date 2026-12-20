@@ -710,16 +710,51 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     return target
 
 
-def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str]) -> Path:
+def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str], flag="--plan") -> Path:
     dst = tmp_dir / src.name
-    if src.suffix == ".json" and path_map:
-        text = src.read_text(encoding="utf-8")
-        for local_prefix in sorted(path_map, key=len, reverse=True):
-            remote_prefix = path_map[local_prefix]
-            text = text.replace(local_prefix, remote_prefix)
-        dst.write_text(text, encoding="utf-8")
-    else:
+    if not path_map or flag not in ("--plan", "--verify-spec"):
         shutil.copy2(src, dst)
+        return dst
+
+    prefixes = sorted(path_map, key=len, reverse=True)
+    alternatives = "|".join(map(re.escape, prefixes))
+    path_prefix = re.compile(rf"^(?:{alternatives})(?=/|$)")
+    # Map literal absolute shell arguments, including quoted paths and
+    # option values. Keep shell syntax and leave expansions untouched.
+    command_prefix = re.compile(
+        rf"""(^|[\s=;|&()<>])(?P<quote>["']?)({alternatives})(?=/|(?P=quote)(?=$|[/\s;|&()<>]))"""
+    )
+
+    def path(value):
+        return path_prefix.sub(lambda m: path_map[m[0]], value, count=1)
+
+    def command(value):
+        return command_prefix.sub(lambda m: m[1] + m["quote"] + path_map[m[3]], value)
+
+    def rewrite(row, fields, convert, *, multiple=False):
+        for key in fields:
+            value = row.get(key)
+            if multiple and isinstance(value, list):
+                row[key] = [convert(item) if isinstance(item, str) else item for item in value]
+            elif not multiple and isinstance(value, str):
+                row[key] = convert(value)
+
+    data = json.loads(src.read_bytes())
+    if flag == "--plan" and isinstance(data, dict):
+        rewrite(data, ("project_root", "repo"), path)
+        tasks = data.get("tasks")
+        for task in tasks if isinstance(tasks, list) else []:
+            if isinstance(task, dict):
+                rewrite(task, ("write_paths", "read_paths"), path, multiple=True)
+                rewrite(task, ("verification",), command, multiple=True)
+    elif flag == "--verify-spec" and isinstance(data, list):
+        for spec in data:
+            if isinstance(spec, dict):
+                rewrite(spec, ("acceptance_plan_path", "artifact_path"), path)
+                rewrite(spec, ("target_files", "test_paths", "copy_ignored_paths", "design_skills"), path, multiple=True)
+                rewrite(spec, ("build_cmd", "launch_cmd"), command)
+                rewrite(spec, ("test_commands",), command, multiple=True)
+    dst.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
     return dst
 
 
@@ -778,8 +813,7 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                     if not staged_any:
                         _remote_checked(cfg, ip, f"umask 077; mkdir -p {remote_stage_dir}")
                         staged_any = True
-                    mapping = {} if matched_flag in _ROUTING_INPUT_FLAGS else path_map
-                    staged_copy = _rewrite_staged_file_copy(lp, staging_local, mapping)
+                    staged_copy = _rewrite_staged_file_copy(lp, staging_local, path_map, matched_flag)
                     remote_file = f"{remote_stage_dir}/{idx}-{staged_copy.name}"
                     _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", staged_copy.read_bytes())
                     rewritten.extend([matched_flag, remote_file])

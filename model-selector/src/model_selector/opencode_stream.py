@@ -23,6 +23,10 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def has_response_text(text) -> bool:
+    return isinstance(text, str) and bool(text.strip())
+
+
 def extract_session_id_from_obj(obj) -> str | None:
     if not isinstance(obj, dict):
         return None
@@ -226,7 +230,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                         return sid, "", INCOMPLETE_LOG
                     return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
-                    return parent, "", None
+                    return parent, "", INCOMPLETE_LOG
                 text = data.decode("utf-8", "replace")
                 kind = classify_single_envelope(envelope, failed=failed)
                 if kind == "diagnostic":
@@ -242,7 +246,7 @@ def worker_output(path, resume_id=None, *, failed=False):
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
-        stream_started = False
+        stream_started = foreign_session = False
         current_mid = None
         current_pid = None
         finished = False
@@ -263,15 +267,18 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not raw:
                 break
             if len(raw) == limit and stream.tell() < end and not raw.endswith(b"\n"):
-                incomplete = incomplete or not _child_prefix(raw, parent)
+                is_child = _child_prefix(raw, parent)
+                foreign_session |= is_child
+                incomplete |= not is_child
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(min(limit, end - stream.tell()))
                 continue
             try:
                 event = decode_event_line(raw)
             except (ValueError, UnicodeError, RecursionError):
-                if not _child_prefix(raw, parent):
-                    incomplete = True
+                is_child = _child_prefix(raw, parent)
+                foreign_session |= is_child
+                incomplete |= not is_child
                 continue
             if event is None:
                 continue
@@ -299,6 +306,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
+                foreign_session |= bool(sid)
                 continue
             if kind:
                 stream_started = True
@@ -354,6 +362,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             if kind == "tool_use":
                 retained.clear()
+                text_since_failure = False
                 tool_part = part if isinstance(part, dict) else event
                 current_mid = tool_part.get("messageID") or event.get("messageID") or None
                 current_pid = None
@@ -361,14 +370,15 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
-                text_since_failure = True
                 mid = part.get("messageID") or event.get("messageID") or "_default"
                 pid = part.get("id") if isinstance(part.get("id"), str) else None
                 if mid != current_mid or pid != current_pid:
                     retained.clear()
+                    text_since_failure = False
                     current_mid = mid
                     current_pid = pid
                     size = 0
+                text_since_failure |= has_response_text(part["text"])
             size += len(raw)
             if size > limit:
                 # Never interpret a suffix of an oversized message in isolation.
@@ -381,7 +391,8 @@ def worker_output(path, resume_id=None, *, failed=False):
         # Child events after a parent step_start are handled above and
         # remain excluded.
         failure = "\n".join(t for _, t, _ in pre_parent_errors)[-limit:]
-    if incomplete or size > limit or (stream_started and not finished) or (current_mid is not None and not finished):
+    if (incomplete or size > limit or ((stream_started or current_mid is not None) and not finished)
+            or (foreign_session and not retained and not finished)):
         return parent, "", failure or INCOMPLETE_LOG
     return parent, b"".join(retained).decode("utf-8", "replace"), failure
 

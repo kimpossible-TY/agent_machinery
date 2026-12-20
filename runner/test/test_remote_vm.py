@@ -417,7 +417,9 @@ class RemoteVmDispatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "plan.json"
-            orig_text = json.dumps({"repo": "/workspace/app"})
+            task = dict(goal="Compare /workspace/app and /workspace/app-sibling",
+                        verification=['test -d "/workspace/app/test" && test -d "/workspace/app sibling"'])
+            orig_text = json.dumps({"project_root": "/workspace/app", "tasks": [task]})
             src.write_text(orig_text, encoding="utf-8")
             stage = root / "stage"
             stage.mkdir()
@@ -427,7 +429,11 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 {"/workspace": "/home/test/Developer", "/workspace/app": "/home/test/worktrees/lg-branch"},
             )
             self.assertEqual(src.read_text(encoding="utf-8"), orig_text)
-            self.assertIn("/home/test/worktrees/lg-branch", copied.read_text(encoding="utf-8"))
+            plan = json.loads(copied.read_bytes())
+            self.assertEqual(plan["project_root"], "/home/test/worktrees/lg-branch")
+            self.assertEqual(plan["tasks"][0]["goal"], task["goal"])
+            self.assertEqual(plan["tasks"][0]["verification"],
+                ['test -d "/home/test/worktrees/lg-branch/test" && test -d "/home/test/Developer/app sibling"'])
 
 
 if __name__ == "__main__":

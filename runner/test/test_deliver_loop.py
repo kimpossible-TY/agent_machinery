@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import deliver, evolution, state_machine, store
+from omb_runner import deliver, evolution, merge_gui, state_machine, store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
@@ -322,12 +322,12 @@ class DeliverLoopTests(unittest.TestCase):
         self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self.enterContext(fake_docker(Path(self.enterContext(tempfile.TemporaryDirectory()))))
         self.origins = {}
-        def local_transport(repo, *args, **kwargs):
+        def local_transport(repo, *args, hooks_path=os.devnull, **kwargs):
             translated = [self.origins.get(arg, arg) for arg in args]
             if any("://" in arg or arg.startswith("git@") for arg in translated):
                 raise AssertionError("unexpected remote transport")
-            return deliver.clean_git(repo, *translated, **kwargs)
-        self.enterContext(patch.object(deliver, "authenticated_git", side_effect=local_transport))
+            return deliver.clean_git(repo, "-c", f"core.hooksPath={hooks_path}", *translated, **kwargs)
+        self.transport = self.enterContext(patch.object(deliver, "authenticated_git", side_effect=local_transport))
 
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         argv = list(argv)
@@ -360,6 +360,48 @@ class DeliverLoopTests(unittest.TestCase):
 
     def _approve(self, out):
         return self._run_cli([*self.opts, "approve", "--run-id", out["run_id"], "--run-now"])
+
+    def test_repair_rejects_remote_rollback_after_api_snapshot(self):
+        gh = self._fixture()
+        expected_head, base = gh.head_sha(), gh.base_sha()
+        worktree = deliver.ensure_branch_worktree(self.db.parent, "repair", gh.bare, expected_head)
+        _git(worktree, "commit", "--allow-empty", "-qm", "repair")
+        commit = _git(worktree, "rev-parse", "HEAD")
+        transport = self.transport.side_effect
+
+        def rollback(repo, *args, **kwargs):
+            _git(gh.bare, "update-ref", "refs/heads/feature/pr14", base)
+            self.assertFalse(any(a.startswith(("--force", "+")) for a in args))
+            return transport(repo, *args, **kwargs)
+
+        self.transport.side_effect = rollback
+        with self.assertRaisesRegex(deliver.DeliverError, "Unexpected negotiated PR ref or SHA"):
+            deliver._push_commit_to_pr_branch(gh.bare, worktree, str(gh.bare), commit, "feature/pr14",
+                repository=gh.repository, pr=14, base_ref="main", expected_base=base, expected_head=expected_head)
+        self.assertEqual(gh.head_sha(), base)
+
+    def test_deliver_gui_uses_independent_evidence_without_local_build(self):
+        gui_specs = [
+            dict(role="local-build", strategy="gui-background", required=False,
+                 profile="codex-sol-62", build_cmd="exit 1"),
+            dict(role="dogfood-eater", strategy="gui-external", acceptance_plan_path="plan.json"),
+        ]
+        gh = self._fixture(profile={"verification_policy": {
+            "version": 1, "merge_review_profile": "codex-sol-62",
+            "stages": {"slice": {}, "pr": {}, "merge": {"test_commands": ["true"], "verifiers": gui_specs}},
+        }})
+
+        def evidence(conn, config, repo, identity, profile, specs, **kwargs):
+            return {"dogfood-eater": dict(verdict="pass", checked_sha=identity["candidate_sha"],
+                                         evidence=[os.fsdecode(b"results-\xff.json")], unverified_items=[])}
+
+        with (patch.object(merge_gui, "check", side_effect=evidence),
+              patch("omb_runner.verifiers._run_gui_verify") as local_gui):
+            code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual((code, out.get("state")), (0, "DONE"), out)
+        local_gui.assert_not_called()
+        self.assertEqual(out["verification_results"]["local-build"]["unverified_items"], ["local-build"])
+        self.assertTrue(gh.statuses)
 
     def test_preview_and_unauthorized_no_fix_never_dispatch_or_push(self):
         gh = self._fixture()

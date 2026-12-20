@@ -1,13 +1,34 @@
 """Independent GUI acceptance for a trusted merge plan only."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
 from . import gui_backends, integrations, repo_profile, store, verifiers
 from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
+
+GUI_STRATEGIES = {"gui-external", "gui-background", "gui-live"}
+PUBLISHER_GUI_STRATEGIES = GUI_STRATEGIES | {"gui-design"}
+MAX_GUI_METADATA_BYTES = 1024
+MAX_GUI_RESULTS_BYTES = 2**21
+
+
+def _read_evidence(path, limit):
+    def open_regular(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=open_regular) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid GUI evidence file size or type")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("GUI evidence exceeded size limit")
+        return data
 
 
 def policy_commit(config, repo, base):
@@ -31,9 +52,9 @@ def policy_commit(config, repo, base):
     return commit
 
 
-def _runner_report(conn, config, repo, identity, spec, folder, plan):
+def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
     """Read a separately executed background review selected by the trusted build operator."""
-    source = (folder / "source-run-id").read_text().strip()
+    source = _read_evidence(folder / "source-run-id", MAX_GUI_METADATA_BYTES).decode("utf-8").strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", source):
         raise ValueError("invalid_gui_source")
     run = store.load_run(conn, source)
@@ -46,7 +67,7 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     receipt = vr.get("gui_receipt") or {}
     if (run["state"] != "DONE" or run["current_sha"] != sha or not ctx.get("review_only")
             or ctx.get("merge_candidate") or ctx.get("dry_run") or ctx.get("review_base_sha") != identity["base_sha"]
-            or ctx.get("canonical_repo_root") != str(repo_profile.resolve_canonical_repo_root(Path(repo)))
+            or ctx.get("canonical_repo_root") != canonical_root
             or gate.get("passed") is not True or status.get("dirty") is not False or status.get("head") != sha
             or vr.get("verdict") != "pass" or vr.get("checked_sha") != sha or vr.get("unverified_items")
             or receipt.get("target_surface") != plan["target_surface"] or receipt.get("artifact_id") != plan["artifact_id"]
@@ -79,16 +100,17 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     return data, report
 
 
-def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None):
+def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None, deliver_repo_root=None):
     checks = {}
+    strategies = PUBLISHER_GUI_STRATEGIES if deliver_repo_root is not None else GUI_STRATEGIES
     for spec in specs:
-        if not spec.get("required", True) or spec.get("strategy") not in ("gui-external", "gui-background", "gui-live"):
+        if not spec.get("required", True) or spec.get("strategy") not in strategies:
             continue
         role = spec["role"]
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 checks[role] = _verify(conn, config, repo, identity, profile, spec, Path(tmp),
-                                       trusted_state_dir=trusted_state_dir)
+                                       trusted_state_dir=trusted_state_dir, deliver_repo_root=deliver_repo_root)
         except FileNotFoundError:
             checks[role] = {"reason": "missing_gui_evidence_or_verifier"}
         except (OSError, ValueError, store.RunNotFoundError, subprocess.SubprocessError):
@@ -96,7 +118,7 @@ def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=Non
     return checks
 
 
-def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_dir=None):
+def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_dir=None, deliver_repo_root=None):
     role = spec["role"]
     sha = identity["candidate_sha"]
     path = spec.get("acceptance_plan_path") or (profile.get("gui_test") or {}).get("acceptance_plan_path")
@@ -126,7 +148,7 @@ def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_d
         return {"reason": "untrusted_gui_input_path"}
     if not all(p.is_file() for p in inputs):
         return {"reason": "missing_gui_evidence"}
-    artifact = (folder / "artifact-id").read_text().strip()
+    artifact = _read_evidence(folder / "artifact-id", MAX_GUI_METADATA_BYTES).decode("utf-8").strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact):
         return {"reason": "invalid_gui_build"}
     plan_file, plan, contracts, error = verifiers._prepare_bound_acceptance_plan(
@@ -141,13 +163,15 @@ def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_d
         return {"reason": "invalid_base_gui_contract"}
 
     if spec.get("runner_gui_profile"):
-        data, report_path = _runner_report(conn, config, repo, identity, spec, folder, plan)
+        canonical_root = deliver_repo_root or str(repo_profile.resolve_canonical_repo_root(Path(repo)))
+        data, report_path = _runner_report(conn, config, canonical_root, identity, spec, folder, plan)
     else:
         report_path = folder / "results.json"
         # Authenticate exactly the bytes passed to acceptance-check. Never consult a
         # plan, key or report from the candidate checkout or operator approval.
-        data = (folder / "results.json").read_bytes()
-        signature = folder / "results.json.sig"
+        data = _read_evidence(report_path, MAX_GUI_RESULTS_BYTES)
+        signature = tmp / "results.json.sig"
+        signature.write_bytes(_read_evidence(folder / signature.name, 64 * 1024))
         verified = subprocess.run(
             ["ssh-keygen", "-Y", "verify", "-f", str(trust / "allowed_signers"),
              "-I", role, "-n", "omb-merge-gui", "-s", str(signature)],

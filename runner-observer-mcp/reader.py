@@ -97,7 +97,8 @@ PAUSE_ACTIONS = {
 }
 
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+MAX_RUN_ID_LENGTH = 151  # Deliver accepts 1 initial character and up to 150 more.
+RUN_ID_RE = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9._:-]{{0,{MAX_RUN_ID_LENGTH - 1}}}$")
 STEP_RE = re.compile(r"^(?:init|model_select|exec|gate|deliver_(?:sync|push|publish)|verify:[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3})$")
 REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")

@@ -548,6 +548,10 @@ omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$b
 새 검수가 필요합니다. 운영 디렉터리 쓰기 권한은 신뢰 경계이므로 임의의 후보가
 제출한 실행 ID를 자동 등록하지 않습니다.
 
+Deliver는 `--repo`로 지정한 대상 저장소의 정규 루트로 별도 Runner 검수를 확인합니다.
+게시 환경에서는 후보 GUI를 빌드하거나 실행하지 않습니다. 필수 GUI 역할은 독립 증빙을
+사용하며 선택적 GUI 역할은 미검증으로 기록합니다.
+
 **외부 서명 검수**는 `runner_gui_profile`이 없는 경우에 사용합니다.
 신뢰된 CI는 후보가 읽고 쓸 수 없는 별도 `$trusted_state_dir/merge-gui`에 다음을 준비합니다.
 
@@ -562,6 +566,7 @@ omb-runner --state-dir "$trusted_state_dir" review --repo "$checkout" --base "$b
   `ssh-keygen -Y sign -f "$reviewer_key" -n omb-merge-gui results.json`으로 만든
   `results.json.sig`를 함께 전달합니다. Runner는 서명과 계약 일치를 검사합니다.
   증빙 원본의 진위 확인은 서명자가 담당합니다. 개인 키는 Runner에 두지 않습니다.
+  `artifact-id`는 1 KiB, `results.json`은 2 MiB, 서명 파일은 64 KiB까지 읽습니다.
 
 누락·실패·불일치 시 `BLOCKED`와 `gate_summary.failures`의 `merge_gui` 사유를 확인하고
 증빙을 보완한 뒤 같은 병합 명령을 다시 실행합니다. 결과 재사용 전에도 증빙을 확인합니다.

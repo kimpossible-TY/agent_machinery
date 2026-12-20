@@ -222,6 +222,13 @@ class MergeGuiTest(unittest.TestCase):
         self.assertEqual(verify()["reason"], "untrusted_gui_evidence")
         (trust / "merge-gui/allowed_signers").write_text(signers)
         self.assertEqual(verify()["verdict"], "pass")
+        for name, size in (("artifact-id", 1025), ("results.json", 2**21 + 1), ("results.json.sig", 65537)):
+            path = self.folder / name
+            original = path.read_bytes()
+            with path.open("r+b") as file:
+                file.truncate(size)
+            self.assertEqual(verify()["reason"], "unverifiable_gui_evidence", name)
+            path.write_bytes(original)
         spec["runner_gui_profile"] = "test"
         self.assertEqual(verify()["reason"], "untrusted_gui_mirror")
 
@@ -304,9 +311,11 @@ print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui
         catalog = self.state / "catalog.json"
         catalog.write_text(json.dumps({"profiles": [dict(id="agy-neon-high", executor="agy", model="mock",
             effort="high", environment="local", quota_group="mock", tools=["repository","shell"], availability="available")]}))
+        linked = self.state / "linked-review"
+        self.git("worktree", "add", "--detach", str(linked), sha)
         with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state),
                                      "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": "0"}):
-            code, review = self.runner("review", "--repo", str(self.repo), "--base", self.base_sha,
+            code, review = self.runner("review", "--repo", str(linked), "--base", self.base_sha,
                 "--catalog", str(catalog), "--run-id", "separate-review", "--verify-gui-background",
                 "--gui-backend", "agent-desktop", "--gui-artifact-path", str(binary),
                 "--acceptance-plan", str(self.repo / "plan.json"))
@@ -316,6 +325,15 @@ print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui
         self.assertEqual((code, result.get("state")), (0, "DONE"), result)
         self.assertEqual(result["merge_candidate"]["policy_commit"], policy_commit)
         proof = result["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]
+        from omb_runner import merge_gui
+        candidate = self.state / "candidate"
+        subprocess.run(["git", "clone", "-q", "--no-local", self.repo, candidate], check=True)
+        config = RunnerConfig.from_env(state_dir=self.state)
+        with closing(store.connect(self.state / "db")) as conn:
+            specs = profile["verification_policy"]["stages"]["merge"]["verifiers"]
+            args = conn, config, str(candidate), result["merge_candidate"], profile, specs
+            self.assertEqual(merge_gui.check(*args), {"dogfood-eater": {"reason": "unverifiable_gui_evidence"}})
+            self.assertEqual(merge_gui.check(*args, deliver_repo_root=str(self.repo.resolve())), {"dogfood-eater": proof})
         report = Path(proof["evidence"][0])
         shot = report.parent / "gui-artifacts/gui-background/open.png"
         before = shot.read_bytes()

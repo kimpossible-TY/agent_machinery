@@ -193,30 +193,19 @@ def profile_availability_seq(path, profile_id):
     return seq if type(seq) is int else None
 
 
-def note_auth_failure(ctx, path, profile_id, failed_at, result=None):
-    """Record an auth failure and the availability seq it produced.
+_LEGACY_AUTH_WRITE = object()
 
-    Prefer the lock-committed writer result (``update_readiness`` /
-    ``record_readiness_event``): it reports whether the failure was
-    applied and the exact ``availability_seq`` it produced, so a
-    concurrent re-verification between the locked write and this call
-    cannot leak the verification's seq into ``auth_failed_seq``. Stale
-    events that were superseded by a newer verification record no seq.
-    Only when the writer result is unavailable (write failure or legacy
-    callers) fall back to reading the file, and then never capture the
-    seq of a row already superseded by a newer verification.
-    """
+
+def note_auth_failure(ctx, path, profile_id, failed_at, result=_LEGACY_AUTH_WRITE):
+    """Use the committed sequence to avoid racing a concurrent verification."""
     ctx.setdefault("auth_failed_at", {})[profile_id] = failed_at
     seqs = ctx.setdefault("auth_failed_seq", {})
-    if isinstance(result, dict) and ("applied" in result or "stale" in result):
-        seq = result.get("availability_seq")
-        if result.get("applied") is True and not result.get("stale") and type(seq) is int:
-            seqs[profile_id] = seq
-        else:
-            seqs.pop(profile_id, None)
-        return
-    if not path:
+    if result is not _LEGACY_AUTH_WRITE or not path:
         seqs.pop(profile_id, None)
+        if isinstance(result, dict) and result.get("applied") is True and not result.get("stale"):
+            seq = result.get("availability_seq")
+            if type(seq) is int:
+                seqs[profile_id] = seq
         return
     try:
         row = load_readiness(Path(path))["profiles"].get(profile_id, {})
@@ -225,9 +214,7 @@ def note_auth_failure(ctx, path, profile_id, failed_at, result=None):
         return
     seq = row.get("availability_seq")
     verified_at = row.get("verified_at")
-    # Only skip capturing seq when the row is already superseded by a
-    # strictly newer verification; a verification at or before failed_at
-    # (when the failure write did not land) must not restore on resume.
+    # Legacy callers may read a row already superseded by verification.
     superseded = (
         row.get("availability") == "available"
         and type(verified_at) is int
@@ -241,18 +228,7 @@ def note_auth_failure(ctx, path, profile_id, failed_at, result=None):
 
 
 def restore_verified_profiles(ctx, path, now):
-    """Lift only auth exclusions with newer, explicit verification evidence.
-
-    Event order, not just wall-clock seconds, decides: when the runner
-    recorded the profile's ``availability_seq`` at auth-failure time, a
-    shared row is restored only if a later availability write (higher
-    seq) made it available -- this orders a same-second re-verification
-    after the failure and a same-second failure after an earlier
-    verification correctly. Contexts without a recorded seq (legacy
-    rows / manually built contexts) fall back to timestamps, where a
-    same-second re-verification counts because the shared row being
-    ``available`` means the verification was the last write.
-    """
+    """Require a later sequence or, without sequence evidence, a newer timestamp."""
     failures = ctx.get("auth_failed_at", {})
     if not path or not failures:
         return
@@ -272,7 +248,7 @@ def restore_verified_profiles(ctx, path, now):
         if type(failed_seq) is int and type(row_seq) is int:
             restored = row_seq > failed_seq
         else:
-            restored = failed <= verified_at
+            restored = failed < verified_at
         if restored:
             ctx["disabled_profiles"] = [p for p in ctx.get("disabled_profiles", []) if p != pid]
             del failures[pid]

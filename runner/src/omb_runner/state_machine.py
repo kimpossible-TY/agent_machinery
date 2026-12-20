@@ -2722,9 +2722,18 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         specs = [{"role": r, "read_only": True, "resources": [], "profile": None, "required": True} for r in ctx["verification_roles"]]
         ctx["verification_specs"] = specs
 
-    completed_roles = set(ctx.get("verification_results", {}).keys())
-    pending = [s for s in specs if s["role"] not in completed_roles]
+    completed_roles = set(ctx.get("verification_results", {}))
+    if ctx.get("deliver_mode"):
+        for spec in specs:
+            if spec.get("strategy") in merge_gui.PUBLISHER_GUI_STRATEGIES:
+                role = spec["role"]
+                ctx.setdefault("verification_results", {})[role] = ctx.get("merge_gui", {}).get(role) or {
+                    "role": role, "verdict": "blocked", "checked_sha": run["current_sha"],
+                    "findings": ["independent_gui_evidence_required"], "evidence": [], "unverified_items": [role],
+                }
+    pending = [s for s in specs if s["role"] not in ctx.get("verification_results", {})]
     if not pending:
+        bind_work_item_evidence()
         return store.commit_step(
             conn,
             run_id,
@@ -3355,7 +3364,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         gate_checks["verifying"] = v_summary
     if ctx.get("merge_candidate"):
         checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
-                                 ctx["verification_repo_profile"], specs)
+                                 ctx["verification_repo_profile"], specs,
+                                 **({"deliver_repo_root": ctx["canonical_repo_root"]} if deliver_mode else {}))
         if checks or ctx.get("merge_gui"):
             gate_checks["merge_gui"] = checks
             if checks != ctx.get("merge_gui") or any(c.get("verdict") != "pass" for c in checks.values()):
@@ -4031,6 +4041,7 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         }
         checks = merge_gui.check(
             conn, config, sync_res["candidate_worktree"], merge_identity, sync_res["profile"], ctx["verification_specs"],
+            deliver_repo_root=ctx["canonical_repo_root"],
         )
         if checks:
             ctx["merge_gui"] = checks
@@ -4133,7 +4144,8 @@ def _handle_deliver_publish(conn, config: RunnerConfig, run: dict, now_fn) -> di
     attempt = store.next_attempt_number(conn, run_id, "deliver_publish")
     try:
         checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
-                                 ctx["verification_repo_profile"], ctx["verification_specs"])
+                                 ctx["verification_repo_profile"], ctx["verification_specs"],
+                                 deliver_repo_root=ctx["canonical_repo_root"])
         if checks != ctx.get("merge_gui", {}):
             raise deliver.DeliverError("merge_gui_evidence_changed")
         pub_res = deliver.publish_gate_result(

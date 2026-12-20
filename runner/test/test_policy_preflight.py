@@ -719,6 +719,21 @@ class PolicyPreflightTests(unittest.TestCase):
         restore_verified_profiles(ctx_fallback, path, 1200)
         self.assertEqual(ctx_fallback["disabled_profiles"], [])
 
+    def test_failed_auth_write_cannot_reuse_legacy_same_second_verification(self):
+        from omb_runner.readiness_schema import note_auth_failure, restore_verified_profiles, update_readiness
+        path = self.root / "legacy.json"
+        path.write_text(json.dumps(dict(schema_version=1, updated_at=1000, quota_groups={}, profiles={
+            "peer": dict(availability="available", verified_at=1000, verified_by="operator"),
+        })))
+        ctx = {"disabled_profiles": ["peer"]}
+        note_auth_failure(ctx, path, "peer", 1000, result=None)
+        restore_verified_profiles(ctx, path, 1001)
+        self.assertEqual(ctx["disabled_profiles"], ["peer"])
+        update_readiness(path, event="set-availability", profile_id="peer",
+                         availability="available", verified_by="operator", now=1001)
+        restore_verified_profiles(ctx, path, 1001)
+        self.assertEqual(ctx["disabled_profiles"], [])
+
     def test_legacy_timers_keep_explicit_blocks(self):
         ctx = {"blocked_quota_groups": ["never", "a", "b"], "quota_resets": [1200, 1500],
                "task_snapshot": {"blocked_quota_groups": ["never"]}}

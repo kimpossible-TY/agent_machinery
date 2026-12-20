@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .config import RunnerConfig
-from . import integrations, push_gate, repo_profile, spec_successors, verification_policy
+from . import integrations, merge_gui, push_gate, repo_profile, spec_successors, verification_policy
 from .review_locations import has_actionable_findings
 
 STATUS_CONTEXT = "omb-runner/merge"
@@ -133,6 +133,7 @@ def authenticated_git(
     *args: str,
     check: bool = True,
     timeout: int = 120,
+    hooks_path: Path | str = os.devnull,
 ) -> subprocess.CompletedProcess[str]:
     """Keep authenticated transport in the private objects repository."""
     env = {
@@ -144,7 +145,7 @@ def authenticated_git(
         "GIT_ALLOW_PROTOCOL": "https:ssh",
     }
     return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "fetch.recurseSubmodules=false",
+        ["git", "-c", f"core.hooksPath={hooks_path}", "-c", "fetch.recurseSubmodules=false",
          "-c", "push.recurseSubmodules=no", "-C", str(repo), *args],
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -511,7 +512,19 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
         return
     if pull["head"]["sha"] != expected_head:
         raise DeliverError("GitHub PR changed before repair push")
-    proc = authenticated_git(objects, "push", origin_url, f"{commit_sha}:refs/heads/{head_ref}", check=False)
+    ref = f"refs/heads/{head_ref}"
+    # pre-push sees the advertised old SHA that receive-pack will compare
+    # during the update. An API read alone cannot bind that transaction.
+    expected_update = shlex.quote(f"{commit_sha} {commit_sha} {ref} {expected_head}")
+    with tempfile.TemporaryDirectory(prefix="omb-deliver-hooks-") as directory:
+        hook = Path(directory) / "pre-push"
+        hook.write_text("#!/bin/sh\n"
+                        f"if IFS= read -r update && [ \"$update\" = {expected_update} ]"
+                        " && ! IFS= read -r extra; then exit 0; fi\n"
+                        "echo 'Unexpected negotiated PR ref or SHA' >&2\nexit 1\n")
+        hook.chmod(0o700)
+        proc = authenticated_git(objects, "push", "--no-follow-tags", origin_url,
+                                 f"{commit_sha}:{ref}", check=False, hooks_path=hook.parent)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:300]
         raise DeliverError(f"git push to {head_ref} failed: {detail}")
@@ -1127,11 +1140,9 @@ def publish_gate_result(
                         or any((step.get("finders", {}).get(k) or {}).get("checked_sha") != merge_sha
                                for k in ("finder1", "finder2"))):
                     return {"status": "blocked", "reason": "incomplete_deep_review_evidence"}
-            if spec.get("required", True) and spec.get("strategy") in ("gui-external", "gui-background", "gui-live"):
+            if spec.get("required", True) and spec.get("strategy") in merge_gui.PUBLISHER_GUI_STRATEGIES:
                 proof = checks.get(spec["role"]) or {}
-                gui_digest = hashlib.sha256(
-                    json.dumps(checks, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                ).hexdigest()
+                gui_digest = integrations.canonical_digest(checks)
                 if (
                     proof.get("verdict") != "pass"
                     or proof.get("checked_sha") != merge_sha

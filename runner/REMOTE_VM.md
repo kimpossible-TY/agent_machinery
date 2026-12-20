@@ -42,3 +42,8 @@ The standalone GUI gate can check external signed results if
 signers and the trusted base contract. Runner-origin GUI proofs require the
 original local evidence chain. Inspect and remove obsolete mirrors and staged
 files after the associated runs have finished.
+
+VM staging remaps absolute plan and verifier paths by directory component.
+Verification commands remap literal absolute arguments and option values, including
+quoted paths. Use repository-relative paths for shell expansions. Task goals and
+evidence files are uploaded as supplied.

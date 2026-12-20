@@ -12,6 +12,7 @@ from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .adapters.opencode import worker_output
+from .opencode_stream import INCOMPLETE_LOG
 from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _read_tail
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
@@ -172,7 +173,7 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
             structured_output=structured,
             stdout_log_path=str(stdout_path),
             stderr_log_path=str(stderr_path),
-            error_detail=f"cli_exited_{exit_code}",
+            error_detail=INCOMPLETE_LOG if failure == INCOMPLETE_LOG else f"cli_exited_{exit_code}",
             retry_after_sec=None,
         )
 

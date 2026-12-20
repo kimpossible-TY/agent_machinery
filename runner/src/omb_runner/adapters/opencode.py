@@ -11,6 +11,7 @@ from ..opencode_stream import (
     _object,
     classify_single_envelope,
     decode_event_line,
+    has_response_text,
     parse_envelope_output,
     worker_output,
 )
@@ -98,7 +99,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
             result.provider_error = None
             retry_only = True
             text_since_failure = False
-        elif event.get("type") == "text" and isinstance(_object(event.get("part")).get("text"), str):
+        elif event.get("type") == "text" and has_response_text(_object(event.get("part")).get("text")):
             text_since_failure = True
         elif event.get("type") == "step_finish":
             finish = event.get("part") if isinstance(event.get("part"), dict) else event
@@ -233,7 +234,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id and part.get("messageID") == message_id:
                 if part.get("reason") == "stop":
-                    if provider_retry_only and text_since_failure and "".join(chunks).strip():
+                    if provider_retry_only and text_since_failure and any(map(has_response_text, chunks)):
                         # Recovered retry: text was emitted after it and
                         # the step completed, so it must not poison quota
                         # classification even if the text is not valid JSON.
