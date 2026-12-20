@@ -260,6 +260,27 @@ print(json.dumps({'type':'turn.completed'}))
             extract_results.extract(root / "good.tar.gz", root / "run")
             self.assertTrue((root / "run/task/result.json").is_file())
 
+    def test_streamed_job_import_rejects_oversized_or_failed_transfer(self):
+        from omb_runner import archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "results.tar.gz"
+            with tarfile.open(source, "w:gz") as tf:
+                tf.addfile(tarfile.TarInfo("run/task/result.json"))
+            job = root / "run"
+            payload = f"import sys; sys.stdout.buffer.write({source.read_bytes()!r})"
+            with patch.object(archive, "MAX_ARCHIVE_BYTES", source.stat().st_size - 1):
+                with self.assertRaisesRegex(ValueError, "compressed archive too large"):
+                    extract_results.download(job, [sys.executable, "-c", payload])
+            self.assertFalse(job.exists())
+            with self.assertRaises(subprocess.CalledProcessError):
+                extract_results.download(job, [sys.executable, "-c", payload + "; sys.exit(7)"])
+            self.assertFalse(job.exists())
+            extract_results.download(job, [sys.executable, "-c", payload])
+            self.assertTrue((job / "task/result.json").is_file())
+            with self.assertRaisesRegex(ValueError, "require a new job"):
+                extract_results.download(job, ["missing-transfer-command"])
+
 
 class CompareResultsTests(unittest.TestCase):
     def _write_trial(

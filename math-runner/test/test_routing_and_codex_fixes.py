@@ -259,7 +259,8 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         from math_runner.cli_runner import run_cli
         binary = self.case_dir / "fake-opencode"
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
-        for message, status in (("expired credentials", "auth_error"), ("429 Retry-After: 10", "quota_429")):
+        for message, status in (("expired credentials", "auth_error"), ("429 Retry-After: 10", "quota_429"),
+                                ("ECONNRESET", "transient_error")):
             error = json.dumps({"error": {"message": message}})
             for redirect in ("", " >&2"):
                 binary.write_text(f"#!/bin/sh\necho '{error}'{redirect}\n")
@@ -322,9 +323,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertEqual(_json.loads(out.read_text(encoding="utf-8")), sel)
 
     def test_provider_credential_failures_are_auth_errors(self):
-        from math_runner.cli_runner import AUTH_ERR_RE
+        from math_runner.provider_diagnostics import provider_failure
         for diagnostic in ("expired credentials", "credential chain failed", "session has expired"):
-            self.assertRegex(diagnostic, AUTH_ERR_RE)
+            self.assertEqual(provider_failure(diagnostic)[0], "auth_error")
 
     def test_resume_does_not_reassign_a_replaced_only_route(self):
         from math_runner import state_machine
@@ -481,8 +482,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
             for package in ("runner/src/omb_runner", "math-runner/src/math_runner"):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
-        self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
-                         (root / "runner/src/omb_runner/process_groups.py").read_bytes())
+        for filename in ("process_groups.py", "provider_diagnostics.py"):
+            self.assertEqual((root / "math-runner/src/math_runner" / filename).read_bytes(),
+                             (root / "runner/src/omb_runner" / filename).read_bytes())
 
     def test_direct_profiles_separate_auth_but_share_quota(self):
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")

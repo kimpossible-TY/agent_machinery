@@ -142,6 +142,7 @@ class MergeGuiTest(unittest.TestCase):
         # The signed result for the PR head cannot authorize publication for the merge candidate.
         self.sign(self.report)
         with (closing(store.connect(config.db_path)) as conn,
+              delivery_fixtures.fake_docker(remote / "bin"),
               patch.object(deliver, "authenticated_git", side_effect=local_transport),
               patch.object(deliver, "github_api", side_effect=github.fake_github_api)):
             opts = dict(pr=github.pr, github_repo=github.repository, no_fix=True, authorize=True)
@@ -164,8 +165,8 @@ class MergeGuiTest(unittest.TestCase):
             published = state_machine.start_deliver_run(conn, config, run_id="gui-published", **opts)
 
         self.assertEqual(published["state"], "DONE", published)
-        self.assertEqual(published["deliver_publication"]["published_shas"], [candidate, self.sha])
-        self.assertEqual([entry["state"] for entry in github.statuses], ["success", "success"])
+        self.assertEqual(published["deliver_publication"]["published_shas"], [candidate])
+        self.assertEqual([entry["state"] for entry in github.statuses], ["success"])
 
     def test_restored_evidence_retries_only_the_changed_evidence_failure(self):
         from omb_runner import merge_gui
@@ -303,7 +304,8 @@ print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui
         catalog = self.state / "catalog.json"
         catalog.write_text(json.dumps({"profiles": [dict(id="agy-neon-high", executor="agy", model="mock",
             effort="high", environment="local", quota_group="mock", tools=["repository","shell"], availability="available")]}))
-        with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state)}):
+        with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state),
+                                     "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": "0"}):
             code, review = self.runner("review", "--repo", str(self.repo), "--base", self.base_sha,
                 "--catalog", str(catalog), "--run-id", "separate-review", "--verify-gui-background",
                 "--gui-backend", "agent-desktop", "--gui-artifact-path", str(binary),

@@ -1,6 +1,7 @@
 """Remote GCP VM controller, atomic state mirror, and smart MacBook dispatch for omb-runner."""
 from __future__ import annotations
 
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
 import fcntl
 import getpass
@@ -23,8 +24,8 @@ import time
 import zlib
 from typing import Any
 
-from . import integrations, repo_profile
-from .archive import MAX_ARCHIVE_BYTES, extract_gzip_tar
+from . import integrations, repo_profile, store
+from .archive import extract_gzip_tar, receive_archive
 
 DEFAULT_PROJECT = ""
 DEFAULT_ZONE = "asia-northeast3-b"
@@ -307,14 +308,8 @@ def _read_mirror_meta(cfg, mirror_dir):
 
 
 def _receive_mirror(cfg, ip, command, stream):
-    def append(data):
-        if stream.tell() + len(data) > MAX_ARCHIVE_BYTES:
-            raise ValueError("compressed mirror archive too large")
-        stream.write(data)
-
     argv = [*_ssh_base_args(cfg, ip, connect_timeout=3), command]
-    integrations.stream_command_stdout(argv, append, timeout=10, stderr_limit=2048)
-    stream.seek(0)
+    receive_archive(argv, stream, timeout=10)
 
 
 def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int = 15) -> int:
@@ -363,6 +358,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
             "    dst = sqlite3.connect(str(dst_db))\n"
             "    try:\n"
             "        src.backup(dst)\n"
+            "        dst.execute('PRAGMA journal_mode=DELETE')\n"
             "    finally:\n"
             "        dst.close()\n"
             "        src.close()\n"
@@ -461,6 +457,26 @@ def _run_id_in_sqlite(db_path: Path, run_id: str) -> bool:
         return False
 
 
+def _open_mirror_snapshot(cfg, path, run_id):
+    meta = _read_mirror_meta(cfg, path.parent)
+    if not meta or not path.is_file() or path.is_symlink():
+        return None
+    conn = None
+    pinned = False
+    try:
+        conn = store.connect_snapshot(path)
+        pinned = (conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is not None
+                  and _read_mirror_meta(cfg, path.parent) == meta)
+        if pinned:
+            return conn
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None and not pinned:
+            conn.close()
+    return None
+
+
 def _extract_opt_value(args: list[str], opt: str) -> str | None:
     for idx, tok in enumerate(args):
         if tok == opt and idx + 1 < len(args):
@@ -532,6 +548,7 @@ def decide_dispatch(
     env: dict[str, str] | None = None,
     instance_cache: dict[str, Any] | None = None,
     repo_has_remote_fn=None,
+    pin_mirror=None,
 ) -> tuple[str, list[str]]:
     """Return (target, cleaned_argv) where target is 'local', 'vm', or 'mirror_local'."""
     cfg = remote_cfg or load_remote_config()
@@ -571,14 +588,16 @@ def decide_dispatch(
         if run_id:
             if _run_id_in_sqlite(local_db, run_id):
                 return "local", cleaned
-            meta = _read_mirror_meta(cfg, mirror_db.parent)
-            if (meta and _run_id_in_sqlite(mirror_db, run_id)
-                    and _read_mirror_meta(cfg, mirror_db.parent) == meta):
-                if subcmd == "status":
-                    cache = instance_cache if instance_cache is not None else _read_instance_cache()
-                    if cache.get("target") != cfg.target or cache.get("status") != "RUNNING":
-                        return "mirror_local", ["--db", str(mirror_db), *cleaned]
-                return "vm", cleaned
+            snapshot = _open_mirror_snapshot(cfg, mirror_db, run_id)
+            if snapshot is not None:
+                with closing(snapshot) if pin_mirror is None else nullcontext(snapshot):
+                    if pin_mirror is not None:
+                        pin_mirror(snapshot)
+                    if subcmd == "status":
+                        cache = instance_cache if instance_cache is not None else _read_instance_cache()
+                        if cache.get("target") != cfg.target or cache.get("status") != "RUNNING":
+                            return "mirror_local", ["--db", str(mirror_db), *cleaned]
+                    return "vm", cleaned
         return "local", cleaned
 
     if subcmd in ("start", "review", "deliver"):
@@ -648,9 +667,11 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     if not snapshot:
         raise ValueError("cannot fingerprint local checkout")
     with integrations.review_git_env(local_dir) as env:
-        options = ("--binary", "--no-ext-diff", "--no-textconv", "--no-renames")
-        staged = git("diff", "--cached", *options, head, "--", env=env)
-        working = git("diff", *options, "--", env=env)
+        command = [*integrations.review_git_command(local_dir), "diff", *integrations.REVIEW_DIFF_OPTIONS,
+                   "--binary", "--no-renames"]
+        env = integrations.review_patch_env(env)
+        staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
+        working = subprocess.check_output([*command, "--"], env=env, timeout=30)
     others = git("ls-files", "--others", "--exclude-standard", "-z")
     untracked = _untracked_archive(local_dir, others) if others else None
     key = hashlib.sha256(origin.encode()).hexdigest()[:16]
@@ -989,7 +1010,14 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "dispatch":
         if rest and rest[0] == "--":
             rest = rest[1:]
-        target, clean_argv = decide_dispatch(rest, remote_cfg=cfg)
+        with ExitStack() as resources:
+            snapshots = []
+            def pin(snapshot):
+                snapshots.append(resources.enter_context(closing(snapshot)))
+            target, clean_argv = decide_dispatch(rest, remote_cfg=cfg, mirror_db=LOCAL_MIRROR_DB, pin_mirror=pin)
+            if target == "mirror_local":
+                from . import cli
+                return cli.main(clean_argv, status_snapshot=snapshots[0])
         if target == "vm":
             return run_remote_omb(cfg, clean_argv)
         os.execv(str(LOCAL_RUNNER_BIN), [str(LOCAL_RUNNER_BIN), *clean_argv])

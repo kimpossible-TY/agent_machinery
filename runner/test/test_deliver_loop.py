@@ -58,6 +58,38 @@ def _write_catalog(path: Path, *, codex_profile: str = "codex-sol-62") -> tuple[
     return cat_path, readiness
 
 
+def fake_docker(tools):
+    """Use the real checkout and Git with Docker's mount and environment mapped locally."""
+    tools.mkdir(parents=True, exist_ok=True)
+    _write_exec(tools / "docker", """
+import os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ["rm", "-f"]:
+    sys.exit(0)
+assert args[0] == "run" and args[args.index("--network") + 1] == "none"
+assert "--pull=never" in args
+assert "--read-only" in args and args[args.index("--cap-drop") + 1] == "ALL"
+assert args[args.index("--security-opt") + 1] == "no-new-privileges"
+mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+source, = mounts
+assert source.startswith("type=bind,src=") and source.endswith(",dst=/candidate,readonly")
+checkout = Path(source.split(",")[1].removeprefix("src="))
+assert Path.cwd() == checkout.parent
+assert (checkout / ".git").is_dir() and not (checkout / ".git/objects/info/alternates").exists()
+assert "[remote" not in (checkout / ".git/config").read_text()
+assert "omb-runner-deliver-prepush:20261201" in args
+env = {"PATH": os.environ["PATH"], "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull}
+env.update(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
+assert env["GIT_CONFIG_COUNT"] == "1" and env["GIT_CONFIG_KEY_0"] == "safe.directory"
+assert env["GIT_CONFIG_VALUE_0"] == "/candidate"
+env["GIT_CONFIG_VALUE_0"] = str(checkout)
+sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], cwd=checkout, env=env).returncode)
+""")
+    return patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"})
+
+
 class FakeGitHubFixture:
     """Local bare remote + working repo simulating GitHub's PR merge ref & status API."""
 
@@ -288,27 +320,7 @@ class DeliverLoopTests(unittest.TestCase):
         # Exercise the real target checks with GitHub URLs. Keep all git transport local.
         self.enterContext(patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1", "OMB_IGNORE_HOST_ENV": "1"}))
         self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
-        tools = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        # Exercise the launcher boundary with a local Docker protocol double.
-        # These repository fixtures contain only trusted test code.
-        _write_exec(tools / "docker", """
-import os, subprocess, sys
-from pathlib import Path
-args = sys.argv[1:]
-assert args[0] == "run" and args[args.index("--network") + 1] == "none"
-assert "--pull=never" in args
-assert "--read-only" in args and args[args.index("--cap-drop") + 1] == "ALL"
-assert args[args.index("--security-opt") + 1] == "no-new-privileges"
-mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
-assert mounts == [f"type=bind,src={Path.cwd()},dst=/candidate,readonly"], mounts
-assert Path(".git").is_dir() and not Path(".git/objects/info/alternates").exists()
-assert not Path(".git/config").read_text().count("[remote")
-assert "omb-runner-deliver-prepush:20261201" in args
-env = {"PATH": os.environ["PATH"]}
-env.update(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
-sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
-""")
-        self.enterContext(patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}))
+        self.enterContext(fake_docker(Path(self.enterContext(tempfile.TemporaryDirectory()))))
         self.origins = {}
         def local_transport(repo, *args, **kwargs):
             translated = [self.origins.get(arg, arg) for arg in args]
@@ -383,8 +395,50 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         self.assertTrue(any(f.get("reason") == "verification_command_failed" for f in out["gate_summary"]["failures"]))
         self.assertFalse(self.calls.exists())
         self.assertEqual(gh.head_sha(), before)
-        self.assertEqual([r["state"] for r in gh.statuses], ["failure", "failure"])
+        self.assertEqual([r["state"] for r in gh.statuses], ["failure"])
         self.assertFalse(gh.merged_calls)
+
+    def test_merge_preflight_and_invariant_run_git_in_isolated_checkout(self):
+        command = 'test "$GIT_TEST_ASSUME_DIFFERENT_OWNER" = 1 && git diff --check "$OMB_DIFF_BASE"'
+        gh = self._fixture()
+        gh.advance_main(".omb-runner.json", json.dumps({
+            "verification_policy": {"version": 1, "merge_review_profile": "codex-sol-62",
+                                    "stages": {"slice": {}, "pr": {}, "merge": {"test_commands": [command]}}},
+            "invariant_rules": [dict(name="isolated", scope="gating", when_paths=["app.py"],
+                                     commands=[command], enforcement="block")],
+        }))
+        code, out = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual((code, out.get("state")), (0, "DONE"), out)
+        preflight = out["gate_summary"]["checks"]
+        self.assertEqual(preflight["repo_invariants"][0]["exit_code"], 0)
+
+    def test_pinned_preflight_uses_one_container_and_keeps_its_payload(self):
+        profile = Path(__file__).resolve().parents[2] / ".omb-runner.json"
+        command, = json.loads(profile.read_text())["verification_policy"]["stages"]["merge"]["test_commands"]
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            deliver.integrations, "run_verification_command", return_value=(0, False),
+        ) as execute:
+            deliver.run_candidate_test(command, repo_root=root, log_path=Path(root) / "log", timeout_sec=10)
+        argv = shlex.split(execute.call_args.args[0])
+        self.assertIn(deliver._MERGE_IMAGE, argv)
+        self.assertNotIn(deliver._PREPUSH_IMAGE, argv)
+        self.assertEqual(argv[-1], shlex.split(command)[-1])
+        self.assertEqual(argv[argv.index("-w") + 1], "/candidate/runner")
+
+    def test_container_git_trusts_only_the_read_only_mount(self):
+        gh = self._fixture()
+        with (deliver.candidate_test_checkout(gh.seed, gh.head_sha()) as checkout,
+              fake_docker(gh.root / "bin")):
+            unrelated = checkout.parent / "other"
+            unrelated.mkdir()
+            _git(unrelated, "init", "-q")
+            log = gh.root / "ownership.log"
+            self.assertEqual(deliver.run_candidate_test(
+                'git diff --check "$OMB_DIFF_BASE" && ! git -C ../other rev-parse --git-dir',
+                repo_root=str(checkout), log_path=log, timeout_sec=10,
+                env_overrides={"OMB_DIFF_BASE": gh.base_sha()},
+            ), (0, False), log.read_text())
+            self.assertIn("dubious ownership", log.read_text())
 
     def test_no_fix_negative_review_cannot_start_worker_or_merge(self):
         gh = self._fixture(fail_until_fixed=True)
@@ -394,7 +448,7 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         self.assertEqual(out["retry_count"], 0)
         self.assertEqual(gh.head_sha(), before)
         self.assertEqual([c["is_verifier"] for c in json.loads(self.calls.read_text())], [True] * 3)
-        self.assertEqual([r["state"] for r in gh.statuses], ["failure", "failure"])
+        self.assertEqual([r["state"] for r in gh.statuses], ["failure"])
         self.assertFalse(gh.merged_calls)
 
     def test_move_during_quota_pause_stops_before_retry_or_publication(self):
@@ -413,6 +467,48 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
             self.assertEqual(store.list_transition_events(conn, out["run_id"])[-1]["reason"],
                              "pr_head_moved_during_verification")
 
+    def test_base_move_between_batches_resyncs_without_spending_fix_retry(self):
+        gh = self._fixture(quota_once=True)
+        code, paused = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual((code, paused["state"]), (10, "PAUSED_QUOTA"), paused)
+        base = gh.advance_main()
+        code, out = self._run_cli([*self.opts, "resume", "--run-id", paused["run_id"]],
+                                  now_val=paused["resume_after"] + 1)
+        self.assertEqual((code, out["state"], out["retry_count"]), (0, "DONE", 0), out)
+        self.assertEqual(out["merge_candidate"]["base_sha"], base)
+        self.assertEqual([s["sha"] for s in gh.statuses], [out["merge_candidate"]["candidate_sha"]])
+
+    def test_candidate_status_missing_after_post_blocks_without_head_fallback(self):
+        gh = self._fixture()
+        def unapplied(endpoint, *args, **kwargs):
+            if endpoint.endswith("/statuses?per_page=100"):
+                return []
+            return gh.fake_github_api(endpoint, *args, **kwargs)
+        self.api.side_effect = unapplied
+        code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertIn("did not apply status", out["deliver_error"])
+        self.assertEqual([s["sha"] for s in gh.statuses], [out["merge_candidate"]["candidate_sha"]])
+
+    def test_additional_control_plane_paths_require_revision_bound_approval(self):
+        gh = self._fixture()
+        paths = ["common-tools/common_tools.py", *[
+            f"runner/src/omb_runner/{name}.py" for name in ("cli_runner", "opencode_stream", "spec_successors")
+        ]]
+        before = gh.head_sha()
+        for rel in paths:
+            path = gh.seed / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("updated\n")
+        _git(gh.seed, "add", "--", *paths)
+        _git(gh.seed, "commit", "-qm", "repair control plane")
+        head = _git(gh.seed, "rev-parse", "HEAD")
+        result = deliver.check_control_plane_changes(gh.seed, before, head, [], None)
+        self.assertTrue(result["requires_approval"])
+        self.assertEqual(result["paths"], sorted(paths))
+        approval = {**result, "approved": True, "sha": before}
+        self.assertTrue(deliver.check_control_plane_changes(gh.seed, before, head, [], approval)["requires_approval"])
+
     def test_uncertain_post_reconciles_status_without_rerunning_verifiers_or_merging(self):
         gh = self._fixture()
         def disconnect(endpoint, *args, **kwargs):
@@ -430,10 +526,10 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         self.assertEqual(code, 0, out)
         self.assertTrue(out["gate_summary"]["passed"])
         self.assertEqual(self.calls.read_bytes(), calls)
-        self.assertEqual([r["sha"] for r in gh.statuses], [gh._compute_merge_sha(), gh.head_sha()])
+        self.assertEqual([r["sha"] for r in gh.statuses], [gh._compute_merge_sha()])
         self.assertFalse(out["deliver_publication"]["merged"] or gh.merged_calls)
         self.assertEqual(self._run_cli([*self.opts, "resume", "--run-id", out["run_id"]])[0], 0)
-        self.assertEqual(len(gh.statuses), 2)
+        self.assertEqual(len(gh.statuses), 1)
 
     def test_actionable_findings_override_pass_in_finders_and_synth(self):
         gh = self._fixture(contradictory_review=True)
@@ -575,13 +671,13 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         self.assertEqual(out["deliver_publication"]["github_status"], "success")
         self.assertFalse(out["deliver_publication"]["merged"])
         identity = out["merge_candidate"]
-        self.assertEqual([s["sha"] for s in gh.statuses], [identity["candidate_sha"], identity["head_sha"]])
+        self.assertEqual([s["sha"] for s in gh.statuses], [identity["candidate_sha"]])
         self.assertFalse(gh.merged_calls)
         with closing(store.connect(self.db)) as conn:
             result = store.list_step_attempts(conn, out["run_id"])[-1]["result"]
         self.assertEqual(result["reason"], "auto_merge_base_binding_unavailable")
 
-    def test_publication_rechecks_base_between_status_posts(self):
+    def test_publication_rechecks_base_after_candidate_status(self):
         gh = self._fixture()
         def move_after_first_post(endpoint, *args, **kwargs):
             result = gh.fake_github_api(endpoint, *args, **kwargs)
@@ -600,7 +696,7 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         real_command = deliver.integrations.run_verification_command
 
         def fail_container(command, **options):
-            if command.startswith("docker run "):
+            if command.startswith("docker run ") and "deliver-prepush" in options["log_path"].name:
                 failed_commands.append(command)
                 return 125, False
             return real_command(command, **options)
@@ -628,7 +724,7 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         gh = self._fixture()
         pull_endpoint = f"repos/{gh.repository}/pulls/{gh.pr}"
         def disconnect(endpoint, *args, **kwargs):
-            if endpoint == pull_endpoint and len(gh.statuses) == 2:
+            if endpoint == pull_endpoint and len(gh.statuses) == 1:
                 raise deliver.GitHubTransportError("response lost")
             return gh.fake_github_api(endpoint, *args, **kwargs)
         self.api.side_effect = disconnect
@@ -653,7 +749,7 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
         else:
             self.assertEqual((code, out["state"]), (0, "DONE"), out)
             self.assertEqual(out["deliver_publication"]["merged_sha"], merged)
-        self.assertEqual(len(gh.statuses), 2)
+        self.assertEqual(len(gh.statuses), 1)
         self.assertFalse(gh.merged_calls)
 
     def test_base_sync_recovers_push_interrupted_before_candidate_checkpoint(self):

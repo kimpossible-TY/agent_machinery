@@ -1,5 +1,6 @@
 import json
 import io
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 import shlex
 import sqlite3
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import archive, remote_vm as vm
+from omb_runner import archive, cli, remote_vm as vm, store
 from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
 
 
@@ -71,6 +72,7 @@ class RemoteVmDispatchTests(unittest.TestCase):
             (local / "gone").write_text("base\n")
             git("add", ".")
             git("commit", "-qm", "base")
+            git("config", "diff.noprefix", "true")
             origin = "https://example.invalid/team/project.git"
             git("remote", "add", "origin", origin)
             (local / "a").write_text("index\n")
@@ -358,11 +360,41 @@ class RemoteVmDispatchTests(unittest.TestCase):
     def test_mirror_reception_rejects_oversize_output_before_extraction(self):
         import sys
         command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'123456')"]
-        with (tempfile.TemporaryFile() as stream, patch.object(vm, "MAX_ARCHIVE_BYTES", 5),
+        with (tempfile.TemporaryFile() as stream, patch.object(archive, "MAX_ARCHIVE_BYTES", 5),
               patch.object(vm, "_ssh_base_args", return_value=command)):
             with self.assertRaisesRegex(ValueError, "compressed"):
                 vm._receive_mirror(self.cfg, "192.0.2.1", "snapshot", stream)
             self.assertLessEqual(stream.tell(), 5)
+
+    def test_offline_status_reads_pinned_generation_without_sqlite_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "runner.sqlite3"
+            fresh = root / "next.sqlite3"
+            meta = root / "mirror_meta.json"
+            for path, revision in ((db, "a" * 40), (fresh, "b" * 40)):
+                with closing(store.connect(path)) as conn:
+                    store.create_run(conn, run_id="vm-run", plan_id="plan", task_id="task",
+                                     repo_root=tmp, base_sha=revision, context={})
+                    conn.execute("PRAGMA journal_mode=DELETE")
+            meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 1}))
+            expected = fresh.read_bytes()
+            main = cli.main
+            def refresh_before_status(*args, **kwargs):
+                fresh.replace(db)
+                meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 2}))
+                return main(*args, **kwargs)
+            out = io.StringIO()
+            with (patch.object(vm, "load_remote_config", return_value=self.cfg),
+                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "LOCAL_MIRROR_DB", db),
+                  patch.object(cli, "main", side_effect=refresh_before_status),
+                  patch.object(store, "connect", side_effect=AssertionError("writable SQLite open")),
+                  redirect_stdout(out)):
+                self.assertEqual(vm.main(["dispatch", "--", "status", "--run-id", "vm-run", "--history"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["base_sha"], "a" * 40)
+            self.assertEqual(db.read_bytes(), expected)
+            self.assertFalse(list(root.glob("runner.sqlite3-*")))
 
     def test_mirror_archive_rejects_member_count_and_extracted_size(self):
         with tempfile.TemporaryDirectory() as tmp:

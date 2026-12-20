@@ -34,6 +34,12 @@ CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
     "runner/src/omb_runner/merge_gui.py",
     "runner/src/omb_runner/verifiers/**",
     "runner/src/omb_runner/cli.py",
+    "runner/src/omb_runner/cli_runner.py",
+    "runner/src/omb_runner/adapters/opencode.py",
+    "runner/src/omb_runner/opencode_stream.py",
+    "runner/src/omb_runner/provider_diagnostics.py",
+    "runner/src/omb_runner/spec_successors.py",
+    "common-tools/common_tools.py",
     "runner/src/omb_runner/preflight.py",
     "runner/src/omb_runner/repo_profile.py",
     "runner/src/omb_runner/review_locations.py",
@@ -43,6 +49,12 @@ CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
 )
 # Provisioned from the trusted Dockerfile.deliver-prepush before running Deliver.
 _PREPUSH_IMAGE = "omb-runner-deliver-prepush:20261201"
+_MERGE_IMAGE = "python@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149"
+_CONTAINER_FLAGS = (
+    "--rm", "--init", "--network", "none", "--read-only", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,exec,nosuid,nodev",
+    "--tmpfs", "/opt/homebrew/bin:rw,exec,nosuid,nodev",
+)
 _SHA40_RE = re.compile(r"^[a-f0-9]{40}$")
 _SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
 
@@ -506,7 +518,7 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
 
 
 @contextmanager
-def _prepush_checkout(checkout: Path, revision: str):
+def candidate_test_checkout(checkout: Path, revision: str):
     # A standalone clone exposes the exact commit and its Git history to
     # test commands without mounting the worker checkout or any Runner state.
     with tempfile.TemporaryDirectory(prefix="omb-deliver-prepush-") as directory:
@@ -519,28 +531,40 @@ def _prepush_checkout(checkout: Path, revision: str):
         yield candidate
 
 
-def _run_prepush_command(command, *, repo_root, log_path, timeout_sec, env_overrides):
+def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrides=None):
+    """Execute candidate code with only a standalone checkout mounted read-only."""
     name = f"omb-deliver-{uuid.uuid4().hex}"
+    if any(char in str(repo_root) for char in ',\r\n"'):
+        raise DeliverError("unsupported Docker mount path")
     mount = f"type=bind,src={repo_root},dst=/candidate,readonly"
-    env = ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"OMB_DIFF_BASE={env_overrides['OMB_DIFF_BASE']}"]
+    env = ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "GIT_CONFIG_COUNT=1",
+           "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/candidate"]
+    if base := (env_overrides or {}).get("OMB_DIFF_BASE"):
+        env.extend(["-e", f"OMB_DIFF_BASE={base}"])
     # The monorepo's Runner CI uses the checked-in Task Planner fixture.
     fixture = Path("runner/test/fixtures/task-planner")
     if (Path(repo_root) / fixture).is_file():
         env.extend(["-e", f"OMB_TASK_PLANNER_BIN=/candidate/{fixture.as_posix()}"])
-    docker = [
-        "docker", "run", "--pull=never", "--rm", "--init", "--name", name, "--network", "none",
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--tmpfs", "/tmp:rw,exec,nosuid,nodev", "--tmpfs", "/opt/homebrew/bin:rw,exec,nosuid,nodev",
-        "--mount", mount, "-w", "/candidate",
-        *env,
-        _PREPUSH_IMAGE, "/bin/sh", "-ec",
-        'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec /bin/sh -c "$1"',
-        "sh", command,
-    ]
+    # Accept only the existing pinned preflight's exact Docker envelope.
+    # Its shell payload runs in the container, just like a plain command.
+    preflight = ["docker", "run", *_CONTAINER_FLAGS, "--mount",
+                 "type=bind,src=$PWD,dst=/candidate,readonly", "-w", "/candidate/runner",
+                 "-e", "PYTHONPATH=src", "-e", "PYTHONDONTWRITEBYTECODE=1", _MERGE_IMAGE, "/bin/sh", "-ec"]
+    args = shlex.split(command) if command.startswith("docker run ") else []
+    if args[:-1] == preflight:
+        options = ["-w", "/candidate/runner", "-e", "PYTHONPATH=src"]
+        entry = [_MERGE_IMAGE, "/bin/sh", "-ec", args[-1]]
+    else:
+        options = ["--pull=never", "-w", "/candidate"]
+        entry = [_PREPUSH_IMAGE, "/bin/sh", "-ec",
+                 'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec /bin/sh -c "$1"',
+                 "sh", command]
+    docker = ["docker", "run", *_CONTAINER_FLAGS, "--name", name, "--mount", mount, *options, *env, *entry]
     succeeded = False
     try:
         result = integrations.run_verification_command(
-            shlex.join(docker), repo_root=repo_root, log_path=log_path, timeout_sec=timeout_sec, posix_shell=True,
+            shlex.join(docker), repo_root=str(Path(repo_root).parent), log_path=log_path,
+            timeout_sec=timeout_sec, posix_shell=True,
         )
         succeeded = result == (0, False)
         return result
@@ -552,6 +576,11 @@ def _run_prepush_command(command, *, repo_root, log_path, timeout_sec, env_overr
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+
+
+def run_candidate_revision_test(revision, command, *, repo_root, **options):
+    with candidate_test_checkout(Path(repo_root), revision) as checkout:
+        return run_candidate_test(command, repo_root=str(checkout), **options)
 
 
 def _prepush_guards(config, profile, checkout, base, head, log_dir, prefix, *, include_gating):
@@ -571,12 +600,12 @@ def _prepush_guards(config, profile, checkout, base, head, log_dir, prefix, *, i
             if rule not in rules:
                 rules.append(rule)
     if rules:
-        with _prepush_checkout(checkout, head) as isolated:
+        with candidate_test_checkout(checkout, head) as isolated:
             _, _, inv_fails = repo_profile.run_invariant_rules(
                 rules=rules, config=config, repo_root=str(isolated),
                 command_prefix=f"export OMB_MISSING_LEDGER={shlex.quote(profile.get('missing_ledger', 'warn'))}; ",
                 log_path_fn=lambda i: log_dir / f"{prefix}-{i}.log",
-                run_command_fn=_run_prepush_command,
+                run_command_fn=run_candidate_test,
                 env_overrides={"OMB_DIFF_BASE": base},
                 include_log_path=True, gate_name="repo_invariants",
             )
@@ -930,10 +959,10 @@ def finalize_and_push_fix(
                 if cmd not in cmds:
                     cmds.append(cmd)
         if cmds:
-            with _prepush_checkout(branch_rw, new_head) as isolated:
+            with candidate_test_checkout(branch_rw, new_head) as isolated:
                 for idx, cmd in enumerate(cmds):
                     lpath = log_dir / f"deliver-prepush-r{run['retry_count']}-{idx}.log"
-                    rc, timed_out = _run_prepush_command(
+                    rc, timed_out = run_candidate_test(
                         cmd, repo_root=str(isolated), log_path=lpath,
                         timeout_sec=config.default_gate_timeout_sec, env_overrides={"OMB_DIFF_BASE": base_sha},
                     )
@@ -1119,26 +1148,29 @@ def publish_gate_result(
         # binds status evidence to this run and the exact base/head/candidate.
         marker = integrations.canonical_digest([run["run_id"], repository, pr, identity])[:24]
         description = f"omb-runner merge candidate {desired_state} ({marker})"
-        for sha in dict.fromkeys((merge_sha, head_sha)):
-            latest = _status_on_commit(repository, sha)
-            already_published = (latest.get("description"), latest.get("state")) == (description, desired_state)
-            if closed_pull is not None:
-                if not already_published:
-                    raise DeliverError("merged PR is missing this run's candidate publication")
-            else:
-                if moved := candidate_drift(ctx):
-                    return {**moved, "published_shas": published_shas}
-                if not already_published:
-                    res = github_api(
-                        f"repos/{repository}/statuses/{sha}", "--method", "POST",
-                        "-f", f"state={desired_state}",
-                        "-f", f"context={STATUS_CONTEXT}",
-                        "-f", f"description={description}",
-                        "-f", f"target_url=https://github.com/{repository}/pull/{pr}",
-                    )
-                    if (res.get("state"), res.get("context")) != (desired_state, STATUS_CONTEXT):
-                        raise DeliverError("GitHub did not confirm the requested commit status")
-            published_shas.append(sha)
+        def matches_status(status):
+            return (status.get("description"), status.get("state")) == (description, desired_state)
+
+        already_published = matches_status(_status_on_commit(repository, merge_sha))
+        if closed_pull is not None:
+            if not already_published:
+                raise DeliverError("merged PR is missing this run's candidate publication")
+        else:
+            if moved := candidate_drift(ctx):
+                return {**moved, "published_shas": published_shas}
+            if not already_published:
+                res = github_api(
+                    f"repos/{repository}/statuses/{merge_sha}", "--method", "POST",
+                    "-f", f"state={desired_state}",
+                    "-f", f"context={STATUS_CONTEXT}",
+                    "-f", f"description={description}",
+                    "-f", f"target_url=https://github.com/{repository}/pull/{pr}",
+                )
+                if (res.get("state"), res.get("context")) != (desired_state, STATUS_CONTEXT):
+                    raise DeliverError("GitHub did not confirm the requested commit status")
+                if not matches_status(_status_on_commit(repository, merge_sha)):
+                    raise DeliverError("GitHub did not apply status to the verified merge candidate")
+        published_shas.append(merge_sha)
 
     if closed_pull is not None:
         if not published_shas:
@@ -1147,8 +1179,7 @@ def publish_gate_result(
     else:
         if moved := candidate_drift(ctx):
             return {**moved, "published_shas": published_shas}
-    # The REST merge operation pins the head only. A required status on
-    # that head cannot bind a new request to the verified base SHA.
+    # The REST merge operation cannot pin the verified base and merge candidate.
     merge_blocked = closed_pull is None and desired_state == "success" and bool(auto_merge)
     return {
         "status": "blocked" if merge_blocked else "published",

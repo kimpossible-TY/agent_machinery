@@ -1,6 +1,7 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 import copy
 import fcntl
@@ -2425,13 +2426,12 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
     if base_sha:
         command_env["OMB_DIFF_BASE"] = base_sha
     command_options = {"env_overrides": command_env} if command_env else {}
+    run_test = integrations.run_verification_command
     if ctx.get("deliver_mode"):
-        command_options.update(posix_shell=True, env_overrides={
-            **command_env, **deliver.sanitized_test_env_overrides(config.state_dir)
-        })
+        run_test = partial(deliver.run_candidate_revision_test, run["current_sha"])
     for index, command in enumerate(commands):
         log_path = rdir / "logs" / f"{log_prefix}-{index}.log"
-        code, timed_out = integrations.run_verification_command(
+        code, timed_out = run_test(
             command, repo_root=run["repo_root"], log_path=log_path,
             timeout_sec=config.default_gate_timeout_sec, **command_options,
         )
@@ -2459,8 +2459,7 @@ def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, 
     ledger_policy = (profile or {}).get("missing_ledger", "warn")
     command = integrations.run_verification_command
     if run.get("context", {}).get("deliver_mode"):
-        command = partial(command, posix_shell=True)
-        env_overrides = {**(env_overrides or {}), **deliver.sanitized_test_env_overrides(config.state_dir)}
+        command = partial(deliver.run_candidate_revision_test, run["current_sha"])
     return repo_profile.run_invariant_rules(
         rules=matched_invariants,
         config=config,
@@ -2743,8 +2742,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ctx["deliver_error"] = str(exc)[:400]
             moved = {"reason": "live_candidate_unavailable"}
         if moved:
+            if moved.get("status") == "resync_base":
+                return _resync_deliver_base(conn, run_id, ctx, moved, now)
             return store.commit_step(conn, run_id, next_state="BLOCKED",
-                                     reason=moved.get("reason", "base_moved_during_verification"), context=ctx, now=now)
+                                     reason=moved["reason"], context=ctx, now=now)
 
     if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
             and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
@@ -4003,7 +4004,7 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if status == "ready":
         cand = sync_res["candidate"]
         for key in ("gate_summary", "work_item_role_checkouts", "work_item_verified_checkout",
-                    "deliver_publication", "verifier_selections", "verification_plan_error"):
+                    "deliver_publication", "verifier_selections", "verification_plan_error", "pending_verifier_timeouts"):
             ctx.pop(key, None)
         ctx["verification_policy"] = sync_res["policy"]
         ctx["verification_repo_profile"] = sync_res["profile"]
@@ -4110,6 +4111,20 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _resync_deliver_base(conn, run_id, ctx, result, now, *, attempt=None):
+    resyncs = int(ctx.get("base_resync_count", 0))
+    allowed = resyncs < int(ctx.get("max_base_resyncs", 2)) and not ctx.get("deliver_no_fix")
+    if allowed:
+        ctx["base_resync_count"] = resyncs + 1
+        if attempt:
+            attempt = replace(attempt, status="ok", exit_code=0, result_json={**result, "action": "resync_base"})
+    return store.commit_step(
+        conn, run_id, next_state="DELIVER_SYNC" if allowed else "BLOCKED",
+        reason="base_advanced_resync" if allowed else "base_moved_during_verification",
+        context=ctx, attempt_record=attempt, now=now,
+    )
+
+
 def _handle_deliver_publish(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -4149,37 +4164,10 @@ def _handle_deliver_publish(conn, config: RunnerConfig, run: dict, now_fn) -> di
     finished = int(now_fn())
     status = pub_res["status"]
     if status == "resync_base":
-        resyncs = int(ctx.get("base_resync_count", 0))
-        max_resyncs = int(ctx.get("max_base_resyncs", 2))
-        if resyncs < max_resyncs and not ctx.get("deliver_no_fix"):
-            ctx["base_resync_count"] = resyncs + 1
-            return store.commit_step(
-                conn,
-                run_id,
-                next_state="DELIVER_SYNC",
-                reason="base_advanced_resync",
-                context=ctx,
-                attempt_record=store.AttemptRecord(
-                    step_name="deliver_publish", attempt=attempt, executor="omb-runner",
-                    status="ok", exit_code=0,
-                    result_json={"action": "resync_base", "live_base_sha": pub_res.get("live_base_sha")},
-                    started_at=now, finished_at=finished,
-                ),
-                now=finished,
-            )
-        return store.commit_step(
-            conn,
-            run_id,
-            next_state="BLOCKED",
-            reason="base_moved_during_verification",
-            context=ctx,
-            attempt_record=store.AttemptRecord(
-                step_name="deliver_publish", attempt=attempt, executor="omb-runner",
-                status="blocked", exit_code=1, result_json=pub_res,
-                started_at=now, finished_at=finished,
-            ),
-            now=finished,
-        )
+        return _resync_deliver_base(conn, run_id, ctx, pub_res, finished, attempt=store.AttemptRecord(
+            step_name="deliver_publish", attempt=attempt, executor="omb-runner",
+            status="blocked", exit_code=1, result_json=pub_res, started_at=now, finished_at=finished,
+        ))
 
     if status == "published":
         ctx["deliver_publication"] = pub_res

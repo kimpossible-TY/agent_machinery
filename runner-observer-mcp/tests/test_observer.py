@@ -871,6 +871,16 @@ class Case4StateSemanticsTest(ObserverTestBase):
         self.assertEqual(item["state"], "BLOCKED")
         self.assertEqual(item["execution"]["status"], "failed")
 
+    def test_deliver_attempts_are_projected_and_match_active_states(self) -> None:
+        self.add_run("delivery", state="DELIVER_SYNC", owner_pid=os.getpid(), heartbeat_at=NOW)
+        steps = ["deliver_sync", "deliver_push", "deliver_publish"]
+        for index, step in enumerate(steps):
+            self.update_run("delivery", state=step.upper())
+            self.add_attempt("delivery", step, executor="omb-runner", finished_at=None)
+            item = self.reader().get_run("lagrangian", "delivery")["item"]
+            self.assertEqual(item["execution"]["stage"], step)
+            self.assertEqual([a["stage"] for a in item["attempts"]], steps[:index + 1])
+
     def test_dead_owner_is_stale_and_bad_heartbeat_is_unknown(self) -> None:
         dead_pid = 2_147_483_647
         self.add_run(

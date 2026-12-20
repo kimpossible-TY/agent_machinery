@@ -101,8 +101,8 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertIsNone(progress.session_id)
                     self.assertIsNone(progress.report)
 
-    def test_review_accepts_plain_startup_notice_but_rejects_corrupt_event(self):
-        from omb_runner.adapters.opencode import read_review_progress
+    def test_review_and_worker_recover_framing_only_at_a_parent_step_boundary(self):
+        from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress, worker_output
         report = {"verdict": "pass", "findings": []}
         events = [
             {"type": "step_start"},
@@ -115,7 +115,22 @@ class CliRunnerTests(unittest.TestCase):
             path.write_text("Using configured provider\n" + stream)
             self.assertEqual(read_review_progress(path, final=True).report, report)
             path.write_text('{"type": broken\n' + stream)
+            self.assertEqual(read_review_progress(path, final=True).report, report)
+            self.assertIsNone(worker_output(path)[2])
+            first, rest = stream.split("\n", 1)
+            launched = json.dumps({"type": "tool_use", "sessionID": "parent",
+                                   "part": {"tool": "subagent", "state": {"status": "completed",
+                                            "input": {"description": "check"},
+                                            "metadata": {"metadata": {"sessionID": "child"}}}}})
+            path.write_text(first + '\n{"type": broken\n' + launched + "\n" + first + "\n" + rest)
+            progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.report, report)
+            self.assertEqual(progress.launched_jobs, {"child": "check"})
+            self.assertEqual(completed_review_jobs(progress, {"info": {"id": "parent"}, "messages": []}), set())
+            self.assertIsNone(worker_output(path)[2])
+            path.write_text(first + '\n{"type": broken\n' + rest)
             self.assertIsNone(read_review_progress(path, final=True).report)
+            self.assertIsNotNone(worker_output(path)[2])
 
     def test_long_log_preserves_final_report_and_wait(self):
         from omb_runner.adapters.opencode import read_review_progress

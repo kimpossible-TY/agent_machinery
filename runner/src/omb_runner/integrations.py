@@ -94,7 +94,7 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
     stderr = bytearray()
     with subprocess.Popen(command, env=env or repo_profile.clean_git_env(), stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE if stderr_limit else subprocess.DEVNULL,
-                          stdin=subprocess.DEVNULL) as proc:
+                          stdin=subprocess.DEVNULL, start_new_session=True) as proc:
         try:
             with selectors.DefaultSelector() as events:
                 events.register(proc.stdout, selectors.EVENT_READ)
@@ -116,9 +116,9 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
                             del stderr[:-stderr_limit]
             if proc.wait(timeout=max(0, deadline - time.monotonic())):
                 raise subprocess.CalledProcessError(proc.returncode, command, stderr=bytes(stderr))
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+        except BaseException:
+            terminate_process_group(proc)
+            raise
 
 
 def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
@@ -136,16 +136,17 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
         # stream when there are no staged changes.
         digest = hashlib.sha256()
         with review_git_env(repo) as env:
+            env = review_patch_env(env)
+            diff = [*review_git_command(repo), "diff"]
             staged = hashlib.sha256()
             stream_command_stdout(
-                ["git", "--no-optional-locks", "-C", repo, "diff", "--cached", "--raw", "--no-abbrev",
+                [*diff, "--cached", "--raw", "--no-abbrev",
                  "--no-renames", "--no-ext-diff", "-z", head, "--"], staged.update, env=env,
             )
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
             stream_command_stdout(
-                ["git", "--no-optional-locks", "-C", repo, "diff",
-                 "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
+                [*diff, *REVIEW_DIFF_OPTIONS, "--full-index" if generated else "--binary", head, "--"],
                 digest.update, env=env,
             )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):

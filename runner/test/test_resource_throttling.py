@@ -741,6 +741,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-10",
             db_path=self.root / "state-10" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
         )
         self.assertEqual(cfg_nice.subprocess_nice, 10)
         captured_argvs: list[list[str]] = []
@@ -763,6 +764,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-0",
             db_path=self.root / "state-0" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
             subprocess_nice=0,
         )
         with patch.object(cli_runner.subprocess, "Popen", side_effect=spy_popen):

@@ -34,7 +34,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "DELIVER_SYNC":    {"VERIFYING", "FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "EXECUTING":       {"EXECUTING", "DELIVER_PUSH", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "DELIVER_PUSH":    {"DELIVER_SYNC", "GATING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "VERIFYING":       {"VERIFYING", "GATING", "DELIVER_SYNC", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "GATING":          {"DONE", "DELIVER_PUBLISH", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "DELIVER_PUBLISH": {"DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
@@ -236,6 +236,13 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_runs_repo_root ON runs(repo_root)"
         )
+
+
+def connect_snapshot(db_path: Path) -> sqlite3.Connection:
+    """Open an exported, atomically replaced snapshot without a journal or sidecars."""
+    conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

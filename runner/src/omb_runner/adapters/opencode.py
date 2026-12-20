@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
+    _child_prefix,
     _is_diagnostic_event,
     _object,
     classify_single_envelope,
@@ -135,7 +136,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
             try:
                 event = decode_event_line(line)
             except (ValueError, UnicodeError, RecursionError):
-                invalid_stream = True
+                if not _child_prefix(line, progress.session_id):
+                    invalid_stream = True
                 continue
             if event is None:
                 continue
@@ -162,6 +164,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 continue
             if progress.session_id and sid != progress.session_id and (sid or not diagnostic):
                 continue
+            if kind == "step_start" and sid and sid == progress.session_id:
+                invalid_stream = False
             if diagnostic and not kind:
                 kind = "error"
             if kind in ("error", "retry"):
@@ -173,7 +177,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 progress.provider_error = None
                 provider_retry_only = True
                 text_since_failure = False
-            if invalid_stream or not progress.session_id:
+            if not progress.session_id:
                 continue
             if kind == "background_wait":
                 jobs = event.get("jobs")
@@ -211,6 +215,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                         if job_size > EGM_EVENT_LIMIT:
                             return _overflow_progress(stream, size, progress.session_id, final, failed)
                         progress.launched_jobs[child] = title
+            if invalid_stream:
+                continue
             if kind == "text" and isinstance(part.get("text"), str):
                 text_since_failure = True
                 progress.report_is_current = False

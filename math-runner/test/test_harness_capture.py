@@ -1,5 +1,6 @@
 """Contract edge cases for the standalone math writer."""
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -17,6 +18,26 @@ class MathCaptureTests(unittest.TestCase):
         writer = Path(harness_capture.__file__)
         other = writer.parents[3] / "runner/src/omb_runner/harness_capture.py"
         self.assertEqual(writer.read_bytes(), other.read_bytes())
+
+    def test_prompt_fingerprint_uses_the_bytes_written_to_stdin(self):
+        from math_runner.adapters.base import CliRequest
+        from math_runner.cli_runner import run_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "mock-codex"
+            worker.write_text(f"#!{sys.executable} -B\nimport sys\n"
+                              "from pathlib import Path\n"
+                              "Path('stdin').write_bytes(sys.stdin.buffer.read())\n")
+            worker.chmod(0o700)
+            config = MathRunnerConfig(state_dir=root / "state", codex_bin=str(worker))
+            req = CliRequest(run_id="prompt-bytes", step_name="worker", repo_root=tmp,
+                             executor="codex", model="fixture", effort=None, prompt="경로 \udcff")
+            run_cli(req, config)
+            sent = (root / "stdin").read_bytes()
+            metadata = harness_capture.request_metadata(req)
+            self.assertTrue(sent.endswith(b"\xff"))
+            self.assertEqual(metadata["prompt_bytes"], len(sent))
+            self.assertEqual(metadata["prompt_sha256"], sha256(sent).hexdigest())
 
     def test_compatibility_retry_preserves_both_usage_reports_in_one_repair(self):
         with tempfile.TemporaryDirectory() as tmp, closing(store.connect(Path(tmp) / "db")) as conn:

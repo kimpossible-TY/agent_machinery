@@ -68,6 +68,7 @@ class CodeTestIsolatedTests(unittest.TestCase):
         return code, json.loads(buf.getvalue())
 
     def test_deliver_isolated_test_executes_configured_command(self):
+        from test_deliver_loop import fake_docker
         from omb_runner.adapters.base import CliResult
         from omb_runner.config import RunnerConfig
         from omb_runner import verifiers
@@ -80,20 +81,28 @@ class CodeTestIsolatedTests(unittest.TestCase):
                    "acceptance": [], "write_paths": ["."]}, "review_base_sha": sha}
             run = {"run_id": "deliver-code-tester", "repo_root": str(repo), "task_id": "test",
                    "base_sha": sha, "current_sha": sha, "context": ctx}
-            spec = {"role": "code-tester", "test_commands": [f'test "$OMB_DIFF_BASE" = {sha} && echo ran']}
+            spec = {"role": "code-tester", "test_paths": ["test/**"], "test_commands": [
+                f'test "$OMB_DIFF_BASE" = {sha} && git diff --check HEAD && cat test/added.txt']}
             result = {"verdict": "pass", "findings": [], "checked_sha": sha,
                       "evidence": [], "unverified_items": []}
-            with patch.object(verifiers, "run_cli", return_value=CliResult("ok", 0, None, result, "", "", None, 10)):
-                verifiers._run_code_test_isolated(
-                    None, config, run, ctx, spec,
-                    pick_candidate_fn=lambda *_: {"id": "fixture", "executor": "codex",
-                                                  "model": "fixture", "quota_group": "fixture"},
-                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 1000,
-                )
-            verified = ctx["verification_results"]["code-tester"]
-            self.assertEqual(verified["verdict"], "pass", verified)
-            command_log = next(Path(p) for p in verified["evidence"] if "-cmd-" in p)
-            self.assertEqual(command_log.read_text().strip(), "ran")
+            def draft(req, _config):
+                (Path(req.repo_root) / "test/added.txt").write_text("ran")
+                return CliResult("ok", 0, None, result, "", "", None, 10)
+            with fake_docker(root / "bin"), patch.object(verifiers, "run_cli", side_effect=draft):
+                for commands, expected in ((spec["test_commands"], "pass"), ([], "unverified")):
+                    verifiers._run_code_test_isolated(
+                        None, config, run, ctx, {**spec, "test_commands": commands},
+                        pick_candidate_fn=lambda *_: {"id": "fixture", "executor": "codex",
+                                                      "model": "fixture", "quota_group": "fixture"},
+                        next_attempt_fn=lambda *_: 1, now_fn=lambda: 1000,
+                    )
+                    verified = ctx["verification_results"]["code-tester"]
+                    self.assertEqual(verified["verdict"], expected, verified)
+                    if commands:
+                        command_log = next(Path(p) for p in verified["evidence"] if "-cmd-" in p)
+                        self.assertEqual(command_log.read_text().strip(), "ran")
+                    else:
+                        self.assertIn("code-tester:no_deterministic_tests", verified["unverified_items"])
 
     def test_explicit_ignored_input_covers_excluded_cache(self):
         from omb_runner.verifiers.common import ignored_snapshot

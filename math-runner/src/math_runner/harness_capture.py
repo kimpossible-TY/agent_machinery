@@ -83,7 +83,7 @@ def code_hash():
 
 
 def request_metadata(req):
-    raw = req.prompt.encode("utf-8", errors="replace")
+    raw = req.prompt.encode("utf-8", errors="surrogateescape")
     return dict(step=label(req.step_name), prompt_sha256=sha256(raw).hexdigest(), prompt_bytes=len(raw),
                 requested_effort=label(req.effort), resumed=bool(req.resume_session_id),
                 read_only=bool(req.read_only), usage=None)

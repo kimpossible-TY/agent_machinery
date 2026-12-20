@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -17,57 +16,8 @@ from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
+from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
-QUOTA_429_RE = re.compile(
-    r"(?:\b429\b|rate[_ -]?limit|too many requests|quota(?: exceeded| exhausted)?|usage[_ ]limit|limit[_ ]reset)",
-    re.IGNORECASE,
-)
-AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired[_ ]?(?:token|credentials)|authentication failed|auth(?:entication)? required|provider\.auth|session(?: has)? expired|please reauthenticate|credential chain failed)",
-    re.IGNORECASE,
-)
-RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
-    re.IGNORECASE,
-)
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})", re.IGNORECASE)
-RESET_DATE_RE = re.compile(
-    r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
-    re.IGNORECASE,
-)
-
-
-def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
-    current = int(time.time()) if now is None else now
-    epoch_match = RESET_EPOCH_RE.search(text)
-    if epoch_match:
-        raw = int(epoch_match.group(1))
-        if raw > 10_000_000_000:
-            raw //= 1000
-        if raw > current:
-            return raw - current
-    date_match = RESET_DATE_RE.search(text)
-    if date_match:
-        cleaned = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", date_match.group(1), flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s+", " ", cleaned.strip())
-        for fmt in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d, %Y %I:%M%p", "%B %d, %Y %I:%M%p"):
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                ts = int(dt.timestamp())
-                if ts > current:
-                    return ts - current
-            except ValueError:
-                continue
-    dur_match = RETRY_DURATION_RE.search(text)
-    if dur_match:
-        qty = int(dur_match.group(1))
-        unit = (dur_match.group(2) or "s").lower()
-        if unit.startswith("h"):
-            return qty * 3600
-        if unit.startswith("m"):
-            return qty * 60
-        return qty
-    return None
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
@@ -195,7 +145,7 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
         combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
     if req.executor == "opencode" and exit_code == 0 and structured is None:
         diagnostic = _diagnostic_tail(stdout_path) + "\n" + stderr_tail
-        if QUOTA_429_RE.search(diagnostic) or AUTH_ERR_RE.search(diagnostic):
+        if provider_failure(diagnostic, now=now_ts):
             failure = (failure or "") + "\n" + diagnostic
     if exit_code == 0 and structured is not None:
         failure = None
@@ -203,27 +153,17 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
         combined_tail = failure + "\n" + stderr_tail
         structured = None
     if exit_code != 0 or failure:
-        if QUOTA_429_RE.search(combined_tail):
+        if diagnosis := provider_failure(combined_tail, now=now_ts):
+            status, detail, retry_after = diagnosis
             return CliResult(
-                status="quota_429",
+                status=status,
                 exit_code=exit_code,
                 session_id=session_id,
                 structured_output=structured,
                 stdout_log_path=str(stdout_path),
                 stderr_log_path=str(stderr_path),
-                error_detail="quota_or_rate_limit_detected",
-                retry_after_sec=parse_retry_after_sec(combined_tail, now=now_ts),
-            )
-        if AUTH_ERR_RE.search(combined_tail):
-            return CliResult(
-                status="auth_error",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="authentication_error_detected",
-                retry_after_sec=None,
+                error_detail=detail,
+                retry_after_sec=retry_after,
             )
         return CliResult(
             status="nonzero_exit",

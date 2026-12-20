@@ -440,11 +440,15 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
   `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
   동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
   상태 머신, 통합 실행기, GUI 게이트, verifier 등 게이트 관련 파일이나 보호 명세가
-  바뀌면 지문과 SHA를 확인해 승인합니다. push 전 후보 명령은 독립 Git checkout을
-  읽기 전용으로 마운트한 네트워크 없는 Docker 컨테이너에서 실행합니다.
+  바뀌면 지문과 SHA를 확인해 승인합니다. push 전 검사, 병합 사전 검사, 불변식 검사와
+  Code Tester의 재실행은 독립 Git checkout을 읽기 전용으로 마운트한 네트워크 없는 Docker
+  컨테이너에서 실행합니다. 기존 고정 이미지 사전 검사는 단일 컨테이너에서 실행합니다.
   기준 동기화 push의 의도와 확인된 head는 후보가 준비되기 전에 기록합니다.
   검토·게시 단계는 새 후보에 대해 처음부터 진행합니다. 수정 재시도 기본값은 2회입니다.
-- 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치해야 성공을 게시합니다.
+- 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치하면 검증한 GitHub
+  병합 후보 SHA에 상태를 게시하고 같은 SHA에서 상태를 다시 확인합니다. GitHub가
+  후보 상태를 적용하지 않으면 차단합니다.
+  [GitHub 필수 상태 검사](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#conflicts-between-head-commit-and-test-merge-commit)
   Deep Review의 `BLOCKER` 또는 `SHOULD_FIX` 지적은 실패로 기록합니다.
   `publication_uncertain`이면 GitHub 상태와 병합 여부를 먼저 확인합니다. 게시 승인을
   재개하면 현재 후보와 증거를 다시 확인하고 같은 실행의 최신 상태가 이미 있으면 건너뜁니다.
@@ -458,7 +462,7 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
   실행해야 합니다. 종료 시 깨끗한 등록 checkout만 정리합니다. `deliver/ID/branch-rw`에
   미게시 커밋이나 변경이 남았다면 보존 여부를 확인한 뒤 정리합니다.
 
-push 전 검사가 필요한 호스트에서는 승인된 Runner 릴리스의 Dockerfile로 Python·Ruby
+Deliver 검사를 실행하는 호스트에서는 승인된 Runner 릴리스의 Dockerfile로 Python·Ruby
 이미지를 미리 준비합니다. 빌드에는 고정된 기본 이미지와 날짜가 지정된 Debian 패키지
 아카이브를 사용합니다. 아래 명령은 Dockerfile만 빌드에 전달합니다.
 [Debian 패키지 스냅샷](https://snapshot.debian.org/)
@@ -469,8 +473,9 @@ docker build --tag omb-runner-deliver-prepush:20261201 - \
 ```
 
 오프라인 호스트에는 같은 플랫폼에서 빌드한 이미지를 `docker save`와 `docker load`로
-옮깁니다. Deliver는 실행 시 로컬 이미지만 사용하며, 이미지가 없거나 검사가 실패하면
-수리 커밋을 푸시하기 전에 차단합니다.
+옮깁니다. 일반 검사에서는 이 로컬 이미지를 사용합니다. 기존 고정 이미지 사전 검사는
+기준 정책이 지정한 다이제스트를 사용합니다. 필요한 이미지나 격리 실행이 실패하면
+검사가 실패합니다.
 [Docker 이미지 가져오기 정책](https://docs.docker.com/reference/cli/docker/container/run/#pull)
 
 #### 반복 작업 개선 제안 (`evolve`)

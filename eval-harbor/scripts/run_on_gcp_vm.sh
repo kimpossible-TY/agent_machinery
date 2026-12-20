@@ -185,16 +185,13 @@ fetch_results() {
   fi
   echo "==> Downloading job results (${JOB_NAME}) from ${VM_NAME}"
   mkdir -p "${LOCAL_OUT_DIR}"
-  REMOTE_TAR="agent_machinery/${JOB_NAME}.tar.gz"
-  if gcloud compute ssh --project="${PROJECT}" --zone="${ZONE}" "${VM_NAME}" --quiet --command \
-    "set -euo pipefail; umask 077; tar -C ~/agent_machinery/eval-harbor/jobs_out -czf ${REMOTE_TAR} -- ${JOB_NAME}"; then
-    gcloud compute scp --project="${PROJECT}" --zone="${ZONE}" --quiet \
-      "${VM_NAME}:${REMOTE_TAR}" "${TMP_LOCAL}/${JOB_NAME}.tar.gz" || return 1
-    python3 -I "${SCRIPT_DIR}/extract_results.py" "${TMP_LOCAL}/${JOB_NAME}.tar.gz" "${LOCAL_JOB_DIR}" || return 1
+  if python3 -I "${SCRIPT_DIR}/extract_results.py" "${LOCAL_JOB_DIR}" -- \
+    gcloud compute ssh --project="${PROJECT}" --zone="${ZONE}" "${VM_NAME}" --quiet --command \
+      "tar -C ~/agent_machinery/eval-harbor/jobs_out -czf - -- '${JOB_NAME}'"; then
     RESULTS_FETCHED=1
     echo "==> Saved results to ${LOCAL_JOB_DIR}"
   else
-    echo "NOTE: No remote result directory found at ~/agent_machinery/eval-harbor/jobs_out/${JOB_NAME}" >&2
+    echo "ERROR: Results transfer or import failed for ${JOB_NAME}" >&2
     return 1
   fi
 }

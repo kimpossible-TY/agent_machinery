@@ -58,7 +58,7 @@ The comparison rejects duplicate samples for a task and arm. A trial that fails 
 1. Creates a fresh On-Demand `x86_64` Ubuntu 24.04 VM (`e2-standard-8`, 32 GB RAM, 100 GB disk)
 2. Copies runtime code, catalog, filtered readiness, and evaluation scripts. Bootstraps Docker/`uv`/Harbor and adds the VM user to the privileged Docker group.
 3. Runs the job (`smoke`, `pilot`, or a trusted YAML in `eval-harbor/jobs/`)
-4. Imports regular files under `eval-harbor/jobs_out/<job_name>`. Keep these private.
+4. Caps the compressed results stream during transfer and imports regular files under `eval-harbor/jobs_out/<job_name>`. Keep these private.
 5. Attempts to delete the newly created VM on exit unless `--keep-vm` is passed. Check the cloud console after interruptions.
 6. Prints the local 3-Arm comparison report via `compare_results.py`
 

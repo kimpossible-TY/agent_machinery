@@ -1,4 +1,5 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
+from contextlib import ExitStack
 import stat
 import tempfile
 import uuid
@@ -12,7 +13,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
+from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import deliver, store
 
 def _pkg():
@@ -277,18 +278,21 @@ def _run_code_test_isolated(
         return changed_checkout([])
     worktree_dir = worktrees / uuid.uuid4().hex
     owned = None
+    checkout = ExitStack()
+    deliver_mode = bool(ctx.get("deliver_mode"))
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     try:
         try:
             expected_index = index_entries(repo_root)
-            _pkg()._create_isolated_worktree(
-                repo_root,
-                worktree_dir,
-                run["current_sha"],
-                copy_ignored_paths=spec.get("copy_ignored_paths") or [],
-            )
-            owned = worktree_dir.lstat()
+            if deliver_mode:
+                worktree_dir = checkout.enter_context(deliver.candidate_test_checkout(repo_root, run["current_sha"]))
+                _populate_isolated_worktree(repo_root, worktree_dir, ignored)
+            else:
+                _pkg()._create_isolated_worktree(
+                    repo_root, worktree_dir, run["current_sha"], copy_ignored_paths=ignored,
+                )
+                owned = worktree_dir.lstat()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             ctx.setdefault("verification_results", {})[role] = {
                 "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
@@ -335,11 +339,17 @@ def _run_code_test_isolated(
             truncation_banner,
             f"--- DIFF EXCERPT ---\n{diff_excerpt}",
             "규칙:",
-            "1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라. 인라인 diff가 잘린 경우 전체 diff 파일과 changed_files를 직접 확인하라.",
+            "1. 사용자 기대 결과, 경계 조건, 오류/복구 경로를 검증하는 회귀 테스트를 작성하라. "
+            + ("후보 테스트는 Runner가 격리 컨테이너에서 실행한다. 이 세션에서 후보 코드를 실행하지 마라. "
+               if deliver_mode else "작성한 테스트를 직접 실행하라. ")
+            + "인라인 diff가 잘린 경우 전체 diff 파일과 changed_files를 직접 확인하라.",
             "2. 비활성화된 기능·권한/Origin/크기 거부 경로가 대용량 본문을 먼저 소비하지 않고 조기 차단하는지(보안/DoS 회귀), 그리고 서버의 정상 스트림 종료(EOF/timeout) 시 클라이언트가 오류로 오인해 영구 폴백하지 않고 정상 재연결하는지(교차 경계 수명주기) 등 음성·수명주기 테스트를 반드시 포함하라.",
             "3. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
             "4. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
-            "5. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라.",
+            ("5. 작성한 테스트가 대상 동작을 검증하는지 판단해 verdict를 보고하라. 발견한 문제나 검증 공백을 "
+             "findings와 unverified_items에 적어라. 실제 테스트 실행 결과는 Runner가 독립적으로 확인한다."
+             if deliver_mode else
+             "5. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라."),
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         ])
 
@@ -480,19 +490,24 @@ def _run_code_test_isolated(
             test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
             py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
             for tdir in test_dirs:
-                commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {shlex.quote(tdir)} -v")
+                python = "python3" if deliver_mode else config.python_bin
+                commands_to_run.append(f"{py_prefix}{python} -B -m unittest discover -s {shlex.quote(tdir)} -v")
 
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []
         det_failures: list[str] = []
         det_unverified: list[str] = []
+        if deliver_mode and not commands_to_run:
+            det_unverified.append(f"{role}:no_deterministic_tests")
+            det_failures.append("No deterministic test command was available for isolated execution.")
+        run_test = deliver.run_candidate_test if deliver_mode else _pkg().integrations.run_verification_command
+        shell_options = {} if deliver_mode else {"posix_shell": True}
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
-            c_code, timed_out = _pkg().integrations.run_verification_command(
-                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, posix_shell=True,
+            c_code, timed_out = run_test(
+                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, **shell_options,
                 timeout_sec=config.default_gate_timeout_sec,
-                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha,
-                               **(deliver.sanitized_test_env_overrides(config.state_dir) if ctx.get("deliver_mode") else {})},
+                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
             )
             if not at_candidate():
                 return changed_checkout(attempt_records)
@@ -610,6 +625,7 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return attempt_records, "done", None
     finally:
+        checkout.close()
         if (owned is not None and not worktrees.is_symlink() and worktree_dir.exists()
                 and os.path.samestat(owned, worktree_dir.lstat())):
             _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)

@@ -4,10 +4,23 @@ from pathlib import PurePosixPath
 import shutil
 import tarfile
 
+from .integrations import stream_command_stdout
+
 MAX_ARCHIVE_BYTES = 2**31
 MAX_EXTRACTED_BYTES = 2**31
 MAX_ARCHIVE_MEMBERS = 100_000
 MAX_HEADER_BYTES = 64 * 1024
+
+
+def receive_archive(argv, stream, *, timeout):
+    """Stop the transfer before writing more than the compressed size limit."""
+    def append(data):
+        if stream.tell() + len(data) > MAX_ARCHIVE_BYTES:
+            raise ValueError("compressed archive too large")
+        stream.write(data)
+
+    stream_command_stdout(argv, append, timeout=timeout, stderr_limit=2048)
+    stream.seek(0)
 
 
 class _BoundedReader:
