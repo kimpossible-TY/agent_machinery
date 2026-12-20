@@ -1,4 +1,5 @@
 """Exercise the installed-style entry point with isolated repositories and test keys."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -6,8 +7,10 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from test_github_merge_gate import GATE
+from omb_runner import deliver, state_machine, store
+from omb_runner.config import RunnerConfig
 
+import test_deliver_loop as delivery_fixtures
 import test_merge_policy_gate as fixtures
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,13 +122,50 @@ class MergeGuiTest(unittest.TestCase):
         self.assertEqual((code, out.get("state")), (0, "DONE"), out)
         self.assertTrue(out["gate_summary"]["passed"])
         self.assertEqual(out["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]["checked_sha"], self.sha)
-        candidate = GATE.Candidate(self.base_sha, self.sha, self.sha)
-        with patch.object(GATE, "command", return_value=subprocess.CompletedProcess([], 0, json.dumps(out))):
-            status, _ = GATE.verify(ROOT, self.state, self.repo, candidate, out["merge_candidate"]["policy_sha256"])
-            self.assertEqual(status, "success")
         (self.folder / "results.json").write_text(json.dumps(self.report, indent=2))
         self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
         self.blocked(self.commit("docs/next.md", "new SHA"))
+
+    def test_shared_publisher_requires_signed_gui_evidence_for_the_exact_merge_candidate(self):
+        remote = self.state / "github-fixture"
+        remote.mkdir()
+        github = delivery_fixtures.FakeGitHubFixture(remote)
+        origin = f"https://github.com/{github.repository}.git"
+        deliver.clean_git(github.bare, "fetch", str(self.repo),
+                          f"+{self.base_sha}:refs/heads/main", f"+{self.sha}:refs/heads/feature/pr14")
+        candidate = github._compute_merge_sha()
+        config = RunnerConfig.from_env(state_dir=self.state, db_path=self.state / "delivery.sqlite3")
+
+        def local_transport(repo, *args, **kwargs):
+            return deliver.clean_git(repo, *(str(github.bare) if arg == origin else arg for arg in args), **kwargs)
+
+        # The signed result for the PR head cannot authorize publication for the merge candidate.
+        self.sign(self.report)
+        with (closing(store.connect(config.db_path)) as conn,
+              patch.object(deliver, "authenticated_git", side_effect=local_transport),
+              patch.object(deliver, "github_api", side_effect=github.fake_github_api)):
+            opts = dict(pr=github.pr, github_repo=github.repository, no_fix=True, authorize=True)
+            rejected = state_machine.start_deliver_run(conn, config, run_id="gui-rejected", **opts)
+            self.assertEqual(rejected["state"], "BLOCKED", rejected)
+            self.assertFalse(github.statuses)
+
+            candidate_folder = self.folder.parents[1] / candidate / "dogfood-eater"
+            candidate_folder.mkdir(parents=True)
+            artifact = self.report["artifact_id"]
+            (candidate_folder / "artifact-id").write_text(artifact)
+            bound_plan = remote / "bound.json"
+            bound_plan.write_text(json.dumps(dict(self.plan, stage="bound", revision=candidate, artifact_id=artifact)))
+            checked = subprocess.check_output([ROOT / "common-tools/bin/omb-common", "acceptance-check",
+                                               "--plan", bound_plan])
+            contract = json.loads(checked)["result"]["case_contract_sha256"]["open"]
+            case = dict(self.report["cases"][0], revision=candidate, contract_sha256=contract)
+            with patch.object(self, "folder", candidate_folder):
+                self.sign(dict(self.report, revision=candidate, cases=[case]))
+            published = state_machine.start_deliver_run(conn, config, run_id="gui-published", **opts)
+
+        self.assertEqual(published["state"], "DONE", published)
+        self.assertEqual(published["deliver_publication"]["published_shas"], [candidate, self.sha])
+        self.assertEqual([entry["state"] for entry in github.statuses], ["success", "success"])
 
     def test_restored_evidence_retries_only_the_changed_evidence_failure(self):
         from omb_runner import merge_gui

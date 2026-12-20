@@ -417,6 +417,17 @@ def record_worker_selection(conn: sqlite3.Connection, run_id: str, index: int) -
             raise InvalidTransitionError("worker no longer executing")
 
 
+def record_deliver_base_sync(conn: sqlite3.Connection, run_id: str, context: dict) -> None:
+    """Persist a trusted push intent or confirmation before waiting for the merge ref."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=? WHERE run_id=? AND state='DELIVER_SYNC'",
+            (json_text(context), run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("delivery no longer synchronizing")
+
+
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
     row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     if row is None:

@@ -59,6 +59,11 @@ def _infer_arm_label(result: dict[str, Any], omb_summary: dict[str, Any] | None)
     if isinstance(meta, dict) and meta.get("arm"):
         return f"omb-runner:{meta['arm']}"
 
+    agent_config = (result.get("config") or {}).get("agent") or {}
+    configured_arm = (agent_config.get("kwargs") or {}).get("arm")
+    if configured_arm in ("fixed", "routed"):
+        return f"omb-runner:{configured_arm}"
+
     return f"{agent_name}:{model_name}" if model_name else agent_name
 
 
@@ -118,9 +123,19 @@ def load_trial_records(job_dir: Path) -> list[TrialRecord]:
     return records
 
 
+def _unique_trials(records):
+    seen = set()
+    for record in records:
+        key = (record.task_name, record.arm_label)
+        if key in seen:
+            raise ValueError(f"duplicate benchmark sample for task {key[0]!r}, arm {key[1]!r}")
+        seen.add(key)
+        yield record
+
+
 def summarize_by_arm(records: list[TrialRecord]) -> list[dict[str, Any]]:
     grouped: dict[str, list[TrialRecord]] = defaultdict(list)
-    for rec in records:
+    for rec in _unique_trials(records):
         grouped[rec.arm_label].append(rec)
 
     rows: list[dict[str, Any]] = []
@@ -158,7 +173,7 @@ def compute_paired_discordant(
     records: list[TrialRecord], arm_a: str, arm_b: str
 ) -> dict[str, int]:
     by_task: dict[str, dict[str, bool]] = defaultdict(dict)
-    for r in records:
+    for r in _unique_trials(records):
         if r.arm_label in (arm_a, arm_b):
             by_task[r.task_name][r.arm_label] = r.passed
 

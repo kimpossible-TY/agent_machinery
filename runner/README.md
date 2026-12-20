@@ -432,16 +432,24 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
 - `--authorize` 없이 실행하거나 `--dry-run`을 지정하면 승인 대기합니다. 동일 DB에 같은
   PR의 진행·대기 실행이 있으면 해당 ID를 먼저 확인합니다. `resume --run-id ID` 또는
   `approve --run-id ID --run-now`에 **같은 상태 디렉터리와 DB**를 지정합니다.
-  `--no-publish-status`는 게시를 생략합니다. 자동 병합은 기본 꺼짐이며 게시를 활성화한
-  실행에서만 `--auto-merge squash|merge|rebase`로 요청할 수 있습니다.
+  `--no-publish-status`는 게시를 생략합니다. GitHub 병합 API는 PR head만 고정합니다.
+  `--auto-merge squash|merge|rebase`를 요청해도 검증한 기준 SHA까지 서버에서 강제할
+  수 없으므로 상태 게시 후 `auto_merge_base_binding_unavailable`로 차단합니다.
+  [GitHub 병합 API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 - 수정을 허용하면 기준 브랜치를 PR 브랜치로 병합할 수 있습니다. 검수 실패 시
   `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
   동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
-  게이트 관련 파일이나 보호 명세가 바뀌면 지문과 SHA를 확인해 승인합니다.
+  상태 머신, 통합 실행기, GUI 게이트, verifier 등 게이트 관련 파일이나 보호 명세가
+  바뀌면 지문과 SHA를 확인해 승인합니다. push 전 후보 명령은 독립 Git checkout을
+  읽기 전용으로 마운트한 네트워크 없는 Docker 컨테이너에서 실행합니다.
+  기준 동기화 push의 의도와 확인된 head는 후보가 준비되기 전에 기록합니다.
   검토·게시 단계는 새 후보에 대해 처음부터 진행합니다. 수정 재시도 기본값은 2회입니다.
 - 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치해야 성공을 게시합니다.
+  Deep Review의 `BLOCKER` 또는 `SHOULD_FIX` 지적은 실패로 기록합니다.
   `publication_uncertain`이면 GitHub 상태와 병합 여부를 먼저 확인합니다. 게시 승인을
   재개하면 현재 후보와 증거를 다시 확인하고 같은 실행의 최신 상태가 이미 있으면 건너뜁니다.
+  이전 병합 요청으로 PR이 닫혔다면 같은 PR, 게시 증거, 병합 커밋의 트리와 계보를
+  확인한 후 병합 SHA를 기록합니다.
   `DONE`과 `gate_summary.passed`, `deliver_publication`의 SHA, 게시 및 병합 여부를 따로 확인합니다.
 - 신뢰한 실행기, 카탈로그, 상태 디렉터리는 후보 checkout 밖에 둡니다. 인증 Git 전송은
   `deliver/objects`에서만 합니다. 검증·수정 checkout은 각각 별도 Git 설정과 인덱스를
@@ -449,6 +457,21 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
   실행하는 코드는 홈 디렉터리나 키체인에 접근할 수 있으므로 후보 테스트는 격리 환경에서
   실행해야 합니다. 종료 시 깨끗한 등록 checkout만 정리합니다. `deliver/ID/branch-rw`에
   미게시 커밋이나 변경이 남았다면 보존 여부를 확인한 뒤 정리합니다.
+
+push 전 검사가 필요한 호스트에서는 승인된 Runner 릴리스의 Dockerfile로 Python·Ruby
+이미지를 미리 준비합니다. 빌드에는 고정된 기본 이미지와 날짜가 지정된 Debian 패키지
+아카이브를 사용합니다. 아래 명령은 Dockerfile만 빌드에 전달합니다.
+[Debian 패키지 스냅샷](https://snapshot.debian.org/)
+
+```sh
+docker build --tag omb-runner-deliver-prepush:20261201 - \
+  < runner/scripts/Dockerfile.deliver-prepush
+```
+
+오프라인 호스트에는 같은 플랫폼에서 빌드한 이미지를 `docker save`와 `docker load`로
+옮깁니다. Deliver는 실행 시 로컬 이미지만 사용하며, 이미지가 없거나 검사가 실패하면
+수리 커밋을 푸시하기 전에 차단합니다.
+[Docker 이미지 가져오기 정책](https://docs.docker.com/reference/cli/docker/container/run/#pull)
 
 #### 반복 작업 개선 제안 (`evolve`)
 
@@ -579,8 +602,9 @@ LaunchAgent를 다시 설치할 때는 `runner/launchd/com.omb.lagrangian-gui.pl
 runner/bin/omb-github-merge-gate PR_NUMBER
 ```
 
-게시기는 PR의 머리 SHA와 최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인합니다.
-`omb-runner`의 단계와 정책 증거를 확인한 뒤 `omb-runner/merge` 상태를 게시합니다.
+게시기는 `deliver --no-fix`와 동일한 검증·게시 경로를 사용합니다. PR의 머리 SHA와
+최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인하고 단계와 정책 증거가 일치하면
+`omb-runner/merge` 상태를 게시합니다.
 PR이 최신 `main`을 포함하고 머리 SHA의 트리가 검증한 병합 후보와 동일해야 합니다.
 GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니다. 후보가 바뀌면
 새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.

@@ -172,8 +172,8 @@ def _capture_diff_bundle(
         log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     def diff_command(*options):
         return (
-            ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo),
-             "diff", "--no-ext-diff", "--no-textconv", *options, effective_base, "--"]
+            [*_pkg().integrations.review_git_command(repo), "diff",
+             *_pkg().integrations.REVIEW_DIFF_OPTIONS, *options, effective_base, "--"]
         )
 
     def diff(*options):
@@ -194,10 +194,11 @@ def _capture_diff_bundle(
         prefix.extend(raw[:capacity - len(prefix)])
 
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-    with _pkg().integrations.review_git_env(repo) as git_env:
+    with _pkg().integrations.review_git_env(repo) as index_env:
+        git_env = _pkg().integrations.review_patch_env(index_env)
         diff_stat = escape_nonutf8_text(diff("--stat").strip())
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
-        _pkg().integrations.stream_git_diff(diff_command("--full-index"),
+        _pkg().integrations.stream_command_stdout(diff_command("--full-index"),
                                              lambda data: append(decoder.decode(data)), env=git_env)
         append(decoder.decode(b"", final=True))
         # Isolated testers also receive the index, including partially staged changes.
@@ -211,7 +212,7 @@ def _capture_diff_bundle(
             diff_stat += "\nStaged against HEAD: " + json.dumps(escape_paths(names), ensure_ascii=False)
             append("\n\n=== STAGED AGAINST HEAD ===\n")
             decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-            _pkg().integrations.stream_git_diff(staged, lambda data: append(decoder.decode(data)), env=git_env)
+            _pkg().integrations.stream_command_stdout(staged, lambda data: append(decoder.decode(data)), env=git_env)
             append(decoder.decode(b"", final=True))
 
     untracked_rels = _pkg()._collect_untracked_files(repo)

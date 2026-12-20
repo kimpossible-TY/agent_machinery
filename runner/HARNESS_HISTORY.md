@@ -97,7 +97,9 @@ OUT=runner/state/harness-history
 
 `quality.gate_baseline=true`는 다음 근거가 모두 있는 실행만 고른다.
 
-1. `terminal` 집단에서 최종 전이가 `GATING → DONE`이고 직접 연결된 게이트가 통과했으며 종료 코드가 0이다.
+1. `terminal` 집단에서 직접 연결된 게이트가 통과했고 종료 코드가 0이다.
+   일반 실행은 `GATING → DONE`을 확인한다. Deliver는 `GATING → DELIVER_PUBLISH → DONE`에서
+   게이트와 성공 게시 기록이 같은 후보 SHA를 가리켜야 한다. 게시 승인 대기 후의 재개도 포함한다.
 2. OMB는 게이트의 Git HEAD가 실행의 후보 SHA와 같고 작업 트리가 깨끗하다(`matched_clean`).
    미커밋 변경이 있으면 `matched_dirty`, 판정에 필요한 근거가 없거나 다르면 `unproven`으로 남긴다.
 3. Math는 대상 파일 SHA-256, 마지막 검수 SHA-256, 게이트 증거 SHA-256이 같다(`matched_file`).

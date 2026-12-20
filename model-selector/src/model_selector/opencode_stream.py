@@ -12,6 +12,13 @@ TAIL_BYTES = 65536
 INCOMPLETE_LOG = "OpenCode log incomplete or over limit"
 
 
+def decode_event_line(raw: bytes) -> dict | None:
+    """Return an event, skip plain CLI notices, or reject a malformed event."""
+    if not raw.lstrip().startswith(b"{"):
+        return None
+    return json.loads(raw)
+
+
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
@@ -260,15 +267,13 @@ def worker_output(path, resume_id=None, *, failed=False):
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(min(limit, end - stream.tell()))
                 continue
-            if not raw.strip():
-                continue
             try:
-                event = json.loads(raw)
+                event = decode_event_line(raw)
             except (ValueError, UnicodeError, RecursionError):
-                if raw.lstrip().startswith(b"{") and not _child_prefix(raw, parent):
+                if not _child_prefix(raw, parent):
                     incomplete = True
                 continue
-            if not isinstance(event, dict):
+            if event is None:
                 continue
             sid = extract_session_id_from_obj(event)
             kind = event.get("type")

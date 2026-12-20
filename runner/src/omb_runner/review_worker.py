@@ -12,7 +12,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from omb_runner import review_graph as graph
-from omb_runner import review_shadow, review_tokens
+from omb_runner import repo_profile, review_shadow, review_tokens
+from omb_runner.integrations import REVIEW_DIFF_OPTIONS, review_git_command, review_patch_env
 from omb_runner.catalog_schema import escape_id_text as escape
 from omb_runner.harness_capture import digest, revision
 
@@ -22,16 +23,16 @@ MAX_BYTES = 16 * 1024 * 1024
 
 class Snapshot:
     def __init__(self, root):
-        self.argv = ["git", "--no-optional-locks", "-c", "core.quotePath=false",
-                     "-c", "core.fsmonitor=false", "-C", root]
+        self.argv = review_git_command(root)
+        self.env = review_patch_env(repo_profile.clean_git_env())
 
     def git(self, *args, data=None):
         cmd = [*self.argv, *args]
         if data is not None:
             # Only cat-file --batch with a pre-checked total object size.
-            return subprocess.check_output(cmd, input=data, stderr=subprocess.DEVNULL)
+            return subprocess.check_output(cmd, input=data, stderr=subprocess.DEVNULL, env=self.env)
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as proc:
+                              stderr=subprocess.DEVNULL, env=self.env) as proc:
             result = proc.stdout.read(MAX_BYTES + 1)
             if len(result) > MAX_BYTES:
                 proc.kill()
@@ -45,7 +46,7 @@ class Snapshot:
             raise ValueError("invalid_revision")
         code = subprocess.run([*self.argv, "merge-base", "--is-ancestor", old, new],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, check=False).returncode
+                              stderr=subprocess.DEVNULL, check=False, env=self.env).returncode
         if code not in (0, 1):
             raise ValueError("missing_ancestry")
         return code == 0
@@ -85,8 +86,7 @@ class Snapshot:
         return {p: text.get(oid, "") for p, oid in objects.items()}
 
     def diff(self, base, target, *options):
-        return self.git("diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                        "--submodule=short", *options, base, target, "--")
+        return self.git("diff", *REVIEW_DIFF_OPTIONS, *options, base, target, "--")
 
     def changes(self, base, target):
         result = {}

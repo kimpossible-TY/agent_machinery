@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .catalog_schema import write_bytes_atomic, write_json_atomic
 from .config import RunnerConfig
+from .review_locations import ACTIONABLE, finding_label
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS friction_observations (
@@ -67,11 +68,7 @@ _SIGNATURES = {
     "model-selector": r"escalate:[\w.-]{1,100}:[\w.-]{1,100}->[\w.-]{1,100}",
 }
 
-_BRACKET_TAG_RE = re.compile(
-    r"^\s*(?:BLOCKER|SHOULD_FIX)\s*\[([a-z0-9][a-z0-9-]{1,63})\]\s*:",
-    re.IGNORECASE,
-)
-_SEVERITY_PREFIX_RE = re.compile(r"^\s*(BLOCKER|SHOULD_FIX)\b", re.IGNORECASE)
+_BRACKET_TAG_RE = re.compile(r"\s*\[([a-z0-9][a-z0-9-]{1,63})\]\s*:", re.IGNORECASE)
 
 _IGNORED_COMMAND_PREFIXES = (
     "omb-common",
@@ -157,11 +154,10 @@ def extract_review_defects(findings: list[Any]) -> list[str]:
     """Extract normalized defect classes from code-review-deep BLOCKER/SHOULD_FIX findings."""
     defects: list[str] = []
     for item in findings or []:
-        if not isinstance(item, str) or not item.strip():
+        severity, end = finding_label(item)
+        if severity not in ACTIONABLE:
             continue
-        if not _SEVERITY_PREFIX_RE.match(item):
-            continue
-        tagged = _BRACKET_TAG_RE.match(item)
+        tagged = _BRACKET_TAG_RE.match(item, end)
         if tagged:
             cls = tagged.group(1).lower()
         else:

@@ -4,13 +4,38 @@ from collections import defaultdict
 from hashlib import sha256
 from pathlib import PurePosixPath
 
-SEVERITY = re.compile(r"^\W*(BLOCKER|SHOULD_FIX|SHOULD-FIX|NIT)\b", re.IGNORECASE)
+SEVERITY = re.compile(
+    r"^\W*(?:[0-9]+[.)]\W+)?(BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX|NIT)\b",
+    re.IGNORECASE,
+)
+ACTIONABLE = frozenset({"BLOCKER", "SHOULD_FIX"})
+
+
+def finding_label(text):
+    """Return the normalized severity and the end of its prefix."""
+    match = SEVERITY.match(text) if isinstance(text, str) else None
+    if match is None:
+        return "UNKNOWN", 0
+    label = match[1].upper()
+    if label.startswith("SHOULD"):
+        label = "SHOULD_FIX"
+    elif label != "NIT":
+        label = "BLOCKER"
+    return label, match.end()
+
+
+def has_actionable_findings(report):
+    return any(finding_label(item)[0] in ACTIONABLE for item in report.get("findings") or [])
+
+
 # Require a token boundary on the left to avoid rescanning long unbroken inputs.
 PATH = re.compile(
-    r"`([^`\n]{1,4096}\.[A-Za-z0-9]{1,12})(?=`|[:#]L?[0-9]{1,9}(?:-[0-9]+)?`)|"
+    r"`([^`\n]{1,4096})`|"
+    r"(?<![\w.@+\\/-])([\w.@+\\/-]+)(?=[:#]L?[0-9]{1,9}\b)|"
     r"(?<![\w.@+\\/-])([\w.@+\\/-]+\.[A-Za-z0-9]{1,12})(?=$|[^A-Za-z0-9_.-]|\.(?:\s|$))"
 )
-LINE = re.compile(r"`?[:#]L?([0-9]{1,9})(?![0-9])")
+LINE = re.compile(r"[:#]L?([0-9]{1,9})(?![0-9])")
+QUOTED_LINE = re.compile(r"[:#]L?([0-9]{1,9})(?:-[0-9]+)?$")
 
 
 class Resolver:
@@ -37,15 +62,20 @@ class Resolver:
         return None, None, "ambiguous" if matches else "not_in_tree"
 
     def parse(self, text):
-        label = SEVERITY.match(text)
-        severity = label[1].upper().replace("-", "_") if label else "UNKNOWN"
+        severity, _ = finding_label(text)
         paths = set()
         locations = []
         for match in PATH.finditer(text):
             if len(locations) >= 1024:
                 raise ValueError("finding_location_limit")
-            path, confidence, error = self.resolve(match[1] or match[2])
-            line = LINE.match(text, match.end())
+            raw = next(group for group in match.groups() if group is not None)
+            inner = QUOTED_LINE.search(raw) if match[1] else None
+            line = inner or LINE.match(text, match.end())
+            if inner:
+                raw = raw[:inner.start()]
+            path, confidence, error = self.resolve(raw)
+            if error and match[1] and not line and not re.search(r"\.[A-Za-z0-9]{1,12}$", raw):
+                continue
             number = int(line[1]) if line else None
             primary = path is not None and not paths
             locations.append((path, number or None, primary, confidence, error))

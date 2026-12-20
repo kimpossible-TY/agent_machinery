@@ -1,20 +1,24 @@
 """Trusted GitHub PR merge-convergence control plane for `omb-runner deliver`."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import tempfile
 import time
+import uuid
 from typing import Any
 from urllib.parse import quote
 
 from .config import RunnerConfig
 from . import integrations, push_gate, repo_profile, spec_successors, verification_policy
+from .review_locations import has_actionable_findings
 
 STATUS_CONTEXT = "omb-runner/merge"
 CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
@@ -23,10 +27,22 @@ CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
     ".github/**",
     "runner/bin/omb-github-merge-gate",
     "runner/bin/omb-runner",
+    "runner/scripts/Dockerfile.deliver-prepush",
     "runner/src/omb_runner/deliver.py",
+    "runner/src/omb_runner/state_machine.py",
+    "runner/src/omb_runner/integrations.py",
+    "runner/src/omb_runner/merge_gui.py",
+    "runner/src/omb_runner/verifiers/**",
+    "runner/src/omb_runner/cli.py",
+    "runner/src/omb_runner/preflight.py",
+    "runner/src/omb_runner/repo_profile.py",
+    "runner/src/omb_runner/review_locations.py",
+    "runner/src/omb_runner/store.py",
     "runner/src/omb_runner/verification_policy.py",
     "runner/src/omb_runner/push_gate.py",
 )
+# Provisioned from the trusted Dockerfile.deliver-prepush before running Deliver.
+_PREPUSH_IMAGE = "omb-runner-deliver-prepush:20261201"
 _SHA40_RE = re.compile(r"^[a-f0-9]{40}$")
 _SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}$)[A-Za-z0-9_.-]+")
 
@@ -143,23 +159,6 @@ def github_api(endpoint: str, *args: str, timeout: int = 30) -> Any:
         return json.loads(proc.stdout)
     except ValueError as exc:
         raise GitHubTransportError(f"gh api {endpoint} returned invalid JSON") from exc
-
-
-def github_pr_merge(
-    repository: str,
-    pr: int,
-    *,
-    method: str,
-    match_head_commit: str,
-    timeout: int = 60,
-) -> dict[str, Any]:
-    if method not in ("squash", "merge", "rebase"):
-        raise DeliverError(f"invalid auto-merge method: {method}")
-    receipt = github_api(f"repos/{repository}/pulls/{pr}/merge", "--method", "PUT",
-                         "-f", f"merge_method={method}", "-f", f"sha={match_head_commit}", timeout=timeout)
-    if receipt.get("merged") is not True or not _is_sha40(receipt.get("sha")):
-        raise DeliverError("GitHub did not confirm the merge")
-    return {"merged": True, "method": method, "match_head_commit": match_head_commit, "sha": receipt["sha"]}
 
 
 def resolve_target_repository(
@@ -305,6 +304,7 @@ def _resolve_pr_snapshot(
     base_ref: str,
     *,
     require_live_base_match: bool = True,
+    allow_merged: bool = False,
 ) -> tuple[dict[str, Any], str]:
     _branch(base_ref)
     login = (github_api("user") or {}).get("login")
@@ -313,8 +313,9 @@ def _resolve_pr_snapshot(
     pull = github_api(f"repos/{repository}/pulls/{pr}")
     base = pull.get("base") or {}
     head = pull.get("head") or {}
+    merged = allow_merged and pull.get("state") == "closed" and pull.get("merged") is True
     if (
-        pull.get("state") != "open"
+        (pull.get("state") != "open" and not merged)
         or pull.get("draft") is not False
         or (pull.get("user") or {}).get("login") != owner
         or (base.get("repo") or {}).get("full_name") != repository
@@ -327,7 +328,7 @@ def _resolve_pr_snapshot(
     live_base = ((github_api(f"repos/{repository}/git/ref/heads/{quote(base_ref)}") or {}).get("object") or {}).get("sha")
     if not _is_sha40(live_base):
         raise DeliverError(f"could not resolve live {base_ref} SHA")
-    if require_live_base_match and base.get("sha") != live_base:
+    if require_live_base_match and not merged and base.get("sha") != live_base:
         raise DeliverError("base_advanced_while_resolving_pr")
     return pull, live_base
 
@@ -347,16 +348,24 @@ def candidate_drift(ctx):
     return None
 
 
-def _remove_worktree_dir(objects_dir: Path, worktree_path: Path) -> None:
+def _remove_worktree_dir(objects_dir: Path, worktree_path: Path, *, discard_ignored: bool = False) -> None:
     """Only Git can remove its registered, clean checkout. Never recursively delete a supplied path."""
     if worktree_path.resolve() != worktree_path or objects_dir.resolve() != objects_dir:
         raise DeliverError("refusing symlink worktree")
     if not worktree_path.exists():
         return
     if (not (worktree_path / ".git").is_file() or (worktree_path / ".git").is_symlink()
-            or repo_profile.resolve_git_common_dir(worktree_path) != objects_dir
-            or clean_git(worktree_path, "status", "--porcelain", "--ignored", "-z", binary=True).stdout):
-        raise DeliverError("refusing to remove unregistered or dirty worktree")
+            or repo_profile.resolve_git_common_dir(worktree_path) != objects_dir):
+        raise DeliverError("refusing to remove unregistered worktree")
+    head = clean_git(worktree_path, "rev-parse", "HEAD").stdout.strip()
+    if (integrations.policy_snapshot(str(worktree_path), head) != hashlib.sha256(b"").hexdigest()
+            or (not discard_ignored
+                and clean_git(worktree_path, "status", "--porcelain", "--ignored", "-z", binary=True).stdout)):
+        raise DeliverError("refusing to remove dirty worktree")
+    if discard_ignored:
+        # The registered candidate checkout is disposable. Keep Git's normal
+        # removal checks, including any untracked paths introduced meanwhile.
+        clean_git(worktree_path, "clean", "-fdX", "--")
     clean_git(objects_dir, "worktree", "remove", str(worktree_path))
 
 
@@ -376,7 +385,7 @@ def _materialize_worktree(objects_dir: Path, worktree_path: Path, commit_sha: st
             return worktree_path
         if configure_identity:
             raise DeliverError("existing repair worktree differs; inspect it before retrying")
-        _remove_worktree_dir(local, worktree_path)
+        _remove_worktree_dir(local, worktree_path, discard_ignored=True)
     clean_git(local, "cat-file", "-e", f"{commit_sha}^{{commit}}")
     clean_git(local, "worktree", "add", "--quiet", "--detach", str(worktree_path), commit_sha)
     if configure_identity:
@@ -402,7 +411,7 @@ def cleanup_deliver_worktrees(state_dir: Path, run_id: str, ctx: dict) -> None:
         path = run_deliver_dir / name
         if path.is_dir() and not path.is_symlink() and _is_sha40(expected):
             if integrations.policy_snapshot(str(path), expected) == hashlib.sha256(b"").hexdigest():
-                _remove_worktree_dir(path.with_suffix(".git"), path)
+                _remove_worktree_dir(path.with_suffix(".git"), path, discard_ignored=name == "candidate-ro")
 
 
 def _paths(repo: Path, *args: str) -> list[str]:
@@ -496,6 +505,55 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
         raise DeliverError(f"git push to {head_ref} failed: {detail}")
 
 
+@contextmanager
+def _prepush_checkout(checkout: Path, revision: str):
+    # A standalone clone exposes the exact commit and its Git history to
+    # test commands without mounting the worker checkout or any Runner state.
+    with tempfile.TemporaryDirectory(prefix="omb-deliver-prepush-") as directory:
+        root = Path(directory).resolve()
+        candidate = root / "candidate"
+        clean_git(root, "clone", "--no-local", "--no-tags", "--single-branch",
+                  "--no-checkout", "--no-recurse-submodules", "--", str(checkout), str(candidate))
+        clean_git(candidate, "checkout", "--detach", revision)
+        clean_git(candidate, "remote", "remove", "origin")
+        yield candidate
+
+
+def _run_prepush_command(command, *, repo_root, log_path, timeout_sec, env_overrides):
+    name = f"omb-deliver-{uuid.uuid4().hex}"
+    mount = f"type=bind,src={repo_root},dst=/candidate,readonly"
+    env = ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"OMB_DIFF_BASE={env_overrides['OMB_DIFF_BASE']}"]
+    # The monorepo's Runner CI uses the checked-in Task Planner fixture.
+    fixture = Path("runner/test/fixtures/task-planner")
+    if (Path(repo_root) / fixture).is_file():
+        env.extend(["-e", f"OMB_TASK_PLANNER_BIN=/candidate/{fixture.as_posix()}"])
+    docker = [
+        "docker", "run", "--pull=never", "--rm", "--init", "--name", name, "--network", "none",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--tmpfs", "/tmp:rw,exec,nosuid,nodev", "--tmpfs", "/opt/homebrew/bin:rw,exec,nosuid,nodev",
+        "--mount", mount, "-w", "/candidate",
+        *env,
+        _PREPUSH_IMAGE, "/bin/sh", "-ec",
+        'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec /bin/sh -c "$1"',
+        "sh", command,
+    ]
+    succeeded = False
+    try:
+        result = integrations.run_verification_command(
+            shlex.join(docker), repo_root=repo_root, log_path=log_path, timeout_sec=timeout_sec, posix_shell=True,
+        )
+        succeeded = result == (0, False)
+        return result
+    finally:
+        if not succeeded:
+            # A timed-out or disconnected client can leave its container running.
+            try:
+                subprocess.run(["docker", "rm", "-f", name], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
 def _prepush_guards(config, profile, checkout, base, head, log_dir, prefix, *, include_gating):
     """Respect the trusted push-only and shared rules even on a base synchronization."""
     if profile.get("require_branch_review_on_push"):
@@ -513,14 +571,15 @@ def _prepush_guards(config, profile, checkout, base, head, log_dir, prefix, *, i
             if rule not in rules:
                 rules.append(rule)
     if rules:
-        _, _, inv_fails = repo_profile.run_invariant_rules(
-            rules=rules, config=config, repo_root=str(checkout),
-            command_prefix=f"export OMB_DIFF_BASE={base} OMB_MISSING_LEDGER={profile.get('missing_ledger', 'warn')}; ",
-            log_path_fn=lambda i: log_dir / f"{prefix}-{i}.log",
-            run_command_fn=partial(integrations.run_verification_command, posix_shell=True),
-            env_overrides={**sanitized_test_env_overrides(config.state_dir), "PYTHONDONTWRITEBYTECODE": "1"},
-            include_log_path=True, gate_name="repo_invariants",
-        )
+        with _prepush_checkout(checkout, head) as isolated:
+            _, _, inv_fails = repo_profile.run_invariant_rules(
+                rules=rules, config=config, repo_root=str(isolated),
+                command_prefix=f"export OMB_MISSING_LEDGER={shlex.quote(profile.get('missing_ledger', 'warn'))}; ",
+                log_path_fn=lambda i: log_dir / f"{prefix}-{i}.log",
+                run_command_fn=_run_prepush_command,
+                env_overrides={"OMB_DIFF_BASE": base},
+                include_log_path=True, gate_name="repo_invariants",
+            )
         failures.extend(inv_fails)
     return failures
 
@@ -540,6 +599,8 @@ def sync_candidate(
     expected_head: str | None = None,
     expected_ref: str | None = None,
     expected_base: str | None = None,
+    pending_sync: dict | None = None,
+    checkpoint_sync=None,
     poll_attempts: int = 45,
     sleep_fn=time.sleep,
 ) -> dict[str, Any]:
@@ -561,8 +622,24 @@ def sync_candidate(
     head_sha = clean_git(objects, "rev-parse", f"refs/deliver/heads/{head_ref}").stdout.strip()
     if not _is_sha40(live_base) or not _is_sha40(head_sha):
         raise DeliverError("could not resolve git-authoritative base or head SHA")
-    if ((expected_head and head_sha != expected_head) or (expected_ref and head_ref != expected_ref)
-            or live_base != github_base or (expected_base and live_base != expected_base)):
+    if ((expected_ref and head_ref != expected_ref) or live_base != github_base
+            or (expected_base and live_base != expected_base)):
+        raise DeliverError("PR ref, head or base changed since authorization")
+    if pending_sync:
+        target = pending_sync["new_head"]
+        previous = pending_sync["previous_head"]
+        sync_base = pending_sync["base"]
+        if previous != expected_head or pending_sync["head_ref"] != head_ref:
+            raise DeliverError("base-sync checkpoint does not match this run")
+        if head_sha == target:
+            lineage = clean_git(objects, "rev-list", "--parents", "-n", "1", target).stdout.split()
+            if lineage != [target, previous, sync_base]:
+                raise DeliverError("base-sync checkpoint has unexpected commit parents")
+            checkpoint_sync(None, target)
+            expected_head, pending_sync = target, None
+        elif head_sha != previous or sync_base != live_base:
+            raise DeliverError("PR head or base changed during interrupted base-sync")
+    if expected_head and head_sha != expected_head:
         raise DeliverError("PR ref, head or base changed since authorization")
     profile, policy, policy_sha256 = load_trusted_policy(objects, live_base)
 
@@ -575,28 +652,34 @@ def sync_candidate(
                 "base_sha": live_base,
                 "head_sha": head_sha,
             }
-        branch_rw = ensure_branch_worktree(state_dir, run_id, objects, head_sha)
-        merge_proc = clean_git(
-            branch_rw,
-            "merge", "--no-edit", "--no-ff", live_base,
-            "-m", f"Merge {base_ref} ({live_base[:8]}) into {head_ref}",
-            check=False,
-        )
-        if merge_proc.returncode != 0:
-            clean_git(branch_rw, "merge", "--abort", check=False)
-            return {
-                "status": "merge_conflict",
-                "reason": "merge_conflict_with_base",
-                "base_sha": live_base,
-                "head_sha": head_sha,
-                "branch_worktree": str(branch_rw),
-                "objects_dir": str(objects),
-                "profile": profile,
-                "policy": policy,
-                "policy_sha256": policy_sha256,
-                "detail": (merge_proc.stderr or merge_proc.stdout or "")[:2000],
-            }
-        merged_head = clean_git(branch_rw, "rev-parse", "HEAD").stdout.strip()
+        if checkpoint_sync is None:
+            raise DeliverError("base-sync requires a durable checkpoint")
+        if pending_sync:
+            merged_head = pending_sync["new_head"]
+            branch_rw = ensure_branch_worktree(state_dir, run_id, objects, merged_head)
+        else:
+            branch_rw = ensure_branch_worktree(state_dir, run_id, objects, head_sha)
+            merge_proc = clean_git(
+                branch_rw,
+                "merge", "--no-edit", "--no-ff", live_base,
+                "-m", f"Merge {base_ref} ({live_base[:8]}) into {head_ref}",
+                check=False,
+            )
+            if merge_proc.returncode != 0:
+                clean_git(branch_rw, "merge", "--abort", check=False)
+                return {
+                    "status": "merge_conflict",
+                    "reason": "merge_conflict_with_base",
+                    "base_sha": live_base,
+                    "head_sha": head_sha,
+                    "branch_worktree": str(branch_rw),
+                    "objects_dir": str(objects),
+                    "profile": profile,
+                    "policy": policy,
+                    "policy_sha256": policy_sha256,
+                    "detail": (merge_proc.stderr or merge_proc.stdout or "")[:2000],
+                }
+            merged_head = clean_git(branch_rw, "rev-parse", "HEAD").stdout.strip()
         modified = _paths(branch_rw, "diff", "--no-renames", "--name-only", "--diff-filter=MDT",
                           "-z", live_base, merged_head, "--")
         if repo_profile.match_protected_spec_paths(profile, modified):
@@ -605,9 +688,12 @@ def sync_candidate(
                                  state_dir / "runs" / run_id / "logs", f"base-sync-{live_base}", include_gating=False)
         if guards:
             raise DeliverError("base_sync_push_guard_failed")
+        checkpoint_sync({"previous_head": head_sha, "new_head": merged_head,
+                         "base": live_base, "head_ref": head_ref}, None)
         _push_commit_to_pr_branch(objects, branch_rw, origin_url, merged_head, head_ref,
                                   repository=repository, pr=pr, base_ref=base_ref,
                                   expected_base=live_base, expected_head=head_sha)
+        checkpoint_sync(None, merged_head)
         head_sha = merged_head
         authenticated_git(objects, "fetch", "--no-write-fetch-head", "--no-tags", origin_url,
                           f"+refs/heads/{head_ref}:refs/deliver/heads/{head_ref}")
@@ -834,7 +920,6 @@ def finalize_and_push_fix(
     policy = ctx.get("verification_policy")
     touched_paths = changed_paths(branch_rw, base_sha, new_head)
     failures: list[dict[str, Any]] = []
-    masked_env = {**sanitized_test_env_overrides(config.state_dir), "PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": base_sha}
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
 
     if isinstance(policy, dict):
@@ -844,24 +929,26 @@ def finalize_and_push_fix(
             for cmd in st_plan.get("test_commands") or []:
                 if cmd not in cmds:
                     cmds.append(cmd)
-        for idx, cmd in enumerate(cmds):
-            lpath = log_dir / f"deliver-prepush-r{run['retry_count']}-{idx}.log"
-            rc, timed_out = integrations.run_verification_command(
-                cmd, repo_root=str(branch_rw), log_path=lpath,
-                timeout_sec=config.default_gate_timeout_sec, env_overrides=masked_env, posix_shell=True,
-            )
-            if timed_out or rc != 0:
-                failures.append({
-                    "gate": "verification",
-                    "reason": "deliver_prepush_test_failed",
-                    "command": cmd,
-                    "exit_code": rc,
-                    "timed_out": timed_out,
-                    "log_path": str(lpath),
-                })
-            elif fmt := integrations.detect_test_log_format(cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))):
-                if integrations.test_log(config, str(lpath), rc, fmt=fmt)[0]:
-                    failures.append({"gate": "test_log", "reason": f"{fmt}_log_unverified", "log_path": str(lpath)})
+        if cmds:
+            with _prepush_checkout(branch_rw, new_head) as isolated:
+                for idx, cmd in enumerate(cmds):
+                    lpath = log_dir / f"deliver-prepush-r{run['retry_count']}-{idx}.log"
+                    rc, timed_out = _run_prepush_command(
+                        cmd, repo_root=str(isolated), log_path=lpath,
+                        timeout_sec=config.default_gate_timeout_sec, env_overrides={"OMB_DIFF_BASE": base_sha},
+                    )
+                    if timed_out or rc != 0:
+                        failures.append({
+                            "gate": "verification",
+                            "reason": "deliver_prepush_test_failed",
+                            "command": cmd,
+                            "exit_code": rc,
+                            "timed_out": timed_out,
+                            "log_path": str(lpath),
+                        })
+                    elif fmt := integrations.detect_test_log_format(cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))):
+                        if integrations.test_log(config, str(lpath), rc, fmt=fmt)[0]:
+                            failures.append({"gate": "test_log", "reason": f"{fmt}_log_unverified", "log_path": str(lpath)})
 
     failures.extend(_prepush_guards(config, profile, branch_rw, base_sha, new_head, log_dir,
                                     f"deliver-prepush-inv-r{run['retry_count']}", include_gating=True))
@@ -877,6 +964,55 @@ def finalize_and_push_fix(
     return {"status": "pushed", "new_head_sha": new_head}
 
 
+def _status_on_commit(repository, sha):
+    records = github_api(f"repos/{repository}/commits/{sha}/statuses?per_page=100")
+    if not isinstance(records, list):
+        raise DeliverError("invalid GitHub status list")
+    return next((s for s in records if s.get("context") == STATUS_CONTEXT), {})
+
+
+def _confirmed_merge(ctx, objects, pull, live_base):
+    """Reconcile a previous request against the PR and its actual Git result."""
+    identity = ctx["merge_candidate"]
+    base, head = identity["base_sha"], identity["head_sha"]
+    merged = pull.get("merge_commit_sha")
+    if (pull["head"]["sha"] != head or pull["head"]["ref"] != ctx["deliver_head_ref"]
+            or not _is_sha40(merged)):
+        raise DeliverError("merged PR does not match the verified head")
+    base_ref = ctx["deliver_base_ref"]
+    fetched = f"refs/deliver/receipts/{ctx['deliver_pr']}"
+    authenticated_git(objects, "fetch", "--no-tags", "--no-write-fetch-head",
+                      ctx["deliver_origin_url"], f"+refs/heads/{base_ref}:{fetched}")
+    tip = clean_git(objects, "rev-parse", fetched).stdout.strip()
+    if (tip != live_base
+            or clean_git(objects, "merge-base", "--is-ancestor", merged, tip, check=False).returncode
+            or clean_git(objects, "rev-parse", f"{merged}^{{tree}}").stdout
+            != clean_git(objects, "rev-parse", f"{identity['candidate_sha']}^{{tree}}").stdout):
+        raise DeliverError("merged commit does not match the verified candidate tree on the base branch")
+    lineage = clean_git(objects, "rev-list", "--parents", "-n", "1", merged).stdout.split()
+    method = ctx["deliver_auto_merge"]
+    if method == "rebase":
+        # A linear replay is provable when the source and rewritten sequence
+        # start at the same base and have the same tree at each step.
+        source = clean_git(objects, "rev-list", "--reverse", "--first-parent", f"{base}..{head}").stdout.split()
+        rewritten = clean_git(objects, "rev-list", "--reverse", "--first-parent",
+                              f"{merged}~{len(source)}..{merged}").stdout.split() if source else []
+        matches = bool(source) and len(source) == len(rewritten)
+        before_source = before_rewritten = base
+        for old, new in zip(source, rewritten):
+            old_tree = clean_git(objects, "show", "-s", "--format=%P %T", old).stdout.split()
+            new_tree = clean_git(objects, "show", "-s", "--format=%P %T", new).stdout.split()
+            if old_tree != [before_source, new_tree[-1]] or new_tree[:-1] != [before_rewritten]:
+                matches = False
+                break
+            before_source, before_rewritten = old, new
+    else:
+        matches = lineage == ([merged, base, head] if method == "merge" else [merged, base])
+    if not matches:
+        raise DeliverError("merged commit lineage does not bind the verified base")
+    return merged
+
+
 def publish_gate_result(
     config: RunnerConfig,
     state_dir: Path,
@@ -885,7 +1021,7 @@ def publish_gate_result(
     *,
     desired_state: str,
 ) -> dict[str, Any]:
-    """Re-verify exact PR/base SHAs, publish `omb-runner/merge` status, and optionally auto-merge."""
+    """Re-verify exact PR/base SHAs, publish status, or reconcile an earlier merge."""
     pr = int(ctx["deliver_pr"])
     repository = str(ctx["deliver_repository"])
     identity = ctx.get("merge_candidate") or {}
@@ -899,7 +1035,14 @@ def publish_gate_result(
     if not all(map(_is_sha40, (base_sha, head_sha, merge_sha))):
         return {"status": "blocked", "reason": "missing_candidate_identity"}
 
-    if moved := candidate_drift(ctx):
+    auto_merge = ctx.get("deliver_auto_merge")
+    closed_pull = None
+    if desired_state == "success" and auto_merge in ("squash", "merge", "rebase"):
+        pull, live_base = _resolve_pr_snapshot(repository, ctx["deliver_owner"], pr, ctx["deliver_base_ref"],
+                                               require_live_base_match=False, allow_merged=True)
+        if pull["state"] == "closed":
+            closed_pull = pull
+    if closed_pull is None and (moved := candidate_drift(ctx)):
         return moved
     _verify_identical_head_tree(objects, base_sha, head_sha, merge_sha)
     if desired_state == "success":
@@ -949,6 +1092,7 @@ def publish_gate_result(
                 expected = [base_sha, merge_sha, preflight.get("fingerprint"), contract, bundle["diff_sha256"],
                             bundle["patch_sha256"], escape_paths(plan["changed_paths"])]
                 if (review != expected
+                        or has_actionable_findings(result)
                         or result.get("review_base_sha") != base_sha
                         or result.get("changed_files_count") != len(plan["changed_paths"])
                         or any((step.get("finders", {}).get(k) or {}).get("checked_sha") != merge_sha
@@ -969,42 +1113,46 @@ def publish_gate_result(
                     return {"status": "blocked", "reason": "missing_or_inconsistent_merge_gui_evidence"}
 
     published_shas: list[str] = []
+    merged_sha = None
     if ctx.get("deliver_publish_status", True):
-        # Reconcile a crash after the first POST against GitHub. Never inherit another run's PASS.
+        # Reconcile a crash after the first POST against GitHub. The marker
+        # binds status evidence to this run and the exact base/head/candidate.
         marker = integrations.canonical_digest([run["run_id"], repository, pr, identity])[:24]
         description = f"omb-runner merge candidate {desired_state} ({marker})"
         for sha in dict.fromkeys((merge_sha, head_sha)):
-            records = github_api(f"repos/{repository}/commits/{sha}/statuses?per_page=100")
-            if not isinstance(records, list):
-                raise DeliverError("invalid GitHub status list")
-            latest = next((s for s in records if s.get("context") == STATUS_CONTEXT), {})
-            if moved := candidate_drift(ctx):
-                return {**moved, "published_shas": published_shas}
-            if (latest.get("description"), latest.get("state")) != (description, desired_state):
-                res = github_api(
-                    f"repos/{repository}/statuses/{sha}", "--method", "POST",
-                    "-f", f"state={desired_state}",
-                    "-f", f"context={STATUS_CONTEXT}",
-                    "-f", f"description={description}",
-                    "-f", f"target_url=https://github.com/{repository}/pull/{pr}",
-                )
-                if (res.get("state"), res.get("context")) != (desired_state, STATUS_CONTEXT):
-                    raise DeliverError("GitHub did not confirm the requested commit status")
+            latest = _status_on_commit(repository, sha)
+            already_published = (latest.get("description"), latest.get("state")) == (description, desired_state)
+            if closed_pull is not None:
+                if not already_published:
+                    raise DeliverError("merged PR is missing this run's candidate publication")
+            else:
+                if moved := candidate_drift(ctx):
+                    return {**moved, "published_shas": published_shas}
+                if not already_published:
+                    res = github_api(
+                        f"repos/{repository}/statuses/{sha}", "--method", "POST",
+                        "-f", f"state={desired_state}",
+                        "-f", f"context={STATUS_CONTEXT}",
+                        "-f", f"description={description}",
+                        "-f", f"target_url=https://github.com/{repository}/pull/{pr}",
+                    )
+                    if (res.get("state"), res.get("context")) != (desired_state, STATUS_CONTEXT):
+                        raise DeliverError("GitHub did not confirm the requested commit status")
             published_shas.append(sha)
 
-    merge_receipt = None
-    auto_merge = ctx.get("deliver_auto_merge")
-    if moved := candidate_drift(ctx):
-        return {**moved, "published_shas": published_shas}
-    if desired_state == "success" and auto_merge in ("squash", "merge", "rebase"):
+    if closed_pull is not None:
         if not published_shas:
-            raise DeliverError("cannot auto-merge without published statuses")
-        merge_receipt = github_pr_merge(
-            repository, pr, method=auto_merge, match_head_commit=head_sha,
-        )
-
+            raise DeliverError("cannot reconcile a merge without publication evidence")
+        merged_sha = _confirmed_merge(ctx, objects, closed_pull, live_base)
+    else:
+        if moved := candidate_drift(ctx):
+            return {**moved, "published_shas": published_shas}
+    # The REST merge operation pins the head only. A required status on
+    # that head cannot bind a new request to the verified base SHA.
+    merge_blocked = closed_pull is None and desired_state == "success" and bool(auto_merge)
     return {
-        "status": "published",
+        "status": "blocked" if merge_blocked else "published",
+        **({"reason": "auto_merge_base_binding_unavailable"} if merge_blocked else {}),
         "pr": pr,
         "repository": repository,
         "base_sha": base_sha,
@@ -1013,7 +1161,7 @@ def publish_gate_result(
         "github_status": desired_state if published_shas else None,
         "context": STATUS_CONTEXT,
         "published_shas": published_shas,
-        "merged": bool(merge_receipt and merge_receipt.get("merged")),
-        "merge_method": auto_merge if merge_receipt else None,
-        "merged_sha": merge_receipt.get("sha") if merge_receipt else None,
+        "merged": merged_sha is not None,
+        "merge_method": auto_merge if merged_sha else None,
+        "merged_sha": merged_sha,
     }

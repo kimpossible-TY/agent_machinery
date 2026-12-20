@@ -31,6 +31,34 @@ def generated_review_path(path, run_dir, db_path):
              absolute.name in {member.name for member in sqlite_family(database)}))
 
 
+# Keep verdict and offline observation patches byte-identical across Git configs.
+REVIEW_DIFF_OPTIONS = (
+    "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
+    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+    "--indent-heuristic", "--unified=3", "--inter-hunk-context=0",
+    "--find-renames=50%", "-l1000", "--ignore-submodules=none",
+)
+
+
+def review_patch_env(env=None):
+    return {k: v for k, v in (os.environ if env is None else env).items()
+            if k not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS")} | {
+                "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+            }
+
+
+def review_git_command(repo):
+    return [
+        "git", "--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+        "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false",
+        "-c", f"core.attributesFile={os.devnull}",
+        "-c", "diff.suppressBlankEmpty=false", "-c", "diff.outputIndicatorNew=+",
+        "-c", "diff.outputIndicatorOld=-", "-c", "diff.outputIndicatorContext= ",
+        "-C", str(repo),
+    ]
+
+
 @contextmanager
 def review_git_env(repo):
     """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
@@ -60,24 +88,34 @@ def review_git_env(repo):
         yield env
 
 
-def stream_git_diff(command, consume, timeout=30, *, env=None):
-    """Stream a git diff through a bounded pipe under one wall-clock deadline."""
+def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0):
+    """Stream subprocess output under one wall-clock deadline."""
     deadline = time.monotonic() + timeout
+    stderr = bytearray()
     with subprocess.Popen(command, env=env or repo_profile.clean_git_env(), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
+                          stderr=subprocess.PIPE if stderr_limit else subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL) as proc:
         try:
             with selectors.DefaultSelector() as events:
                 events.register(proc.stdout, selectors.EVENT_READ)
-                while True:
+                if proc.stderr:
+                    events.register(proc.stderr, selectors.EVENT_READ)
+                while events.get_map():
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not events.select(remaining):
-                        raise subprocess.TimeoutExpired(command, timeout)
-                    data = os.read(proc.stdout.fileno(), 65536)
-                    if not data:
-                        break
-                    consume(data)
+                    ready = events.select(remaining) if remaining > 0 else []
+                    if not ready:
+                        raise subprocess.TimeoutExpired(command, timeout, stderr=bytes(stderr))
+                    for key, _ in ready:
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            events.unregister(key.fileobj)
+                        elif key.fileobj is proc.stdout:
+                            consume(data)
+                        else:
+                            stderr.extend(data)
+                            del stderr[:-stderr_limit]
             if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                raise subprocess.CalledProcessError(proc.returncode, command)
+                raise subprocess.CalledProcessError(proc.returncode, command, stderr=bytes(stderr))
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -99,13 +137,13 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
         digest = hashlib.sha256()
         with review_git_env(repo) as env:
             staged = hashlib.sha256()
-            stream_git_diff(
+            stream_command_stdout(
                 ["git", "--no-optional-locks", "-C", repo, "diff", "--cached", "--raw", "--no-abbrev",
                  "--no-renames", "--no-ext-diff", "-z", head, "--"], staged.update, env=env,
             )
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
-            stream_git_diff(
+            stream_command_stdout(
                 ["git", "--no-optional-locks", "-C", repo, "diff",
                  "--full-index" if generated else "--binary", "--no-ext-diff", "--no-textconv", head, "--"],
                 digest.update, env=env,
@@ -527,6 +565,8 @@ def run_verification_command(
             code = wait_group(proc, timeout_sec)
             return code, False
         except subprocess.TimeoutExpired:
-            pass
-        terminate_process_group(proc)
-        return -1, True
+            terminate_process_group(proc)
+            return -1, True
+        except BaseException:
+            terminate_process_group(proc)
+            raise

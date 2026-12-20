@@ -123,8 +123,10 @@ class PublicPortabilityTests(unittest.TestCase):
     def test_isolated_command_waits_for_background_output(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / "out"
+            # Sandboxes can block zsh's automatic priority changes for background jobs.
+            command = 'if [ -n "${ZSH_VERSION:-}" ]; then unsetopt BG_NICE; fi; (sleep 0.15 && echo final) &'
             for posix in (True, False):
-                result = run_verification_command("(sleep 0.15 && echo final) &", repo_root=root,
+                result = run_verification_command(command, repo_root=root,
                                                   log_path=log, timeout_sec=5, posix_shell=posix)
                 self.assertEqual(result, (0, False))
                 self.assertEqual(log.read_text().strip(), "final")

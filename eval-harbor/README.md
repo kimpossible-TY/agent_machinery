@@ -50,7 +50,7 @@ python3 eval-harbor/scripts/compare_results.py \
   eval-harbor/jobs_out/omb-swebench-verified-3arm-pilot
 ```
 
-The comparison expects one sample per task and arm. The held-out reward comes from Harbor. `git diff --check HEAD` is a local hygiene check; passing it alone establishes no benchmark result. A reported completion is Runner `DONE` or a normal baseline exit. A recovered trial passed after at least one retry. The report also shows average time, reported costs where available, and paired discordant counts (`A vs B`, `A vs C`, `B vs C`). Unreported model fees remain unknown.
+The comparison rejects duplicate samples for a task and arm. A trial that fails before Runner writes metadata uses its configured arm. The held-out reward comes from Harbor. `git diff --check HEAD` is a local hygiene check; passing it alone establishes no benchmark result. A reported completion is Runner `DONE` or a normal baseline exit. A recovered trial passed after at least one retry. The report also shows average time, reported costs where available, and paired discordant counts (`A vs B`, `A vs C`, `B vs C`). Unreported model fees remain unknown.
 
 ## Running on an Ephemeral GCP VM
 
@@ -61,6 +61,8 @@ The comparison expects one sample per task and arm. The held-out reward comes fr
 4. Imports regular files under `eval-harbor/jobs_out/<job_name>`. Keep these private.
 5. Attempts to delete the newly created VM on exit unless `--keep-vm` is passed. Check the cloud console after interruptions.
 6. Prints the local 3-Arm comparison report via `compare_results.py`
+
+The catalog projection keeps routes to available executor pools. If a step retains intent overrides and loses its default pool, the verifier role pool becomes that step's default.
 
 ```sh
 # Preview the resolved GCP plan without creating any VM

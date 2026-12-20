@@ -1,6 +1,7 @@
 import json
 import io
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import tarfile
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import remote_vm as vm
+from omb_runner import archive, remote_vm as vm
 from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
 
 
@@ -117,7 +118,8 @@ class RemoteVmDispatchTests(unittest.TestCase):
                     info.type = kind
                     tf.addfile(info)
                 with self.assertRaises(ValueError):
-                    vm._safe_extract_tar(stream.getvalue(), Path(tmp))
+                    stream.seek(0)
+                    archive.extract_gzip_tar(stream, Path(tmp), roots={"bad"})
 
     def test_explicit_db_and_local_only_commands_stay_local(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,6 +254,14 @@ class RemoteVmDispatchTests(unittest.TestCase):
             )
             self.assertEqual(t, "local")
 
+            meta = root / "mirror_meta.json"
+            meta.write_text(json.dumps({"target": ["some-other-project", self.cfg.zone, self.cfg.instance]}))
+            for command in ("status", "approve", "resume"):
+                t, _ = decide_dispatch([command, "--run-id", "vm-run-1"],
+                                       remote_cfg=self.cfg, local_db=local_db, mirror_db=mirror_db, env={})
+                self.assertEqual(t, "local")
+            meta.write_text(json.dumps({"target": self.cfg.target}))
+
             # Read-only status for VM run while VM is TERMINATED uses mirror DB without waking VM
             t, clean = decide_dispatch(
                 ["status", "--run-id", "vm-run-1", "--history"],
@@ -274,6 +284,102 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 instance_cache={"status": "TERMINATED"},
             )
             self.assertEqual(t, "vm")
+
+    def test_explicit_routing_inputs_are_uploaded_for_both_flag_spellings(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flags = ("--catalog", "--readiness", "--decision-file")
+            files = [root / f"{flag[2:]}.json" for flag in flags]
+            for index, path in enumerate(files):
+                path.write_text(json.dumps({"value": index}))
+            args = ["deliver", flags[0], str(files[0]), f"{flags[1]}={files[1]}", flags[2], str(files[2])]
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_remote_checked") as uploads,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)) as ssh):
+                self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
+            remote_args = shlex.split(ssh.call_args.args[0][-1])
+            for flag, name, uploaded in zip(flags, files, uploads.call_args_list[1:]):
+                remote_file = remote_args[remote_args.index(flag) + 1]
+                self.assertIn(remote_file, uploaded.args[2])
+                self.assertEqual(uploaded.args[3], name.read_bytes())
+
+    def test_final_mirror_timeout_preserves_remote_runner_exit_status(self):
+        from contextlib import redirect_stderr
+        from subprocess import CompletedProcess, TimeoutExpired
+        for exit_code in (0, 10):
+            with (self.subTest(exit_code=exit_code),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm.subprocess, "run", return_value=CompletedProcess([], exit_code)),
+                  patch.object(vm, "pull_mirror", side_effect=TimeoutExpired("gcloud", 5)) as mirror,
+                  redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(vm.run_remote_omb(self.cfg, ["resume", "--due"]), exit_code)
+                mirror.assert_called_once_with(self.cfg, quiet=True, cache_ttl_sec=0)
+                self.assertIn("final mirror refresh failed", stderr.getvalue())
+
+    def test_mirror_snapshot_binds_the_database_to_the_exporting_vm(self):
+        from contextlib import redirect_stdout
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            remote = root / "remote"
+            cfg = replace(self.cfg, project="first-project", remote_machinery_root=str(remote))
+            state = Path(cfg.remote_state_dir)
+            state.mkdir(parents=True)
+            _make_db(state / "runner.sqlite3", ["remote-run"])
+            mirror = root / "mirror"
+            db = mirror / "runner.sqlite3"
+            running = {"target": cfg.target, "status": "RUNNING", "nat_ip": "192.0.2.1"}
+            stopped = {"status": "TERMINATED"}
+            with (patch.object(vm, "LOCAL_STATE_ROOT", root),
+                  patch.object(vm, "LOCAL_MIRROR_DIR", mirror),
+                  patch.object(vm, "LOCAL_MIRROR_DB", db),
+                  patch.object(vm, "LOCAL_PULL_LOCK", root / "mirror.lock"),
+                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "_describe_instance", return_value=running) as describe,
+                  patch.object(vm, "_ssh_base_args", return_value=["/bin/sh", "-c"])):
+                self.assertEqual(vm.pull_mirror(cfg), 0)
+                meta = json.loads((mirror / "mirror_meta.json").read_text())
+                self.assertEqual(meta["target"], cfg.target)
+                self.assertTrue(vm._run_id_in_sqlite(db, "remote-run"))
+                describe.return_value = stopped
+                for project, available in (("first-project", True), ("second-project", False)):
+                    out = io.StringIO()
+                    target = replace(cfg, project=project)
+                    with redirect_stdout(out):
+                        self.assertEqual(vm.cmd_status(target, as_json=True), 0)
+                    status = json.loads(out.getvalue())
+                    self.assertEqual(status["mirror_db_exists"], available)
+                    self.assertEqual(status["mirror_synced_at"], meta["synced_at"] if available else None)
+
+    def test_mirror_reception_rejects_oversize_output_before_extraction(self):
+        import sys
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'123456')"]
+        with (tempfile.TemporaryFile() as stream, patch.object(vm, "MAX_ARCHIVE_BYTES", 5),
+              patch.object(vm, "_ssh_base_args", return_value=command)):
+            with self.assertRaisesRegex(ValueError, "compressed"):
+                vm._receive_mirror(self.cfg, "192.0.2.1", "snapshot", stream)
+            self.assertLessEqual(stream.tell(), 5)
+
+    def test_mirror_archive_rejects_member_count_and_extracted_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w:gz") as tf:
+                for name in ("runner.sqlite3", "reports_index.json"):
+                    item = tarfile.TarInfo(name)
+                    item.size = 3
+                    tf.addfile(item, io.BytesIO(b"abc"))
+            for limit, value in (("MAX_ARCHIVE_MEMBERS", 1), ("MAX_EXTRACTED_BYTES", 5)):
+                dest = root / limit
+                dest.mkdir()
+                stream.seek(0)
+                with patch.object(archive, limit, value), self.assertRaisesRegex(ValueError, "limit"):
+                    archive.extract_gzip_tar(stream, dest, roots=set(vm._MIRROR_FILES))
+                self.assertFalse((dest / "reports_index.json").exists())
 
     def test_rewrite_staged_file_copy_preserves_original(self):
         with tempfile.TemporaryDirectory() as tmp:

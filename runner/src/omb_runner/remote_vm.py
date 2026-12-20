@@ -20,9 +20,11 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from typing import Any
 
 from . import integrations, repo_profile
+from .archive import MAX_ARCHIVE_BYTES, extract_gzip_tar
 
 DEFAULT_PROJECT = ""
 DEFAULT_ZONE = "asia-northeast3-b"
@@ -44,14 +46,15 @@ LOCAL_MACHINERY_ROOT = Path(__file__).resolve().parents[3]
 LOCAL_RUNNER_BIN = LOCAL_MACHINERY_ROOT / "runner" / "bin" / "omb-runner"
 LOCAL_RUNNER_DB = LOCAL_MACHINERY_ROOT / "runner" / "state" / "runner.sqlite3"
 
-_STAGED_FILE_FLAGS = frozenset({
+_ROUTING_INPUT_FLAGS = frozenset({"--catalog", "--readiness", "--decision-file"})
+_STAGED_FILE_FLAGS = _ROUTING_INPUT_FLAGS | {
     "--plan",
     "--verify-spec",
     "--acceptance-plan",
     "--acceptance-results",
     "--handoff",
     "--selector-results",
-})
+}
 
 _LOCAL_ONLY_COMMANDS = frozenset({
     "doctor",
@@ -80,6 +83,10 @@ class RemoteVmConfig:
     remote_machinery_root: str = DEFAULT_REMOTE_MACHINERY_ROOT
     remote_workspaces_root: str = DEFAULT_REMOTE_WORKSPACES_ROOT
     remote_worktrees_root: str = DEFAULT_REMOTE_WORKTREES_ROOT
+
+    @property
+    def target(self) -> list[str]:
+        return [self.project, self.zone, self.instance]
 
     def require_target(self) -> None:
         if not self.enabled or not self.project:
@@ -184,7 +191,7 @@ def _describe_instance(cfg: RemoteVmConfig, *, timeout: float = 8.0) -> dict[str
     nat_ip = (access[0].get("natIP") if isinstance(access, list) and access and isinstance(access[0], dict) else "") or ""
     internal_ip = nic0.get("networkIP") or ""
     info = {
-        "target": [cfg.project, cfg.zone, cfg.instance],
+        "target": cfg.target,
         "status": str(raw.get("status") or "UNKNOWN"),
         "nat_ip": str(nat_ip),
         "internal_ip": str(internal_ip),
@@ -282,21 +289,32 @@ def ensure_vm_running(cfg: RemoteVmConfig, *, wait_sec: int = 90) -> str:
     raise RuntimeError(f"Timed out waiting for SSH on {cfg.instance} ({ip})")
 
 
-def _safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> None:
-    dest_resolved = dest_dir.resolve()
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if not (member.isfile() or member.isdir()) or member.islnk() or member.issym():
-                raise ValueError(f"Refusing unsafe tar member: {member.name}")
-            if Path(member.name).is_absolute() or ".." in Path(member.name).parts:
-                raise ValueError("invalid mirror path")
-            member.mode = 0o700 if member.isdir() else 0o600
-            member.uid, member.gid = os.getuid(), os.getgid()
-            member.uname = member.gname = ""
-            target = (dest_resolved / member.name).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise ValueError(f"Tar path traversal rejected: {member.name}")
-        tf.extractall(dest_resolved)
+_MIRROR_FILES = ("runner.sqlite3", "reports_index.json", "readiness.local.json")
+_MIRROR_REQUIRED = _MIRROR_FILES[:2]
+
+
+def _read_mirror_meta(cfg, mirror_dir):
+    path = mirror_dir / "mirror_meta.json"
+    try:
+        if path.is_symlink():
+            return {}
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if isinstance(meta, dict) and meta.get("target") == cfg.target:
+        return meta
+    return {}
+
+
+def _receive_mirror(cfg, ip, command, stream):
+    def append(data):
+        if stream.tell() + len(data) > MAX_ARCHIVE_BYTES:
+            raise ValueError("compressed mirror archive too large")
+        stream.write(data)
+
+    argv = [*_ssh_base_args(cfg, ip, connect_timeout=3), command]
+    integrations.stream_command_stdout(argv, append, timeout=10, stderr_limit=2048)
+    stream.seek(0)
 
 
 def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int = 15) -> int:
@@ -315,7 +333,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
 
         now = int(time.time())
         cached = _read_instance_cache()
-        if cached.get("target") != [cfg.project, cfg.zone, cfg.instance]:
+        if cached.get("target") != cfg.target:
             cached = {}
         status = str(cached.get("status") or "")
         checked_at = int(cached.get("checked_at") or 0)
@@ -331,7 +349,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
             return 0
 
         remote_py = (
-            "import io, json, os, shutil, sqlite3, sys, tarfile, tempfile\n"
+            "import json, shutil, sqlite3, sys, tarfile, tempfile\n"
             "from pathlib import Path\n"
             f"sdir = Path({cfg.remote_state_dir!r})\n"
             f"readiness = Path({cfg.remote_machinery_root + '/model-selector/.state/readiness.local.json'!r})\n"
@@ -364,42 +382,45 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
             "    if mg.is_dir() and not mg.is_symlink():\n"
             "        shutil.copytree(mg, tmp / 'merge-gui', symlinks=True, "
             "ignore=lambda d, names: [n for n in names if (Path(d)/n).is_symlink()])\n"
-            "    buf = io.BytesIO()\n"
-            "    with tarfile.open(fileobj=buf, mode='w:gz') as tf:\n"
+            "    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz') as tf:\n"
             "        for item in tmp.iterdir():\n"
             "            tf.add(item, arcname=item.name)\n"
-            "    sys.stdout.buffer.write(buf.getvalue())\n"
             "finally:\n"
             "    shutil.rmtree(tmp, ignore_errors=True)\n"
         )
-        proc = _ssh_exec(
-            cfg,
-            ip,
-            f"python3 -B -c {shlex.quote(remote_py)}",
-            capture_output=True,
-            text=False,
-            timeout=10.0,
-            connect_timeout=3,
-        )
-        if proc.returncode == 42:
-            return 0
-        if proc.returncode != 0 or not proc.stdout:
-            if proc.returncode == 255:
-                # Instance may have just stopped; force refresh on next poll
-                _write_instance_cache({"status": "UNKNOWN", "nat_ip": "", "checked_at": 0})
-            if not quiet:
-                err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-                print(f"[omb-vm] pull-mirror failed (rc={proc.returncode}): {err}", file=sys.stderr)
-            return 0 if quiet else 1
+        with tempfile.TemporaryDirectory(prefix=".staging-", dir=LOCAL_MIRROR_DIR) as folder:
+            staging = Path(folder)
+            try:
+                with tempfile.TemporaryFile(dir=staging) as archive:
+                    _receive_mirror(cfg, ip, f"python3 -B -c {shlex.quote(remote_py)}", archive)
+                    extract_gzip_tar(archive, staging, roots={*_MIRROR_FILES, "merge-gui"})
+                if (not all((staging / name).is_file() for name in _MIRROR_REQUIRED)
+                        or any((staging / name).is_dir() for name in _MIRROR_FILES)
+                        or (staging / "merge-gui").is_file()):
+                    raise ValueError("missing or invalid mirror snapshot files")
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == 42:
+                    return 0
+                if exc.returncode == 255:
+                    _write_instance_cache({"status": "UNKNOWN", "nat_ip": "", "checked_at": 0})
+                if not quiet:
+                    detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+                    print(f"[omb-vm] pull-mirror failed (rc={exc.returncode}): {detail}", file=sys.stderr)
+                return 0 if quiet else 1
+            except (OSError, ValueError, EOFError, RecursionError, tarfile.TarError, zlib.error,
+                    subprocess.TimeoutExpired) as exc:
+                if not quiet:
+                    print(f"[omb-vm] invalid or incomplete mirror: {exc}", file=sys.stderr)
+                return 0 if quiet else 1
 
-        staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=LOCAL_MIRROR_DIR))
-        try:
-            _safe_extract_tar(proc.stdout, staging)
-            for fname in ("runner.sqlite3", "reports_index.json", "readiness.local.json"):
-                src_f = staging / fname
-                if src_f.is_file():
-                    os.chmod(src_f, 0o600)
-                    os.replace(src_f, LOCAL_MIRROR_DIR / fname)
+            meta_path = LOCAL_MIRROR_DIR / "mirror_meta.json"
+            meta_path.unlink(missing_ok=True)
+            for fname in _MIRROR_FILES:
+                source, dest = staging / fname, LOCAL_MIRROR_DIR / fname
+                if source.is_file():
+                    os.replace(source, dest)
+                else:
+                    dest.unlink(missing_ok=True)
             mg_src = staging / "merge-gui"
             mg_dst = LOCAL_MIRROR_DIR / "merge-gui"
             if mg_src.is_dir() or mg_dst.exists():
@@ -412,12 +433,11 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
                     os.replace(mg_src, mg_dst)
                 if old_mg.exists():
                     shutil.rmtree(old_mg, ignore_errors=True)
-            meta = {"synced_at": int(time.time()), "instance": cfg.instance, "nat_ip": ip}
-            meta_tmp = LOCAL_MIRROR_DIR / ".mirror_meta.json.tmp"
+            meta = {"synced_at": int(time.time()), "snapshot_ns": time.time_ns(),
+                    "target": cfg.target, "instance": cfg.instance, "nat_ip": ip}
+            meta_tmp = staging / "mirror_meta.json"
             meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            os.replace(meta_tmp, LOCAL_MIRROR_DIR / "mirror_meta.json")
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            os.replace(meta_tmp, meta_path)
         return 0
     finally:
         try:
@@ -551,10 +571,12 @@ def decide_dispatch(
         if run_id:
             if _run_id_in_sqlite(local_db, run_id):
                 return "local", cleaned
-            if _run_id_in_sqlite(mirror_db, run_id):
+            meta = _read_mirror_meta(cfg, mirror_db.parent)
+            if (meta and _run_id_in_sqlite(mirror_db, run_id)
+                    and _read_mirror_meta(cfg, mirror_db.parent) == meta):
                 if subcmd == "status":
                     cache = instance_cache if instance_cache is not None else _read_instance_cache()
-                    if str(cache.get("status") or "") != "RUNNING":
+                    if cache.get("target") != cfg.target or cache.get("status") != "RUNNING":
                         return "mirror_local", ["--db", str(mirror_db), *cleaned]
                 return "vm", cleaned
         return "local", cleaned
@@ -735,7 +757,8 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                     if not staged_any:
                         _remote_checked(cfg, ip, f"umask 077; mkdir -p {remote_stage_dir}")
                         staged_any = True
-                    staged_copy = _rewrite_staged_file_copy(lp, staging_local, path_map)
+                    mapping = {} if matched_flag in _ROUTING_INPUT_FLAGS else path_map
+                    staged_copy = _rewrite_staged_file_copy(lp, staging_local, mapping)
                     remote_file = f"{remote_stage_dir}/{idx}-{staged_copy.name}"
                     _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", staged_copy.read_bytes())
                     rewritten.extend([matched_flag, remote_file])
@@ -769,7 +792,10 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
         finally:
             stop_event.set()
             mirror_thread.join(timeout=2.0)
-            pull_mirror(cfg, quiet=True, cache_ttl_sec=0)
+            try:
+                pull_mirror(cfg, quiet=True, cache_ttl_sec=0)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"[omb-vm] final mirror refresh failed: {exc}", file=sys.stderr)
     finally:
         shutil.rmtree(staging_local, ignore_errors=True)
 
@@ -849,14 +875,8 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
 
 def cmd_status(cfg: RemoteVmConfig, *, as_json: bool = False) -> int:
     info = _describe_instance(cfg)
-    mirror_exists = LOCAL_MIRROR_DB.is_file() and not LOCAL_MIRROR_DB.is_symlink()
-    mirror_meta = {}
-    meta_file = LOCAL_MIRROR_DIR / "mirror_meta.json"
-    if meta_file.is_file():
-        try:
-            mirror_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            mirror_meta = {}
+    mirror_meta = _read_mirror_meta(cfg, LOCAL_MIRROR_DB.parent)
+    mirror_exists = bool(mirror_meta and LOCAL_MIRROR_DB.is_file() and not LOCAL_MIRROR_DB.is_symlink())
     remote_mem = None
     if info.get("status") == "RUNNING" and info.get("nat_ip"):
         mem_probe = _ssh_exec(

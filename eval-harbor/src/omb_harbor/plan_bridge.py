@@ -227,6 +227,16 @@ def build_catalog_from_local(
         if kept:
             filtered_prefs[role] = kept
 
+    filtered_routes = {}
+    for role, steps in raw_catalog.get("verifier_routes", {}).items():
+        if role not in filtered_prefs:
+            continue
+        for step, choices in steps.items():
+            kept = {intent: pool for intent, pool in choices.items() if pool in filtered_prefs}
+            if kept:
+                kept.setdefault("default", role)
+                filtered_routes.setdefault(role, {})[step] = kept
+
     # Preserve the operator's verification and cooldown decisions. Never promote
     # unknown profiles merely because their executors are installed in the image.
     overlay = {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}}
@@ -238,12 +248,14 @@ def build_catalog_from_local(
 
         overlay = load_readiness(readiness_path)
     catalog = {
-        **{key: raw_catalog[key] for key in ("infer_intent", "require_verified_math_profiles", "verifier_routes")
+        **{key: raw_catalog[key] for key in ("infer_intent", "require_verified_math_profiles")
            if key in raw_catalog},
         "version": f"{raw_catalog.get('version', 'local')}-harbor",
         "routing_preferences": filtered_prefs,
         "profiles": kept_profiles,
     }
+    if filtered_routes:
+        catalog["verifier_routes"] = filtered_routes
     groups = {p["quota_group"] for p in kept_profiles}
     readiness = dict(overlay,
                      profiles={pid: {k: v for k, v in overlay["profiles"].get(pid, {}).items()

@@ -21,6 +21,11 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def setUp(self):
+        # Fake executors should reach the adapter regardless of host load.
+        # Pressure-specific tests override this probe with critical pressure.
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+
     def test_oversize_review_snapshot_is_not_parsed(self):
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root:
@@ -95,6 +100,22 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertIn("429", progress.provider_error)
                     self.assertIsNone(progress.session_id)
                     self.assertIsNone(progress.report)
+
+    def test_review_accepts_plain_startup_notice_but_rejects_corrupt_event(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        report = {"verdict": "pass", "findings": []}
+        events = [
+            {"type": "step_start"},
+            {"type": "text", "part": {"messageID": "m", "text": json.dumps(report)}},
+            {"type": "step_finish", "part": {"messageID": "m", "reason": "stop"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            stream = "".join(json.dumps(dict(e, sessionID="parent")) + "\n" for e in events)
+            path.write_text("Using configured provider\n" + stream)
+            self.assertEqual(read_review_progress(path, final=True).report, report)
+            path.write_text('{"type": broken\n' + stream)
+            self.assertIsNone(read_review_progress(path, final=True).report)
 
     def test_long_log_preserves_final_report_and_wait(self):
         from omb_runner.adapters.opencode import read_review_progress

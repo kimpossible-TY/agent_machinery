@@ -493,7 +493,6 @@ def _run_code_test_isolated(
                 timeout_sec=config.default_gate_timeout_sec,
                 env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha,
                                **(deliver.sanitized_test_env_overrides(config.state_dir) if ctx.get("deliver_mode") else {})},
-                **({"posix_shell": True} if ctx.get("deliver_mode") else {}),
             )
             if not at_candidate():
                 return changed_checkout(attempt_records)

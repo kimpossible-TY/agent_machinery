@@ -46,7 +46,7 @@ def _emit(payload: dict) -> None:
     print(json_text(payload, indent=2))
 
 
-def main(argv=None, *, now_fn=time.time) -> int:
+def main(argv=None, *, now_fn=time.time, deliver_runtime_base=None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
     parser.add_argument("--db", help="Override SQLite DB path")
     parser.add_argument("--state-dir", help="Override state directory")
@@ -635,6 +635,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                     github_repo=args.github_repo,
                     origin_url=args.origin_url,
                     base_ref=args.base_ref,
+                    expected_base_sha=deliver_runtime_base,
                     work_item_id=args.work_item_id,
                     catalog_path=args.catalog,
                     readiness_path=args.readiness,

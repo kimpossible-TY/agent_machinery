@@ -1,6 +1,6 @@
 """Deep multi-pass code review strategy (`code-review-deep`)."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import sys
@@ -9,12 +9,20 @@ from typing import Callable
 from ..config import RunnerConfig
 from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint
 from ..preflight import review_evidence_lines
+from ..review_locations import has_actionable_findings
 from .. import review_capture, store
 
 def _pkg():
     return sys.modules[__package__]
 
 _FINDERS = ("finder1", "finder2")
+
+
+def _normalize_review_verdict(result):
+    report = result.structured_output or {}
+    if result.status == "ok" and report.get("verdict") == "pass" and has_actionable_findings(report):
+        return replace(result, structured_output={**report, "verdict": "fail"})
+    return result
 
 
 @dataclass(frozen=True)
@@ -268,6 +276,7 @@ def _run_code_review_deep(
         needs_retry = False
         failed_finder = None
         for fkey, att, (st, fn, res) in raw_outcomes:
+            res = _normalize_review_verdict(res)
             cand = candidates[fkey]
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res,
                                                                review=prepared.binding))
@@ -399,6 +408,7 @@ def _run_code_review_deep(
     ])
     synth_prompt = "\n".join(synth_lines)
     st, fn, res = _pkg()._run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
+    res = _normalize_review_verdict(res)
     attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res,
                                                        review=prepared.binding))
 

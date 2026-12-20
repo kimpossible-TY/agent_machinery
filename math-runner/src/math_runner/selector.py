@@ -192,6 +192,7 @@ def build_math_selector_input(
     has_authoring_prompt: bool,
     requested_profile: str | None = None,
     blocked_quota_groups: list[str] | None = None,
+    raw_task_id: bool = False,
 ) -> dict:
     mode = str(scope.get("mode") or "section")
     sub_ids = [str(s) for s in (scope.get("subsection_ids") or []) if s]
@@ -295,9 +296,10 @@ def build_math_selector_input(
     fp = hashlib.sha256(
         json.dumps(fingerprint_source, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogateescape")
     ).hexdigest()[:12]
-    stem = escape_id_text(Path(target_file).stem.replace(" ", "_")) or "typst"
+    stem = Path(target_file).stem.replace(" ", "_") or "typst"
+    task_id = f"math-runner:{stem}:{fp}"
     return {
-        "task_id": f"math-runner:{stem}:{fp}",
+        "task_id": task_id if raw_task_id else escape_id_text(task_id),
         **task_body,
     }
 
@@ -704,6 +706,8 @@ def resolve_routing_candidates(
             has_authoring_prompt=has_authoring_prompt,
             requested_profile=profile_id,
             blocked_quota_groups=sorted(blocked_quota_groups or []),
+            # The Selector normalizes the wire ID before binding it in SQLite.
+            raw_task_id=True,
         )
         sel_input_path = run_dir / "selector-input.json"
         try:
@@ -741,12 +745,14 @@ def resolve_routing_candidates(
         s_status = sel_out.get("status")
         if s_status == "error":
             return {"status": "error", "error": "selector_error", "selector_raw": sel_out}
+        selector_task_id = sel_out.get("task_id")
         deadlines = sel_out.get("quota_resets", [])
         if s_status == "assigned":
             raw_cands = [sel_out["selection"], *sel_out.get("fallbacks", [])]
             candidates = [_normalize_profile_entry(c) for c in raw_cands]
             deferred = [_normalize_profile_entry(c) for c in sel_out.get("deferred_fallbacks", [])]
-            assignment = {"task": sel_input, "assessment": dict(sel_out.get("assessment") or {})}
+            assignment = {"task": {**sel_input, "task_id": selector_task_id},
+                          "assessment": dict(sel_out.get("assessment") or {})}
             if profile_id:
                 # The Selector authorized these specific non-paid peers when the
                 # operator selected the primary. Preserve the original tier floor.
@@ -756,7 +762,7 @@ def resolve_routing_candidates(
             return {
                 "status": "assigned",
                 "routing_mode": "selector",
-                "selector_task_id": sel_input["task_id"],
+                "selector_task_id": selector_task_id,
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "dispatch_assignment": assignment,
                 "deferred_candidates": deferred,
@@ -787,7 +793,7 @@ def resolve_routing_candidates(
                     return {
                         **fallback,
                         "routing_mode": "selector_fallback",
-                        "selector_task_id": sel_input["task_id"],
+                        "selector_task_id": selector_task_id,
                         "explicit_effort": explicit_effort,
                         "selector_raw": sel_out,
                         "selector_fallback_reason": s_status,
@@ -796,7 +802,7 @@ def resolve_routing_candidates(
                     return {
                         **fallback,
                         "routing_mode": "selector_fallback",
-                        "selector_task_id": sel_input["task_id"],
+                        "selector_task_id": selector_task_id,
                         "selector_raw": sel_out,
                         "selector_fallback_reason": s_status,
                     }
@@ -809,7 +815,7 @@ def resolve_routing_candidates(
                 "pause_reason": s_status,
                 "question": _format_selector_question(sel_out, s_status),
                 "routing_mode": "selector",
-                "selector_task_id": sel_input["task_id"],
+                "selector_task_id": selector_task_id,
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "selector_raw": sel_out,
             }
@@ -819,7 +825,7 @@ def resolve_routing_candidates(
             return {
                 "status": "paused_quota",
                 "routing_mode": "selector",
-                "selector_task_id": sel_input["task_id"],
+                "selector_task_id": selector_task_id,
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "resume_after": min(deadlines),
                 "selector_raw": sel_out,

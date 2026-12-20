@@ -97,6 +97,38 @@ class PlanBridgeTests(unittest.TestCase):
             self.assertTrue(set(ids).issubset(kept_ids))
         self.assertIn("opencode-ember", cat["routing_preferences"]["implementation"])
 
+    def test_catalog_projection_drops_unavailable_verifier_pools(self):
+        sys.path.insert(0, str(EVAL_ROOT.parent / "model-selector/src"))
+        self.addCleanup(sys.path.pop, 0)
+        from model_selector.catalog_schema import validate_catalog
+
+        source = EVAL_ROOT.parent / "model-selector/config/catalog.local.json"
+        raw = json.loads(source.read_text())
+        raw["routing_preferences"].update({
+            "desktop": [next(p["id"] for p in raw["profiles"] if p["executor"] == "agy")],
+            "local": ["opencode-ember"],
+            "code-reviewer": ["opencode-ember"],
+        })
+        raw["verifier_routes"] = {
+            "desktop": {"code-review-deep": {"default": "desktop"}},
+            "code-reviewer": {
+                "code-review-deep": {"default": "local", "math": "desktop"},
+                "code-review-deep.finder1": {"default": "desktop", "math": "local"},
+                "code-review-deep.finder2": {"default": "desktop"},
+            },
+        }
+        validate_catalog(raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog_path = Path(tmp) / "catalog.json"
+            catalog_path.write_text(json.dumps(raw))
+            catalog, _, _ = build_catalog_from_local(catalog_path=catalog_path)
+        validate_catalog(catalog)
+        self.assertNotIn("desktop", catalog["routing_preferences"])
+        self.assertEqual(catalog["verifier_routes"], {"code-reviewer": {
+            "code-review-deep": {"default": "local"},
+            "code-review-deep.finder1": {"default": "code-reviewer", "math": "local"},
+        }})
+
     def test_overlay_preserves_operator_cooldown_and_excludes_run_ids(self):
         sys.path.insert(0, str(EVAL_ROOT.parent / "model-selector/src"))
         self.addCleanup(sys.path.pop, 0)
@@ -260,6 +292,36 @@ class CompareResultsTests(unittest.TestCase):
             (adir / "omb-harbor-summary.json").write_text(
                 json.dumps(omb_summary), encoding="utf-8"
             )
+
+    def test_early_failures_are_grouped_by_configured_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            for arm in ("fixed", "routed"):
+                target = job / arm / "result.json"
+                target.parent.mkdir()
+                target.write_text(json.dumps({
+                    "task_name": "same_task", "config": {"agent": {"kwargs": {"arm": arm}}},
+                    "agent_info": {"name": "omb-runner", "model_info": {"name": "same_model"}},
+                    "exception_info": {"exception_type": "SetupError"},
+                }))
+            records = compare_results.load_trial_records(job)
+            rows = compare_results.summarize_by_arm(records)
+            self.assertEqual([(r["arm"], r["tasks"], r["pass_rate"]) for r in rows],
+                             [("omb-runner:fixed", 1, 0.0), ("omb-runner:routed", 1, 0.0)])
+            pair = ("omb-runner:fixed", "omb-runner:routed")
+            self.assertEqual(compare_results.compute_paired_discordant(records, *pair)["both_fail"], 1)
+
+    def test_duplicate_trials_are_rejected_in_both_aggregations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            for index, reward in enumerate((0.0, 1.0)):
+                self._write_trial(job, f"retry-{index}", task_name="same_task", agent_name="omb-runner",
+                                  model_name="same_model", reward=reward, omb_summary={"arm": "fixed"})
+            records = compare_results.load_trial_records(job)
+            with self.assertRaisesRegex(ValueError, "duplicate benchmark sample"):
+                compare_results.format_markdown_report(records)
+            with self.assertRaisesRegex(ValueError, "duplicate benchmark sample"):
+                compare_results.compute_paired_discordant(records, "omb-runner:fixed", "omb-runner:routed")
 
     def test_summary_and_paired_discordant(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

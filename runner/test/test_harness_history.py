@@ -142,6 +142,26 @@ class HistoricalCapture(unittest.TestCase):
         self.assertEqual(runs[0]["quality"]["cohort"], "conflict")
         self.assertIsNone(runs[0]["attempts"][1]["transition_seq"])
 
+    def test_deliver_gate_history_binds_publication_after_pause_to_same_candidate(self):
+        self.ready()
+        self.step("GATING", current_sha=A)
+        gate = dict(passed=True, checks={"repo_status": {"dirty": False, "head": A}})
+        self.step("DELIVER_PUBLISH", store.AttemptRecord("gate", 1, "ok", 110, 110,
+                                                       exit_code=0, result_json=gate))
+        self.step("PAUSED_APPROVAL")
+        self.step("DELIVER_PUBLISH")
+        published = dict(status="published", candidate_sha=A, github_status="success")
+        self.step("DONE", store.AttemptRecord("deliver_publish", 1, "ok", 110, 110,
+                                             exit_code=0, result_json=published))
+        self.make_old()
+        _, runs, _ = self.publish()
+        self.assertEqual(runs[0]["quality"]["gate_evidence"], "matched_clean")
+        self.assertNotIn("done_without_gate_proof", runs[0]["quality"]["issues"])
+        self.conn.execute("UPDATE step_attempts SET result_json=? WHERE step_name='deliver_publish'",
+                          (json.dumps({**published, "candidate_sha": B}),))
+        _, runs, _ = self.publish()
+        self.assertIn("done_without_gate_proof", runs[0]["quality"]["issues"])
+
     def test_gate_requires_exact_head_clean_state_and_direct_pass(self):
         self.ready()
         self.step("GATING")

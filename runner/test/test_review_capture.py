@@ -141,6 +141,18 @@ class CaptureTest(unittest.TestCase):
     def rows(self, sql, *args):
         return [tuple(r) for r in self.conn.execute(sql, args)]
 
+    def test_review_patch_reproduces_with_global_no_prefix(self):
+        config = self.root / "review.gitconfig"
+        config.write_text("[diff]\n    noprefix = true\n    context = 1\n    mnemonicPrefix = true\n")
+        def analyze_without_global(request, timeout):
+            # Match the environment of the isolated observer process.
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}):
+                return analyze(request, timeout)
+        self.worker.side_effect = analyze_without_global
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            self.verify(self.start("no-prefix"))
+        self.assertEqual(self.latest()["snapshot_matched"], 1)
+
     def test_complete_input_precedes_calls_and_original_findings_survive_truncated_attempt(self):
         self.findings = [*FINDINGS, FINDINGS[0], "BLOCKER: " + "x" * 70000 + " lib/helper.py:999"]
         end = self.verify(self.start("complete"))

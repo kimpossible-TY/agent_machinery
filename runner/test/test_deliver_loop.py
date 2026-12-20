@@ -4,13 +4,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import deliver, state_machine, store
+from omb_runner import deliver, evolution, state_machine, store
 from omb_runner.cli import main as runner_main
 from omb_runner.config import RunnerConfig
 
@@ -177,12 +178,10 @@ class FakeGitHubFixture:
         if endpoint.startswith(f"repos/{self.repository}/commits/") and endpoint.endswith("/statuses?per_page=100"):
             sha = endpoint.split("/")[-2]
             return [s for s in reversed(self.statuses) if s["sha"] == sha]
+        if endpoint == f"repos/{self.repository}/pulls/{self.pr}/merge":
+            self.merged_calls.append(args)
         raise AssertionError(f"unexpected github_api endpoint: {endpoint}")
 
-    def fake_github_pr_merge(self, repository: str, pr: int, *, method: str, match_head_commit: str, timeout: int = 60):
-        rec = {"repository": repository, "pr": pr, "method": method, "match_head_commit": match_head_commit}
-        self.merged_calls.append(rec)
-        return {"merged": True, "method": method, "match_head_commit": match_head_commit}
 
 
 def _mock_codex_script(mode_file: Path, env_dump: Path) -> str:
@@ -222,7 +221,17 @@ if is_finder or is_synth:
         print("HTTP 429 rate limit exceeded, retry after 5s", file=sys.stderr)
         sys.exit(1)
     app_text = Path("app.py").read_text(encoding="utf-8")
-    if cfg.get("fail_until_fixed") and "return 42" not in app_text:
+    if cfg.get("contradictory_review"):
+        payload = {{
+            "role": "code-reviewer",
+            "verdict": "pass",
+            "findings": ["1. SHOULD-FIX [return-value]: app.py:2 incorrect value"],
+            "checked_sha": sha,
+            "evidence": ["app.py"],
+            "unverified_items": [],
+            "next_action": None,
+        }}
+    elif cfg.get("fail_until_fixed") and "return 42" not in app_text:
         payload = {{
             "role": "code-reviewer",
             "verdict": "fail",
@@ -278,6 +287,28 @@ class DeliverLoopTests(unittest.TestCase):
     def setUp(self):
         # Exercise the real target checks with GitHub URLs. Keep all git transport local.
         self.enterContext(patch.dict(os.environ, {"OMB_MAX_PARALLEL_VERIFIERS": "1", "OMB_IGNORE_HOST_ENV": "1"}))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+        tools = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Exercise the launcher boundary with a local Docker protocol double.
+        # These repository fixtures contain only trusted test code.
+        _write_exec(tools / "docker", """
+import os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "run" and args[args.index("--network") + 1] == "none"
+assert "--pull=never" in args
+assert "--read-only" in args and args[args.index("--cap-drop") + 1] == "ALL"
+assert args[args.index("--security-opt") + 1] == "no-new-privileges"
+mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
+assert mounts == [f"type=bind,src={Path.cwd()},dst=/candidate,readonly"], mounts
+assert Path(".git").is_dir() and not Path(".git/objects/info/alternates").exists()
+assert not Path(".git/config").read_text().count("[remote")
+assert "omb-runner-deliver-prepush:20261201" in args
+env = {"PATH": os.environ["PATH"]}
+env.update(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
+sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], env=env).returncode)
+""")
+        self.enterContext(patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}))
         self.origins = {}
         def local_transport(repo, *args, **kwargs):
             translated = [self.origins.get(arg, arg) for arg in args]
@@ -310,7 +341,6 @@ class DeliverLoopTests(unittest.TestCase):
         cli = _write_exec(root / "codex", _mock_codex_script(modes, self.calls))
         self.enterContext(patch.dict(os.environ, {"OMB_CODEX_BIN": cli}))
         self.api = self.enterContext(patch.object(deliver, "github_api", side_effect=gh.fake_github_api))
-        self.enterContext(patch.object(deliver, "github_pr_merge", side_effect=gh.fake_github_pr_merge))
         self.opts = ["--state-dir", str(state), "--db", str(self.db)]
         self.args = [*self.opts, "deliver", "--pr", "14", "--github-repo", gh.repository,
                      "--origin-url", str(gh.bare), "--catalog", str(cat), "--readiness", str(ready)]
@@ -405,6 +435,37 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(self._run_cli([*self.opts, "resume", "--run-id", out["run_id"]])[0], 0)
         self.assertEqual(len(gh.statuses), 2)
 
+    def test_actionable_findings_override_pass_in_finders_and_synth(self):
+        gh = self._fixture(contradictory_review=True)
+        code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertFalse(out["gate_summary"]["passed"])
+        self.assertEqual(state_machine._classify_fix_loop_failures(out["gate_summary"]["failures"]), "light")
+        self.assertTrue(all(s["state"] == "failure" for s in gh.statuses))
+        with closing(store.connect(self.db)) as conn:
+            attempts = {a["step_name"].rsplit(":", 1)[-1]: a["result"]
+                        for a in store.list_step_attempts(conn, out["run_id"])
+                        if a["step_name"].startswith("verify:code-reviewer:")}
+        self.assertEqual(attempts.keys(), {"finder1", "finder2", "synth"})
+        for result in attempts.values():
+            self.assertEqual(result["verdict"], "fail")
+            self.assertEqual(evolution.extract_review_defects(result["findings"]), ["return-value"])
+
+    def test_publication_rejects_persisted_pass_with_actionable_finding(self):
+        gh = self._fixture()
+        publish = deliver.publish_gate_result
+
+        def previously_saved_report(config, state_dir, run, ctx, *, desired_state):
+            for reports in (ctx["verification_results"], ctx["gate_summary"]["checks"]["verifying"]):
+                reports["code-reviewer"]["findings"] = ["* BLOCKER [return-value]: app.py:2 incorrect value"]
+            return publish(config, state_dir, run, ctx, desired_state=desired_state)
+
+        with patch.object(deliver, "publish_gate_result", side_effect=previously_saved_report):
+            code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertEqual(out["deliver_error"], "incomplete_deep_review_evidence")
+        self.assertFalse(gh.statuses or gh.merged_calls)
+
     def test_changed_merge_ref_after_first_status_blocks_head_and_merge(self):
         gh = self._fixture()
         def moved(endpoint, *args, **kwargs):
@@ -489,15 +550,11 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(gh.head_sha(), before)
         self.assertFalse(gh.merged_calls)
 
-    def test_only_matching_github_origins_and_valid_merge_receipts_are_accepted(self):
+    def test_only_matching_github_origins_are_accepted(self):
         for value in ("https://token@github.com/owner/demo.git", "file:///tmp/other",
                       "https://github.com/other/demo", "git@github.com:owner/..", "--upload-pack=bad"):
             with self.assertRaises(deliver.DeliverError):
                 deliver.resolve_target_repository(github_repo="owner/demo", origin_url=value)
-        for response in ({"merged": False, "sha": "b" * 40}, {"merged": True}):
-            with patch.object(deliver, "github_api", return_value=response):
-                with self.assertRaises(deliver.DeliverError):
-                    deliver.github_pr_merge("owner/demo", 14, method="merge", match_head_commit="a" * 40)
 
     def test_unrelated_worktree_and_symlinks_are_never_removed(self):
         gh = self._fixture()
@@ -509,52 +566,155 @@ class DeliverLoopTests(unittest.TestCase):
                 deliver._remove_worktree_dir(gh.bare, target)
             self.assertTrue(original.is_file())
 
-    def test_deliver_clean_pass_publishes_both_shas_and_auto_merge(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            gh = FakeGitHubFixture(root)
-            cat, readiness = _write_catalog(root / "catalog.json")
-            mode_file = root / "mode.json"
-            mode_file.write_text(json.dumps({"fail_until_fixed": False}), encoding="utf-8")
-            env_dump = root / "env.json"
-            mock_codex = _write_exec(root / "mock-codex", _mock_codex_script(mode_file, env_dump))
-            state_dir = root / "state"
-            db_path = state_dir / "runner.sqlite3"
+    def test_auto_merge_fails_closed_after_publishing_exact_candidate_statuses(self):
+        gh = self._fixture()
+        code, out = self._run_cli([*self.args, "--auto-merge", "squash", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertTrue(out["gate_summary"]["passed"])
+        self.assertEqual(out["deliver_error"], "auto_merge_base_binding_unavailable")
+        self.assertEqual(out["deliver_publication"]["github_status"], "success")
+        self.assertFalse(out["deliver_publication"]["merged"])
+        identity = out["merge_candidate"]
+        self.assertEqual([s["sha"] for s in gh.statuses], [identity["candidate_sha"], identity["head_sha"]])
+        self.assertFalse(gh.merged_calls)
+        with closing(store.connect(self.db)) as conn:
+            result = store.list_step_attempts(conn, out["run_id"])[-1]["result"]
+        self.assertEqual(result["reason"], "auto_merge_base_binding_unavailable")
 
-            with patch.object(deliver, "github_api", side_effect=gh.fake_github_api), \
-                 patch.object(deliver, "github_pr_merge", side_effect=gh.fake_github_pr_merge), \
-                 patch.dict(os.environ, {"OMB_CODEX_BIN": mock_codex, "GH_TOKEN": "ghp_secret1", "GITHUB_TOKEN": "ghp_secret2"}):
-                code, out = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(state_dir),
-                    "deliver", "--pr", "14",
-                    "--github-repo", gh.repository,
-                    "--origin-url", str(gh.bare),
-                    "--catalog", str(cat),
-                    "--readiness", str(readiness),
-                    "--auto-merge", "squash",
-                    "--authorize",
-                ])
+    def test_publication_rechecks_base_between_status_posts(self):
+        gh = self._fixture()
+        def move_after_first_post(endpoint, *args, **kwargs):
+            result = gh.fake_github_api(endpoint, *args, **kwargs)
+            if endpoint.startswith(f"repos/{gh.repository}/statuses/") and len(gh.statuses) == 1:
+                gh.advance_main()
+            return result
+        self.api.side_effect = move_after_first_post
+        code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertEqual([s["sha"] for s in gh.statuses], [out["merge_candidate"]["candidate_sha"]])
 
-            self.assertEqual(code, 0, out)
-            self.assertEqual(out["state"], "DONE")
-            self.assertEqual(out["retry_count"], 0)
-            pub = out["deliver_publication"]
-            self.assertEqual(pub["github_status"], "success")
-            self.assertTrue(pub["merged"])
-            self.assertEqual(pub["merge_method"], "squash")
-            self.assertEqual(len(gh.statuses), 2)
-            self.assertEqual([s["sha"] for s in gh.statuses], [out["merge_candidate"]["candidate_sha"], out["merge_candidate"]["head_sha"]])
-            self.assertEqual(len(gh.merged_calls), 1)
-            self.assertEqual(gh.merged_calls[0]["match_head_commit"], out["merge_candidate"]["head_sha"])
-            # Worktrees cleaned up on terminal state
-            self.assertFalse((state_dir / "deliver" / out["run_id"] / "candidate-ro").exists())
-            # Credential masking verified in verifier subprocesses
-            env_records = json.loads(env_dump.read_text())
-            self.assertTrue(env_records)
-            for rec in env_records:
-                self.assertIsNone(rec["GH_TOKEN"])
-                self.assertIsNone(rec["GITHUB_TOKEN"])
-                self.assertTrue(rec["GH_CONFIG_DIR"].endswith("empty-gh-config"))
+    def test_failed_container_start_leaves_repair_unpushed(self):
+        gh = self._fixture(fail_until_fixed=True)
+        remote_head = gh.head_sha()
+        failed_commands = []
+        real_command = deliver.integrations.run_verification_command
+
+        def fail_container(command, **options):
+            if command.startswith("docker run "):
+                failed_commands.append(command)
+                return 125, False
+            return real_command(command, **options)
+
+        with (patch.object(deliver.integrations, "run_verification_command", side_effect=fail_container),
+              patch.object(subprocess, "run", wraps=subprocess.run) as commands):
+            code, out = self._run_cli([*self.args, "--max-retries", "1", "--authorize"])
+        self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+        self.assertEqual(gh.head_sha(), remote_head)
+        self.assertTrue(failed_commands)
+        for command in failed_commands:
+            argv = shlex.split(command)
+            name = argv[argv.index("--name") + 1]
+            self.assertTrue(any(call.args[0] == ["docker", "rm", "-f", name]
+                                for call in commands.call_args_list))
+        self.assertIn("deliver_prepush_test_failed", str(out["gate_summary"]["failures"]))
+
+    def test_resumed_publication_recovers_only_the_exact_closed_pr_receipt(self):
+        self._assert_merge_reconciliation(wrong_base=False)
+
+    def test_resumed_publication_rejects_identical_tree_on_a_different_base(self):
+        self._assert_merge_reconciliation(wrong_base=True)
+
+    def _assert_merge_reconciliation(self, *, wrong_base):
+        gh = self._fixture()
+        pull_endpoint = f"repos/{gh.repository}/pulls/{gh.pr}"
+        def disconnect(endpoint, *args, **kwargs):
+            if endpoint == pull_endpoint and len(gh.statuses) == 2:
+                raise deliver.GitHubTransportError("response lost")
+            return gh.fake_github_api(endpoint, *args, **kwargs)
+        self.api.side_effect = disconnect
+        code, paused = self._run_cli([*self.args, "--auto-merge", "squash", "--authorize"])
+        self.assertEqual((code, paused["pause_reason"]), (11, "publication_uncertain"), paused)
+        pull = gh.fake_github_api(pull_endpoint)
+        _git(gh.seed, "checkout", "main")
+        if wrong_base:
+            _git(gh.seed, "commit", "--allow-empty", "-qm", "advance main without changing its tree")
+        _git(gh.seed, "merge", "--squash", "feature/pr14")
+        _git(gh.seed, "commit", "-qm", "squash PR 14")
+        _git(gh.seed, "push", "origin", "main")
+        merged = gh.base_sha()
+
+        self.api.side_effect = lambda endpoint, *args, **kwargs: (
+            {**pull, "state": "closed", "merged": True, "merge_commit_sha": merged}
+            if endpoint == pull_endpoint else gh.fake_github_api(endpoint, *args, **kwargs))
+        code, out = self._approve(paused)
+        if wrong_base:
+            self.assertEqual((code, out["state"]), (1, "BLOCKED"), out)
+            self.assertIn("lineage", out["deliver_error"])
+        else:
+            self.assertEqual((code, out["state"]), (0, "DONE"), out)
+            self.assertEqual(out["deliver_publication"]["merged_sha"], merged)
+        self.assertEqual(len(gh.statuses), 2)
+        self.assertFalse(gh.merged_calls)
+
+    def test_base_sync_recovers_push_interrupted_before_candidate_checkpoint(self):
+        gh = self._fixture()
+        original = gh.head_sha()
+        base = gh.advance_main()
+        push = deliver._push_commit_to_pr_branch
+        def interrupt(*args, **kwargs):
+            push(*args, **kwargs)
+            raise KeyboardInterrupt
+        with patch.object(deliver, "_push_commit_to_pr_branch", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._run_cli([*self.args, "--run-id", "base-sync-interrupted", "--authorize"])
+        pushed = gh.head_sha()
+        self.assertNotEqual(pushed, original)
+        with closing(store.connect(self.db)) as conn:
+            run = store.load_run(conn, "base-sync-interrupted")
+            self.assertEqual(run["context"]["deliver_base_sync"]["new_head"], pushed)
+        with patch.object(deliver, "_push_commit_to_pr_branch") as repeated:
+            code, out = self._run_cli([*self.opts, "resume", "--run-id", "base-sync-interrupted"])
+        repeated.assert_not_called()
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+        self.assertEqual(out["merge_candidate"]["head_sha"], pushed)
+        self.assertEqual(out["merge_candidate"]["base_sha"], base)
+
+    def test_repair_replaces_candidate_with_ignored_artifacts(self):
+        gh = self._fixture(fail_until_fixed=True)
+        (gh.seed / ".gitignore").write_text("build/\n")
+        _git(gh.seed, "add", ".gitignore")
+        _git(gh.seed, "commit", "-qm", "ignore build output")
+        _git(gh.seed, "push", "origin", "HEAD:feature/pr14")
+        original = deliver.candidate_drift
+
+        def write_build_output(ctx):
+            candidate = Path(ctx["deliver_candidate_worktree"])
+            (candidate / "build").mkdir(exist_ok=True)
+            (candidate / "build/cache").write_text("generated")
+            return original(ctx)
+
+        with patch.object(deliver, "candidate_drift", side_effect=write_build_output):
+            code, out = self._run_cli([*self.args, "--run-id", "ignored-artifacts", "--authorize"])
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+        self.assertEqual(out["retry_count"], 1)
+
+    def test_repair_approval_covers_gate_execution_modules(self):
+        gh = self._fixture()
+        previous = gh.head_sha()
+        paths = [f"runner/src/omb_runner/{name}" for name in (
+            "state_machine.py", "integrations.py", "merge_gui.py", "verifiers/code_test.py")]
+        for name in paths:
+            path = gh.seed / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# repair")
+        _git(gh.seed, "add", "--", *paths)
+        _git(gh.seed, "commit", "-qm", "modify gate")
+        head = _git(gh.seed, "rev-parse", "HEAD")
+        check = deliver.check_control_plane_changes(gh.seed, previous, head, [], None)
+        self.assertEqual(set(check["paths"]), set(paths))
+        self.assertTrue(check["requires_approval"])
+        grant = {"approved": True, "sha": head, "paths": check["paths"], "fingerprint": check["fingerprint"]}
+        self.assertFalse(deliver.check_control_plane_changes(gh.seed, previous, head, [], grant)["requires_approval"])
 
     def test_deliver_deep_review_fail_triggers_internal_fix_loop_push_reverify_and_records_friction(self):
         with tempfile.TemporaryDirectory() as td:

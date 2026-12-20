@@ -67,6 +67,34 @@ class CodeTestIsolatedTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_deliver_isolated_test_executes_configured_command(self):
+        from omb_runner.adapters.base import CliResult
+        from omb_runner.config import RunnerConfig
+        from omb_runner import verifiers
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            config = RunnerConfig(state_dir=root / "state")
+            ctx = {"deliver_mode": True, "task_snapshot": {"goal": "check isolated tests",
+                   "acceptance": [], "write_paths": ["."]}, "review_base_sha": sha}
+            run = {"run_id": "deliver-code-tester", "repo_root": str(repo), "task_id": "test",
+                   "base_sha": sha, "current_sha": sha, "context": ctx}
+            spec = {"role": "code-tester", "test_commands": [f'test "$OMB_DIFF_BASE" = {sha} && echo ran']}
+            result = {"verdict": "pass", "findings": [], "checked_sha": sha,
+                      "evidence": [], "unverified_items": []}
+            with patch.object(verifiers, "run_cli", return_value=CliResult("ok", 0, None, result, "", "", None, 10)):
+                verifiers._run_code_test_isolated(
+                    None, config, run, ctx, spec,
+                    pick_candidate_fn=lambda *_: {"id": "fixture", "executor": "codex",
+                                                  "model": "fixture", "quota_group": "fixture"},
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 1000,
+                )
+            verified = ctx["verification_results"]["code-tester"]
+            self.assertEqual(verified["verdict"], "pass", verified)
+            command_log = next(Path(p) for p in verified["evidence"] if "-cmd-" in p)
+            self.assertEqual(command_log.read_text().strip(), "ran")
+
     def test_explicit_ignored_input_covers_excluded_cache(self):
         from omb_runner.verifiers.common import ignored_snapshot
         with tempfile.TemporaryDirectory() as directory:

@@ -9,6 +9,7 @@ from ..opencode_stream import (
     _is_diagnostic_event,
     _object,
     classify_single_envelope,
+    decode_event_line,
     parse_envelope_output,
     worker_output,
 )
@@ -131,15 +132,12 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
             if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
-            if not line.strip():
-                continue
             try:
-                event = json.loads(line)
+                event = decode_event_line(line)
             except (ValueError, UnicodeError, RecursionError):
                 invalid_stream = True
                 continue
-            if not isinstance(event, dict):
-                invalid_stream = True
+            if event is None:
                 continue
             kind, sid = event.get("type"), extract_session_id_from_obj(event)
             diagnostic = _is_diagnostic_event(event, failed=failed)

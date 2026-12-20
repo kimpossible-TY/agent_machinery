@@ -25,11 +25,16 @@ work. Each repository sync creates a new detached worktree. It transfers local
 commits, staged and working changes, and Git-visible untracked files. Review
 the inputs first. Ignored files are excluded; unsupported inputs and snapshot
 mismatches fail the sync. Inspect remote changes before removing a worktree.
-Staged plans live under `~/.cache/omb-staged` for resumption.
+Staged plans and explicit local `--catalog`, `--readiness`, and `--decision-file`
+inputs live under `~/.cache/omb-staged` for resumption.
 
 `pull-mirror` copies a private SQLite backup and GUI evidence to
 `~/.local/state/omb-vm/mirror` without starting a stopped VM. Protect this
-directory like the original state. A mirror is a snapshot and can be stale.
+directory like the original state. The mirror is bound to its GCP project, zone,
+and instance. After switching targets, automatic dispatch uses the new mirror
+once a snapshot has been pulled successfully. Imports are limited to 2 GiB
+of compressed input, 2 GiB of file contents, and 100,000 archive entries.
+A failed final mirror refresh preserves the remote Runner exit code.
 The standalone GUI gate can check external signed results if
 `OMB_RUNNER_REMOTE_MIRROR_DIR` is set explicitly. It uses local allowed
 signers and the trusted base contract. Runner-origin GUI proofs require the

@@ -58,6 +58,7 @@ from .catalog_schema import (
     write_json_atomic,
 )
 from .route_binding import _candidate_route, _reusable_resume_session, _retain_matching_sessions
+from .review_locations import finding_label
 from .verifiers.egm_docs import pending_egm_steps
 
 
@@ -84,18 +85,6 @@ ESCALATE_FROM_RETRY = 2  # from the 2nd gate-failure retry, prefer a stronger ex
 LIGHT_FIX_MAX_SHOULD_FIX = 2  # <= 2 SHOULD_FIX (with 0 BLOCKER) qualifies for lightweight fix routing
 LIGHT_FIX_TARGET_TIER = 2  # Tier-2 coding worker target when downgrading mechanical/light Tier-3 fixes
 
-_BLOCKER_FINDING_RE = re.compile(
-    r"^\s*(?:\[\s*)?(?:BLOCKER|CRITICAL|MUST[_ -]?FIX)(?:\s*\])?(?:\s*[:\-—]|\b)",
-    re.IGNORECASE,
-)
-_SHOULD_FIX_FINDING_RE = re.compile(
-    r"^\s*(?:\[\s*)?SHOULD[_ -]?FIX(?:\s*\])?(?:\s*[:\-—]|\b)",
-    re.IGNORECASE,
-)
-_NIT_FINDING_RE = re.compile(
-    r"^\s*(?:\[\s*)?NIT(?:\s*\])?(?:\s*[:\-—]|\b)",
-    re.IGNORECASE,
-)
 _LIGHT_VERIFICATION_CMD_RE = re.compile(
     r"(?:\blint\b|eslint|prettier|ruff|flake8|black\s+--check|isort\s+--check|"
     r"check-dead-assets|check-task-evidence|check-reader-contracts|"
@@ -837,6 +826,7 @@ def start_deliver_run(
     github_repo: str | None = None,
     origin_url: str | None = None,
     base_ref: str = "main",
+    expected_base_sha: str | None = None,
     work_item_id: str | None = None,
     catalog_path: str | None = None,
     readiness_path: str | None = None,
@@ -881,6 +871,9 @@ def start_deliver_run(
         )
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
         raise RunnerError(str(exc)) from exc
+
+    if expected_base_sha is not None and initial["base_sha"] != expected_base_sha:
+        raise RunnerError("run this publisher from a clean checkout at the current GitHub main SHA")
 
     if preview_policy:
         return {
@@ -1566,13 +1559,8 @@ def _finding_severity(finding) -> str:
         text = str(finding.get("title") or finding.get("summary") or finding.get("message") or "")
     else:
         text = str(finding or "")
-    if _BLOCKER_FINDING_RE.search(text):
-        return "blocker"
-    if _SHOULD_FIX_FINDING_RE.search(text):
-        return "should_fix"
-    if _NIT_FINDING_RE.search(text):
-        return "nit"
-    return "unknown"
+    label, _ = finding_label(text)
+    return label.lower()
 
 
 def _classify_fix_loop_failures(failures: list | None) -> str:
@@ -3965,6 +3953,16 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     run_id = run["run_id"]
     ctx = dict(run["context"])
     attempt = store.next_attempt_number(conn, run_id, "deliver_sync")
+
+    def checkpoint_base_sync(intent, confirmed_head):
+        if intent is None:
+            ctx.pop("deliver_base_sync", None)
+        else:
+            ctx["deliver_base_sync"] = intent
+        if confirmed_head is not None:
+            ctx["deliver_current_head_sha"] = confirmed_head
+        store.record_deliver_base_sync(conn, run_id, ctx)
+
     try:
         sync_res = deliver.sync_candidate(
             config,
@@ -3979,6 +3977,8 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             authorized=bool(run["authorized"]),
             expected_ref=ctx["deliver_head_ref"],
             expected_head=ctx["deliver_current_head_sha"],
+            pending_sync=ctx.get("deliver_base_sync"),
+            checkpoint_sync=checkpoint_base_sync,
             expected_base=run["base_sha"] if ctx.get("deliver_no_fix") or not ctx.get("max_base_resyncs") else None,
         )
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -4197,11 +4197,14 @@ def _handle_deliver_publish(conn, config: RunnerConfig, run: dict, now_fn) -> di
             now=finished,
         )
 
+    reason = pub_res.get("reason") or "deliver_publish_blocked"
+    ctx["deliver_error"] = reason
+    ctx["deliver_publication"] = pub_res
     return store.commit_step(
         conn,
         run_id,
         next_state="BLOCKED",
-        reason=pub_res.get("reason") or "deliver_publish_blocked",
+        reason=reason,
         context=ctx,
         attempt_record=store.AttemptRecord(
             step_name="deliver_publish", attempt=attempt, executor="omb-runner",

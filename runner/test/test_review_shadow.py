@@ -35,6 +35,13 @@ class LocationTests(unittest.TestCase):
         self.assertEqual(resolver.parse("BLOCKER: app.py:4")[:2], ("BLOCKER", "ambiguous"))
         self.assertEqual(resolver.parse("unstructured: missing.typ")[:2], ("UNKNOWN", "not_in_tree"))
 
+    def test_extensionless_and_dotfile_citations_are_attributed(self):
+        resolver = Resolver(["runner/bin/omb-vm", ".gitignore", "docs/README"], None)
+        _, reason, sites = resolver.parse("SHOULD_FIX: runner/bin/omb-vm:10, `.gitignore:53` and `docs/README`")
+        self.assertIsNone(reason)
+        self.assertEqual([(path, line) for path, line, *_ in sites],
+                         [("runner/bin/omb-vm", 10), (".gitignore", 53), ("docs/README", None)])
+
     def test_unknown_tree_does_not_silently_collapse_ambiguous_names(self):
         escaped = r"lib/bad-\xff.py"
         resolver = Resolver([escaped, r"lib/bad-\\xff.py", "lib/reader.py"], None)

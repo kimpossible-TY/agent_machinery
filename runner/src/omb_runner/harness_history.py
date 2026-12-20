@@ -221,12 +221,38 @@ def _attempts(root, run_id, rows, records, steps, links, with_usage):
     return out
 
 
-def _gate(source, state, steps, records, candidate, verified):
+def _final_gate_step(source, steps, records, candidate):
+    if not steps or steps[-1]["state"] != "DONE":
+        return None
+    final = steps[-1]
+    if final["from_state"] == "GATING":
+        return final
+    if source != "omb" or final["from_state"] != "DELIVER_PUBLISH":
+        return None
+    publication = records.get(final["direct_attempt_id"])
+    result = _obj(publication.result_json) if publication else {}
+    if (not publication or publication.step_name != "deliver_publish"
+            or publication.status != "ok" or publication.exit_code != 0
+            or result.get("status") != "published" or result.get("candidate_sha") != candidate
+            or result.get("github_status") not in (None, "success")):
+        return None
+    # A publication may pause and resume. Stop at any other state so a prior
+    # candidate's gate cannot attest a later publication after resync.
+    for step in reversed(steps[:-1]):
+        edge = (step["from_state"], step["state"])
+        if edge == ("GATING", "DELIVER_PUBLISH"):
+            return step
+        if edge not in (("DELIVER_PUBLISH", "PAUSED_APPROVAL"), ("PAUSED_APPROVAL", "DELIVER_PUBLISH")):
+            break
+    return None
+
+
+def _gate(source, state, final_gate, records, candidate, verified):
     if state != "DONE":
         return "not_done"
-    if not steps or (steps[-1]["from_state"], steps[-1]["state"]) != ("GATING", "DONE"):
+    if final_gate is None:
         return "unproven"
-    gate = records.get(steps[-1]["direct_attempt_id"])
+    gate = records.get(final_gate["direct_attempt_id"])
     if (not gate or gate.step_name.split(":")[0] != "gate" or gate.status not in ("ok", "passed")
             or gate.exit_code != 0 or _obj(gate.result_json).get("passed") is not True or not candidate):
         return "unproven"
@@ -301,13 +327,14 @@ def _run(source, key, root, run, events, rows, items, with_usage, now):
     model_attempts = [entry for entry in attempts if entry["log_status"] != "not_applicable"]
     candidate = revision(run["current_sha" if source == "omb" else "current_sha256"])
     verified = capture._sha256(run.get("verified_gate_sha256"))
-    gate = _gate(source, run["state"], steps, records, candidate, verified)
+    gate_step = _final_gate_step(source, steps, records, candidate)
+    gate = _gate(source, run["state"], gate_step, records, candidate, verified)
     if gate == "unproven":
         issues.add("done_without_gate_proof")
     advisory = "not_applicable"
     if source == "omb" and run["state"] == "DONE":
-        final_gate = next((a["gate"] for a in attempts if steps and a["link"] == "direct"
-                           and a["transition_seq"] == steps[-1]["seq"] and steps[-1]["state"] == "DONE"), None)
+        final_gate = next((a["gate"] for a in attempts if gate_step and a["link"] == "direct"
+                           and a["transition_seq"] == gate_step["seq"]), None)
         roles = _obj(final_gate).get("advisory_roles")
         advisory = "not_recorded" if roles is None else "has_unverified" if roles else "none_reported"
     context = _last_context(source, run, ctx, records)

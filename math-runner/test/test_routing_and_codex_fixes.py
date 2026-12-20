@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sqlite3
+from contextlib import closing
 from unittest import mock
 import unittest
 
@@ -1032,6 +1034,27 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             self.assertEqual(resolve({"profiles": [dict(sample, tools=tools)]})["status"], "error")
         legacy = {"profiles": [dict(sample, id=pid) for pid in ("opencode-deepseek", "agy-hydrogen-high")]}
         self.assertEqual(resolve(legacy)["candidates"][0]["id"], "agy-hydrogen-high")
+
+    def test_math_selector_records_the_sqlite_assignment_key_for_escaped_filenames(self):
+        path = self.case_dir / "catalog.json"
+        path.write_text(json.dumps(_sample_catalog()))
+        state = self.case_dir / "selector.sqlite3"
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
+        for target in ("chapter\\notes.typ", os.fsdecode(b"chapter-\xff.typ")):
+            task = build_math_selector_input(target_file=target, scope={}, has_authoring_prompt=False,
+                                             requested_profile="codex-sol")
+            result = resolve_routing_candidates(
+                cfg, run_dir=self.run_dir, target_file=target, scope={}, has_authoring_prompt=False,
+                catalog_path=str(path), profile_id="codex-sol", selector_state_path=str(state), now=1000,
+            )
+            self.assertEqual(result["status"], "assigned", result)
+            key = result["selector_task_id"]
+            self.assertEqual(key, task["task_id"])
+            self.assertEqual(key, result["dispatch_assignment"]["task"]["task_id"])
+            self.assertEqual(key, result["selector_raw"]["task_id"])
+            with closing(sqlite3.connect(state)) as conn:
+                self.assertEqual(conn.execute("SELECT task_id FROM assignments WHERE task_id=?", (key,)).fetchone(),
+                                 (key,))
 
     def test_pinned_paid_profile_requires_verified_availability(self):
         path = self.case_dir / "catalog.json"
