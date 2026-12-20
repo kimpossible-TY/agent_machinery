@@ -13,7 +13,7 @@ if not __package__:
 
 from omb_runner import review_graph as graph
 from omb_runner import repo_profile, review_shadow, review_tokens
-from omb_runner.integrations import REVIEW_DIFF_OPTIONS, review_git_command, review_patch_env
+from omb_runner.integrations import REVIEW_DIFF_METADATA_OPTIONS, REVIEW_DIFF_OPTIONS, review_git_command, review_patch_env
 from omb_runner.catalog_schema import escape_id_text as escape
 from omb_runner.harness_capture import digest, revision
 
@@ -85,12 +85,14 @@ class Snapshot:
                 text[key] = blob.decode("utf-8", "replace")
         return {p: text.get(oid, "") for p, oid in objects.items()}
 
-    def diff(self, base, target, *options):
-        return self.git("diff", *REVIEW_DIFF_OPTIONS, *options, base, target, "--")
+    def diff(self, base, target, *options, diff_options=REVIEW_DIFF_OPTIONS):
+        return self.git("diff", *diff_options, *options, base, target, "--")
 
     def changes(self, base, target):
         result = {}
-        raw = self.diff(base, target, "--no-patch", "--raw", "-z", "--no-abbrev", "--no-renames")
+        raw = self.diff(
+            base, target, "--raw", "-z", "--no-abbrev", "--no-renames", diff_options=REVIEW_DIFF_METADATA_OPTIONS,
+        )
         fields = iter(raw.split(b"\0"))
         for header in fields:
             if not header:
@@ -104,7 +106,10 @@ class Snapshot:
         if len(result) > MAX_FILES:
             raise ValueError("file_limit")
         if {"A", "D"} <= {v["change"] for v in result.values()}:
-            renamed = self.diff(base, target, "--name-status", "-z", "--find-renames", "-l400", "--diff-filter=R")
+            renamed = self.diff(
+                base, target, "--name-status", "-z", "--find-renames", "-l400", "--diff-filter=R",
+                diff_options=REVIEW_DIFF_METADATA_OPTIONS,
+            )
             items = iter(renamed.split(b"\0"))
             for code in items:
                 if code:

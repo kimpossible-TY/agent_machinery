@@ -31,14 +31,15 @@ def generated_review_path(path, run_dir, db_path):
              absolute.name in {member.name for member in sqlite_family(database)}))
 
 
-# Keep verdict and offline observation patches byte-identical across Git configs.
-# Git's --unified also enables patch output alongside --stat or --raw.
-REVIEW_DIFF_OPTIONS = (
+# Share rendering rules across review diffs. Only patch commands request context:
+# --unified also enables patch output, and --no-patch can suppress metadata on older Git.
+REVIEW_DIFF_METADATA_OPTIONS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
     "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
-    "--indent-heuristic", "--unified=3", "--inter-hunk-context=0",
+    "--indent-heuristic", "--inter-hunk-context=0",
     "--find-renames=50%", "-l1000", "--ignore-submodules=none",
 )
+REVIEW_DIFF_OPTIONS = (*REVIEW_DIFF_METADATA_OPTIONS, "--unified=3")
 
 
 def review_patch_env(env=None):

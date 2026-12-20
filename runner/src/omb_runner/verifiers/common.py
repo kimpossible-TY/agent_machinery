@@ -170,14 +170,15 @@ def _capture_diff_bundle(
         raise ValueError("unsafe_review_snapshot")
     if not verify_only:
         log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    def diff_command(*options):
-        return (
-            [*_pkg().integrations.review_git_command(repo), "diff",
-             *_pkg().integrations.REVIEW_DIFF_OPTIONS, *options, effective_base, "--"]
-        )
+
+    metadata_options = _pkg().integrations.REVIEW_DIFF_METADATA_OPTIONS
+    patch_options = _pkg().integrations.REVIEW_DIFF_OPTIONS
+
+    def diff_command(*options, diff_options, base=effective_base):
+        return [*_pkg().integrations.review_git_command(repo), "diff", *diff_options, *options, base, "--"]
 
     def diff(*options):
-        raw = subprocess.check_output(diff_command(*options), env=git_env, timeout=30)
+        raw = subprocess.check_output(diff_command(*options, diff_options=metadata_options), env=git_env, timeout=30)
         # fsdecode (surrogateescape) preserves non-UTF-8 path bytes losslessly.
         return os.fsdecode(raw)
 
@@ -196,22 +197,26 @@ def _capture_diff_bundle(
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
     with _pkg().integrations.review_git_env(repo) as index_env:
         git_env = _pkg().integrations.review_patch_env(index_env)
-        diff_stat = escape_nonutf8_text(diff("--no-patch", "--stat").strip())
+        diff_stat = escape_nonutf8_text(diff("--stat").strip())
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
-        _pkg().integrations.stream_command_stdout(diff_command("--full-index"),
-                                             lambda data: append(decoder.decode(data)), env=git_env)
+        _pkg().integrations.stream_command_stdout(
+            diff_command("--full-index", diff_options=patch_options),
+            lambda data: append(decoder.decode(data)), env=git_env,
+        )
         append(decoder.decode(b"", final=True))
         # Isolated testers also receive the index, including partially staged changes.
-        staged = diff_command("--cached", "--no-renames")
-        staged[-2] = "HEAD"
-        paths = subprocess.check_output(staged[:-2] + ["--name-only", "-z", "HEAD", "--"],
-                                        env=git_env, timeout=30)
+        staged_options = ("--cached", "--no-renames")
+        paths = subprocess.check_output(
+            diff_command(*staged_options, "--name-only", "-z", diff_options=metadata_options, base="HEAD"),
+            env=git_env, timeout=30,
+        )
         if paths:
             names = [os.fsdecode(path) for path in paths.split(b"\0") if path]
             changed_files = list(dict.fromkeys(changed_files + names))
             diff_stat += "\nStaged against HEAD: " + json.dumps(escape_paths(names), ensure_ascii=False)
             append("\n\n=== STAGED AGAINST HEAD ===\n")
             decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+            staged = diff_command(*staged_options, diff_options=patch_options, base="HEAD")
             _pkg().integrations.stream_command_stdout(staged, lambda data: append(decoder.decode(data)), env=git_env)
             append(decoder.decode(b"", final=True))
 
