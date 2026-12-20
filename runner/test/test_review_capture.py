@@ -141,6 +141,14 @@ class CaptureTest(unittest.TestCase):
     def rows(self, sql, *args):
         return [tuple(r) for r in self.conn.execute(sql, args)]
 
+    def test_review_changes_fit_metadata_limit_even_for_larger_patch(self):
+        head = self.commit({"service.py": "old = 2\n" + "# long line\n" * 1024})
+        snapshot = review_worker.Snapshot(self.repo)
+        with patch.object(review_worker, "MAX_BYTES", 4096):
+            changes = snapshot.changes(self.base, head)
+        self.assertEqual(changes["service.py"]["change"], "M")
+        self.assertEqual(changes["renamed.py"]["rename_peer"], "old.py")
+
     def test_review_patch_reproduces_with_global_no_prefix(self):
         config = self.root / "review.gitconfig"
         config.write_text("[diff]\n    noprefix = true\n    context = 1\n    mnemonicPrefix = true\n")

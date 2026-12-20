@@ -460,6 +460,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             patches = list((state_dir / "runs" / "rev-branch" / "logs").glob("code-review-diff-*.patch"))
             self.assertEqual(len(patches), 1)
             expected_patch = str(patches[0])
+            self.assertIn("SERVER_ROW_0449", patches[0].read_text(encoding="utf-8"))
             for step in ("verify:code-reviewer:finder1", "verify:code-reviewer:finder2", "verify:code-reviewer:synth"):
                 prompt = captured_prompts[step]
                 self.assertIn(f"{main_sha}..{c3}", prompt)
@@ -468,6 +469,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 self.assertIn("src/client.js", prompt)
                 self.assertIn("tests/test_e2e.py", prompt)
                 self.assertIn("INLINE DIFF TRUNCATED", prompt)
+                self.assertFalse("SERVER_ROW_0449" in prompt, f"{step} received patch content beyond the excerpt")
 
             # Check S1–S5 specific audit directives
             self.assertIn("503", captured_prompts["verify:code-reviewer:finder1"])

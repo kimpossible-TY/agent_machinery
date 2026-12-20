@@ -32,6 +32,7 @@ def generated_review_path(path, run_dir, db_path):
 
 
 # Keep verdict and offline observation patches byte-identical across Git configs.
+# Git's --unified also enables patch output alongside --stat or --raw.
 REVIEW_DIFF_OPTIONS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
     "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",

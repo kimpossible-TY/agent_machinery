@@ -90,7 +90,8 @@ class Snapshot:
 
     def changes(self, base, target):
         result = {}
-        fields = iter(self.diff(base, target, "--raw", "-z", "--no-abbrev", "--no-renames").split(b"\0"))
+        raw = self.diff(base, target, "--no-patch", "--raw", "-z", "--no-abbrev", "--no-renames")
+        fields = iter(raw.split(b"\0"))
         for header in fields:
             if not header:
                 break

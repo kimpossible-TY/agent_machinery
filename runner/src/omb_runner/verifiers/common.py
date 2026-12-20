@@ -196,7 +196,7 @@ def _capture_diff_bundle(
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
     with _pkg().integrations.review_git_env(repo) as index_env:
         git_env = _pkg().integrations.review_patch_env(index_env)
-        diff_stat = escape_nonutf8_text(diff("--stat").strip())
+        diff_stat = escape_nonutf8_text(diff("--no-patch", "--stat").strip())
         changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
         _pkg().integrations.stream_command_stdout(diff_command("--full-index"),
                                              lambda data: append(decoder.decode(data)), env=git_env)
