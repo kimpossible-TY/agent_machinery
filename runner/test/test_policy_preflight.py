@@ -722,6 +722,7 @@ class PolicyPreflightTests(unittest.TestCase):
     def test_failed_auth_write_cannot_reuse_legacy_same_second_verification(self):
         from omb_runner.readiness_schema import note_auth_failure, restore_verified_profiles, update_readiness
         path = self.root / "legacy.json"
+        path.touch(mode=0o600, exist_ok=False)
         path.write_text(json.dumps(dict(schema_version=1, updated_at=1000, quota_groups={}, profiles={
             "peer": dict(availability="available", verified_at=1000, verified_by="operator"),
         })))
