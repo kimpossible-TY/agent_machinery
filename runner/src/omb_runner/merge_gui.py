@@ -121,8 +121,10 @@ def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=Non
 def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_dir=None, deliver_repo_root=None):
     role = spec["role"]
     sha = identity["candidate_sha"]
-    path = spec.get("acceptance_plan_path") or (profile.get("gui_test") or {}).get("acceptance_plan_path")
-    if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+    gui = profile.get("gui_test") or {}
+    design = spec["strategy"] == "gui-design"
+    path = spec.get("acceptance_plan_path") or gui.get("acceptance_plan_path")
+    if ((design and spec.get("runner_gui_profile")) or not path or Path(path).is_absolute() or ".." in Path(path).parts
             or not re.fullmatch(r"[a-zA-Z0-9_-]+", role)):
         return {"reason": "missing_or_invalid_base_gui_contract"}
     source = tmp / "plan.json"
@@ -156,10 +158,11 @@ def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_d
         default_owner=DEFAULT_GUI_OWNER if spec.get("runner_gui_profile") else role,
         artifact_id=artifact, reports_dir=tmp,
     )
+    modes = {"native_visual", "web_visual"}
+    if not design:
+        modes |= {"native_interaction", "browser_interaction", "headless_interaction"}
     if (error or not contracts or plan.get("target_surface") not in ("browser", "native", "mixed")
-            or not any(c.get("required", True) and c["mode"] in (
-                "native_interaction", "browser_interaction", "headless_interaction", "native_visual", "web_visual"
-            ) for c in plan["cases"])):
+            or not any(c.get("required", True) and c["mode"] in modes for c in plan["cases"])):
         return {"reason": "invalid_base_gui_contract"}
 
     if spec.get("runner_gui_profile"):
@@ -183,6 +186,14 @@ def _verify(conn, config, repo, identity, profile, spec, tmp, *, trusted_state_d
         if (not isinstance(report, dict) or report.get("verdict") != "pass"
                 or report.get("evidence_verified") is not True or report.get("unverified_items", []) != []):
             return {"reason": "gui_not_verified"}
+        if design:
+            skills = report.get("design_skill_sha256")
+            required = set(spec.get("design_skills") or gui.get("design_skills") or ())
+            if (report.get("strategy") != "gui-design" or not isinstance(skills, dict)
+                    or not required.issubset(skills)
+                    or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                           for v in skills.values())):
+                return {"reason": "missing_gui_design_review"}
         for key, expected in (("base_sha", identity["base_sha"]), ("revision", sha),
                               ("target_surface", plan["target_surface"]), ("artifact_id", artifact)):
             if report.get(key) != expected:

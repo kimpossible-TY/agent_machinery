@@ -4229,6 +4229,24 @@ HANDLERS = {
 }
 
 
+@contextmanager
+def _run_admission(config: RunnerConfig):
+    locks = config.state_dir / "locks"
+    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if locks.is_symlink():
+        raise OSError(f"refusing symlink locks directory: {locks}")
+    fd = os.open(locks / "admission.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        if (marker := os.read(fd, 64)):
+            boot = Path("/proc/sys/kernel/random/boot_id")
+            if boot.is_file() and boot.read_bytes() == marker:
+                raise RunnerError("vm_shutdown_pending")
+        yield
+    finally:
+        os.close(fd)
+
+
 def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
     lock_path = locks_dir / f"run-slot-{idx}.lock"
     if lock_path.is_symlink():
@@ -4293,7 +4311,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with _acquire_run_slot_lock(config):
+    with _run_admission(config), _acquire_run_slot_lock(config):
         store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:

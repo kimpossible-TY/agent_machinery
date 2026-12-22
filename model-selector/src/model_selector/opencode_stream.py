@@ -1,8 +1,4 @@
-"""Shared OpenCode stream/diagnostic parsing policy for standalone runners.
-
-Edit model-selector/src/model_selector/opencode_stream.py and copy it unchanged
-to the standalone packages. A repository test checks these vendored copies.
-"""
+"""Vendored unchanged from model-selector/src/model_selector/opencode_stream.py."""
 from __future__ import annotations
 
 import json
@@ -27,6 +23,16 @@ def has_response_text(text) -> bool:
     return isinstance(text, str) and bool(text.strip())
 
 
+def response_message_id(event, part):
+    return part.get("messageID") or event.get("messageID") or "_default"
+
+
+def finishes_response(event, message_id):
+    part = event.get("part")
+    finish = part if isinstance(part, dict) else event
+    return finish.get("reason") == "stop" and response_message_id(event, finish) == message_id
+
+
 def extract_session_id_from_obj(obj) -> str | None:
     if not isinstance(obj, dict):
         return None
@@ -44,11 +50,7 @@ def extract_session_id_from_obj(obj) -> str | None:
 
 
 def _is_diagnostic_event(event, *, failed=False) -> bool:
-    """Single diagnostic predicate shared by worker and review paths.
-
-    A typeless ``message``-only event counts only on a failed run, so a
-    healthy stream's incidental message fields are not provider errors.
-    """
+    """Treat message-only notices as errors only on failure."""
     kind = event.get("type")
     return kind in ("error", "retry") or (
         not kind and (event.get("error") or (failed and event.get("message")))
@@ -56,15 +58,7 @@ def _is_diagnostic_event(event, *, failed=False) -> bool:
 
 
 def classify_single_envelope(envelope, *, failed=False) -> str:
-    """Classify a lone JSON envelope with the JSONL stream rules.
-
-    Returns ``diagnostic`` (provider error), ``incomplete`` (a lone
-    stream-typed event, which by itself has no step_finish-completed
-    message) or ``legacy`` (a typeless single-object response, the
-    pre-streaming format). A typeless envelope whose ``error`` field is
-    null is *not* a diagnostic: the shared predicate treats only a
-    truthy error as failure, exactly as in the JSONL path.
-    """
+    """Typed single events cannot establish completion."""
     if _is_diagnostic_event(envelope, failed=failed):
         return "diagnostic"
     if envelope.get("type"):
@@ -76,13 +70,7 @@ ENVELOPE_KEYS = ("structured_output", "structuredOutput", "text", "content", "me
 
 
 def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_session_id, try_decode, matches):
-    """Single owner for OpenCode JSON/JSONL envelope framing and part tracking.
-
-    Adapters supply only their result predicate (``matches``) and their
-    session-id/JSON-decode helpers; the framing, parent-session filtering,
-    step_start/tool_use/retry/error resets, (messageID, partId) replacement
-    tracking and ``_last_response`` fallback live here exactly once.
-    """
+    """Frame JSON/JSONL and track parent message parts."""
     session_id = resume_session_id
     structured = None
     try:
@@ -223,9 +211,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     kind = classify_single_envelope(envelope, failed=failed)
                     if kind == "diagnostic":
                         return sid, "", data.decode("utf-8", "replace")
-                    # A lone step_start establishes the parent but proves
-                    # nothing completed; other lone typed events cannot
-                    # establish a parent at all.
+                    # A start establishes identity only.
                     if envelope.get("type") == "step_start":
                         return sid, "", INCOMPLETE_LOG
                     return None, "", "OpenCode event without parent session"
@@ -235,11 +221,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 kind = classify_single_envelope(envelope, failed=failed)
                 if kind == "diagnostic":
                     return parent or sid, "", text
-                # A lone stream-typed envelope must meet the same
-                # completion condition as the JSONL path below: any
-                # stream event without its step_finish is incomplete,
-                # never a finished response (even on exit 0 / resumed
-                # sessions). Typeless envelopes keep the legacy path.
+                # A typed event alone cannot prove completion.
                 if kind == "incomplete":
                     return parent or sid, "", INCOMPLETE_LOG
                 return parent or sid, text, None
@@ -291,18 +273,11 @@ def worker_output(path, resume_id=None, *, failed=False):
             diagnostic = _is_diagnostic_event(event, failed=failed)
             if not parent and not just_established:
                 if diagnostic:
-                    # Buffer every startup failure in arrival order until
-                    # the parent identity is known -- including
-                    # session-less diagnostics, which previously wrote
-                    # straight to `failure` and shadowed (dropped) any
-                    # session-carrying provider error buffered beside
-                    # them. At step_start only parent/unattributed
-                    # entries survive; with no step_start at all, this
-                    # ordered buffer is the preserved provider error.
+                    # Keep startup errors ordered until parent selection.
                     pre_parent_errors.append((sid, raw.decode("utf-8", "replace"), kind))
                     if sum(len(t) for _, t, _ in pre_parent_errors) > limit:
                         pre_parent_errors = pre_parent_errors[-1:]
-                elif sid:
+                elif sid or kind:
                     incomplete = True
                 continue
             if parent and sid != parent and (sid or not diagnostic):
@@ -345,18 +320,9 @@ def worker_output(path, resume_id=None, *, failed=False):
             part = event.get("part")
             if kind == "step_finish":
                 finish = part if isinstance(part, dict) else event
-                # step_finish(stop) completes the step: it must match the
-                # tracked message when one is known, and a finish with no
-                # tracked message (tool-only/empty step) still completes.
-                finished = (finish.get("reason") == "stop"
-                            and (current_mid is None
-                                 or (finish.get("messageID") or event.get("messageID") or "_default") == current_mid))
+                finished = finishes_response(event, current_mid or response_message_id(event, finish))
                 if finished and failure and failure_retry_only and text_since_failure:
-                    # The provider recovered: this step emitted text after
-                    # the retry and completed cleanly, so the retry is not
-                    # a failure of the finished output. Terminal errors
-                    # (failure_retry_only False) and unrecovered retries
-                    # (no text since the diagnostic) are preserved.
+                    # Only completed text can clear a retry.
                     failure = None
                     text_since_failure = False
                 continue
@@ -370,7 +336,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
-                mid = part.get("messageID") or event.get("messageID") or "_default"
+                mid = response_message_id(event, part)
                 pid = part.get("id") if isinstance(part.get("id"), str) else None
                 if mid != current_mid or pid != current_pid:
                     retained.clear()
@@ -386,10 +352,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             retained.append(raw)
     if not parent and pre_parent_errors:
-        # No step_start ever arrived: a startup failure is the only stream
-        # content, so preserve it instead of a generic incomplete marker.
-        # Child events after a parent step_start are handled above and
-        # remain excluded.
+        # Preserve startup failures without a parent.
         failure = "\n".join(t for _, t, _ in pre_parent_errors)[-limit:]
     if (incomplete or size > limit or ((stream_started or current_mid is not None) and not finished)
             or (foreign_session and not retained and not finished)):

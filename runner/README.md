@@ -561,7 +561,9 @@ Deliver는 `--repo`로 지정한 대상 저장소의 정규 루트로 별도 Run
 - 같은 디렉터리의 `results.json`은 해당 SHA와 빌드로 바인딩한 계획에 대한
   acceptance 결과입니다. 각 필수 사례에 계약 해시, 관찰 결과와 증빙 참조가 필요합니다.
   최상위에 `base_sha`, `revision`(병합 후보 SHA), `target_surface`, `artifact_id`,
-  `verdict: "pass"`, `evidence_verified: true`를 넣습니다. 미검증 항목이 없어야 합니다.
+   `verdict: "pass"`, `evidence_verified: true`를 넣습니다. 미검증 항목이 없어야 합니다.
+   `gui-design`은 필수 시각 사례와 `strategy: "gui-design"`, 적용한 스킬 이름별
+   SHA-256 맵 `design_skill_sha256`를 서명한 별도 디자인 검수를 요구합니다.
 - 독립 검수자가 실제 증빙을 확인한 뒤 격리된 서명 환경에서
   `ssh-keygen -Y sign -f "$reviewer_key" -n omb-merge-gui results.json`으로 만든
   `results.json.sig`를 함께 전달합니다. Runner는 서명과 계약 일치를 검사합니다.

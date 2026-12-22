@@ -501,7 +501,7 @@ def _run_code_test_isolated(
             det_unverified.append(f"{role}:no_deterministic_tests")
             det_failures.append("No deterministic test command was available for isolated execution.")
         run_test = deliver.run_candidate_test if deliver_mode else _pkg().integrations.run_verification_command
-        shell_options = {} if deliver_mode else {"posix_shell": True}
+        shell_options = ({"report_paths": sorted(reports)} if reports else {}) if deliver_mode else {"posix_shell": True}
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
             c_code, timed_out = run_test(

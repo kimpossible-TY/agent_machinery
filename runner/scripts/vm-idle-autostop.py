@@ -14,7 +14,9 @@ import argparse
 import fcntl
 import os
 from pathlib import Path
+import pwd
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -35,7 +37,7 @@ def _any_run_slot_locked(locks_dir: Path) -> bool:
     for p in locks_dir.glob("run-slot-*.lock"):
         if p.is_symlink() or not p.is_file():
             continue
-        fd = os.open(p, os.O_RDWR)
+        fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -100,19 +102,34 @@ def main() -> int:
 
     if _uptime_sec() < idle_sec:
         return 0
-    if _any_run_slot_locked(state_dir / "locks"):
+    locks = state_dir / "locks"
+    try:
+        fd = os.open(locks / "admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return 0
-    if _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec):
-        return 0
-    if _recent_pty_activity(float(now), idle_sec):
-        return 0
-
-    if args.dry_run:
-        print(f"[omb-idle-autostop] DRY-RUN would poweroff at {now}")
-        return 0
-
-    print(f"[omb-idle-autostop] Idle >= {args.idle_minutes}m with no active runs; powering off.", flush=True)
-    subprocess.run(["/sbin/poweroff"], check=True)
+    with os.fdopen(fd, "r+b") as admission:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam(args.user).pw_uid or info.st_nlink != 1:
+            return 0
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        if (_any_run_slot_locked(locks) or _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec)
+                or _recent_pty_activity(float(now), idle_sec)):
+            return 0
+        if args.dry_run:
+            print(f"[omb-idle-autostop] DRY-RUN would poweroff at {now}")
+            return 0
+        # poweroff queues shutdown; fence new runs until the next boot.
+        admission.write(Path("/proc/sys/kernel/random/boot_id").read_bytes())
+        admission.truncate()
+        admission.flush()
+        try:
+            subprocess.run(["/sbin/poweroff"], check=True)
+        except (OSError, subprocess.SubprocessError):
+            admission.truncate(0)
+            raise
     return 0
 
 

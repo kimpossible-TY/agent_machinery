@@ -238,7 +238,7 @@ class RemoteVmDispatchTests(unittest.TestCase):
             self.assertEqual(t, "local")
             self.assertNotIn("--local", clean)
 
-    def test_run_id_lookup_routes_to_mirror_when_stopped_and_vm_for_mutations(self):
+    def test_run_id_status_uses_mirror_and_mutations_route_to_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             local_db = root / "local.sqlite3"
@@ -252,7 +252,6 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 local_db=local_db,
                 mirror_db=mirror_db,
                 env={},
-                instance_cache={"status": "TERMINATED"},
             )
             self.assertEqual(t, "local")
 
@@ -264,14 +263,13 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 self.assertEqual(t, "local")
             meta.write_text(json.dumps({"target": self.cfg.target}))
 
-            # Read-only status for VM run while VM is TERMINATED uses mirror DB without waking VM
+            # Status uses the pinned snapshot regardless of cached power state.
             t, clean = decide_dispatch(
                 ["status", "--run-id", "vm-run-1", "--history"],
                 remote_cfg=self.cfg,
                 local_db=local_db,
                 mirror_db=mirror_db,
                 env={},
-                instance_cache={"status": "TERMINATED"},
             )
             self.assertEqual(t, "mirror_local")
             self.assertEqual(clean[:2], ["--db", str(mirror_db)])
@@ -283,7 +281,6 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 local_db=local_db,
                 mirror_db=mirror_db,
                 env={},
-                instance_cache={"status": "TERMINATED"},
             )
             self.assertEqual(t, "vm")
 

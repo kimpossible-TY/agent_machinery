@@ -11,8 +11,10 @@ from ..opencode_stream import (
     _object,
     classify_single_envelope,
     decode_event_line,
+    finishes_response,
     has_response_text,
     parse_envelope_output,
+    response_message_id,
     worker_output,
 )
 from .base import (
@@ -53,7 +55,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
         return result
     window = 256 * 1024
     retry_only = True
-    text_since_failure = False
+    response_id = None
     stream.seek(0)
     if not parent:
         pre_start = []
@@ -88,22 +90,30 @@ def _overflow_progress(stream, size, parent, final, failed=False):
             event = _object(json.loads(line))
         except (ValueError, UnicodeError, RecursionError):
             continue
-        if parent and extract_session_id_from_obj(event) not in (None, parent):
+        sid = extract_session_id_from_obj(event)
+        diagnostic = _is_diagnostic_event(event, failed=failed)
+        if sid != parent and (sid or not diagnostic):
             continue
-        if _is_diagnostic_event(event, failed=failed):
+        if diagnostic:
             if event.get("type") != "retry":
                 retry_only = False
-            text_since_failure = False
+            response_id = None
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
         elif event.get("type") == "step_start":
             result.provider_error = None
             retry_only = True
-            text_since_failure = False
-        elif event.get("type") == "text" and has_response_text(_object(event.get("part")).get("text")):
-            text_since_failure = True
+            response_id = None
+        elif event.get("type") == "tool_use":
+            response_id = None
+        elif event.get("type") == "text":
+            part = _object(event.get("part"))
+            mid = response_message_id(event, part)
+            if response_id != mid:
+                response_id = None
+            if has_response_text(part.get("text")):
+                response_id = mid
         elif event.get("type") == "step_finish":
-            finish = event.get("part") if isinstance(event.get("part"), dict) else event
-            if finish.get("reason") == "stop" and retry_only and text_since_failure:
+            if response_id and retry_only and finishes_response(event, response_id):
                 result.provider_error = None
     return result
 

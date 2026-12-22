@@ -26,6 +26,7 @@ from typing import Any
 
 from . import integrations, repo_profile, store
 from .archive import extract_gzip_tar, receive_archive
+from .catalog_schema import write_json_atomic
 
 DEFAULT_PROJECT = ""
 DEFAULT_ZONE = "asia-northeast3-b"
@@ -156,11 +157,7 @@ def _read_instance_cache(cache_path: Path = LOCAL_INSTANCE_CACHE) -> dict[str, A
 
 def _write_instance_cache(payload: dict[str, Any], cache_path: Path = LOCAL_INSTANCE_CACHE) -> None:
     _ensure_private_dir(cache_path.parent)
-    tmp = cache_path.with_suffix(".json.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
-    os.replace(tmp, cache_path)
+    write_json_atomic(cache_path, payload)
 
 
 def _describe_instance(cfg: RemoteVmConfig, *, timeout: float = 8.0) -> dict[str, Any]:
@@ -546,7 +543,6 @@ def decide_dispatch(
     local_db: Path = LOCAL_RUNNER_DB,
     mirror_db: Path = LOCAL_MIRROR_DB,
     env: dict[str, str] | None = None,
-    instance_cache: dict[str, Any] | None = None,
     repo_has_remote_fn=None,
     pin_mirror=None,
 ) -> tuple[str, list[str]]:
@@ -594,9 +590,7 @@ def decide_dispatch(
                     if pin_mirror is not None:
                         pin_mirror(snapshot)
                     if subcmd == "status":
-                        cache = instance_cache if instance_cache is not None else _read_instance_cache()
-                        if cache.get("target") != cfg.target or cache.get("status") != "RUNNING":
-                            return "mirror_local", ["--db", str(mirror_db), *cleaned]
+                        return "mirror_local", ["--db", str(mirror_db), *cleaned]
                     return "vm", cleaned
         return "local", cleaned
 

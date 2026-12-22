@@ -222,6 +222,9 @@ class MergeGuiTest(unittest.TestCase):
         self.assertEqual(verify()["reason"], "untrusted_gui_evidence")
         (trust / "merge-gui/allowed_signers").write_text(signers)
         self.assertEqual(verify()["verdict"], "pass")
+        spec["strategy"] = "gui-design"
+        self.assertEqual(verify()["reason"], "invalid_base_gui_contract")
+        spec["strategy"] = "gui-external"
         for name, size in (("artifact-id", 1025), ("results.json", 2**21 + 1), ("results.json.sig", 65537)):
             path = self.folder / name
             original = path.read_bytes()

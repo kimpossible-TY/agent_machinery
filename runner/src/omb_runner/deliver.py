@@ -26,12 +26,14 @@ CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
     ".omb-runner-merge.json",
     ".github/**",
     "runner/bin/omb-github-merge-gate",
+    "runner/bin/omb-lagrangian-gui-gate",
     "runner/bin/omb-runner",
     "runner/scripts/Dockerfile.deliver-prepush",
     "runner/src/omb_runner/deliver.py",
     "runner/src/omb_runner/state_machine.py",
     "runner/src/omb_runner/integrations.py",
     "runner/src/omb_runner/merge_gui.py",
+    "runner/src/omb_runner/gui_backends.py",
     "runner/src/omb_runner/verifiers/**",
     "runner/src/omb_runner/cli.py",
     "runner/src/omb_runner/cli_runner.py",
@@ -46,6 +48,7 @@ CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
     "runner/src/omb_runner/store.py",
     "runner/src/omb_runner/verification_policy.py",
     "runner/src/omb_runner/push_gate.py",
+    "model-selector/src/model_selector/cli.py",
 )
 # Provisioned from the trusted Dockerfile.deliver-prepush before running Deliver.
 _PREPUSH_IMAGE = "omb-runner-deliver-prepush:20261201"
@@ -144,6 +147,8 @@ def authenticated_git(
         "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_ALLOW_PROTOCOL": "https:ssh",
     }
+    if socket := os.environ.get("SSH_AUTH_SOCK"):
+        env["SSH_AUTH_SOCK"] = socket
     return subprocess.run(
         ["git", "-c", f"core.hooksPath={hooks_path}", "-c", "fetch.recurseSubmodules=false",
          "-c", "push.recurseSubmodules=no", "-C", str(repo), *args],
@@ -544,12 +549,27 @@ def candidate_test_checkout(checkout: Path, revision: str):
         yield candidate
 
 
-def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrides=None):
-    """Execute candidate code with only a standalone checkout mounted read-only."""
+def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrides=None, report_paths=()):
+    """Mount the checkout read-only except for the verifier's declared report files."""
     name = f"omb-deliver-{uuid.uuid4().hex}"
     if any(char in str(repo_root) for char in ',\r\n"'):
         raise DeliverError("unsupported Docker mount path")
     mount = f"type=bind,src={repo_root},dst=/candidate,readonly"
+    report_mounts = []
+    root = Path(repo_root).resolve()
+    for rel in report_paths:
+        target = root / rel
+        if (Path(rel).is_absolute() or str(Path(rel)) != rel or target.resolve() != target
+                or not rel.endswith(".xml") or ".." in Path(rel).parts
+                or ".git" in Path(rel).parts or any(c in rel for c in ',\r\n"')):
+            raise DeliverError("unsafe candidate report path")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            if not target.is_file() or target.stat().st_nlink != 1:
+                raise DeliverError("unsafe candidate report file")
+        else:
+            target.touch(mode=0o600, exist_ok=False)
+        report_mounts.extend(["--mount", f"type=bind,src={target},dst=/candidate/{rel}"])
     env = ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "GIT_CONFIG_COUNT=1",
            "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/candidate"]
     if base := (env_overrides or {}).get("OMB_DIFF_BASE"):
@@ -572,7 +592,8 @@ def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrid
         entry = [_PREPUSH_IMAGE, "/bin/sh", "-ec",
                  'ln -s /usr/local/bin/python3 /opt/homebrew/bin/python3 && exec /bin/sh -c "$1"',
                  "sh", command]
-    docker = ["docker", "run", *_CONTAINER_FLAGS, "--name", name, "--mount", mount, *options, *env, *entry]
+    docker = ["docker", "run", *_CONTAINER_FLAGS, "--name", name, "--mount", mount,
+              *report_mounts, *options, *env, *entry]
     succeeded = False
     try:
         result = integrations.run_verification_command(
