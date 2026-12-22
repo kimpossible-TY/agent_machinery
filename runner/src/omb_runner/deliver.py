@@ -19,41 +19,20 @@ from urllib.parse import quote
 from .config import RunnerConfig
 from . import integrations, merge_gui, push_gate, repo_profile, spec_successors, verification_policy
 from .review_locations import has_actionable_findings
+from .verifiers.specs import valid_report_path
 
 STATUS_CONTEXT = "omb-runner/merge"
 CONTROL_PLANE_PATTERNS: tuple[str, ...] = (
     ".omb-runner.json",
     ".omb-runner-merge.json",
     ".github/**",
-    "runner/bin/omb-github-merge-gate",
-    "runner/bin/omb-lagrangian-gui-gate",
-    "runner/bin/omb-runner",
-    "runner/scripts/Dockerfile.deliver-prepush",
-    "runner/src/omb_runner/deliver.py",
-    "runner/src/omb_runner/state_machine.py",
-    "runner/src/omb_runner/integrations.py",
-    "runner/src/omb_runner/merge_gui.py",
-    "runner/src/omb_runner/gui_backends.py",
-    "runner/src/omb_runner/verifiers/**",
-    "runner/src/omb_runner/cli.py",
-    "runner/src/omb_runner/cli_runner.py",
-    "runner/src/omb_runner/adapters/opencode.py",
-    "runner/src/omb_runner/adapters/codex.py",
-    "runner/src/omb_runner/config.py",
-    "runner/src/omb_runner/catalog_schema.py",
-    "runner/src/omb_runner/readiness_schema.py",
-    "model-selector/src/model_selector/core.py",
-    "runner/src/omb_runner/opencode_stream.py",
-    "runner/src/omb_runner/provider_diagnostics.py",
-    "runner/src/omb_runner/spec_successors.py",
-    "common-tools/common_tools.py",
-    "runner/src/omb_runner/preflight.py",
-    "runner/src/omb_runner/repo_profile.py",
-    "runner/src/omb_runner/review_locations.py",
-    "runner/src/omb_runner/store.py",
-    "runner/src/omb_runner/verification_policy.py",
-    "runner/src/omb_runner/push_gate.py",
-    "model-selector/src/model_selector/cli.py",
+    # Protect whole components, including new entry points, tests, catalog
+    # data and transitive imports added after the gate was installed.
+    "runner/**",
+    "model-selector/**",
+    "common-tools/**",
+    "task-planner/**",
+    "runner-observer-mcp/**",
 )
 # Provisioned from the trusted Dockerfile.deliver-prepush before running Deliver.
 _PREPUSH_IMAGE = "omb-runner-deliver-prepush:20261201"
@@ -73,6 +52,14 @@ class DeliverError(RuntimeError):
 
 class GitHubTransportError(DeliverError):
     """Uncertain response; reconcile GitHub state before repeating a write."""
+
+
+class PushUncertain(DeliverError):
+    """The updated ref could not be confirmed after a transport failure."""
+
+    def __init__(self, sha):
+        self.sha = sha
+        super().__init__(f"check remote PR head before resuming push of {sha}")
 
 
 @dataclass(frozen=True)
@@ -533,11 +520,27 @@ def _push_commit_to_pr_branch(objects: Path, worktree: Path, origin_url: str, co
                         " && ! IFS= read -r extra; then exit 0; fi\n"
                         "echo 'Unexpected negotiated PR ref or SHA' >&2\nexit 1\n")
         hook.chmod(0o700)
-        proc = authenticated_git(objects, "push", "--no-follow-tags", origin_url,
-                                 f"{commit_sha}:{ref}", check=False, hooks_path=hook.parent)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:300]
-        raise DeliverError(f"git push to {head_ref} failed: {detail}")
+        try:
+            proc = authenticated_git(objects, "push", "--no-follow-tags", origin_url,
+                                     f"{commit_sha}:{ref}", check=False, hooks_path=hook.parent)
+            if proc.returncode == 0:
+                return
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
+            detail = str(exc)[:300]
+    # A dropped reply can follow a successful receive-pack. Reconcile via
+    # the branch ref itself; the PR API can still be showing the old head.
+    try:
+        current = authenticated_git(objects, "ls-remote", "--refs", origin_url, ref).stdout.split()
+        pull, base = _resolve_pr_snapshot(repository, repository.split("/")[0], pr, base_ref)
+    except (GitHubTransportError, subprocess.SubprocessError, OSError, UnicodeError) as exc:
+        raise PushUncertain(commit_sha) from exc
+    if (base != expected_base or pull["head"]["ref"] != head_ref
+            or pull["head"]["sha"] not in (expected_head, commit_sha)
+            or current not in ([expected_head, ref], [commit_sha, ref])):
+        raise DeliverError(f"PR changed during push: {detail}")
+    if current[0] != commit_sha:
+        raise PushUncertain(commit_sha)
 
 
 @contextmanager
@@ -563,11 +566,9 @@ def run_candidate_test(command, *, repo_root, log_path, timeout_sec, env_overrid
     report_mounts = []
     root = Path(repo_root).resolve()
     for rel in report_paths:
-        target = root / rel
-        if (Path(rel).is_absolute() or str(Path(rel)) != rel or target.resolve() != target
-                or not rel.endswith(".xml") or ".." in Path(rel).parts
-                or ".git" in Path(rel).parts or any(c in rel for c in ',\r\n"')):
+        if not valid_report_path(rel) or (root / rel).resolve() != root / rel:
             raise DeliverError("unsafe candidate report path")
+        target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             if not target.is_file() or target.stat().st_nlink != 1:
@@ -700,6 +701,8 @@ def sync_candidate(
         if previous != expected_head or pending_sync["head_ref"] != head_ref:
             raise DeliverError("base-sync checkpoint does not match this run")
         if head_sha == target:
+            if pending_sync.get("guards_pending"):
+                raise DeliverError("base-sync ref advanced before pre-push checks")
             lineage = clean_git(objects, "rev-list", "--parents", "-n", "1", target).stdout.split()
             if lineage != [target, previous, sync_base]:
                 raise DeliverError("base-sync checkpoint has unexpected commit parents")
@@ -748,6 +751,11 @@ def sync_candidate(
                     "detail": (merge_proc.stderr or merge_proc.stdout or "")[:2000],
                 }
             merged_head = clean_git(branch_rw, "rev-parse", "HEAD").stdout.strip()
+            checkpoint_sync({"previous_head": head_sha, "new_head": merged_head,
+                             "base": live_base, "head_ref": head_ref, "guards_pending": True}, None)
+        if clean_git(branch_rw, "rev-list", "--parents", "-n", "1", merged_head).stdout.split() != [
+                merged_head, head_sha, live_base]:
+            raise DeliverError("unexpected local base-sync parents")
         modified = _paths(branch_rw, "diff", "--no-renames", "--name-only", "--diff-filter=MDT",
                           "-z", live_base, merged_head, "--")
         if repo_profile.match_protected_spec_paths(profile, modified):
@@ -848,7 +856,7 @@ def check_control_plane_changes(
     initial_set = set(initial_pr_paths or [])
     new_cp = [
         p for p in touched
-        if p not in initial_set and any(repo_profile.match_posix_glob(p, [pat]) for pat in CONTROL_PLANE_PATTERNS)
+        if p not in initial_set and repo_profile.match_posix_glob(p, CONTROL_PLANE_PATTERNS)
     ]
     if not new_cp:
         return {"requires_approval": False, "paths": [], "approved": True, "fingerprint": None}
@@ -1153,10 +1161,9 @@ def publish_gate_result(
                 bundle = _capture_diff_bundle(config, run, spec, state_dir / "runs" / run["run_id"],
                                               diff_base_sha=base_sha, verify_only=True)
                 repo = Path(run["repo_root"])
-                contract = integrations.canonical_digest([
-                    repo_profile.load_review_context_excerpt(repo, profile),
-                    repo_profile.load_review_spec_context_excerpt(repo, profile, plan["changed_paths"]),
-                ])
+                contract = integrations.canonical_digest(repo_profile.load_review_contract(
+                    repo, profile, plan["changed_paths"], base=base_sha,
+                ))
                 expected = [base_sha, merge_sha, preflight.get("fingerprint"), contract, bundle["diff_sha256"],
                             bundle["patch_sha256"], escape_paths(plan["changed_paths"])]
                 if (review != expected
@@ -1227,6 +1234,7 @@ def publish_gate_result(
         "head_sha": head_sha,
         "candidate_sha": merge_sha,
         "github_status": desired_state if published_shas else None,
+        "status_scope": "merge_candidate_only" if published_shas else None,
         "context": STATUS_CONTEXT,
         "published_shas": published_shas,
         "merged": merged_sha is not None,

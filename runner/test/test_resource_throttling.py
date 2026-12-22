@@ -207,6 +207,23 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
 
 
 class GlobalRunSlotThrottlingTests(unittest.TestCase):
+    def test_publisher_and_custom_state_share_vm_shutdown_fence(self):
+        vm = self.state_dir / "vm"
+        with patch.object(state_machine, "_vm_state_dir", return_value=vm):
+            for state in (vm / "github-merge-gate", self.state_dir / "other"):
+                with state_machine._run_admission(RunnerConfig(state_dir=state)):
+                    with (vm / "locks/admission.lock").open("r+b") as service:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (vm / "locks/admission.lock").open("r+b") as service:
+                fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                service.write(b"boot\n")
+            with (patch.object(Path, "is_file", return_value=True),
+                  patch.object(Path, "read_bytes", return_value=b"boot\n"),
+                  self.assertRaisesRegex(state_machine.RunnerError, "vm_shutdown_pending"),
+                  state_machine._run_admission(RunnerConfig(state_dir=vm / "github-merge-gate"))):
+                self.fail("admitted during shutdown")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

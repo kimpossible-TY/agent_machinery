@@ -370,8 +370,9 @@ class DeliverLoopTests(unittest.TestCase):
         transport = self.transport.side_effect
 
         def rollback(repo, *args, **kwargs):
-            _git(gh.bare, "update-ref", "refs/heads/feature/pr14", base)
-            self.assertFalse(any(a.startswith(("--force", "+")) for a in args))
+            if args[0] == "push":
+                _git(gh.bare, "update-ref", "refs/heads/feature/pr14", base)
+                self.assertFalse(any(a.startswith(("--force", "+")) for a in args))
             return transport(repo, *args, **kwargs)
 
         self.transport.side_effect = rollback
@@ -534,7 +535,10 @@ class DeliverLoopTests(unittest.TestCase):
 
     def test_additional_control_plane_paths_require_revision_bound_approval(self):
         gh = self._fixture()
-        paths = ["common-tools/common_tools.py", "model-selector/src/model_selector/core.py", *[
+        paths = ["common-tools/common_tools.py", "model-selector/src/model_selector/core.py",
+                 "model-selector/config/catalog.local.json", "model-selector/src/model_selector/catalog_schema.py",
+                 "runner/scripts/new-gate", "runner/src/omb_runner/adapters/__init__.py",
+                 "runner/src/omb_runner/selector_transport.py", "runner/src/omb_runner/future/entry.py", *[
             f"runner/src/omb_runner/{name}.py" for name in (
                 "cli_runner", "opencode_stream", "spec_successors", "adapters/codex",
                 "config", "catalog_schema", "readiness_schema")
@@ -552,6 +556,30 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(result["paths"], sorted(paths))
         approval = {**result, "approved": True, "sha": before}
         self.assertTrue(deliver.check_control_plane_changes(gh.seed, before, head, [], approval)["requires_approval"])
+
+    def test_contract_excerpts_read_the_base_tree_even_after_deletion_and_replacement(self):
+        gh = self._fixture()
+        repo = gh.seed
+        profile = {"review_context_files": ["contract", "link"],
+                   "review_spec_context_rules": [{"when_paths": ["app.py"], "spec_paths": ["specs/**/*.md"]}]}
+        (repo / "contract").write_text("base design")
+        (repo / "link").symlink_to("contract")
+        (repo / "specs").mkdir()
+        (repo / "specs/rule.md").write_text("base rule")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "base contract")
+        base = _git(repo, "rev-parse", "HEAD")
+        (repo / "contract").write_text("replacement")
+        (repo / "specs/rule.md").unlink()
+        (repo / "specs/new.md").write_text("proposed rule")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "change contracts")
+        load = deliver.repo_profile.load_review_contract
+        self.assertEqual(load(repo, profile, ["app.py"], base=base),
+                         ("### contract\nbase design", "### specs/rule.md\nbase rule"))
+        self.assertEqual(load(repo, profile, ["notes"], base=base)[1], "")
+        self.assertIn("replacement", load(repo, profile, ["app.py"])[0])
+        self.assertIn("specs/rule.md", deliver.changed_paths(repo, base, "HEAD"))
 
     def test_uncertain_post_reconciles_status_without_rerunning_verifiers_or_merging(self):
         gh = self._fixture()
@@ -795,6 +823,72 @@ class DeliverLoopTests(unittest.TestCase):
             self.assertEqual(out["deliver_publication"]["merged_sha"], merged)
         self.assertEqual(len(gh.statuses), 1)
         self.assertFalse(gh.merged_calls)
+
+    def test_base_sync_recovers_interruption_inside_prepush_guard(self):
+        gh = self._fixture()
+        old = gh.head_sha()
+        gh.advance_main()
+        run_id = "guard-interrupted"
+        with patch.object(deliver, "_prepush_guards", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._run_cli([*self.args, "--run-id", run_id, "--authorize"])
+        self.assertEqual(gh.head_sha(), old)
+        with closing(store.connect(self.db)) as conn:
+            intent = store.load_run(conn, run_id)["context"]["deliver_base_sync"]
+        self.assertTrue(intent["guards_pending"])
+        with patch.object(deliver, "_prepush_guards", wraps=deliver._prepush_guards) as guards:
+            code, out = self._run_cli([*self.opts, "resume", "--run-id", run_id])
+        self.assertTrue(guards.called)
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+        self.assertEqual(gh.head_sha(), intent["new_head"])
+
+    def test_base_sync_and_repair_reconcile_lost_push_replies_without_retry(self):
+        gh = self._fixture(fail_until_fixed=True)
+        gh.advance_main()
+        transport = self.transport.side_effect
+        pushes = []
+
+        def lost_reply(repo, *args, **kwargs):
+            result = transport(repo, *args, **kwargs)
+            if args[0] == "push":
+                self.assertEqual(result.returncode, 0)
+                pushes.append(gh.head_sha())
+                if len(pushes) == 1:
+                    raise subprocess.TimeoutExpired("push", 120)
+                return subprocess.CompletedProcess(args, 1, "", "connection lost")
+            return result
+
+        self.transport.side_effect = lost_reply
+        code, out = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+        self.assertEqual(len(pushes), 2)
+        self.assertNotEqual(*pushes)
+        self.assertEqual(out["merge_candidate"]["head_sha"], pushes[-1])
+        self.assertEqual(out["deliver_publication"]["status_scope"], "merge_candidate_only")
+        self.assertEqual([s["sha"] for s in gh.statuses], [out["merge_candidate"]["candidate_sha"]])
+
+    def test_unknown_push_pauses_until_operator_reconciliation(self):
+        gh = self._fixture(fail_until_fixed=True)
+        transport = self.transport.side_effect
+        pushes = []
+
+        def offline(repo, *args, **kwargs):
+            if args[0] == "ls-remote":
+                raise subprocess.TimeoutExpired("ls-remote", 120)
+            result = transport(repo, *args, **kwargs)
+            if args[0] == "push":
+                pushes.append(gh.head_sha())
+                raise subprocess.TimeoutExpired("push", 120)
+            return result
+
+        self.transport.side_effect = offline
+        code, out = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual((code, out["pause_reason"]), (11, "push_uncertain"), out)
+        self.transport.side_effect = transport
+        code, out = self._approve(out)
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+        self.assertEqual(pushes, [gh.head_sha()])
+        self.assertEqual(sum(c.args[1] == "push" for c in self.transport.call_args_list), 1)
 
     def test_base_sync_recovers_push_interrupted_before_candidate_checkpoint(self):
         gh = self._fixture()

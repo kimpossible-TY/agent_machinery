@@ -129,8 +129,10 @@ def prepare_deep_review(
 
     def contract_excerpts():
         repo = Path(run["repo_root"])
-        return (_pkg().repo_profile.load_review_context_excerpt(repo, profile),
-                _pkg().repo_profile.load_review_spec_context_excerpt(repo, profile, changed_files))
+        merge = ctx.get("merge_candidate")
+        return _pkg().repo_profile.load_review_contract(
+            repo, profile, changed_files, base=merge["base_sha"] if merge else None,
+        )
 
     review_context, review_spec_context = contract_excerpts()
 
@@ -182,13 +184,19 @@ def _run_code_review_deep(
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
 
+    contract_source = (
+        f"기존 계약 원문은 git show {ctx['merge_candidate']['base_sha']}:경로 로 확인하고 후보의 문서 변경은 diff로 검토하라.\n"
+        if ctx.get("merge_candidate") else ""
+    )
     review_context_block = (
+        contract_source +
         "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
         "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말고, 반대로 변경 사항이 이 문서의 필수 규칙(예: OpenSpec 변경, 계약/보안 경계)을 빠뜨렸는지는 반드시 점검할 것:\n"
         f"{review_context}"
     ) if review_context else None
 
     review_spec_context_block = (
+        contract_source +
         "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
         "승인된 명세 변경 없이 코드 변경이 아래 OpenSpec 계약이나 설계 철학을 위반·모순하는 경우, 단순 참고가 아닌 반드시 BLOCKER로 보고하고 해당 OpenSpec 파일·조항을 근거로 인용할 것:\n"
         f"{review_spec_context}"

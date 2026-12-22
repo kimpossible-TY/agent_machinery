@@ -90,10 +90,16 @@ AUTHORIZATION_PAUSE_REASONS = frozenset({
     "awaiting_authorization",
     "awaiting_live_gui_authorization",
     "spec_change_requires_approval",
+    "control_plane_change_requires_approval",
 })
 PAUSE_ACTIONS = {
     "awaiting_live_gui_authorization": "authorize_live_gui",
     "spec_change_requires_approval": "approve_spec_change",
+    "control_plane_change_requires_approval": "approve_control_plane_change",
+}
+APPROVAL_FIELDS = {
+    "approve_spec_change": "pending_spec",
+    "approve_control_plane_change": "pending_control_plane",
 }
 
 SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
@@ -905,6 +911,12 @@ class Reader:
             now=now,
         )
 
+        merge = context.get("merge_candidate")
+        candidate = _safe_sha(merge.get("candidate_sha")) if isinstance(merge, dict) else current_sha
+        if (pause and pause.get("action") in APPROVAL_FIELDS
+                and context.get("pending_approval_step") == "DELIVER_PUSH"):
+            # This approval concerns the unpushed repair, never the old merge.
+            candidate = _safe_sha(context.get("deliver_pending_push_sha"))
         item: dict[str, Any] = {
             "run_id": run_id,
             "plan_id": plan_id,
@@ -915,8 +927,7 @@ class Reader:
             "authorized": authorized,
             "base_sha": base_sha,
             "current_sha": current_sha,
-            "candidate_sha": (_safe_sha(context["merge_candidate"].get("candidate_sha"))
-                              if isinstance(context.get("merge_candidate"), dict) else current_sha),
+            "candidate_sha": candidate,
             "resolved_catalog_sha": resolved_catalog_sha,
             "created_at": created_at,
             "updated_at": updated_at,
@@ -1150,8 +1161,8 @@ class Reader:
                 "may_change_foreground_focus": True,
                 "gui_pass": False,
             }
-        if reason == "spec_change_requires_approval":
-            pending = context.get("pending_spec_approval")
+        if field := APPROVAL_FIELDS.get(PAUSE_ACTIONS.get(reason)):
+            pending = context.get(field + "_approval")
             pending = pending if isinstance(pending, dict) else {}
             pending_sha = _safe_sha(pending.get("sha")) if pending.get("sha") is not None else None
             fingerprint = (
@@ -1159,7 +1170,7 @@ class Reader:
                 if pending.get("fingerprint") is not None
                 else None
             )
-            pause["pending_spec"] = {
+            pause[field] = {
                 "sha": pending_sha,
                 "fingerprint": fingerprint,
                 "requires_approval": True,

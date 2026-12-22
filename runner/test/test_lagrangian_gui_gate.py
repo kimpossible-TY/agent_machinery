@@ -56,6 +56,17 @@ class GateTest(unittest.TestCase):
         self.commit("README", "docs")
         self.assertEqual(gate.evaluate(self.config, *self.merge())[0], "success")
 
+    def test_design_only_policy_requires_independent_evidence(self):
+        self.commit("reader/button.js", "new")
+        plan = {"verification_specs": [{"strategy": "gui-design", "role": "designer",
+                                         "acceptance_plan_path": "plan.json"}]}
+        with (patch.object(gate.verification_policy, "build_plan", return_value=plan),
+              patch.object(gate.merge_gui, "_verify", return_value={"reason": "missing_gui_design_review"}) as check):
+            values = self.merge()
+            self.assertEqual(gate.evaluate(self.config, *values)[0], "pending")
+            self.assertEqual(check.call_args.args[3]["candidate_sha"], values[2])
+            self.assertEqual(check.call_args.args[5]["strategy"], "gui-design")
+
     def test_candidate_cannot_remove_policy_or_rename_away_a_gui_change(self):
         self.git("mv", "reader/button.js", "button.js")
         self.commit(".omb-runner-merge.json", "{}")

@@ -61,6 +61,20 @@ def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
 
 
 class CodeTestIsolatedTests(unittest.TestCase):
+    def test_report_paths_are_mountable_at_plan_time(self):
+        from omb_runner import deliver
+        spec = {"role": "code-tester", "strategy": "code-test-isolated", "profile": "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            for char in (",", '"', "\n", "\r", "\0"):
+                path = f"reports/one{char}two.xml"
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "invalid_report_paths"):
+                    normalize_verification_specs(raw_specs=[dict(spec, report_paths=[path])])
+                with self.assertRaisesRegex(deliver.DeliverError, "unsafe candidate report path"):
+                    deliver.run_candidate_test("true", repo_root=tmp, log_path=Path(tmp) / "log",
+                                               timeout_sec=1, report_paths=[path])
+            valid = dict(spec, report_paths=["reports/test results.xml"])
+            self.assertEqual(normalize_verification_specs(raw_specs=[valid])[0]["report_paths"], valid["report_paths"])
+
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

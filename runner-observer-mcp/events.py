@@ -30,7 +30,9 @@ import uuid
 from typing import Any, Callable, Protocol
 
 from reader import (
+    APPROVAL_FIELDS,
     EVIDENCE_TTL_SECONDS,
+    PAUSE_ACTIONS,
     PAUSED_STATES,
     ObserverError,
     _safe_fingerprint,
@@ -174,8 +176,10 @@ def evaluate_notification(
         return _suppressed("stale_evidence", item=item)
 
     action = pause.get("action")
-    if pause.get("reason") == "spec_change_requires_approval":
-        pending = pause.get("pending_spec")
+    if field := APPROVAL_FIELDS.get(PAUSE_ACTIONS.get(pause.get("reason"))):
+        if APPROVAL_FIELDS.get(action) != field:
+            return _suppressed("evidence_scope_mismatch", item=item)
+        pending = pause.get(field)
         pending = pending if isinstance(pending, dict) else {}
         required = _safe_fingerprint(pending.get("fingerprint"))
         pending_sha = _safe_sha(pending.get("sha"))
@@ -228,8 +232,8 @@ def display_recheck_reason(row, view, evidence, now):
         return "superseded"
     if item.get("candidate_sha") != row["candidate_sha"] or item.get("current_sha") != row["candidate_sha"]:
         return "candidate_changed"
-    if row["action"] == "approve_spec_change":
-        pending = pause.get("pending_spec") or {}
+    if field := APPROVAL_FIELDS.get(row["action"]):
+        pending = pause.get(field) or {}
         if pending.get("sha") != row["candidate_sha"] or pending.get("fingerprint") != row["fingerprint"]:
             return "evidence_changed"
     decision = evaluate_notification(view, evidence, now=now)

@@ -100,9 +100,10 @@ def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
     return data, report
 
 
-def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None, deliver_repo_root=None):
+def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None, deliver_repo_root=None,
+          publisher=False):
     checks = {}
-    strategies = PUBLISHER_GUI_STRATEGIES if deliver_repo_root is not None else GUI_STRATEGIES
+    strategies = PUBLISHER_GUI_STRATEGIES if publisher or deliver_repo_root is not None else GUI_STRATEGIES
     for spec in specs:
         if not spec.get("required", True) or spec.get("strategy") not in strategies:
             continue

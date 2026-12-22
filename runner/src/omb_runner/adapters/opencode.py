@@ -205,9 +205,12 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 continue
             progress.waiting_jobs.clear()
             part = event.get("part")
-            legacy = legacy_finish and kind == "step_finish" and part is None and bool(message_id)
+            legacy = (legacy_finish and kind == "step_finish" and part is None and bool(message_id)
+                      and "reason" not in event and "messageID" not in event)
             if legacy:
                 part = {"messageID": message_id, "reason": "stop"}
+            elif kind == "step_finish" and part is None:
+                part = event
             if kind in ("step_start", "tool_use", "retry", "error"):
                 chunks.clear()
                 message_id = None
@@ -234,16 +237,17 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 # Fragments join only within the same part; a new part in
                 # the same message replaces, never extends, the prior part.
                 new_part = part.get("id") if isinstance(part.get("id"), str) else None
-                if part.get("messageID") != message_id or new_part != part_id:
+                mid = response_message_id(event, part) if part.get("messageID") or event.get("messageID") else None
+                if mid != message_id or new_part != part_id:
                     chunks.clear()
-                    message_id = part.get("messageID")
+                    message_id = mid
                     part_id = new_part
                 message_size = (message_size if chunks else 0) + len(part["text"]) + 1
                 if message_size > EGM_EVENT_LIMIT:
                     return _overflow_progress(stream, size, progress.session_id, final, failed)
                 chunks.append(part["text"])
-            if kind == "step_finish" and message_id and part.get("messageID") == message_id:
-                if part.get("reason") == "stop":
+            if kind == "step_finish" and message_id:
+                if legacy or (isinstance(message_id, str) and finishes_response(event, message_id)):
                     if provider_retry_only and text_since_failure and any(map(has_response_text, chunks)):
                         # Recovered retry: text was emitted after it and
                         # the step completed, so it must not poison quota

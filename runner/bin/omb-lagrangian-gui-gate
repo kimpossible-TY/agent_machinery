@@ -57,14 +57,14 @@ def evaluate(config, base, head, candidate):
     plan = verification_policy.build_plan(profile["verification_policy"], stage="merge",
                                            changed_paths=paths, review_base=base)
     specs = [v for v in plan["verification_specs"] if v.get("required", True)
-             and v["strategy"] in ("gui-external", "gui-background", "gui-live")]
+             and v["strategy"] in merge_gui.PUBLISHER_GUI_STRATEGIES]
     if not specs:
         return "success", "No mandatory GUI cases in the trusted merge policy for this diff"
     identity = dict(base_sha=base, candidate_sha=candidate, policy_commit=policy_ref)
     with closing(sqlite3.connect(config.db_path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs)
+        checks = merge_gui.check(db, config, str(LOCAL), identity, profile, specs, publisher=True)
 
     mirror_setting = os.environ.get("OMB_RUNNER_REMOTE_MIRROR_DIR")
     mirror_dir = Path(mirror_setting or ".")
@@ -86,7 +86,7 @@ def evaluate(config, base, head, candidate):
             mdb.row_factory = sqlite3.Row
             mdb.execute("BEGIN")
             mirror_checks = merge_gui.check(mdb, mirror_cfg, str(LOCAL), identity, profile, missing_specs,
-                                            trusted_state_dir=config.state_dir)
+                                            trusted_state_dir=config.state_dir, publisher=True)
         for spec in missing_specs:
             mproof = mirror_checks.get(spec["role"]) or {}
             if _spec_passed(mproof):

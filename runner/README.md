@@ -439,11 +439,15 @@ omb-runner --state-dir "$trusted_state_dir" deliver --pr "$pr" --repo "$repo" \
 - 수정을 허용하면 기준 브랜치를 PR 브랜치로 병합할 수 있습니다. 검수 실패 시
   `FIX_LOOP`가 `branch-rw`에서 수리하고 `DELIVER_PUSH`가 변경 승인, slice·pr 검사 명령,
   동반 경로와 불변식, 실제 HEAD 및 원격 대상을 확인한 뒤 일반 push합니다.
-  상태 머신, 통합 실행기, GUI 게이트, verifier 등 게이트 관련 파일이나 보호 명세가
-  바뀌면 지문과 SHA를 확인해 승인합니다. push 전 검사, 병합 사전 검사, 불변식 검사와
+  자동 수리로 Runner, Model Selector, Task Planner, common-tools, runner-observer-mcp,
+  `.github/`, 게이트 설정 또는 보호 명세가 바뀌면 지문과 SHA를 확인해 승인합니다.
+  최초 PR에 포함된 경로도 수리 시 다시 확인합니다. push 전 검사, 병합 사전 검사, 불변식 검사와
   Code Tester의 재실행은 독립 Git checkout을 읽기 전용으로 마운트한 네트워크 없는 Docker
   컨테이너에서 실행합니다. 기존 고정 이미지 사전 검사는 단일 컨테이너에서 실행합니다.
-  기준 동기화 push의 의도와 확인된 head는 후보가 준비되기 전에 기록합니다.
+  기준 동기화는 로컬 병합 직후 체크포인트를 남기고 재개 시 push 전 검사를 다시 수행합니다.
+  push 응답이 유실되면 원격 브랜치와 PR을 대조합니다. `push_uncertain`이면 현재 원격
+  head와 대상 커밋을 확인한 후 같은 실행의 재개를 승인합니다.
+  설계와 OpenSpec 계약은 검토와 게시 모두 기준 커밋에서 읽고 후보의 문서 수정은 diff로 검사합니다.
   검토·게시 단계는 새 후보에 대해 처음부터 진행합니다. 수정 재시도 기본값은 2회입니다.
 - 기준 커밋, PR head, 병합 후보 부모와 트리, 검수 증거가 일치하면 검증한 GitHub
   병합 후보 SHA에 상태를 게시하고 같은 SHA에서 상태를 다시 확인합니다. GitHub가
@@ -618,8 +622,12 @@ runner/bin/omb-github-merge-gate PR_NUMBER
 최신 `main`이 GitHub 병합 후보의 양쪽 부모인지 확인하고 단계와 정책 증거가 일치하면
 `omb-runner/merge` 상태를 게시합니다.
 PR이 최신 `main`을 포함하고 머리 SHA의 트리가 검증한 병합 후보와 동일해야 합니다.
-GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니다. 후보가 바뀌면
-새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.
+`omb-runner/merge`는 테스트 병합 후보 SHA에만 게시합니다. `deliver_publication.status_scope`는
+`merge_candidate_only`이며 `published_shas`에는 확인한 후보 하나만 들어갑니다. 기준이 바뀌면
+PR 머리 SHA가 같아도 새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.
+이 파일럿은 최신 기준을 강제하고 테스트 병합 커밋의 상태를 인정하는 ruleset을 전제로 합니다.
+`DONE`은 게시 완료를 뜻하며 GitHub의 병합 허용 여부는 별도로 확인합니다. PR 머리 SHA에
+별도 상태를 요구하는 환경에서는 게시 결과를 복사하지 않고 병합을 중단합니다.
 
 코드 후보의 게이트 회귀 테스트는 OrbStack 또는 Docker의 로컬 데몬에서 네트워크 없이
 실행합니다. 후보 소스를 읽기 전용으로 마운트하고 컨테이너에 GitHub·모델 자격
@@ -754,6 +762,7 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 
 `code-test-isolated` 명세에 `"report_paths": ["reports/junit.xml"]`처럼
 테스트 명령이 생성할 XML 파일의 상대 경로를 지정할 수 있습니다.
+Docker 마운트에 안전하게 전달할 수 없는 쉼표, 큰따옴표, 줄바꿈, NUL은 계획 단계에서 거부합니다.
 Git이 무시하고 재실행 전까지 존재하지 않던 일반 파일만 허용합니다.
 테스트 경로, 기존 제품 파일, 복사한 입력, 실행 파일과 심볼릭 링크는 제외할 수 없습니다.
 

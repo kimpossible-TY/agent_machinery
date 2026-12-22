@@ -1,6 +1,6 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import partial
 import copy
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import pwd
 import re
 import shlex
 import shutil
@@ -3919,6 +3920,9 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now, run_id, ctx = int(now_fn()), run["run_id"], dict(run["context"])
     try:
         result = deliver.finalize_and_push_fix(conn, config, run, ctx)
+    except deliver.PushUncertain as exc:
+        ctx["deliver_pending_push_sha"] = exc.sha
+        return _pause_uncertain_push(conn, run_id, ctx, "DELIVER_PUSH", exc, now, int(now_fn()))
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
         ctx["deliver_error"] = str(exc)[:400]
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="deliver_push_error",
@@ -3959,6 +3963,19 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                              current_sha=new_head, attempt_record=record, now=finished)
 
 
+def _pause_uncertain_push(conn, run_id, ctx, step, exc, started, finished):
+    ctx["pending_approval_step"] = step
+    ctx["question"] = str(exc)
+    name = step.lower()
+    record = store.AttemptRecord(
+        step_name=name, attempt=store.next_attempt_number(conn, run_id, name),
+        executor="omb-runner", status="paused", exit_code=1,
+        result_json={"reason": "push_uncertain", "sha": exc.sha}, started_at=started, finished_at=finished,
+    )
+    return store.commit_step(conn, run_id, next_state="PAUSED_APPROVAL", reason="push_uncertain",
+                             pause_reason="push_uncertain", context=ctx, attempt_record=record, now=finished)
+
+
 def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -3992,6 +4009,8 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             checkpoint_sync=checkpoint_base_sync,
             expected_base=run["base_sha"] if ctx.get("deliver_no_fix") or not ctx.get("max_base_resyncs") else None,
         )
+    except deliver.PushUncertain as exc:
+        return _pause_uncertain_push(conn, run_id, ctx, "DELIVER_SYNC", exc, now, int(now_fn()))
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
         finished = int(now_fn())
         ctx["deliver_error"] = str(exc)[:400]
@@ -4229,9 +4248,29 @@ HANDLERS = {
 }
 
 
+def _vm_state_dir():
+    # Same installation path as the root-owned vm-idle-autostop service.
+    # HOME and --state-dir can both be private to an individual publisher.
+    user = pwd.getpwuid(os.getuid()).pw_name
+    runner = Path("/home") / user / "Developer/agent_machinery/runner"
+    if Path("/proc/sys/kernel/random/boot_id").is_file() and runner.is_dir():
+        return runner / "state"
+    return None
+
+
 @contextmanager
 def _run_admission(config: RunnerConfig):
-    locks = config.state_dir / "locks"
+    with ExitStack() as stack:
+        vm = _vm_state_dir()
+        if vm is not None and vm.resolve() != config.state_dir.resolve():
+            stack.enter_context(_admission_lock(vm))
+        stack.enter_context(_admission_lock(config.state_dir))
+        yield
+
+
+@contextmanager
+def _admission_lock(state_dir):
+    locks = state_dir / "locks"
     locks.mkdir(parents=True, exist_ok=True, mode=0o700)
     if locks.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks}")

@@ -14,6 +14,15 @@ DEFAULT_TEST_PATHS = ["test/**", "tests/**"]
 class VerifierSpecError(ValueError):
     pass
 
+
+def valid_report_path(path):
+    """XML artifacts must also be representable as one Docker bind mount."""
+    if not isinstance(path, str) or not path.endswith(".xml") or any(c in path for c in '\0,\r\n"'):
+        return False
+    rel = PurePosixPath(path)
+    return not rel.is_absolute() and rel.as_posix() == path and not {"..", ".git"}.intersection(rel.parts)
+
+
 def normalize_verification_specs(
     verify_roles: list[str] | None = None,
     verify_spec_path: str | None = None,
@@ -219,11 +228,7 @@ def normalize_verification_specs(
                 if not isinstance(tcmds, list) or any(not isinstance(c, str) or not c.strip() for c in tcmds):
                     raise VerifierSpecError("code_test_isolated_invalid_test_commands")
             reports = item.get("report_paths", [])
-            if not isinstance(reports, list) or any(
-                not isinstance(r, str) or not r.endswith(".xml") or PurePosixPath(r).is_absolute()
-                or PurePosixPath(r).as_posix() != r or {"..", ".git"}.intersection(PurePosixPath(r).parts)
-                or "\0" in r for r in reports
-            ):
+            if not isinstance(reports, list) or not all(map(valid_report_path, reports)):
                 raise VerifierSpecError("code_test_isolated_invalid_report_paths")
             if reports:
                 normalized["report_paths"] = reports

@@ -101,6 +101,23 @@ class CliRunnerTests(unittest.TestCase):
                     self.assertIsNone(progress.session_id)
                     self.assertIsNone(progress.report)
 
+    def test_review_requires_matching_top_level_message_and_parent(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        report = {"verdict": "pass"}
+        start = {"type": "step_start", "sessionID": "parent"}
+        text = dict(start, type="text", messageID="m", part={"text": json.dumps(report)})
+        finish = dict(start, type="step_finish", messageID="m", reason="stop")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            for event in (finish, dict(finish, part={"reason": "stop"})):
+                path.write_text("".join(json.dumps(e) + "\n" for e in (start, text, event)))
+                self.assertEqual(read_review_progress(path, final=True).report, report)
+                self.assertIsNone(worker_output(path)[2])
+            for event in (dict(finish, sessionID="child"), dict(finish, messageID="other"),
+                          dict(finish, reason="tool-calls"), dict(finish, part={"messageID": "x", "reason": "stop"})):
+                path.write_text("".join(json.dumps(e) + "\n" for e in (start, text, event)))
+                self.assertIsNone(read_review_progress(path, final=True, legacy_finish=True).report)
+
     def test_review_and_worker_recover_framing_only_at_a_parent_step_boundary(self):
         from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress, worker_output
         report = {"verdict": "pass", "findings": []}
