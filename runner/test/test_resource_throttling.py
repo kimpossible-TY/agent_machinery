@@ -398,6 +398,7 @@ class GlobalRunSlotThrottlingTests(unittest.TestCase):
 
             # Also refuse symlink locks directory itself.
             (locks_dir / "run-slot-0.lock").unlink()
+            (locks_dir / "admission.lock").unlink()
             locks_dir.rmdir()
             decoy_dir = self.root / "decoy-dir"
             decoy_dir.mkdir()
