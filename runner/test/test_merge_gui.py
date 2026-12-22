@@ -213,7 +213,7 @@ class MergeGuiTest(unittest.TestCase):
         def verify():
             checks = merge_gui.check(None, RunnerConfig.from_env(state_dir=self.state), str(self.repo),
                                      dict(base_sha=self.base_sha, candidate_sha=self.sha), {}, [spec],
-                                     trusted_state_dir=trust)
+                                     trusted_state_dir=trust, deliver_repo_root=self.repo)
             return checks["dogfood-eater"]
 
         self.assertEqual(verify()["reason"], "missing_gui_evidence")
