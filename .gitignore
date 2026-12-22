@@ -50,7 +50,6 @@ model-selector/.opencode/
 linters/typst-linter/
 
 # Large ad-hoc experiment scratch & raw API dumps
-eval-harbor/jobs_out/
 math-runner/test/e2e_4_1_dense_tail/
 common-tools/archive/
 linters/math-agent-linter/test/ab_4_1/
