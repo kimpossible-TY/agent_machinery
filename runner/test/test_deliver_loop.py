@@ -534,8 +534,10 @@ class DeliverLoopTests(unittest.TestCase):
 
     def test_additional_control_plane_paths_require_revision_bound_approval(self):
         gh = self._fixture()
-        paths = ["common-tools/common_tools.py", *[
-            f"runner/src/omb_runner/{name}.py" for name in ("cli_runner", "opencode_stream", "spec_successors")
+        paths = ["common-tools/common_tools.py", "model-selector/src/model_selector/core.py", *[
+            f"runner/src/omb_runner/{name}.py" for name in (
+                "cli_runner", "opencode_stream", "spec_successors", "adapters/codex",
+                "config", "catalog_schema", "readiness_schema")
         ]]
         before = gh.head_sha()
         for rel in paths:
