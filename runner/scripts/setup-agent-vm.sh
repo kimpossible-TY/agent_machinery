@@ -144,6 +144,8 @@ fi
 
 echo "==> [7/7] Install systemd timers (omb-runner-resume + omb-idle-autostop)"
 if [ "${OMB_INSTALL_TIMERS:-0}" = 1 ]; then
+machinery_root="${OMB_REMOTE_MACHINERY_ROOT:-/home/${USER}/Developer/agent_machinery}"
+[[ "$machinery_root" =~ ^/[a-zA-Z0-9_./-]+$ && "/$machinery_root/" != */../* ]] || exit 2
 sudo install -o root -g root -m 755 "$script_dir/vm-idle-autostop.py" /usr/local/sbin/omb-idle-autostop
 sudo tee /etc/systemd/system/omb-runner-resume.service >/dev/null <<EOF
 [Unit]
@@ -155,7 +157,7 @@ Type=oneshot
 User=${USER}
 Environment=HOME=/home/${USER}
 Environment=PATH=/home/${USER}/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/${USER}/Developer/agent_machinery/runner/bin/omb-runner resume --due
+ExecStart=${machinery_root}/runner/bin/omb-runner resume --due
 EOF
 
 sudo tee /etc/systemd/system/omb-runner-resume.timer >/dev/null <<'EOF'
@@ -179,7 +181,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 User=root
-ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/omb-idle-autostop --user ${USER} --idle-minutes 45
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/omb-idle-autostop --user ${USER} --idle-minutes 45 --state-dir ${machinery_root}/runner/state
 EOF
 
 sudo tee /etc/systemd/system/omb-idle-autostop.timer >/dev/null <<'EOF'

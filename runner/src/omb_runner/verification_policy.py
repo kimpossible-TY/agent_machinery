@@ -18,7 +18,7 @@ _STRATEGY_KEYS = {
                  "codebase_required_jobs", "codebase_search"},
     "gui-background": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
     "gui-live": _GUI_KEYS | {"acceptance_plan_path", "only_unresolved"},
-    "gui-design": _GUI_KEYS | {"design_skills"},
+    "gui-design": _GUI_KEYS | {"design_skills", "acceptance_plan_path"},
     "gui-external": {"acceptance_plan_path", "runner_gui_profile"},
 }
 

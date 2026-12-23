@@ -45,16 +45,21 @@ class RemoteVmDispatchTests(unittest.TestCase):
                   patch.object(vm.subprocess, "run") as command):
                 vm.sync_machinery_to_vm(enabled)
             self.assertGreaterEqual(len(command.call_args_list), 3)
+            from omb_runner.bootstrap import BUILTIN_CHECKS
+            checks = {b"scripts/" + name.encode() for name in BUILTIN_CHECKS.values()}
+            sent = set()
             for call in command.call_args_list:
                 args = call.args[0]
                 self.assertEqual(args[0], "rsync")
                 self.assertIn("StrictHostKeyChecking=yes", args[args.index("-e") + 1])
                 if "--files-from=-" in args:
                     for item in call.kwargs["input"].split(b"\0"):
-                        self.assertTrue(item in (b"", b"common_tools.py", b"catalog.json") or
+                        sent.add(item)
+                        self.assertTrue(item in checks or item in (b"", b"common_tools.py", b"catalog.json") or
                                         item.startswith((b"src/", b"bin/", b"config/")))
                 self.assertNotIn("auth.json", str(call))
-            self.assertIn(b"common_tools.py", b"".join(call.kwargs.get("input", b"") for call in command.call_args_list))
+            self.assertTrue(checks <= sent)
+            self.assertIn(b"common_tools.py", sent)
             self.assertNotIn("auth login", str(remote.call_args_list))
 
     def test_dirty_sync_preserves_index_without_ignored_state_or_destructive_resets(self):
@@ -262,6 +267,16 @@ class RemoteVmDispatchTests(unittest.TestCase):
                                        remote_cfg=self.cfg, local_db=local_db, mirror_db=mirror_db, env={})
                 self.assertEqual(t, "local")
             meta.write_text(json.dumps({"target": self.cfg.target}))
+            from dataclasses import replace
+            for cfg in (replace(self.cfg, user="other"), replace(self.cfg, remote_machinery_root="/srv/other")):
+                t, _ = decide_dispatch(["approve", "--run-id", "vm-run-1"], remote_cfg=cfg,
+                                       local_db=local_db, mirror_db=mirror_db, env={})
+                self.assertEqual(t, "local")
+            for cmd, env, expected in (("approve", {"OMB_RUNNER_DB": str(local_db)}, "local"),
+                                       ("revoke-spec-successors", {}, "vm")):
+                t, _ = decide_dispatch([cmd, "--run-id", "vm-run-1"], remote_cfg=self.cfg,
+                                       local_db=local_db, mirror_db=mirror_db, env=env)
+                self.assertEqual(t, expected)
 
             # Status uses the pinned snapshot regardless of cached power state.
             t, clean = decide_dispatch(

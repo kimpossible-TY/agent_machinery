@@ -255,11 +255,11 @@ def verify_push(
     touched_paths_set: set[str] = set()
     done_base_sha = done_run.get("base_sha")
     if done_base_sha:
-        touched_paths_set.update(_git_paths(repo_path, ["diff", "--name-only", "-z", done_base_sha, resolved_sha]))
+        touched_paths_set.update(_git_paths(repo_path, ["diff", "--no-renames", "--name-only", "-z", done_base_sha, resolved_sha]))
     if branch_merge_base and branch_merge_base != resolved_sha:
-        touched_paths_set.update(_git_paths(repo_path, ["diff", "--name-only", "-z", branch_merge_base, resolved_sha]))
+        touched_paths_set.update(_git_paths(repo_path, ["diff", "--no-renames", "--name-only", "-z", branch_merge_base, resolved_sha]))
     touched_paths_set.update(
-        _git_paths(repo_path, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
+        _git_paths(repo_path, ["diff-tree", "--no-renames", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
     )
 
     if (profile or {}).get("require_branch_review_on_push") is True:

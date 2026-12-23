@@ -73,7 +73,7 @@ def _skill_paths(config: MathRunnerConfig) -> dict[str, str]:
     }
 
 
-def _refresh_default_candidates(config, run_dir, ctx, now):
+def _refresh_default_candidates(config, run_dir, ctx, now, *, target_file=None):
     """Refresh automatic catalog choices without restarting an authoring or repair step."""
     request = ctx["routing_request"]
     path = request.get("catalog_path")
@@ -81,6 +81,7 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         return
     default = selector.DIRECT_CLI_DEFAULTS["codex"]
     legacy = dict(default, id="codex-sol", model="gpt-6.1-sol")
+    selector._validate_catalog_path(path)
     if not Path(path).exists():
         if ctx.get("candidates") == [legacy]:
             ctx["candidates"] = [dict(default)]
@@ -90,11 +91,14 @@ def _refresh_default_candidates(config, run_dir, ctx, now):
         return
     fresh = selector.resolve_routing_candidates(
         config, run_dir=run_dir,
-        target_file=request.get("target_file") or ctx.get("target_file") or "resume",
+        target_file=target_file or request.get("target_file") or ctx.get("target_file") or "resume",
+        selector_state_path=request.get("selector_state_path"),
         scope={}, has_authoring_prompt=False,
         catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
         runtime_cooldowns=ctx.get("runtime_cooldowns"),
     )
+    if fresh.get("error") == "selector_input_output_conflict":
+        raise RunnerError("selector_input_output_conflict")
     if fresh["status"] not in ("assigned", "paused_quota"):
         return
     ctx["resolved_catalog_sha"] = fresh.get("resolved_catalog_sha")
@@ -133,7 +137,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now, target_file=None):
     request = ctx.get("routing_request") or {}
     # Legacy contexts did not persist the target document; the run row is
     # its owner, so callers pass it explicitly for collision checks.
-    if target_file and not request.get("target_file"):
+    if target_file:
         request = {**request, "target_file": target_file}
     elif not request.get("target_file") and ctx.get("target_file"):
         request = {**request, "target_file": ctx["target_file"]}
@@ -150,7 +154,7 @@ def _pick_dispatch_candidate(config, run_dir, ctx, now, target_file=None):
         ctx["quota_resets"] = []
         return None, None
     if ctx.get("routing_mode") == "catalog_default" and "deferred_candidates" not in ctx:
-        _refresh_default_candidates(config, run_dir, ctx, now)
+        _refresh_default_candidates(config, run_dir, ctx, now, target_file=target_file)
         candidates = ctx.get("candidates") or []
         ctx["active_candidate_idx"] = 0
     # Recheck originally cooling peers without accepting a replacement model
@@ -505,6 +509,7 @@ def start_run(
         stem = _safe_stem(str(resolved_target))
         eff_output_pdf = str((rdir / "reports" / f"{stem}_excerpt.pdf").resolve())
 
+    selector._validate_catalog_path(catalog_path or config.default_catalog)
     resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
     resolved_readiness = (
         str(Path(readiness_path).absolute())
@@ -1821,6 +1826,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         pending_subs = [sid for sid in live_scope.subsection_ids if sid not in completed]
 
         batch_compile_sha = None
+        batch_evidence = {}
         if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage or compile_options["check_compile"]):
             s1_ok, s1_defects, s1_targets, s1_summary = run_scope_stage1_preflight(
                 config,
@@ -1837,6 +1843,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 )
                 if sha256_file(target_path) != batch_compile_sha:
                     raise GateInputError("Target changed during compile verification.")
+                batch_evidence = {"compile_check": {"passed": not compile_defects, "target_sha256": batch_compile_sha}}
                 if compile_defects:
                     s1_ok = False
                     s1_defects, s1_targets = consolidate_defects_and_repair_targets(compile_defects)
@@ -1884,6 +1891,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         result_json={
                             "passed": False,
                             "failed_stage": s1_failed_stage,
+                            **batch_evidence,
                             "defect_count": len(s1_defects),
                             "repair_target_count": len(s1_targets),
                             "affected_subsections": s1_summary.get("affected_subsections") or [],
@@ -1995,6 +2003,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                             "failed_stage": None,
                             "defect_count": 0,
                             "parallel_scan": True,
+                            **batch_evidence,
                         },
                         evidence_sha256=cur_sha,
                         started_at=started_at,
@@ -2065,6 +2074,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         "failed_stage": sub_gate["failed_stage"],
                         "defect_count": sub_gate["defect_count"],
                         "parallel_scan": True,
+                        **batch_evidence,
                     },
                     evidence_sha256=cur_sha,
                     started_at=started_at,
@@ -2172,6 +2182,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 result_json={
                     "subsection_id": sid,
                     "scoped_lines": sub_lines_arg,
+                    **batch_evidence,
                     "passed": sub_gate["passed"],
                     "failed_stage": sub_gate["failed_stage"],
                     "defect_count": sub_gate["defect_count"],
@@ -2283,6 +2294,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         )
         doc_sem_skipped = False
         s4_for_reducer: dict[str, Any] | None = None
+        document_evidence = {}
         if not s1_full["passed"]:
             deduped, rtargets = consolidate_defects_and_repair_targets(s1_defects)
             doc_passed = False
@@ -2300,6 +2312,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         else:
             out_pdf = Path(ctx["output_pdf"]) if ctx.get("output_pdf") else (reports_dir / f"{_safe_stem(str(target_path))}_excerpt.pdf")
             out_dark = Path(ctx["output_dark_pdf"]) if ctx.get("output_dark_pdf") else None
+            document_sha = sha256_file(target_path)
             s4_summary, s4_defects, pdfs, _ = run_stage4_document_check(
                 config,
                 target_path,
@@ -2319,6 +2332,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             deduped, rtargets = consolidate_defects_and_repair_targets(s4_defects)
             doc_passed = bool(s4_summary["passed"])
             compile_failed = bool(s4_summary.get("compile_error"))
+            document_evidence = {"compile_check": {"passed": not compile_failed, "target_sha256": document_sha}}
             failed_stage = None if doc_passed else ("typst-compile" if compile_failed else "document-check")
             # A Typst compile error is a mechanical, pre-semantic failure: route it through the
             # Stage-1-style retry budget so the semantic document-check budget stays intact.
@@ -2328,6 +2342,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
 
         finished_at = int(now_fn())
         cur_sha = sha256_file(target_path)
+        if document_evidence and cur_sha != document_sha:
+            raise GateInputError("Target changed during document verification.")
         ctx["document_result"] = doc_public
         ctx["output_pdfs"] = pdfs
         ctx["remaining_defects"] = [] if doc_passed else deduped
@@ -2344,6 +2360,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 "failed_stage": failed_stage,
                 "defect_count": len(deduped),
                 "output_pdfs": pdfs,
+                **document_evidence,
             },
             evidence_sha256=cur_sha,
             started_at=started_at,
@@ -2608,7 +2625,7 @@ def resume_run(
     ctx["active_candidate_idx"] = 0
 
     if not override_routing and ctx.get("routing_mode") == "catalog_default":
-        _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now)
+        _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now, target_file=run["target_file"])
 
         if ctx.get("prior_default_routes") and not ctx.get("candidates"):
             raise RunnerError("Assigned model identity changed. Restore the catalog or specify an explicit routing override.")

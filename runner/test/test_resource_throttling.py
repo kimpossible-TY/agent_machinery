@@ -138,7 +138,7 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in ("OMB_MAX_CONCURRENT_RUNS", "OMB_MAX_PARALLEL_VERIFIERS", "OMB_SUBPROCESS_NICE")
         }
-        with patch.dict(os.environ, clean_env, clear=True):
+        with patch.dict(os.environ, {**clean_env, "OMB_IGNORE_HOST_ENV": "1"}, clear=True):
             cfg = RunnerConfig.from_env(state_dir=self.root / "state")
             self.assertEqual(cfg.max_concurrent_runs, 1)
             self.assertEqual(cfg.max_parallel_verifiers, 1)

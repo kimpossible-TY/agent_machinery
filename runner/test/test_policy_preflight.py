@@ -598,6 +598,9 @@ class PolicyPreflightTests(unittest.TestCase):
 
     def test_standalone_schemas_match_selector(self):
         root = Path(__file__).resolve().parents[2]
+        from omb_runner.harness_history import STATES
+        schema = json.loads((root / "runner/src/omb_runner/schemas/harness-event-v1.schema.json").read_text())
+        self.assertEqual(set(schema["$defs"]["state"]["enum"]), STATES)
         for filename in ("catalog_schema.py", "readiness_schema.py", "selector_transport.py",
                          "opencode_stream.py", "route_binding.py"):
             source = (root / "model-selector/src/model_selector" / filename).read_bytes()
@@ -605,6 +608,9 @@ class PolicyPreflightTests(unittest.TestCase):
                 self.assertEqual((root / package / filename).read_bytes(), source, f"{package}/{filename}")
         self.assertEqual((root / "math-runner/src/math_runner/process_groups.py").read_bytes(),
                          (root / "runner/src/omb_runner/process_groups.py").read_bytes())
+        for filename in ("provider_diagnostics.py", "harness_capture.py"):
+            self.assertEqual((root / "math-runner/src/math_runner" / filename).read_bytes(),
+                             (root / "runner/src/omb_runner" / filename).read_bytes())
 
     def test_fixed_review_rejects_invalid_catalog_rows(self):
         rows = json.loads(self.catalog.read_text())["profiles"]

@@ -102,6 +102,8 @@ def _run_gui_design(
     run_id = run["run_id"]
     role = spec["role"]
     safe_role = _pkg()._safe_gui_token(role)
+    if safe_role != role:
+        safe_role += "-" + hashlib.sha256(role.encode()).hexdigest()[:16]
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
     canonical_root = Path(ctx.get("canonical_repo_root") or repo_root)
@@ -112,7 +114,8 @@ def _run_gui_design(
     for d in (reports_dir, logs_dir, artifacts_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    report_path = reports_dir / "gui-design-review.md"
+    report_path = reports_dir / ("gui-design-review.md" if role == "gui-design-reviewer"
+                                 else f"gui-design-review-{safe_role}.md")
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)

@@ -111,7 +111,7 @@
         "attempts": {"type": "array", "items": {"$ref": "#/$defs/attempt"}}
       }
     },
-    "state": {"enum": ["INIT", "PLAN_VALIDATED", "SCOPE_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "FIX_LOOP", "AUTHORING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED", "DONE"]},
+    "state": {"enum": ["INIT", "PLAN_VALIDATED", "SCOPE_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUSH", "DELIVER_PUBLISH", "FIX_LOOP", "AUTHORING", "ARCHITECT_REWRITE", "SCOPED_FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED", "DONE"]},
     "verification": {
       "type": "object", "additionalProperties": false, "required": ["role", "strategy", "required", "profile", "allowed_tiers", "required_tools"],
       "properties": {

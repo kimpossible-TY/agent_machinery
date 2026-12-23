@@ -7,7 +7,7 @@ import shlex
 import sys
 
 from ..config import RunnerConfig
-from .common import _matches_revision, report_directory, review_fingerprint
+from .common import _matches_revision, report_directory, review_fingerprint, retry_provider
 from ..cli_runner import EGM_DEADLINE_FAIL, EGM_DEADLINE_UNVERIFIED, EGM_REPORT_READY
 from ..egm_search import write_reference_report
 from .. import store
@@ -368,8 +368,7 @@ def _run_egm_docs(
                         f"# Comprehension Report\n\n**Target SHA:** `{run['current_sha']}`\n\n## Paraphrase & Evidence\n{para}\n\n## Findings\n{finds}\n",
                         encoding="utf-8",
                     )
-            elif res.status in ("quota_429", "auth_error"):
-                _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+            elif retry_provider(config, run_id, ctx, role, cand, res, fn):
                 needs_retry = True
             else:
                 retries_used = int(lens_retries.get(lens, 0))
@@ -460,8 +459,7 @@ def _run_egm_docs(
     st, fn, res = _pkg()._run_fresh_verifier_cli(config, run, f"verify:{role}:egm:synth", cand, synth_prompt, synth_att, now_fn)
     attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:egm:synth", synth_att, cand, st, fn, res))
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+    if retry_provider(config, run_id, ctx, role, cand, res, fn):
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})

@@ -84,9 +84,11 @@ def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
     root = config.state_dir.resolve() / "runs" / source
     trace = root / "logs" / f"gui-{role}-attempt-{a['attempt']}.audit.jsonl"
     report = root / "reports" / f"gui-{role}-acceptance-results.json"
-    data = report.read_bytes()
-    trace_bytes = trace.read_bytes() if trace.resolve() == trace else b""
-    if (report.resolve() != report or trace.resolve() != trace or not trace_bytes
+    if report.resolve() != report or trace.resolve() != trace:
+        raise ValueError("gui_record_changed")
+    data = _read_evidence(report, MAX_GUI_RESULTS_BYTES)
+    trace_bytes = _read_evidence(trace, MAX_GUI_RESULTS_BYTES)
+    if (not trace_bytes
             or hashlib.sha256(trace_bytes).hexdigest() != receipt.get("trace_sha256")
             or not gui_backends.trace_supports_receipt(
                 (json.loads(line) for line in trace_bytes.splitlines() if line.strip()),
@@ -103,7 +105,7 @@ def _runner_report(conn, config, canonical_root, identity, spec, folder, plan):
 def check(conn, config, repo, identity, profile, specs, *, trusted_state_dir=None, deliver_repo_root=None,
           publisher=False):
     checks = {}
-    strategies = PUBLISHER_GUI_STRATEGIES if publisher or deliver_repo_root is not None else GUI_STRATEGIES
+    strategies = PUBLISHER_GUI_STRATEGIES
     for spec in specs:
         if not spec.get("required", True) or spec.get("strategy") not in strategies:
             continue

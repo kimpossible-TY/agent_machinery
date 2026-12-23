@@ -150,7 +150,7 @@ def _rust(path, text, tree, roots, crates):
         elif prefix in ("super", "self"):
             base = str(Path(directory).parent) if prefix == "super" else directory
         elif prefix in crates:
-            base = crates[prefix] + "/src"
+            base = str(Path(crates[prefix]) / "src")
         else:
             continue
         options = []

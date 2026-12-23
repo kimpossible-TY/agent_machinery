@@ -245,6 +245,15 @@ class EvolutionPipelineTests(unittest.TestCase):
 
             args = ["--db", str(db_path), "--state-dir", str(sdir), "evolve", "apply", "--proposal-id", pid,
                     "--target-repo", str(repo), "--no-mirror", "--authorize"]
+            def refs_and_trees():
+                return [subprocess.check_output(["git", "-C", str(repo), *cmd])
+                        for cmd in (["branch", "--list"], ["worktree", "list", "--porcelain"])]
+
+            before = refs_and_trees()
+            with patch.object(state_machine, "start_run", side_effect=ValueError("registration rejected")) as start:
+                self.assertEqual(self._run_cli(args)[0], 2)
+                start.assert_called_once()
+            self.assertEqual(refs_and_trees(), before)
             with patch.object(state_machine, "drive", side_effect=fake_drive):
                 code_ok, out_ok = self._run_cli(args)
                 self.assertEqual(code_ok, 11, out_ok)

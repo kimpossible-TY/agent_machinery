@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -12,6 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "runner/src"))
+from omb_runner import integrations
 STATE = Path(os.getenv("OMB_STUDY_STATE", ROOT / "runner/state")).resolve()
 GATE = STATE / "github-merge-gate"
 LG = Path(os.getenv("LAGRANGIAN_REPO", ROOT.parent / "lagrangian"))
@@ -25,27 +28,22 @@ LIMITS = {"lg": 7450, "pr14": 108}
 def git(repo, *args, check=True, data=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "-c",
-            "core.quotePath=false",
-            "-C",
-            str(REPOS[repo]),
-            *args,
-        ],
+        [*integrations.review_git_command(REPOS[repo]), *args],
         capture_output=True,
         input=data,
         check=check,
         timeout=60,
-        env=dict(env, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+        env=dict(integrations.review_patch_env(env), GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
                  GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0"),
     )
 
 
 def diff(repo, base, head, *flags):
+    options = (integrations.REVIEW_DIFF_METADATA_OPTIONS if any(
+        flag in flags for flag in ("--raw", "--name-only", "--name-status", "--numstat"))
+        else integrations.REVIEW_DIFF_OPTIONS)
     return git(
-        repo, "diff", "--no-ext-diff", "--no-textconv", *flags, base, head, "--"
+        repo, "diff", *options, *flags, base, head, "--"
     ).stdout
 
 

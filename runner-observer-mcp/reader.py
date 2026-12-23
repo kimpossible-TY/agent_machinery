@@ -73,6 +73,8 @@ ATTEMPT_STATUSES = frozenset({
 VERDICTS = frozenset({"pass", "fail", "blocked", "failed", "unverified", "not_applicable"})
 
 PAUSE_KINDS = {
+    "push_uncertain": "input",
+    "publication_uncertain": "input",
     "quota_exhausted": "quota",
     "resource_conflict": "resource",
     "verifier_resource_conflict": "resource",
@@ -913,8 +915,8 @@ class Reader:
 
         merge = context.get("merge_candidate")
         candidate = _safe_sha(merge.get("candidate_sha")) if isinstance(merge, dict) else current_sha
-        if (pause and pause.get("action") in APPROVAL_FIELDS
-                and context.get("pending_approval_step") == "DELIVER_PUSH"):
+        if pause and (pause_reason == "push_uncertain" or (
+                pause.get("action") in APPROVAL_FIELDS and context.get("pending_approval_step") == "DELIVER_PUSH")):
             # This approval concerns the unpushed repair, never the old merge.
             candidate = _safe_sha(context.get("deliver_pending_push_sha"))
         item: dict[str, Any] = {

@@ -275,7 +275,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         binary = self.case_dir / "fake-opencode"
         cfg = MathRunnerConfig(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3", opencode_bin=str(binary))
         start = dict(type="step_start", sessionID="parent")
-        for events, status in (([dict(start, sessionID="child")], "nonzero_exit"), ([
+        for events, status in (([dict(start, sessionID="child")], "invalid_output"), ([
             start, dict(start, type="retry", message="429 rate limited"),
             dict(start, type="text", part={"messageID": "m", "text": " \t"}),
             dict(start, type="step_finish", part={"messageID": "m", "reason": "stop"}),
@@ -359,7 +359,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ctx["routing_request"] = {"catalog_path": str(path)}
         sample["profiles"][0]["model"] = "replacement"
         path.write_text(json.dumps(sample))
-        run = {"state": "PAUSED_QUOTA", "context": ctx}
+        run = {"state": "PAUSED_QUOTA", "context": ctx, "target_file": "main.typ"}
         with mock.patch.object(state_machine.store, "load_run", return_value=run):
             with self.assertRaisesRegex(state_machine.RunnerError, "identity changed"):
                 state_machine.resume_run(None, cfg, "paused")
@@ -721,6 +721,26 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         self.assertIsNone(_reusable_resume_session(ctx, cand))
         ctx["resume_session_routes"]["p1"] = {"executor": "agy", "model": "gemini-neon", "effort": "high"}
         self.assertEqual(_reusable_resume_session(ctx, cand), "codex-session")
+
+    def test_refresh_protects_legacy_target_and_selector_database(self):
+        from math_runner.state_machine import _refresh_default_candidates, RunnerError
+        cfg = MathRunnerConfig.from_env(state_dir=self.state_dir)
+        catalog = self.case_dir / "refresh.json"
+        catalog.write_text(json.dumps(_sample_catalog()))
+        for name, key in (("normalized-math-catalog.json", "target"), ("resolved-catalog.json", "db")):
+            dest = self.run_dir / name
+            dest.write_bytes(b"preserve")
+            req = {"catalog_path": str(catalog)}
+            if key == "db":
+                req["selector_state_path"] = str(dest)
+            with self.assertRaisesRegex(RunnerError, "selector_input_output_conflict"):
+                _refresh_default_candidates(cfg, self.run_dir, {"routing_request": req}, 1000,
+                                            target_file=str(dest) if key == "target" else "main.typ")
+            self.assertEqual(dest.read_bytes(), b"preserve")
+        catalog.unlink()
+        catalog.symlink_to(self.case_dir / "missing")
+        with self.assertRaisesRegex(ValueError, "invalid_catalog_path"):
+            _refresh_default_candidates(cfg, self.run_dir, {"routing_request": req}, 1000)
 
     def test_resume_refreshes_recovered_default_and_migrates_catalogless_sol(self):
         from math_runner.state_machine import _refresh_default_candidates

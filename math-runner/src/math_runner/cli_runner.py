@@ -167,13 +167,14 @@ def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> C
                 retry_after_sec=retry_after,
             )
         return CliResult(
-            status="nonzero_exit",
+            status="nonzero_exit" if exit_code else "invalid_output",
             exit_code=exit_code,
             session_id=session_id,
             structured_output=structured,
             stdout_log_path=str(stdout_path),
             stderr_log_path=str(stderr_path),
-            error_detail=INCOMPLETE_LOG if failure == INCOMPLETE_LOG else f"cli_exited_{exit_code}",
+            error_detail=INCOMPLETE_LOG if failure == INCOMPLETE_LOG else (
+                f"cli_exited_{exit_code}" if exit_code else "invalid_provider_response"),
             retry_after_sec=None,
         )
 

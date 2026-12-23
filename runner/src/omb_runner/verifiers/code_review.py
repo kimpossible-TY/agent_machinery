@@ -7,7 +7,7 @@ import sys
 from typing import Callable
 
 from ..config import RunnerConfig
-from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, retry_provider
 from ..preflight import review_evidence_lines
 from ..review_locations import has_actionable_findings
 from .. import review_capture, store
@@ -293,8 +293,7 @@ def _run_code_review_deep(
                     finders_done[fkey] = res.structured_output
                 else:
                     failed_finder = (fkey, "checked_sha_mismatch")
-            elif res.status in ("quota_429", "auth_error"):
-                _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+            elif retry_provider(config, run_id, ctx, role, cand, res, fn):
                 needs_retry = True
             else:
                 failed_finder = (fkey, res.error_detail or res.status)
@@ -420,8 +419,7 @@ def _run_code_review_deep(
     attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res,
                                                        review=prepared.binding))
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+    if retry_provider(config, run_id, ctx, role, cand, res, fn):
         return attempt_records, "retry", None
 
     results = dict(ctx.get("verification_results") or {})

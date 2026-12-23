@@ -335,6 +335,12 @@ def normalize_verification_specs(
             normalized["launch_cmd"] = item["launch_cmd"].strip() if isinstance(item.get("launch_cmd"), str) else None
             normalized["only_unresolved"] = only_unresolved
         elif strategy == "gui-design":
+            if "acceptance_plan_path" in item:
+                plan = item["acceptance_plan_path"]
+                if (not isinstance(plan, str) or not plan.strip() or PurePosixPath(plan.strip()).is_absolute()
+                        or ".." in PurePosixPath(plan.strip()).parts):
+                    raise VerifierSpecError("gui_invalid_acceptance_plan_path")
+                normalized["acceptance_plan_path"] = plan.strip()
             backend_name = item.get("backend") or "auto"
             if not isinstance(backend_name, str) or backend_name not in _pkg().gui_backends.VALID_GUI_BACKENDS:
                 raise VerifierSpecError(f"invalid_gui_backend:{backend_name}")

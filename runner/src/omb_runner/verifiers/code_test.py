@@ -15,6 +15,7 @@ from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import deliver, store
+from .common import retry_provider
 
 def _pkg():
     return sys.modules[__package__]
@@ -426,6 +427,9 @@ def _run_code_test_isolated(
 
         if illegal_product_changes:
             return reject_product_changes(illegal_product_changes)
+
+        if res.status == "transient_error" and retry_provider(config, run_id, ctx, role, cand, res, fn):
+            return attempt_records, "retry", None
 
         if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
             patch_path.unlink(missing_ok=True)

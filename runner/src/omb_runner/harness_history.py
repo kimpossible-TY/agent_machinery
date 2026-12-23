@@ -55,7 +55,7 @@ def _logs(root, run_id, row, enabled, duplicates):
     path = row["stdout_log_path"]
     if not path:
         return "not_recorded", None
-    if not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@+-]{0,127}", run_id):
+    if not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:@+-]{0,150}", run_id):
         return "unsafe", None
     step = row["step_name"]
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", step)
@@ -321,7 +321,8 @@ def _run(source, key, root, run, events, rows, items, with_usage, now):
     if len({(r.step_name, r.attempt) for r in records.values()}) != len(rows):
         issues.add("duplicate_attempt_number")
     steps, links = _timeline(run, events, records, issues)
-    if source == "omb" and sum(t["state"] == "FIX_LOOP" for t in steps) != run["retry_count"]:
+    if source == "omb" and sum(t["from_state"] == "FIX_LOOP" and t["state"] == "EXECUTING"
+                               for t in steps) != run["retry_count"]:
         issues.add("retry_mismatch")
     attempts = _attempts(root, rid, rows, records, steps, links, with_usage)
     model_attempts = [entry for entry in attempts if entry["log_status"] != "not_applicable"]

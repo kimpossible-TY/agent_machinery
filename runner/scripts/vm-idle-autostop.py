@@ -92,13 +92,14 @@ def _recent_pty_activity(now: float, idle_sec: int) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--user", required=True)
+    parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--idle-minutes", type=int, default=45)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     idle_sec = max(args.idle_minutes, 10) * 60
     now = int(time.time())
-    state_dir = Path(f"/home/{args.user}/Developer/agent_machinery/runner/state")
+    state_dir = args.state_dir or Path(f"/home/{args.user}/Developer/agent_machinery/runner/state")
 
     if _uptime_sec() < idle_sec:
         return 0

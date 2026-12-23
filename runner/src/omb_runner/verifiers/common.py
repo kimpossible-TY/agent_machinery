@@ -384,6 +384,16 @@ def gui_attempt_status(config, run_id, ctx, role, cand, res, finished_at, before
     return changed, not changed
 
 
+def retry_provider(config, run_id, ctx, role, cand, res, finished_at):
+    if res.status == "transient_error":
+        record_transient_failure(ctx, role, cand)
+    elif res.status in ("quota_429", "auth_error"):
+        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
+    else:
+        return False
+    return True
+
+
 def record_transient_failure(ctx, role, cand):
     retries = ctx.setdefault("verifier_transient_retries", {})
     key = f"{role}:{cand['id']}"

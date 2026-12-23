@@ -182,8 +182,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     # A task_id derived from a non-UTF-8 file name cannot be bound in
     # SQLite; escape it once (same scheme for every caller) so the
     # stored key, digest and returned identity agree.
+    original = task
     task = {**task, "task_id": escape_id_text(task["task_id"])}
-    digest = hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
+
+    def task_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
+
+    digest = task_digest(task)
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
     fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
@@ -193,6 +198,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         db.execute("CREATE TABLE IF NOT EXISTS assignments (task_id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (task["task_id"],)).fetchone()
+        # Older selectors stored valid UTF-8 task IDs literally. Reuse that
+        # binding only for its exact input, never for an escaped byte alias.
+        raw = original["task_id"]
+        if raw != task["task_id"] and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+            legacy = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (raw,)).fetchone()
+            if legacy and (not old or legacy[0] == task_digest(original)):
+                task, digest, old = original, task_digest(original), legacy
         if old:
             if old[0] != digest:
                 raise InvalidInput("task_id already assigned with different input; use a revised task_id")

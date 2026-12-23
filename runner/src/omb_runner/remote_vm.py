@@ -71,7 +71,7 @@ _LOCAL_ONLY_COMMANDS = frozenset({
     "evolve",
 })
 
-_RUN_ID_COMMANDS = frozenset({"status", "watch", "approve", "resume", "cancel"})
+_RUN_ID_COMMANDS = frozenset({"status", "watch", "approve", "resume", "cancel", "revoke-spec-successors"})
 
 
 @dataclass(frozen=True)
@@ -88,7 +88,7 @@ class RemoteVmConfig:
 
     @property
     def target(self) -> list[str]:
-        return [self.project, self.zone, self.instance]
+        return [self.project, self.zone, self.instance, self.user, self.remote_state_dir]
 
     def require_target(self) -> None:
         if not self.enabled or not self.project:
@@ -572,7 +572,9 @@ def decide_dispatch(
 
     if not cleaned or any(tok in ("-h", "--help") for tok in cleaned):
         return "local", cleaned
-    if any(tok in ("--db", "--state-dir") or tok.startswith("--db=") or tok.startswith("--state-dir=") for tok in cleaned):
+    if environ.get("OMB_RUNNER_DB") or environ.get("OMB_RUNNER_STATE_DIR"):
+        return "local", cleaned
+    if any(tok.split("=", 1)[0] in ("--db", "--state-dir", "--selector-state") for tok in cleaned):
         return "local", cleaned
 
     subcmd = next((tok for tok in cleaned if not tok.startswith("-")), "")
@@ -753,6 +755,8 @@ def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str]
 
 
 def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
+    if any(tok.split("=", 1)[0] == "--selector-state" for tok in args):
+        raise ValueError("use VM default selector state or run locally")
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
     path_map = {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
@@ -875,6 +879,9 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
             "model-selector": [b"config/catalog.local.json"],
             "task-planner": [],
         }[subdir]
+        if subdir == "runner":
+            from .bootstrap import BUILTIN_CHECKS
+            files.extend(os.fsencode("scripts/" + name) for name in sorted(BUILTIN_CHECKS.values()))
         for name in files:
             source = src / os.fsdecode(name)
             if source.resolve() != source or not source.is_file():

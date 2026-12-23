@@ -438,7 +438,7 @@ def checked_math_candidates(config, run_dir, request, candidates, now, *, assign
                 eligible = fresh.get("candidates", [])
                 outages.update(assigned_ids - {p["id"] for p in eligible})
                 outages.update(c["id"] for c in (*assigned_workers, *candidates) if c not in eligible)
-                recovered = [c for c in recovered if c["id"] not in outages]
+            recovered = [c for c in recovered if c["id"] not in outages]
             recovered = math_retry_pool(recovered, catalog["profiles"], outages, pin)
             recovered = dispatch_order(recovered, catalog["profiles"], pin, preferred)
             return ([c for c in recovered if c["id"] not in by_profile and c["quota_group"] not in resets],

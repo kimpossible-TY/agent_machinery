@@ -237,7 +237,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 # Fragments join only within the same part; a new part in
                 # the same message replaces, never extends, the prior part.
                 new_part = part.get("id") if isinstance(part.get("id"), str) else None
-                mid = response_message_id(event, part) if part.get("messageID") or event.get("messageID") else None
+                mid = response_message_id(event, part)
                 if mid != message_id or new_part != part_id:
                     chunks.clear()
                     message_id = mid

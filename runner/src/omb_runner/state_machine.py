@@ -1898,16 +1898,23 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         (exec_profile or {}).get("require_clean_commit")
     )
     resume_sid = _reusable_resume_session(ctx, cand)
+    contract_paths = list(task.get("write_paths") or [])
+    contract_base = None
+    if ctx.get("deliver_mode"):
+        contract_base = run["base_sha"]
+        contract_paths = (ctx.get("verification_plan") or {}).get("changed_paths") or deliver.changed_paths(
+            Path(run["repo_root"]), contract_base, ctx["deliver_current_head_sha"])
+        exec_profile = ctx["verification_repo_profile"]
+    review_context, review_specs = repo_profile.load_review_contract(
+        Path(run["repo_root"]), exec_profile, contract_paths, base=contract_base)
     prompt = _build_worker_prompt(
         task,
         fix_feedback=ctx.get("fix_feedback"),
         human_note=ctx.get("human_note"),
         require_clean_commit=effective_require_clean_commit,
         review_gate=_review_gate_summary(ctx),
-        review_context=repo_profile.load_review_context_excerpt(Path(run["repo_root"]), exec_profile),
-        review_spec_context=repo_profile.load_review_spec_context_excerpt(
-            Path(run["repo_root"]), exec_profile, list(task.get("write_paths") or []),
-        ),
+        review_context=review_context,
+        review_spec_context=review_specs,
         fresh_session_retry=resume_sid is None,
     )
     if idx != run["context"].get("active_candidate_idx"):
@@ -2724,7 +2731,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx["verification_specs"] = specs
 
     completed_roles = set(ctx.get("verification_results", {}))
-    if ctx.get("deliver_mode"):
+    if ctx.get("merge_candidate") or ctx.get("deliver_mode"):
         for spec in specs:
             if spec.get("strategy") in merge_gui.PUBLISHER_GUI_STRATEGIES:
                 role = spec["role"]
@@ -3606,6 +3613,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     fingerprint=spec_fingerprint,
                     sha=cur_sha,
                 )
+                identity = ctx.get("merge_candidate") or {}
+                if (not spec_approved and deliver_mode and identity.get("head_sha")
+                        and identity.get("candidate_sha") == cur_sha):
+                    spec_approved = _has_valid_spec_change_approval(
+                        run, spec_paths=modified_protected_specs, fingerprint=spec_fingerprint,
+                        sha=identity["head_sha"])
                 source = None
                 if not spec_approved and not failures and gate_checks["repo_status"]["dirty"] is False:
                     source = spec_successors.inherited(
@@ -3628,11 +3641,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     cp_check = None
     needs_cp_approval = False
     if deliver_mode and not failures and not needs_spec_approval and not prepush_failures:
+        repair = ctx.get("deliver_repair_scope") or {}
+        same_repair = (repair.get("head") == (merge or {}).get("head_sha")
+                       and repair.get("base") == run["base_sha"] and repair.get("previous"))
         cp_check = deliver.check_control_plane_changes(
             Path(run["repo_root"]),
-            run["base_sha"],
+            repair["previous"] if same_repair else run["base_sha"],
             cur_sha,
-            ctx.get("initial_pr_changed_paths") or [],
+            [] if same_repair else ctx.get("initial_pr_changed_paths") or [],
             ctx.get("control_plane_approval"),
             equivalent_shas=((merge or {}).get("head_sha"),),
         )
@@ -3919,8 +3935,11 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     """A resumed approval must pass every remaining guard and command before push."""
     now, run_id, ctx = int(now_fn()), run["run_id"], dict(run["context"])
     try:
+        previous = (run["base_sha"] if ctx.get("deliver_pending_base_merge_sha")
+                    else ctx["deliver_current_head_sha"])
         result = deliver.finalize_and_push_fix(conn, config, run, ctx)
     except deliver.PushUncertain as exc:
+        ctx["deliver_repair_scope"] = {"base": run["base_sha"], "previous": previous, "head": exc.sha}
         ctx["deliver_pending_push_sha"] = exc.sha
         return _pause_uncertain_push(conn, run_id, ctx, "DELIVER_PUSH", exc, now, int(now_fn()))
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -3933,6 +3952,7 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     pause = None
     if status == "pushed":
         state, reason = "DELIVER_SYNC", "deliver_fix_pushed"
+        ctx["deliver_repair_scope"] = {"base": run["base_sha"], "previous": previous, "head": new_head}
         ctx["deliver_current_head_sha"] = new_head
         for key in ("deliver_unpushed_fix_sha", "deliver_pending_base_merge_sha",
                     "verification_preflight", "verification_preflight_invalidated"):

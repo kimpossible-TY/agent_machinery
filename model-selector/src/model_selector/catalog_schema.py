@@ -62,6 +62,9 @@ def validate_catalog(catalog):
         if p["id"] in seen:
             raise InvalidInput("duplicate profile id")
         seen.add(p["id"])
+        if "family" in p and (not isinstance(p["family"], str) or not p["family"]
+                              or p["family"] != p["family"].strip()):
+            raise InvalidInput("invalid profile family")
         if "tools" not in p:
             raise InvalidInput("profile tools is required")
         strings(p["tools"], "tools")

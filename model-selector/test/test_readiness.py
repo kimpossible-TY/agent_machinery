@@ -36,6 +36,28 @@ TASK_PLANNER_BIN = _resolve_task_planner()
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_literal_backslash_assignment_reuses_existing_binding(self):
+        from unittest.mock import patch
+        import sqlite3
+        from contextlib import closing
+        profile = self.example_catalog["profiles"][0]
+        profile["availability"] = "available"
+        task = {"task_id": r"legacy\path", "goal": "inspect", "requested_profile": profile["id"],
+                "environment": profile["environment"]}
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "assignments.sqlite3"
+            with patch.object(cli, "escape_id_text", side_effect=lambda value: value):
+                previous = cli.recommend(task, self.example_catalog, None, state)
+            self.assertEqual(previous["status"], "assigned")
+            current = cli.recommend(task, self.example_catalog, None, state)
+            self.assertEqual(current["task_id"], task["task_id"])
+            with closing(sqlite3.connect(state)) as db:
+                self.assertEqual(db.execute("SELECT task_id FROM assignments").fetchall(), [(task["task_id"],)])
+        for invalid in (" ", " x", "x ", 1):
+            profile["family"] = invalid
+            with self.assertRaises(InvalidInput):
+                cli.validate(task, self.example_catalog)
+
     def test_cli_reports_lock_timeout(self):
         from unittest.mock import patch
         with patch.object(cli, "update_readiness", side_effect=TimeoutError("readiness_lock_timeout")), redirect_stdout(io.StringIO()) as out:

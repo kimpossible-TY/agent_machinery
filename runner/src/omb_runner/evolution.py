@@ -936,29 +936,31 @@ def apply_proposal(
     out_dir = Path(packet["packet_path"]).parent / suffix
     out_dir.mkdir(mode=0o700)
     branch_name = f"omb-evolve/{proposal_id}-{suffix}"
-    worktree = _prepare_isolated_worktree(repo_path, out_dir / "worktree", branch_name)
-    plan_data = _build_plan_for_proposal(dict(row), [{"metadata": m} for m in packet["sanitized_examples"]], worktree)
-    wt_plan_path = out_dir / "worktree-plan.json"
-    write_json_atomic(wt_plan_path, plan_data)
-    task_id = plan_data["tasks"][0]["task_id"]
-
     from . import state_machine as sm
-
-    summary = sm.start_run(
-        conn,
-        config,
-        run_id=f"evolve-{proposal_id}-{suffix}",
-        evolution_proposal_id=proposal_id,
-        plan_path=str(wt_plan_path),
-        task_id=task_id,
-        repo_root=str(worktree),
-        catalog_path=catalog_path,
-        readiness_path=readiness_path,
-        decision_file=decision_file,
-        live_selector=live_selector,
-        authorized=True,
-        now_fn=now_fn,
-    )
+    from .deliver import clean_git
+    run_id = f"evolve-{proposal_id}-{suffix}"
+    original = clean_git(repo_path, "rev-parse", "HEAD").stdout.strip()
+    worktree = _prepare_isolated_worktree(repo_path, out_dir / "worktree", branch_name)
+    try:
+        plan_data = _build_plan_for_proposal(dict(row), [{"metadata": m} for m in packet["sanitized_examples"]], worktree)
+        wt_plan_path = out_dir / "worktree-plan.json"
+        write_json_atomic(wt_plan_path, plan_data)
+        summary = sm.start_run(
+            conn, config, run_id=run_id, evolution_proposal_id=proposal_id,
+            plan_path=str(wt_plan_path), task_id=plan_data["tasks"][0]["task_id"],
+            repo_root=str(worktree), catalog_path=catalog_path, readiness_path=readiness_path,
+            decision_file=decision_file, live_selector=live_selector, authorized=True, now_fn=now_fn,
+        )
+    except Exception:
+        # A registered run owns its checkout, including on execution failure.
+        ref = "refs/heads/" + branch_name
+        if (not conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone()
+                and clean_git(worktree, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip() == ref
+                and clean_git(worktree, "rev-parse", "HEAD").stdout.strip() == original
+                and not clean_git(worktree, "status", "--porcelain", "--ignored").stdout
+                and not clean_git(repo_path, "worktree", "remove", str(worktree), check=False).returncode):
+            clean_git(repo_path, "update-ref", "-d", ref, original, check=False)
+        raise
     new_status = "delivered" if summary.get("state") == "DONE" else "approved"
     return {
         "status": summary["state"],

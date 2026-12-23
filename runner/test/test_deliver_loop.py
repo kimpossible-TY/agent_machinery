@@ -361,6 +361,21 @@ class DeliverLoopTests(unittest.TestCase):
     def _approve(self, out):
         return self._run_cli([*self.opts, "approve", "--run-id", out["run_id"], "--run-now"])
 
+    def test_deliver_validates_and_links_registered_work_item(self):
+        gh = self._fixture()
+        args = [*self.args, "--work-item-id", "W1"]
+        code, out = self._run_cli(args)
+        self.assertEqual(code, 2, out)
+        self.assertIn("unknown work_item_id", out["error"])
+        code, item = self._run_cli([*self.opts, "work-item", "register", "--id", "W1",
+            "--project", "demo", "--title", "Deliver", "--acceptance", "Reviewed",
+            "--candidate-sha", gh.head_sha(), "--require-role", "code-reviewer"])
+        self.assertEqual(code, 0, item)
+        code, out = self._run_cli(args)
+        self.assertEqual(out["state"], "PAUSED_APPROVAL", out)
+        _, status = self._run_cli([*self.opts, "work-item", "status", "--id", "W1"])
+        self.assertEqual(status["runs"][0]["run_id"], out["run_id"])
+
     def test_repair_rejects_remote_rollback_after_api_snapshot(self):
         gh = self._fixture()
         expected_head, base = gh.head_sha(), gh.base_sha()

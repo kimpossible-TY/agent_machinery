@@ -144,10 +144,15 @@ def run_progress(conn, run):
                 returned=returned, failure=failure, retry=retry, state=run["state"])
 
 
-def status(conn, item, now):
+def require_registered(conn, item):
     row = conn.execute("SELECT * FROM work_items WHERE work_item_id=?", (item,)).fetchone()
     if row is None:
         raise ValueError("unknown work_item_id: " + item)
+    return row
+
+
+def status(conn, item, now):
+    row = require_registered(conn, item)
     events = history(conn, item)
     checks = {}
     state, last_reached, sha = "unconfigured", None, None

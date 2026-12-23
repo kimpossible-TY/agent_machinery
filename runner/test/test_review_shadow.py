@@ -61,6 +61,12 @@ class LocationTests(unittest.TestCase):
 
 
 class GraphTests(unittest.TestCase):
+    def test_repository_root_crate_import(self):
+        tree = {"Cargo.toml": '[package]\nname = "demo"',
+                "src/main.rs": "use demo::engine::run;", "src/engine.rs": "pub fn run() {}"}
+        edges = graph.build_graph(sorted(tree), tree, tree, [])
+        self.assertGreaterEqual(edges["src/engine.rs", "src/main.rs"], 1)
+
     def test_imports_tests_documents_and_cutoff(self):
         a = "runner/src/omb_runner/worker.py"
         b = "runner/src/omb_runner/policy.py"

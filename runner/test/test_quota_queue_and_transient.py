@@ -599,6 +599,8 @@ exit 1""",
             state_machine._protect_selector_inputs(run_dir, ctx)
         # A SQLite sidecar of a protected input must not be an output either.
         ctx = {"selector_state_path": str(run_dir / "resolved-catalog.json")}
+        with self.assertRaises(ValueError):
+            state_machine._protect_selector_inputs(run_dir, ctx)
         sidecar_ctx = {"readiness_path": str(run_dir / "planning-catalog.json-wal")}
         with self.assertRaises(ValueError):
             state_machine._protect_selector_inputs(run_dir, sidecar_ctx)
