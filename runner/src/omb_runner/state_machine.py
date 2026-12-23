@@ -778,6 +778,11 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     base_sha = status_out["result"]["head"]
 
     merge_candidate = ctx.get("merge_candidate")
+    if merge_candidate and merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
+            context=ctx, now=now,
+        )
     if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
@@ -2813,7 +2818,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     warnings = []
     advisory_unverified = {}
 
-    # 0. Check independent verifier results when verification specs are configured
+    # 0. Check merge review version & independent verifier results when configured
+    merge = ctx.get("merge_candidate")
+    if merge and merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        failures.append({"gate": "verifying", "reason": "stale_merge_review"})
     specs = ctx.get("verification_specs") or []
     if specs:
         v_results = ctx.get("verification_results") or {}
@@ -2826,13 +2834,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 advisory_unverified[role] = list(vr["unverified_items"])
             if not spec.get("required", True):
                 continue
-            merge = ctx.get("merge_candidate")
             if merge and vr and vr.get("verdict") == "pass":
                 if vr.get("checked_sha") != merge["candidate_sha"] or vr.get("unverified_items"):
                     failures.append({"gate": "verifying", "role": role, "reason": "incomplete_merge_evidence"})
                 if spec.get("strategy") == "code-review-deep" and (
-                    merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION
-                    or vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+                    vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
                     or vr.get("synthesizer_skipped")
                 ):
                     failures.append({"gate": "verifying", "role": role, "reason": "stale_merge_review"})
@@ -2846,8 +2852,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     "unverified_items": vr.get("unverified_items", []) if vr else [role],
                 })
         gate_checks["verifying"] = v_summary
-    if ctx.get("merge_candidate"):
-        checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
+    if merge:
+        checks = merge_gui.check(conn, config, run["repo_root"], merge,
                                  ctx["verification_repo_profile"], specs)
         if checks or ctx.get("merge_gui"):
             gate_checks["merge_gui"] = checks
@@ -2985,19 +2991,35 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 6. Run repository invariant rules & companion path rules matched in gating scope
     touched_base_sha = ctx.get("review_base_sha") or run["base_sha"]
-    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
-    if touched_base_sha != run["base_sha"]:
-        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
-    for entry in status_changes:
-        p = entry.get("path")
-        if isinstance(p, str) and p.strip():
-            touched_paths_set.add(p.strip())
-        orig = entry.get("original_path")
-        if isinstance(orig, str) and orig.strip():
-            touched_paths_set.add(orig.strip())
-    for wp in task.get("write_paths", []):
-        if isinstance(wp, str) and wp.strip():
-            touched_paths_set.add(wp.strip())
+    touched_paths_set: set[str] = set()
+    if merge:
+        merge_bases = list(dict.fromkeys([merge["base_sha"], touched_base_sha, run["base_sha"]]))
+        try:
+            for base_rev in merge_bases:
+                touched_paths_set.update(
+                    collect_changed_paths(run["repo_root"], base_rev, merge["candidate_sha"], merge=True)
+                )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            gate_checks["merge_changed_paths"] = {"error": str(exc)[:300]}
+            failures.append({
+                "gate": "companion_paths",
+                "reason": "merge_path_collection_failed",
+                "error": str(exc)[:300],
+            })
+    else:
+        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
+        if touched_base_sha != run["base_sha"]:
+            touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
+        for entry in status_changes:
+            p = entry.get("path")
+            if isinstance(p, str) and p.strip():
+                touched_paths_set.add(p.strip())
+            orig = entry.get("original_path")
+            if isinstance(orig, str) and orig.strip():
+                touched_paths_set.add(orig.strip())
+        for wp in task.get("write_paths", []):
+            if isinstance(wp, str) and wp.strip():
+                touched_paths_set.add(wp.strip())
 
     invariant_results = []
     companion_results = []

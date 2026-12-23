@@ -3,12 +3,13 @@ import re
 import subprocess
 
 from ..repo_profile import clean_git_env
+from .common import collect_changed_paths
 
 
 MERGE_FINDINGS_VERSION = 2
 
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
-checked_sha는 후보 전체 SHA, evidence에는 실제 확인한 통합 경로와 근거를 한 건 이상 기록한다(10자 이상, 서로 다른 문자 5개 이상).
+checked_sha는 후보 전체 SHA, evidence에는 실제 확인한 변경 파일 경로(changed_files의 상대경로)와 호출·검증 근거를 함께 한 건 이상 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
@@ -24,7 +25,7 @@ SYNTH_RULES = """두 Finder의 FOLLOW_UP을 하나씩 원본과 독립적으로 
 형식: FOLLOW_UP: finder1.2 | 별도로 확인한 상호작용 배제 근거 (10자 이상, Finder findings 배열의 1부터 시작하는 번호).
 미확인·불일치·종합 단계에서 처음 발견한 결함은 차단한다. Finder의 실패나 차단 항목을 낮추거나 생략해 통과시킬 수 없다."""
 
-_LOCATION = re.compile(r"([\w./-]{1,1024}):([1-9]\d{0,7})", re.ASCII)
+_LINE_NUMBER = re.compile(r"[1-9]\d{0,7}", re.ASCII)
 _LEVEL = r"(?:BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX)"
 _NESTED_LEVEL = re.compile(
     rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*[:：]|^\s*{_LEVEL}\s+[-—\[]|^\s*(?-i:{_LEVEL})(?=\s|$)", re.I
@@ -32,30 +33,44 @@ _NESTED_LEVEL = re.compile(
 _BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
 
+def _parse_location(location: str) -> tuple[str, int] | None:
+    path, sep, line_str = location.rpartition(":")
+    if not sep or not _LINE_NUMBER.fullmatch(line_str) or not path:
+        return None
+    if len(path.encode("utf-8")) > 1024:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return None
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        return None
+    return path, int(line_str)
+
+
 def _unchanged_line(repo, base, head, location):
-    match = _LOCATION.fullmatch(location)
-    if not match or any(part in ("", ".", "..") for part in match[1].split("/")):
+    parsed = _parse_location(location)
+    if not parsed:
         return False
+    path, line_no = parsed
 
     def git(*args):
         return subprocess.run(
-            ["git", "--no-replace-objects", "--literal-pathspecs", "-C", repo, *args],
+            ["git", "--no-replace-objects", "--literal-pathspecs", "-c", "core.quotePath=false", "-C", repo, *args],
             env=clean_git_env(), capture_output=True, check=True, timeout=10,
         ).stdout
 
     try:
-        entry = git("ls-tree", "-z", base, "--", match[1])
-        if entry != git("ls-tree", "-z", head, "--", match[1]):
+        entry = git("ls-tree", "-z", base, "--", path)
+        if entry != git("ls-tree", "-z", head, "--", path):
             return False
         meta, _, name = entry.partition(b"\t")
-        if name != match[1].encode() + b"\0" or not meta.startswith((b"100644 blob ", b"100755 blob ")):
+        if name != path.encode("utf-8") + b"\0" or not meta.startswith((b"100644 blob ", b"100755 blob ")):
             return False
         blob = meta.split()[-1].decode("ascii")
         if int(git("cat-file", "-s", blob)) > 2 * 1024 * 1024:
             return False
         text = git("cat-file", "blob", blob).decode("utf-8")
         lines = text.split("\n")
-        return "\0" not in text and int(match[2]) <= len(lines) and bool(lines[int(match[2]) - 1].strip())
+        return "\0" not in text and line_no <= len(lines) and bool(lines[line_no - 1].strip())
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -64,8 +79,41 @@ def _explanation(value):
     return len(value.strip()) >= 10 and len(set(value.strip())) >= 5
 
 
-def enforce_merge_findings(repo, base, head, finders, synth):
+def _compile_path_matchers(changed_paths: list[str]) -> list[re.Pattern[str]]:
+    return [
+        re.compile(rf"(?<![\w./-]){re.escape(path)}(?![A-Za-z0-9_./-])")
+        for path in sorted(set(changed_paths), key=len, reverse=True)
+    ]
+
+
+def _has_grounded_evidence(evidence_items, matchers: list[re.Pattern[str]]) -> bool:
+    if not isinstance(evidence_items, list) or not matchers:
+        return False
+    for ev in evidence_items:
+        if not isinstance(ev, str) or not ev.strip():
+            continue
+        matched = False
+        remainder = ev
+        for pattern in matchers:
+            if pattern.search(remainder):
+                matched = True
+                remainder = pattern.sub(" ", remainder)
+        if matched and _explanation(remainder):
+            return True
+    return False
+
+
+def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
     """Constrain pass verdicts, preserve distinct blocking findings, and attach revision-bound follow-ups."""
+    if changed_files is None:
+        try:
+            target_paths = collect_changed_paths(repo, base, head, merge=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            target_paths = []
+    else:
+        target_paths = [p for p in changed_files if isinstance(p, str) and p]
+    path_matchers = _compile_path_matchers(target_paths)
+
     pending = {}
     confirmed = {}
     errors = []
@@ -94,7 +142,7 @@ def enforce_merge_findings(repo, base, head, finders, synth):
                 errors.append(msg)
                 if role != "synth":
                     role_had_blocking_finding = True
-                    _preserve(f"BLOCKER: {msg}")
+                _preserve(f"BLOCKER: {msg}")
                 continue
             if item.startswith("NIT:") and item[4:].strip() and not _NESTED_LEVEL.search(item[4:]):
                 continue
@@ -107,6 +155,8 @@ def enforce_merge_findings(repo, base, head, finders, synth):
                 if role != "synth":
                     role_had_blocking_finding = True
                     _preserve(item.strip() if _BLOCKING_PREFIX.match(item) else f"BLOCKER: {msg}")
+                elif not _BLOCKING_PREFIX.match(item):
+                    _preserve(f"BLOCKER: {msg}")
             elif role == "synth":
                 ref = fields[0]
                 if (len(fields) != 2 or ref not in pending or ref in confirmed
@@ -126,12 +176,15 @@ def enforce_merge_findings(repo, base, head, finders, synth):
                 pending[key] = {"base_sha": base, "candidate_sha": head, "finding": item}
         incomplete = (
             bool(result.get("unverified_items"))
-            or not any(_explanation(ev) for ev in (result.get("evidence") or []) if isinstance(ev, str))
+            or not _has_grounded_evidence(result.get("evidence"), path_matchers)
         )
         if result.get("verdict") != "pass" or incomplete:
             msg = f"{role}: incomplete or unsuccessful review"
             errors.append(msg)
-            if role != "synth" and (incomplete or not role_had_blocking_finding):
+            if role != "synth":
+                if incomplete or not role_had_blocking_finding:
+                    _preserve(f"BLOCKER: {msg}")
+            elif incomplete:
                 _preserve(f"BLOCKER: {msg}")
     for key in sorted(pending.keys() - confirmed.keys()):
         msg = f"{key}: missing independent confirmation: {pending[key]['finding']}"
@@ -141,7 +194,10 @@ def enforce_merge_findings(repo, base, head, finders, synth):
         synth["follow_ups"] = confirmed
     if errors and synth.get("verdict") == "pass":
         synth["verdict"] = "fail"
-        synth["findings"] = [*synth_findings, *(f"BLOCKER: {error}" for error in errors)]
+        if preserved:
+            synth["findings"] = [*synth_findings, *preserved]
+        elif not any(_BLOCKING_PREFIX.match(item) for item in synth_findings):
+            synth["findings"] = [*synth_findings, f"BLOCKER: {errors[0]}"]
         synth["next_action"] = "Resolve outstanding findings and repeat the full merge review."
     elif synth.get("verdict") != "pass" and preserved:
         synth["findings"] = [*synth_findings, *preserved]

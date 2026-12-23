@@ -366,7 +366,10 @@ def _run_code_review_deep(
 
     synth_out = dict(res.structured_output)
     if merge:
-        enforce_merge_findings(run["repo_root"], effective_base_sha, run["current_sha"], finders_done, synth_out)
+        enforce_merge_findings(
+            run["repo_root"], effective_base_sha, run["current_sha"], finders_done, synth_out,
+            changed_files=changed_files,
+        )
         synth_out["merge_findings_version"] = MERGE_FINDINGS_VERSION
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     if synth_out.get("follow_ups"):

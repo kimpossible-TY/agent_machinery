@@ -12,6 +12,7 @@ from unittest.mock import patch
 from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
+from omb_runner.verifiers.common import collect_changed_paths
 from omb_runner.verifiers.merge_findings import enforce_merge_findings
 
 
@@ -207,6 +208,9 @@ class MergePolicyGateTest(unittest.TestCase):
             "availability": "available",
         }]}), encoding="utf-8")
 
+        changed = collect_changed_paths(self.repo, self.base_sha, candidate, merge=True)
+        default_evidence = [f"reviewed {', '.join(changed)}: verified callers and tests"]
+
         def fake_cli(request, config):
             self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "x")
             self.assertEqual(request.model, "test-premium-model")
@@ -231,7 +235,7 @@ class MergePolicyGateTest(unittest.TestCase):
                     "verdict": "pass",
                     "findings": [],
                     "checked_sha": candidate,
-                    "evidence": ["reviewed candidate"],
+                    "evidence": list(default_evidence),
                     "unverified_items": [],
                     "next_action": None,
                     **(response(request.step_name.split(":")[-1]) if response else {}),
@@ -310,7 +314,8 @@ class MergePolicyGateTest(unittest.TestCase):
         evidence = (" | unused helper is duplicated | base has two legacy formatters"
                     " | new entry point imports only the parser | consolidate the old formatters")
         confirmation = "FOLLOW_UP: finder1.2 | checked the parser imports and its transitive dependencies"
-        report = dict(verdict="pass", checked_sha=head, evidence=["checked callers"], unverified_items=[], findings=[])
+        report = dict(verdict="pass", checked_sha=head, evidence=["modified.py: checked callers and tests"],
+                      unverified_items=[], findings=[])
 
         def review(location="old.py:1", confirmations=(confirmation,), note=evidence, **override):
             first = dict(report, findings=["NIT: spelling", "FOLLOW_UP: " + location + note])
@@ -341,8 +346,10 @@ class MergePolicyGateTest(unittest.TestCase):
                 self.assertEqual(review(**change)["verdict"], "fail")
 
     def test_no_silent_downgrade_or_promotion_of_failed_review(self):
-        report = dict(verdict="pass", checked_sha=self.base_sha, findings=[], evidence=["checked callers"],
-                      unverified_items=[])
+        base = self.commit("src/mod.py", "x = 0\n")
+        head = self.commit("src/mod.py", "x = 1\n")
+        report = dict(verdict="pass", checked_sha=head, findings=[],
+                      evidence=["src/mod.py: checked callers and tests"], unverified_items=[])
         for item in ("BLOCKER: auth", "SHOULD_FIX: shared parser", "NIT: x\nSHOULD_FIX: y",
                        "NIT: BLOCKER: cost", "NIT: BLOCKER cost", "NIT: nested [SHOULD_FIX] cost",
                        "unknown", "FOLLOW_UP: no proof"):
@@ -350,10 +357,10 @@ class MergePolicyGateTest(unittest.TestCase):
                 with self.subTest(role=role, item=item):
                     reports = {key: dict(report) for key in ("finder1", "finder2", "synth")}
                     reports[role]["findings"] = [item]
-                    enforce_merge_findings(self.repo, self.base_sha, self.base_sha, reports, reports["synth"])
+                    enforce_merge_findings(self.repo, base, head, reports, reports["synth"])
                     self.assertEqual(reports["synth"]["verdict"], "fail")
         fail = dict(report, verdict="fail")
-        enforce_merge_findings(self.repo, self.base_sha, self.base_sha, {}, fail)
+        enforce_merge_findings(self.repo, base, head, {}, fail)
         self.assertEqual(fail["verdict"], "fail")
         self.assertEqual(
             fail["findings"],
@@ -391,7 +398,8 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn(f2_blocker, review_findings)
         self.assertTrue(any("finder2.3: missing independent confirmation:" in item for item in review_findings))
 
-        report = dict(verdict="pass", checked_sha=candidate, evidence=["checked callers"], unverified_items=[], findings=[])
+        report = dict(verdict="pass", checked_sha=candidate, evidence=["src/app.py: checked callers and tests"],
+                      unverified_items=[], findings=[])
         f1 = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
         synth_same = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
         enforce_merge_findings(self.repo, base, candidate, {"finder1": f1, "finder2": report}, synth_same)
@@ -513,22 +521,44 @@ class MergePolicyGateTest(unittest.TestCase):
 
     def test_merge_diff_failure_and_incomplete_output_stop_before_finders(self):
         real_run = subprocess.run
+        real_popen = subprocess.Popen
         self.commit("src/first.py", "first = 1")
         for kind in ("--stat", "--name-only", "exit", "empty", "partial", "timeout"):
             candidate = self.commit("src/second.py", kind)
-            def git(args, *a, **kw):
+
+            def git_run(args, *a, **kw):
                 if (isinstance(args, list) and "--no-ext-diff" in args
                         and "diff" in args and self.base_sha in args):
-                    command = next((flag for flag in ("--stat", "--name-only") if flag in args), "patch")
-                    if command == kind or (command == "patch" and not kind.startswith("--")):
-                        if kind == "timeout":
-                            raise subprocess.TimeoutExpired(args, 30)
-                        output = "diff --git a/src/first.py b/src/first.py\n" if kind == "partial" else ""
-                        if not kw.get("text"):
-                            output = output.encode()
-                        return subprocess.CompletedProcess(args, 0 if kind in ("empty", "partial") else 128, output)
+                    command = next((flag for flag in ("--stat", "--name-only") if flag in args), None)
+                    if command == kind:
+                        return subprocess.CompletedProcess(args, 128, b"")
                 return real_run(args, *a, **kw)
-            with self.subTest(kind=kind), patch.object(subprocess, "run", side_effect=git), patch.object(
+
+            def git_popen(args, *a, **kw):
+                if (isinstance(args, list) and "--binary" in args
+                        and "--no-ext-diff" in args and self.base_sha in args
+                        and not kind.startswith("--")):
+                    if kind == "timeout":
+                        return real_popen(["python3", "-c", "import time; time.sleep(5)"], *a, **kw)
+                    if kind == "exit":
+                        return real_popen(["python3", "-c", "import sys; sys.exit(128)"], *a, **kw)
+                    if kind == "empty":
+                        return real_popen(["python3", "-c", ""], *a, **kw)
+                    if kind == "partial":
+                        return real_popen(
+                            ["python3", "-c", "import sys; sys.stdout.write('diff --git a/src/first.py b/src/first.py\\n')"],
+                            *a, **kw,
+                        )
+                return real_popen(args, *a, **kw)
+
+            real_stream = verifiers.common._stream_merge_diff
+            stream_kw = {"timeout": 0.2} if kind == "timeout" else {}
+            with self.subTest(kind=kind), patch.object(subprocess, "run", side_effect=git_run), patch.object(
+                subprocess, "Popen", side_effect=git_popen,
+            ), patch.object(
+                verifiers.common, "_stream_merge_diff",
+                side_effect=lambda cmd, env, limit, **kw: real_stream(cmd, env, limit, **{**kw, **stream_kw}),
+            ), patch.object(
                 verifiers, "run_cli", side_effect=AssertionError("incomplete review must not call a model"),
             ):
                 code, result = self.merge_review(candidate)
@@ -599,6 +629,224 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertNotEqual(second["run_id"], first["run_id"])
         self.assertEqual(second["merge_candidate"]["candidate_sha"], second_candidate)
         self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "xx")
+
+    def test_resumed_gate_without_deep_review_rejects_stale_merge_identity(self):
+        candidate = self.commit("docs/README.md", "# Docs only")
+        original = state_machine.HANDLERS["GATING"]
+
+        def stale_gating(conn, config, run, now_fn):
+            run["context"]["merge_candidate"].pop("merge_findings_version", None)
+            self.assertEqual(run["context"].get("verification_specs"), [])
+            return original(conn, config, run, now_fn)
+
+        with patch.dict(state_machine.HANDLERS, GATING=stale_gating), patch.object(
+            verifiers, "run_cli", side_effect=AssertionError("no model for prose-only diff"),
+        ):
+            code, result = self.merge_review(candidate)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertIn("stale_merge_review", str(result["gate_summary"]["failures"]))
+
+    def test_merge_gating_companion_rules_cover_submodule_rename_and_git_failure(self):
+        # 1. Renamed file's old path must trigger companion_path_rules via --no-renames.
+        self.git("switch", "-q", "main")
+        profile = self.profile()
+        profile["companion_path_rules"] = [
+            {
+                "name": "legacy-doc-companion",
+                "scope": "gating",
+                "when_paths": ["docs/legacy.md"],
+                "require_any_paths": ["docs/MIGRATION.md"],
+                "enforcement": "block",
+                "message": "changing legacy.md requires MIGRATION.md",
+            },
+            {
+                "name": "submodule-companion",
+                "scope": "gating",
+                "when_paths": ["sub"],
+                "require_any_paths": ["docs/SUBMODULE.md"],
+                "enforcement": "block",
+                "message": "bumping sub requires docs/SUBMODULE.md",
+            },
+        ]
+        self.commit("docs/legacy.md", "# Legacy document\nwith enough text for rename detection\n" * 4)
+        base = self.commit(".omb-runner.json", json.dumps(profile))
+        self.git("switch", "-q", "-C", "candidate")
+        self.git("mv", "docs/legacy.md", "docs/renamed.md")
+        self.git("commit", "-q", "-m", "rename legacy doc without migration note")
+        renamed_candidate = self.git("rev-parse", "HEAD")
+
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("docs-only diff should not call model")):
+            code, result = self.merge_review(renamed_candidate, base=base)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertIn("missing_required_companion_path", str(result["gate_summary"]["failures"]))
+        self.assertIn("legacy-doc-companion", str(result["gate_summary"]["failures"]))
+
+        # 2. ignore=all submodule change must also trigger companion_path_rules in GATING.
+        sub_origin = self.state.parent / "sub-companion-origin"
+        sub_origin.mkdir()
+        def sub_git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=sub_origin, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        sub_git("init", "-q", "-b", "main")
+        sub_git("config", "user.name", "Runner Test")
+        sub_git("config", "user.email", "runner@example.test")
+        (sub_origin / "lib.py").write_text("v = 1\n", encoding="utf-8")
+        sub_git("add", "lib.py")
+        sub_git("commit", "-q", "-m", "v1")
+
+        self.git("switch", "-q", "main")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "sub")
+        self.git("config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+        self.git("add", ".gitmodules", "sub")
+        self.git("commit", "-q", "-m", "add ignored submodule")
+        self.base_sha = self.git("rev-parse", "HEAD")
+
+        self.git("switch", "-q", "-C", "candidate")
+        (sub_origin / "lib.py").write_text("v = 2\n", encoding="utf-8")
+        sub_git("add", "lib.py")
+        sub_git("commit", "-q", "-m", "v2")
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "pull", "-q", "--ff-only"],
+            cwd=self.repo / "sub", capture_output=True, text=True, check=True,
+        )
+        self.git("add", "-f", "sub")
+        self.git("commit", "-q", "-m", "bump ignored submodule without companion doc")
+        sub_candidate = self.git("rev-parse", "HEAD")
+
+        code_sub, result_sub = self.run_deep_review(sub_candidate, check_reuse=False)
+        self.assertEqual(code_sub, 1, result_sub)
+        self.assertEqual(result_sub["state"], "BLOCKED")
+        self.assertIn("submodule-companion", str(result_sub["gate_summary"]["failures"]))
+
+        # 3. Git path collection failure in GATING must block rather than silently skip companion rules.
+        self.git("switch", "-q", "main")
+        self.git("switch", "-q", "-C", "candidate")
+        doc_candidate = self.commit("docs/plain.md", "# Plain doc\n")
+        original_gating = state_machine.HANDLERS["GATING"]
+
+        def failing_gating(conn, config, run, now_fn):
+            with patch.object(
+                state_machine, "collect_changed_paths",
+                side_effect=subprocess.CalledProcessError(128, ["git", "diff"]),
+            ):
+                return original_gating(conn, config, run, now_fn)
+
+        with patch.dict(state_machine.HANDLERS, GATING=failing_gating), patch.object(
+            verifiers, "run_cli", side_effect=AssertionError("docs-only diff should not call model"),
+        ):
+            code_fail, result_fail = self.merge_review(doc_candidate)
+        self.assertEqual(code_fail, 1, result_fail)
+        self.assertEqual(result_fail["state"], "BLOCKED")
+        self.assertIn("merge_path_collection_failed", str(result_fail["gate_summary"]["failures"]))
+
+    def test_generic_evidence_without_changed_paths_is_rejected(self):
+        base = self.commit("src/changed.py", "value = 1\n")
+        head = self.commit("src/changed.py", "value = 2\n")
+        good_ev = ["src/changed.py: verified callers and tests"]
+        for bad_ev in (
+            ["reviewed candidate"],
+            ["checked callers and tests across the repository"],
+            ["src/changed.py"],
+            ["other/src/changed.py: verified callers"],
+            ["src/changed.py.bak: verified callers"],
+            "src/changed.py: verified callers",
+            [],
+        ):
+            for role in ("finder1", "finder2", "synth"):
+                with self.subTest(role=role, evidence=bad_ev):
+                    reports = {
+                        k: dict(verdict="pass", checked_sha=head, evidence=list(good_ev), unverified_items=[], findings=[])
+                        for k in ("finder1", "finder2", "synth")
+                    }
+                    reports[role]["evidence"] = bad_ev
+                    enforce_merge_findings(self.repo, base, head, reports, reports["synth"])
+                    self.assertEqual(reports["synth"]["verdict"], "fail")
+
+    def test_synth_pass_override_preserves_original_severity_and_deduplicates(self):
+        base = self.commit("src/changed.py", "value = 1\n")
+        head = self.commit("src/changed.py", "value = 2\n")
+        good_ev = ["src/changed.py: verified callers and tests"]
+        shared_sf = "SHOULD_FIX [race]: worker overwrites shared artifact"
+        f1 = dict(verdict="fail", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[shared_sf])
+        f2 = dict(verdict="fail", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[shared_sf])
+        synth = dict(verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[])
+        enforce_merge_findings(self.repo, base, head, {"finder1": f1, "finder2": f2}, synth)
+        self.assertEqual(synth["verdict"], "fail")
+        self.assertEqual(synth["findings"], [shared_sf])
+
+    def test_optional_jscpd_malformed_json_structure_does_not_block_merge_review(self):
+        for idx, payload in enumerate((
+            "[]",
+            '{"statistics": []}',
+            '{"statistics": {"total": "bad"}}',
+            '{"statistics": {"total": {}}, "duplicates": {"a": 1}}',
+        )):
+            with self.subTest(payload=payload):
+                candidate = self.commit("src/changed.py", f"value = {idx}\n")
+                fake_jscpd = self.state.parent / f"fake-jscpd-shape-{idx}"
+                fake_jscpd.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import pathlib, sys\n"
+                    "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+                    f"(out / 'jscpd-report.json').write_text({payload!r}, encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                fake_jscpd.chmod(0o700)
+                with patch.dict(os.environ, {"OMB_JSCPD_BIN": str(fake_jscpd)}):
+                    code, result = self.run_deep_review(candidate, check_reuse=False)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["state"], "DONE")
+                review = result["verification_results"]["code-reviewer"]
+                self.assertIn("optional jscpd skipped (invalid_report_json)", review["evidence"])
+
+    def test_streaming_merge_diff_stops_reading_past_byte_limit(self):
+        candidate = self.commit("src/large.py", "x = '" + ("a" * 80000) + "'\n")
+        bytes_read = 0
+        real_read = os.read
+        real_stream = verifiers.common._stream_merge_diff
+
+        def counting_stream(cmd, env, limit, **kw):
+            def counting_read(fd, n):
+                nonlocal bytes_read
+                chunk = real_read(fd, n)
+                bytes_read += len(chunk)
+                return chunk
+
+            with patch.object(os, "read", side_effect=counting_read):
+                return real_stream(cmd, env, limit, **kw)
+
+        run = {"repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
+        with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 512), patch.object(
+            verifiers.common, "_stream_merge_diff", side_effect=counting_stream,
+        ):
+            bundle = verifiers._capture_diff_bundle(None, run, {}, self.state, merge=True)
+        self.assertTrue(bundle["file_truncated"])
+        self.assertEqual(bytes_read, 513)
+
+    def test_follow_up_accepts_utf8_and_space_git_paths(self):
+        self.commit("docs/my notes.md", "legacy spacing note\n")
+        self.commit("문서/설계 메모.md", "기존 한글 메모\n")
+        base = self.commit("src/app.py", "value = 1\n")
+        head = self.commit("src/app.py", "value = 2\n")
+        good_ev = ["src/app.py: verified callers and tests"]
+        for loc in ("docs/my notes.md:1", "문서/설계 메모.md:1"):
+            with self.subTest(loc=loc):
+                finding = (
+                    f"FOLLOW_UP: {loc} | duplicated legacy phrasing | base has the old wording"
+                    " | changed file src/app.py never reads this note | tidy wording later"
+                )
+                f1 = dict(verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[finding])
+                f2 = dict(verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[])
+                synth = dict(
+                    verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[],
+                    findings=["FOLLOW_UP: finder1.1 | checked src/app.py imports and verified zero references"],
+                )
+                enforce_merge_findings(self.repo, base, head, {"finder1": f1, "finder2": f2}, synth)
+                self.assertEqual(synth["verdict"], "pass", synth)
+                self.assertEqual(synth["follow_ups"]["finder1.1"]["finding"], finding)
 
 
 if __name__ == "__main__":
