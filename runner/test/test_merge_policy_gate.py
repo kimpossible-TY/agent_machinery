@@ -354,7 +354,153 @@ class MergePolicyGateTest(unittest.TestCase):
                     self.assertEqual(reports["synth"]["verdict"], "fail")
         fail = dict(report, verdict="fail")
         enforce_merge_findings(self.repo, self.base_sha, self.base_sha, {}, fail)
-        self.assertEqual(fail, dict(report, verdict="fail"))
+        self.assertEqual(fail["verdict"], "fail")
+        self.assertEqual(
+            fail["findings"],
+            ["BLOCKER: finder1: missing or stale review", "BLOCKER: finder2: missing or stale review"],
+        )
+
+    def test_failed_synth_preserves_distinct_finder_blockers_deduplicated(self):
+        self.commit("old.py", "def unused(): pass\n")
+        base = self.commit("src/app.py", "value = 1\n")
+        candidate = self.commit("src/app.py", "value = 2\n")
+        unconfirmed = (
+            "FOLLOW_UP: old.py:1 | unused helper is duplicated | base already has old helper"
+            " | changed file never imports old helper | remove legacy helper later"
+        )
+        shared_sf = "SHOULD_FIX [race]: worker overwrites shared artifact"
+        f2_blocker = "BLOCKER [auth]: missing scope check"
+
+        def response(step):
+            if step == "finder1":
+                return {"verdict": "fail", "findings": ["BLOCKER: primary bug", shared_sf]}
+            if step == "finder2":
+                return {"verdict": "fail", "findings": [shared_sf, f2_blocker, unconfirmed]}
+            if step == "synth":
+                return {"verdict": "fail", "findings": ["BLOCKER: primary bug"]}
+            return {}
+
+        self.base_sha = base
+        code, result = self.run_deep_review(candidate, response, check_reuse=False)
+        self.assertEqual(code, 1, result)
+        review_findings = result["verification_results"]["code-reviewer"]["findings"]
+        gate_findings = result["gate_summary"]["failures"][0]["findings"]
+        self.assertEqual(review_findings, gate_findings)
+        self.assertEqual(review_findings.count("BLOCKER: primary bug"), 1)
+        self.assertEqual(review_findings.count(shared_sf), 1)
+        self.assertIn(f2_blocker, review_findings)
+        self.assertTrue(any("finder2.3: missing independent confirmation:" in item for item in review_findings))
+
+        report = dict(verdict="pass", checked_sha=candidate, evidence=["checked callers"], unverified_items=[], findings=[])
+        f1 = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
+        synth_same = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
+        enforce_merge_findings(self.repo, base, candidate, {"finder1": f1, "finder2": report}, synth_same)
+        self.assertEqual(synth_same["findings"], ["BLOCKER: primary bug"])
+
+        f1_unverified = dict(report, verdict="fail", findings=["BLOCKER: primary bug"], unverified_items=["security"])
+        synth_unverified = dict(report, verdict="fail", findings=["BLOCKER: primary bug"])
+        enforce_merge_findings(self.repo, base, candidate, {"finder1": f1_unverified, "finder2": report}, synth_unverified)
+        self.assertIn("BLOCKER: finder1: incomplete or unsuccessful review", synth_unverified["findings"])
+
+    def test_merge_diff_path_isolated_from_non_merge_diff_bundle(self):
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        run = {
+            "repo_root": str(self.repo),
+            "base_sha": self.base_sha,
+            "current_sha": candidate,
+            "context": {"task_snapshot": {"write_paths": []}},
+        }
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        merge_bundle = verifiers._capture_diff_bundle(
+            config, run, {"use_jscpd": False}, self.state, diff_base_sha=self.base_sha, merge=True,
+        )
+        merge_patch_before = merge_bundle["diff_path"].read_bytes()
+        (self.repo / "src" / "changed.py").write_text("value = 999  # dirty working tree\n", encoding="utf-8")
+        (self.repo / "untracked.py").write_text("extra = True\n", encoding="utf-8")
+        working_bundle = verifiers._capture_diff_bundle(
+            config, run, {"use_jscpd": False}, self.state, diff_base_sha=self.base_sha, merge=False,
+        )
+        self.assertNotEqual(merge_bundle["diff_path"], working_bundle["diff_path"])
+        self.assertEqual(working_bundle["diff_path"].name, "code-review-diff.patch")
+        self.assertTrue(merge_bundle["diff_path"].name.startswith("merge-review-diff-"))
+        self.assertEqual(merge_bundle["diff_path"].read_bytes(), merge_patch_before)
+        self.assertNotIn(b"999", merge_bundle["diff_path"].read_bytes())
+        self.assertIn("999", working_bundle["diff_path"].read_text(encoding="utf-8"))
+
+    def test_ignore_all_submodule_is_included_in_merge_policy_and_diff(self):
+        sub_origin = self.state.parent / "sub-origin"
+        sub_origin.mkdir()
+        def sub_git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=sub_origin, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        sub_git("init", "-q", "-b", "main")
+        sub_git("config", "user.name", "Runner Test")
+        sub_git("config", "user.email", "runner@example.test")
+        (sub_origin / "lib.py").write_text("v = 1\n", encoding="utf-8")
+        sub_git("add", "lib.py")
+        sub_git("commit", "-q", "-m", "v1")
+
+        self.git("switch", "-q", "main")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "sub")
+        self.git("config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+        self.git("add", ".gitmodules", "sub")
+        self.git("commit", "-q", "-m", "add ignored submodule")
+        self.base_sha = self.git("rev-parse", "HEAD")
+
+        self.git("switch", "-q", "-C", "candidate")
+        (sub_origin / "lib.py").write_text("v = 2\n", encoding="utf-8")
+        sub_git("add", "lib.py")
+        sub_git("commit", "-q", "-m", "v2")
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "pull", "-q", "--ff-only"],
+            cwd=self.repo / "sub", capture_output=True, text=True, check=True,
+        )
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs" / "README.md").write_text("# Doc + submodule\n", encoding="utf-8")
+        self.git("add", "-f", "sub", "docs/README.md")
+        self.git("commit", "-q", "-m", "bump submodule and docs")
+        candidate = self.git("rev-parse", "HEAD")
+
+        code, preview = self.merge_review(candidate, "--preview-policy")
+        self.assertEqual(code, 0, preview)
+        plan = preview["verification_plan"]
+        self.assertEqual(plan["changed_paths"], ["docs/README.md", "sub"])
+        self.assertNotIn("documentation_only", plan["reasons"])
+        self.assertIn("merge_deep_review_required", plan["reasons"])
+        self.assertEqual([s["role"] for s in plan["verification_specs"]], ["code-reviewer"])
+
+        review_code, result = self.run_deep_review(candidate, check_reuse=False)
+        self.assertEqual(review_code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(result["verification_plan"]["changed_paths"], ["docs/README.md", "sub"])
+        self.assertEqual(result["verification_results"]["code-reviewer"]["changed_files_count"], 2)
+
+    def test_optional_jscpd_timeout_does_not_block_merge_review(self):
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        fake_jscpd = self.state.parent / "fake-jscpd"
+        fake_jscpd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_jscpd.chmod(0o700)
+        real_run = subprocess.run
+        jscpd_calls = 0
+
+        def run_with_jscpd_timeout(args, *a, **kw):
+            nonlocal jscpd_calls
+            if isinstance(args, list) and args and args[0] == str(fake_jscpd):
+                jscpd_calls += 1
+                raise subprocess.TimeoutExpired(args, 30)
+            return real_run(args, *a, **kw)
+
+        with patch.dict(os.environ, {"OMB_JSCPD_BIN": str(fake_jscpd)}), patch.object(
+            subprocess, "run", side_effect=run_with_jscpd_timeout,
+        ):
+            code, result = self.run_deep_review(candidate, check_reuse=False)
+        self.assertGreaterEqual(jscpd_calls, 1)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        review = result["verification_results"]["code-reviewer"]
+        self.assertIn("optional jscpd skipped (TimeoutExpired)", review["evidence"])
+        self.assertIn("jscpd_note=optional jscpd skipped (TimeoutExpired)", Path(review["evidence"][-1]).read_text())
 
     def test_truncated_merge_diff_stops_before_finders(self):
         candidate = self.commit("src/changed.py", "value = 1")

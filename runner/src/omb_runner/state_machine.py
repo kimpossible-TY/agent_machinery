@@ -46,6 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import MERGE_FINDINGS_VERSION
 
 
@@ -187,16 +188,12 @@ def _build_initial_context(
     }
 
 
-def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list[str] | None:
-    # Disabling rename detection retains both sides of a moved path for policy matching.
-    result = subprocess.run(
-        ["git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
-         base_sha, *([head_sha] if head_sha else []), "--"],
-        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
-    )
-    if result.returncode:
+def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merge: bool = False) -> list[str] | None:
+    # Share canonical Git diff path collection with merge review evidence.
+    try:
+        return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
 def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
@@ -579,13 +576,17 @@ def start_review_run(
             for spec in verification_specs
         ]
     verification_plan = None
+    paths = None
     if policy is not None:
-        paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
-        if paths is not None:
-            paths.extend(
-                path for change in status_out["result"].get("changes", [])
-                for key in ("path", "original_path") if (path := change.get(key))
-            )
+        if merge_candidate:
+            paths = _policy_paths(target_repo, review_base_sha, merge_candidate["candidate_sha"], merge=True)
+        else:
+            paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
+            if paths is not None:
+                paths.extend(
+                    path for change in status_out["result"].get("changes", [])
+                    for key in ("path", "original_path") if (path := change.get(key))
+                )
         verification_plan = _verification_plan(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
@@ -602,7 +603,11 @@ def start_review_run(
         selector_state_path=selector_state_path,
     )
 
-    branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+    branch_changed = (
+        list(paths or [])
+        if merge_candidate and policy is not None
+        else _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+    )
     changed_summary = (
         ", ".join(branch_changed[:15]) + (f" (+{len(branch_changed) - 15} more)" if len(branch_changed) > 15 else "")
         if branch_changed
@@ -2190,12 +2195,15 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
             context=ctx, now=now,
         )
-    paths = _policy_paths(run["repo_root"], base_sha)
-    if paths is not None:
-        paths.extend(
-            path for change in snapshot.get("changes", [])
-            for key in ("path", "original_path") if (path := change.get(key))
-        )
+    if merge:
+        paths = _policy_paths(run["repo_root"], base_sha, merge["candidate_sha"], merge=True)
+    else:
+        paths = _policy_paths(run["repo_root"], base_sha)
+        if paths is not None:
+            paths.extend(
+                path for change in snapshot.get("changes", [])
+                for key in ("path", "original_path") if (path := change.get(key))
+            )
     if policy is not None:
         try:
             plan = _verification_plan(
@@ -2215,7 +2223,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     if invariant_paths is not None:
         invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
         if base_sha != run["base_sha"]:
-            slice_paths = _policy_paths(run["repo_root"], run["base_sha"])
+            slice_paths = (
+                _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
+                if merge else _policy_paths(run["repo_root"], run["base_sha"])
+            )
             invariant_paths = invariant_paths + slice_paths if slice_paths is not None else None
     invariant_rules = (
         [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]

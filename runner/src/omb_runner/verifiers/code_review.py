@@ -269,7 +269,8 @@ def _run_code_review_deep(
     )
     if unanimous_clean_pass:
         merged_ev: list[str] = []
-        for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), str(report_path)]:
+        extra_ev = [diff_bundle["jscpd_note"]] if diff_bundle.get("jscpd_note") else []
+        for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), *extra_ev, str(report_path)]:
             if isinstance(item, str) and item and item not in merged_ev:
                 merged_ev.append(item)
         merged_unverified: list[str] = []
@@ -372,6 +373,10 @@ def _run_code_review_deep(
         findings_md += "\n\n## Follow-ups\n" + "\n".join(
             f"- {key}: {row['finding']}" for key, row in synth_out["follow_ups"].items()
         )
+    if diff_bundle.get("jscpd_note"):
+        jscpd_line = f"jscpd_note={diff_bundle['jscpd_note']}\n"
+    else:
+        jscpd_line = ""
     report_path.write_text(
         f"review_status=complete\n"
         f"task_id={run['task_id']}\n"
@@ -381,11 +386,14 @@ def _run_code_review_deep(
         f"changed_files_count={len(changed_files)}\n"
         f"finder1=completed\n"
         f"finder2=completed\n"
+        f"{jscpd_line}"
         f"verdict={synth_out['verdict']}\n\n"
         f"## Findings\n{findings_md}\n",
         encoding="utf-8",
     )
     ev = list(synth_out.get("evidence") or [])
+    if diff_bundle.get("jscpd_note") and diff_bundle["jscpd_note"] not in ev:
+        ev.append(diff_bundle["jscpd_note"])
     if str(report_path) not in ev:
         ev.append(str(report_path))
     synth_out["evidence"] = ev

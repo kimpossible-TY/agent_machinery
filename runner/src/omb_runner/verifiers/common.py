@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
@@ -116,6 +118,58 @@ def _collect_untracked_files(repo: Path) -> list[str]:
             out.append(rel)
     return out
 
+def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
+    safe_base = re.sub(r"[^0-9A-Za-z._-]", "_", base_sha)[:40] or "base"
+    safe_head = re.sub(r"[^0-9A-Za-z._-]", "_", head_sha)[:40] or "head"
+    digest = hashlib.sha256(f"{base_sha}\0{head_sha}".encode("utf-8")).hexdigest()[:12]
+    return f"merge-review-diff-{safe_base}-{safe_head}-{digest}.patch"
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def collect_changed_paths(
+    repo: str | Path,
+    base_sha: str,
+    head_sha: str | None = None,
+    *,
+    merge: bool = False,
+) -> list[str]:
+    """Return sorted deduplicated changed paths with canonical Git diff options."""
+    if merge and not head_sha:
+        raise ValueError("merge path collection requires head_sha")
+    cmd = [
+        "git", "--no-optional-locks", "--no-replace-objects",
+        "-c", "core.quotePath=false", "-C", str(repo), "diff",
+        "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+        "--name-only", "-z", base_sha,
+    ]
+    if head_sha:
+        cmd.append(head_sha)
+    cmd.append("--")
+    proc = subprocess.run(
+        cmd, capture_output=True, env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+    )
+    proc.check_returncode()
+    if merge:
+        paths = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
+    else:
+        paths = [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
+    return sorted(set(paths))
+
+
 def _capture_diff_bundle(
     config: RunnerConfig,
     run: dict,
@@ -129,7 +183,10 @@ def _capture_diff_bundle(
     effective_base = diff_base_sha or run["base_sha"]
     log_dir = run_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    diff_path = log_dir / "code-review-diff.patch"
+    diff_path = (
+        log_dir / _merge_diff_filename(effective_base, run["current_sha"])
+        if merge else log_dir / "code-review-diff.patch"
+    )
     git_env = _pkg().repo_profile.clean_git_env()
 
     def diff(*options):
@@ -156,7 +213,10 @@ def _capture_diff_bundle(
         return proc.stdout or ""
 
     diff_stat = diff("--stat").strip()
-    changed_files = [p for p in diff("--name-only", "-z").split("\0") if p]
+    changed_files = (
+        collect_changed_paths(repo, effective_base, run["current_sha"], merge=True)
+        if merge else [p for p in diff("--name-only", "-z").split("\0") if p]
+    )
     diff_text = diff("--binary", "--full-index") if merge else diff()
     if merge:
         # Git emits both a deletion and an addition for a change of file type.
@@ -213,7 +273,7 @@ def _capture_diff_bundle(
         written_text = diff_text[:limit]
     if file_truncated:
         written_text += f"\n\n... [DIFF FILE TRUNCATED AT {len(written_text)} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
-    diff_path.write_text(written_text, encoding="utf-8")
+    _write_text_atomic(diff_path, written_text)
 
     inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]
@@ -229,26 +289,42 @@ def _capture_diff_bundle(
         truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
 
     jscpd_summary = None
+    jscpd_note = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
-        jscpd_out = log_dir / "jscpd"
-        jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
-        candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
-        targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
-        if not targets:
-            targets = [str(repo)]
-        subprocess.run(
-            [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-        rep = jscpd_out / "jscpd-report.json"
-        if rep.is_file():
-            try:
-                data = json.loads(rep.read_text(encoding="utf-8"))
-                stats = data.get("statistics", {}).get("total", {})
-                dups = data.get("duplicates", [])[:10]
-                jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
-            except ValueError:
-                jscpd_summary = None
+        jscpd_digest = hashlib.sha256((effective_base + "\0" + run["current_sha"]).encode("utf-8")).hexdigest()[:12]
+        jscpd_dir_name = f"jscpd-merge-{jscpd_digest}" if merge else "jscpd"
+        jscpd_out = log_dir / jscpd_dir_name
+        try:
+            jscpd_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+            rep = jscpd_out / "jscpd-report.json"
+            rep.unlink(missing_ok=True)
+            write_paths = (run.get("context") or {}).get("task_snapshot", {}).get("write_paths", [])
+            candidate_rels = sorted(set(changed_files) | set(write_paths))
+            targets = [str(repo / rel) for rel in candidate_rels if (repo / rel).exists()]
+            if not targets:
+                targets = [str(repo)]
+            proc = subprocess.run(
+                [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if rep.is_file():
+                try:
+                    data = json.loads(rep.read_text(encoding="utf-8"))
+                    stats = data.get("statistics", {}).get("total", {})
+                    dups = data.get("duplicates", [])[:10]
+                    jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
+                except ValueError:
+                    jscpd_note = "optional jscpd skipped (invalid_report_json)"
+                    jscpd_summary = json.dumps({"status": "skipped", "reason": "invalid_report_json"}, ensure_ascii=False)
+            elif proc.returncode != 0:
+                jscpd_note = f"optional jscpd skipped (exit_code={proc.returncode})"
+                jscpd_summary = json.dumps({"status": "skipped", "returncode": proc.returncode}, ensure_ascii=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            jscpd_note = f"optional jscpd skipped ({type(exc).__name__})"
+            jscpd_summary = json.dumps(
+                {"status": "skipped", "reason": type(exc).__name__, "detail": str(exc)[:200]},
+                ensure_ascii=False,
+            )
 
     return {
         "diff_base_sha": effective_base,
@@ -261,6 +337,7 @@ def _capture_diff_bundle(
         "total_chars": total_chars,
         "truncation_banner": truncation_banner,
         "jscpd_summary": jscpd_summary,
+        "jscpd_note": jscpd_note,
     }
 
 def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:

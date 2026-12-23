@@ -29,6 +29,7 @@ _LEVEL = r"(?:BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX)"
 _NESTED_LEVEL = re.compile(
     rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*[:：]|^\s*{_LEVEL}\s+[-—\[]|^\s*(?-i:{_LEVEL})(?=\s|$)", re.I
 )
+_BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
 
 def _unchanged_line(repo, base, head, location):
@@ -64,21 +65,36 @@ def _explanation(value):
 
 
 def enforce_merge_findings(repo, base, head, finders, synth):
-    """Constrain pass verdicts and attach the original, revision-bound follow-up records."""
+    """Constrain pass verdicts, preserve distinct blocking findings, and attach revision-bound follow-ups."""
     pending = {}
     confirmed = {}
     errors = []
+    preserved = []
+    synth_findings = [item for item in (synth.get("findings") or []) if isinstance(item, str)]
+    existing_keys = {item.strip() for item in synth_findings}
+    added_keys = set()
+
+    def _preserve(entry: str) -> None:
+        key = entry.strip()
+        if key and key not in existing_keys and key not in added_keys:
+            preserved.append(entry)
+            added_keys.add(key)
+
     for role, result in (("finder1", finders.get("finder1")), ("finder2", finders.get("finder2")), ("synth", synth)):
-        if not result or result["checked_sha"] != head:
-            errors.append(f"{role}: missing or stale review")
+        if not result or result.get("checked_sha") != head:
+            msg = f"{role}: missing or stale review"
+            errors.append(msg)
+            _preserve(f"BLOCKER: {msg}")
             continue
-        if (result["verdict"] != "pass" or result["unverified_items"]
-                or not any(_explanation(item) for item in result["evidence"])):
-            errors.append(f"{role}: incomplete or unsuccessful review")
-        for index, item in enumerate(result["findings"], 1):
+        role_had_blocking_finding = False
+        for index, item in enumerate(result.get("findings") or [], 1):
             key = f"{role}.{index}"
-            if item.splitlines() != [item]:
-                errors.append(f"{key}: {item}")
+            if not isinstance(item, str) or item.splitlines() != [item]:
+                msg = f"{key}: {item}"
+                errors.append(msg)
+                if role != "synth":
+                    role_had_blocking_finding = True
+                    _preserve(f"BLOCKER: {msg}")
                 continue
             if item.startswith("NIT:") and item[4:].strip() and not _NESTED_LEVEL.search(item[4:]):
                 continue
@@ -86,24 +102,46 @@ def enforce_merge_findings(repo, base, head, finders, synth):
             if not item.startswith("FOLLOW_UP: ") or any(
                 not _explanation(field) or _NESTED_LEVEL.search(field) for field in fields[1:]
             ):
-                errors.append(f"{key}: unsupported or insufficient finding: {item}")
+                msg = f"{key}: unsupported or insufficient finding: {item}"
+                errors.append(msg)
+                if role != "synth":
+                    role_had_blocking_finding = True
+                    _preserve(item.strip() if _BLOCKING_PREFIX.match(item) else f"BLOCKER: {msg}")
             elif role == "synth":
                 ref = fields[0]
                 if (len(fields) != 2 or ref not in pending or ref in confirmed
                         or fields[1] in pending[ref]["finding"]):
-                    errors.append(f"{key}: invalid follow-up confirmation")
+                    msg = f"{key}: invalid follow-up confirmation"
+                    errors.append(msg)
+                    _preserve(f"BLOCKER: {msg}")
                 else:
                     confirmed[ref] = {**pending[ref], "confirmation": fields[1]}
             elif (len(fields) != 5 or len(set(fields[1:])) != 4 or len(pending) >= 32
                   or not _unchanged_line(repo, base, head, fields[0])):
-                errors.append(f"{key}: unproven follow-up: {item}")
+                msg = f"{key}: unproven follow-up: {item}"
+                errors.append(msg)
+                role_had_blocking_finding = True
+                _preserve(f"BLOCKER: {msg}")
             else:
                 pending[key] = {"base_sha": base, "candidate_sha": head, "finding": item}
+        incomplete = (
+            bool(result.get("unverified_items"))
+            or not any(_explanation(ev) for ev in (result.get("evidence") or []) if isinstance(ev, str))
+        )
+        if result.get("verdict") != "pass" or incomplete:
+            msg = f"{role}: incomplete or unsuccessful review"
+            errors.append(msg)
+            if role != "synth" and (incomplete or not role_had_blocking_finding):
+                _preserve(f"BLOCKER: {msg}")
     for key in sorted(pending.keys() - confirmed.keys()):
-        errors.append(f"{key}: missing independent confirmation: {pending[key]['finding']}")
+        msg = f"{key}: missing independent confirmation: {pending[key]['finding']}"
+        errors.append(msg)
+        _preserve(f"BLOCKER: {msg}")
     if confirmed:
         synth["follow_ups"] = confirmed
-    if errors and synth["verdict"] == "pass":
+    if errors and synth.get("verdict") == "pass":
         synth["verdict"] = "fail"
-        synth["findings"] = [*synth["findings"], *(f"BLOCKER: {error}" for error in errors)]
+        synth["findings"] = [*synth_findings, *(f"BLOCKER: {error}" for error in errors)]
         synth["next_action"] = "Resolve outstanding findings and repeat the full merge review."
+    elif synth.get("verdict") != "pass" and preserved:
+        synth["findings"] = [*synth_findings, *preserved]
