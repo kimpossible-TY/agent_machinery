@@ -46,6 +46,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .verifiers.merge_findings import MERGE_FINDINGS_VERSION
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
@@ -442,7 +443,7 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
         "candidate_sha": candidate_sha,
         "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
         "policy_version": profile["verification_policy"]["version"],
-        "merge_findings_version": 1,
+        "merge_findings_version": MERGE_FINDINGS_VERSION,
     }
     if policy_commit != base_sha:
         identity["policy_commit"] = policy_commit
@@ -2274,6 +2275,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    merge = ctx.get("merge_candidate")
+    if merge and merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
+                                 context=ctx, now=now)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
@@ -2814,6 +2819,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if merge and vr and vr.get("verdict") == "pass":
                 if vr.get("checked_sha") != merge["candidate_sha"] or vr.get("unverified_items"):
                     failures.append({"gate": "verifying", "role": role, "reason": "incomplete_merge_evidence"})
+                if spec.get("strategy") == "code-review-deep" and (
+                    merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+                    or vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+                    or vr.get("synthesizer_skipped")
+                ):
+                    failures.append({"gate": "verifying", "role": role, "reason": "stale_merge_review"})
             if vr is None or vr.get("verdict") != "pass":
                 failures.append({
                     "gate": "verifying",

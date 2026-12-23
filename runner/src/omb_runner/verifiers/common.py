@@ -123,6 +123,7 @@ def _capture_diff_bundle(
     run_dir: Path,
     *,
     diff_base_sha: str | None = None,
+    merge: bool = False,
 ) -> dict:
     repo = Path(run["repo_root"])
     effective_base = diff_base_sha or run["base_sha"]
@@ -131,41 +132,39 @@ def _capture_diff_bundle(
     diff_path = log_dir / "code-review-diff.patch"
     git_env = _pkg().repo_profile.clean_git_env()
 
-    stat_proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--stat", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    diff_stat = (stat_proc.stdout or "").strip()
+    def diff(*options):
+        # Merge evidence must come from the two immutable revisions. Ordinary
+        # worker reviews also include local changes and untracked files.
+        cmd = ["git", "--no-optional-locks"]
+        if merge:
+            cmd.append("--no-replace-objects")
+        if merge or options:
+            cmd.extend(["-c", "core.quotePath=false"])
+        cmd.extend(["-C", str(repo), "diff"])
+        if merge:
+            cmd.extend(["--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+                        "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"])
+        cmd.extend([*options, effective_base])
+        if merge:
+            cmd.extend([run["current_sha"], "--"])
+        proc = subprocess.run(cmd, capture_output=True, text=not merge, env=git_env, timeout=30, check=False)
+        if merge:
+            proc.check_returncode()
+            return proc.stdout.decode("utf-8")
+        if "--name-only" in options and proc.returncode:
+            return ""
+        return proc.stdout or ""
 
-    names_proc = subprocess.run(
-        ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "diff", "--name-only", "-z", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    changed_files: list[str] = (
-        [p for p in (names_proc.stdout or "").split("\0") if p]
-        if names_proc.returncode == 0 and names_proc.stdout
-        else []
-    )
+    diff_stat = diff("--stat").strip()
+    changed_files = [p for p in diff("--name-only", "-z").split("\0") if p]
+    diff_text = diff("--binary", "--full-index") if merge else diff()
+    if merge:
+        # Git emits both a deletion and an addition for a change of file type.
+        headers = {line for line in diff_text.split("\n") if line.startswith("diff --git ")}
+        if not changed_files or not diff_stat or not diff_text.startswith("diff --git ") or len(headers) != len(changed_files):
+            raise ValueError("incomplete merge diff")
 
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo), "diff", effective_base],
-        capture_output=True,
-        text=True,
-        env=git_env,
-        timeout=30,
-        check=False,
-    )
-    diff_text = proc.stdout or ""
-
-    untracked_rels = _pkg()._collect_untracked_files(repo)
+    untracked_rels = [] if merge else _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
     repo_resolved = repo.resolve()
     seen_files = set(changed_files)
@@ -192,7 +191,7 @@ def _capture_diff_bundle(
     if untracked_parts:
         prefix = diff_text + ("\n\n" if diff_text.strip() else "")
         diff_text = prefix + "\n\n".join(untracked_parts)
-    elif not diff_text.strip():
+    elif not merge and not diff_text.strip():
         parts = []
         for rel in run["context"]["task_snapshot"].get("write_paths", []):
             fp = repo / rel
@@ -204,10 +203,16 @@ def _capture_diff_bundle(
         diff_text = "\n".join(parts)
 
     total_chars = len(diff_text)
-    file_truncated = total_chars > _pkg().MAX_FULL_DIFF_BYTES
-    written_text = diff_text[:_pkg().MAX_FULL_DIFF_BYTES]
+    limit = _pkg().MAX_FULL_DIFF_BYTES
+    if merge:
+        raw = diff_text.encode("utf-8")
+        file_truncated = len(raw) > limit
+        written_text = raw[:limit].decode("utf-8", "ignore") if file_truncated else diff_text
+    else:
+        file_truncated = total_chars > limit
+        written_text = diff_text[:limit]
     if file_truncated:
-        written_text += f"\n\n... [DIFF FILE TRUNCATED AT {_pkg().MAX_FULL_DIFF_BYTES} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
+        written_text += f"\n\n... [DIFF FILE TRUNCATED AT {len(written_text)} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
     diff_path.write_text(written_text, encoding="utf-8")
 
     inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES

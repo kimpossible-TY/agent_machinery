@@ -2,12 +2,19 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from .. import store
-from .merge_findings import FINDER_RULES, MERGE_RULES, SYNTH_RULES, enforce_merge_findings
+from .merge_findings import FINDER_RULES, MERGE_FINDINGS_VERSION, MERGE_RULES, SYNTH_RULES, enforce_merge_findings
+
+_SANDBOX_NOTE = (
+    "읽기 전용 샌드박스 규칙: 임시 파일 생성, 소켓 바인딩, 선택적 외부 도구가 필요한 테스트를 직접 실행하지 못한 "
+    "사실은 unverified_items에 참고 사항으로만 기록하라. 테스트 실행 검증은 code-tester와 GATING이 담당한다. "
+    "이 사유만으로 verdict를 'unverified'로 내리지 말고 코드 검수가 완료되고 차단 결함이 없으면 'pass'로 판정하라."
+)
 
 def _pkg():
     return sys.modules[__package__]
@@ -80,23 +87,37 @@ def _run_code_review_deep(
         return [], "done", None
 
     ctx["review_base_sha"] = effective_base_sha
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, spec, run_dir, diff_base_sha=effective_base_sha)
+    review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
+    reason = None
+    try:
+        diff_bundle = _pkg()._capture_diff_bundle(
+            config, run, spec, run_dir, diff_base_sha=effective_base_sha, merge=bool(merge),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if not merge:
+            raise
+        reason = "merge_review_diff_incomplete"
+    else:
+        if merge and diff_bundle.get("file_truncated"):
+            reason = "merge_review_full_diff_truncated"
+        elif merge and diff_bundle["changed_files"] != ctx["verification_plan"].get("changed_paths"):
+            reason = "merge_review_diff_incomplete"
+    if reason:
+        report_path.write_text(f"review_status=incomplete\nreview_revision={review_rev_str}\n{reason}\n", encoding="utf-8")
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": [reason], "evidence": [str(report_path)], "unverified_items": [reason],
+            "next_action": "Restore the complete candidate diff and repeat the full review.",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     jscpd_summary = diff_bundle["jscpd_summary"]
     changed_files = diff_bundle["changed_files"]
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
-    review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
-    if merge and diff_bundle.get("file_truncated"):
-        reason = "merge_review_full_diff_truncated"
-        report_path.write_text(f"review_status=incomplete\nreview_revision={review_rev_str}\n{reason}\n", encoding="utf-8")
-        ctx.setdefault("verification_results", {})[role] = {
-            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
-            "findings": [reason], "evidence": [str(report_path)], "unverified_items": [reason],
-            "next_action": "Split the change and repeat the full review.",
-        }
-        return [], "done", None
 
     review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
     review_context_block = (
@@ -161,7 +182,7 @@ def _run_code_review_deep(
             "2. 삭제된 가드·실행 순서 회귀 감사: diff에서 삭제(`-`)되거나 이동된 조건문·기능 비활성화 가드(`if not <service>:` / `and <pool>`), 요청 크기 상한, 인증/Origin 검사, 락 순서를 빠짐없이 대조하라. 특히 비활성화된 기능이나 거부될 요청이 대용량 본문을 먼저 읽거나 압축 해제한 뒤에야 503/403/413을 반환하는 순서 회귀(DoS)는 반드시 BLOCKER 또는 SHOULD_FIX로 보고하라.",
             "3. 교차 경계 수명주기·계약 대조: 서버 엔드포인트, 스트림(SSE/WebSocket/HTTP), 캐시 헤더, 입력 검증 규칙을 변경했다면 반드시 반대편 클라이언트·호출자·하위 서비스 파일까지 직접 열어 확인하라. (a) 서버의 정상적 주기적 스트림 종료(EOF/timeout)를 클라이언트가 오류로 카운트해 재연결을 포기하거나 폴링으로 영구 강등시키는지, (b) HTTP 계층과 서비스/풀 계층의 입력 검증 규칙(길이·정규식·타입)이 불일치하는지, (c) 서버 캐시 헤더(Cache-Control/ETag/304)와 클라이언트/SW 캐시가 충돌하는지 검증하라.",
             "4. 저장소 정책·명세(OpenSpec 등) 준수: review_context에 명시된 필수 계약(예: observable behavior/contract 변경 시 OpenSpec 문서 추가)이 명시적 면제 없이 누락되었으면 SHOULD_FIX로 보고하라. 또한 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 승인된 명세 변경 없이 코드 변경이 위반·모순하는 경우 반드시 BLOCKER로 보고하라.",
-            "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
+            *([MERGE_RULES, FINDER_RULES] if merge else [_SANDBOX_NOTE]),
             *preflight_context,
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         ])
@@ -170,13 +191,10 @@ def _run_code_review_deep(
             "1. 전체 변경 열람: 인라인 diff가 잘린 경우 반드시 전체 diff 파일과 changed_files의 모든 파일을 직접 읽은 뒤 판정하고, 실제 검토한 파일들을 evidence에 기재하라.",
             "2. 교차 파일 정책 중복 감사: changed_files 전체와 형제 핸들러/모듈 간에 전송·캐싱·압축·프레이밍·입력검증 정책이 중복 구현되거나 서로 다른 기준으로 분산되지 않았는지 대조하고, 단일 소유자(single owner)로 통합해야 할 중복이나 불일치는 SHOULD_FIX로 보고하라.",
             "3. SOLID·의존 경계·YAGNI 및 명세 정합성: 불필요한 추상화/오버엔지니어링을 지적하되, review_context의 아키텍처 소유권 및 필수 문서/OpenSpec 계약 누락도 함께 점검하라.",
-            "읽기 전용 샌드박스 규칙: 이 리뷰어는 읽기 전용 샌드박스에서 실행되므로 임시 디렉터리 생성(tempfile/mktemp), 파일 쓰기, 로컬 소켓 바인딩, 선택적 외부 환경 설정이 필요한 테스트를 직접 실행하지 못할 수 있다. 테스트 실행 검증은 별도의 code-tester 및 GATING 단계가 담당한다. 이러한 샌드박스/환경 제약으로 테스트를 실행하지 못한 사실은 unverified_items에 참고 사항으로만 기록하고, 코드/diff 검토에서 BLOCKER나 SHOULD_FIX 결함이 0건이면 verdict를 'unverified'로 내리지 말고 'pass'로 판정할 것.",
+            *([MERGE_RULES, FINDER_RULES] if merge else [_SANDBOX_NOTE]),
             *preflight_context,
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         ])
-        if merge:
-            for lines in (finder1_lines, finder2_lines):
-                lines[-1:-1] = [MERGE_RULES, FINDER_RULES]
         prompts = {
             "finder1": "\n".join(finder1_lines),
             "finder2": "\n".join(finder2_lines),
@@ -311,12 +329,12 @@ def _run_code_review_deep(
     if review_spec_context_block:
         synth_lines.append(review_spec_context_block)
     synth_lines.extend([
-        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라. 읽기 전용 샌드박스 제약(임시 디렉터리 생성 불가, EPERM, 파일 쓰기 불가, 소켓 바인딩 불가 등)이나 선택적 외부 환경·도구 부재로 테스트를 직접 실행하지 못한 경우 및 외부 GUI/브라우저 검증 같은 범위 밖 검사는 반드시 unverified_items에만 기록하고 절대 verdict='unverified'를 반환하지 말 것(테스트 실행 검증은 code-tester와 GATING이 담당함). verdict='unverified'는 대상 diff나 소스 파일 자체를 읽거나 검사할 수 없어 코드 리뷰를 수행하지 못한 경우에만 사용하라. findings에는 BLOCKER:/SHOULD_FIX:/NIT: 접두사와 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라.",
+        "findings의 BLOCKER:/SHOULD_FIX:/NIT: 항목에는 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
+        *([MERGE_RULES, SYNTH_RULES] if merge else [_SANDBOX_NOTE]),
         *preflight_context,
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
     ])
-    if merge:
-        synth_lines[-1:-1] = [MERGE_RULES, SYNTH_RULES]
     synth_prompt = "\n".join(synth_lines)
     st, fn, res = _pkg()._run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
     attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res))
@@ -348,6 +366,7 @@ def _run_code_review_deep(
     synth_out = dict(res.structured_output)
     if merge:
         enforce_merge_findings(run["repo_root"], effective_base_sha, run["current_sha"], finders_done, synth_out)
+        synth_out["merge_findings_version"] = MERGE_FINDINGS_VERSION
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
     if synth_out.get("follow_ups"):
         findings_md += "\n\n## Follow-ups\n" + "\n".join(
