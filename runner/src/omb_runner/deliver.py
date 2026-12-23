@@ -695,7 +695,7 @@ def sync_candidate(
             or (expected_base and live_base != expected_base)):
         raise DeliverError("PR ref, head or base changed since authorization")
     if pending_sync:
-        target = pending_sync["new_head"]
+        target = pending_sync.get("new_head")
         previous = pending_sync["previous_head"]
         sync_base = pending_sync["base"]
         if previous != expected_head or pending_sync["head_ref"] != head_ref:
@@ -725,11 +725,20 @@ def sync_candidate(
             }
         if checkpoint_sync is None:
             raise DeliverError("base-sync requires a durable checkpoint")
-        if pending_sync:
-            merged_head = pending_sync["new_head"]
-            branch_rw = ensure_branch_worktree(state_dir, run_id, objects, merged_head)
-        else:
-            branch_rw = ensure_branch_worktree(state_dir, run_id, objects, head_sha)
+        intent = {"previous_head": head_sha, "base": live_base, "head_ref": head_ref, "guards_pending": True}
+        merged_head = pending_sync.get("new_head") if pending_sync else None
+        if pending_sync and not merged_head:
+            # The process may have died on either side of Git's HEAD update.
+            path = _private_dir(state_dir, run_id) / "branch-rw"
+            if (pending_sync != intent or path.resolve() != path
+                    or repo_profile.resolve_git_common_dir(path) != path.with_suffix(".git")):
+                raise DeliverError("invalid interrupted base-sync worktree")
+            actual = clean_git(path, "rev-parse", "HEAD").stdout.strip()
+            if actual != head_sha:
+                merged_head = actual
+        branch_rw = ensure_branch_worktree(state_dir, run_id, objects, merged_head or head_sha)
+        if not merged_head:
+            checkpoint_sync(intent, None)
             merge_proc = clean_git(
                 branch_rw,
                 "merge", "--no-edit", "--no-ff", live_base,
@@ -738,6 +747,7 @@ def sync_candidate(
             )
             if merge_proc.returncode != 0:
                 clean_git(branch_rw, "merge", "--abort", check=False)
+                checkpoint_sync(None, None)
                 return {
                     "status": "merge_conflict",
                     "reason": "merge_conflict_with_base",
@@ -751,11 +761,14 @@ def sync_candidate(
                     "detail": (merge_proc.stderr or merge_proc.stdout or "")[:2000],
                 }
             merged_head = clean_git(branch_rw, "rev-parse", "HEAD").stdout.strip()
-            checkpoint_sync({"previous_head": head_sha, "new_head": merged_head,
-                             "base": live_base, "head_ref": head_ref, "guards_pending": True}, None)
         if clean_git(branch_rw, "rev-list", "--parents", "-n", "1", merged_head).stdout.split() != [
                 merged_head, head_sha, live_base]:
             raise DeliverError("unexpected local base-sync parents")
+        if (clean_git(branch_rw, "status", "--porcelain", "--ignored", "-z", binary=True).stdout
+                or clean_git(branch_rw, "rev-parse", f"{merged_head}^{{tree}}").stdout.strip()
+                != clean_git(branch_rw, "merge-tree", "--write-tree", head_sha, live_base).stdout.splitlines()[0]):
+            raise DeliverError("dirty or unexpected base-sync merge tree")
+        checkpoint_sync({**intent, "new_head": merged_head}, None)
         modified = _paths(branch_rw, "diff", "--no-renames", "--name-only", "--diff-filter=MDT",
                           "-z", live_base, merged_head, "--")
         if repo_profile.match_protected_spec_paths(profile, modified):

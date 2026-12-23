@@ -35,12 +35,20 @@ def _init_repo(repo: Path) -> tuple[str, str]:
 
 
 class VerifierSpeedupTests(unittest.TestCase):
+    def test_parallel_transient_retries_exclude_both_profiles_then_reset(self):
+        self._exercise_parallel(transient=True)
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
     def test_parallel_specialized_verifiers_run_concurrently_and_merge_results(self):
+        self._exercise_parallel(transient=False)
+
+    def _exercise_parallel(self, *, transient):
+        from omb_runner.verifiers.common import retry_provider
+        from types import SimpleNamespace
         repo = self.root / "repo"
         base, head = _init_repo(repo)
         db_path = self.root / "state" / "runner.sqlite3"
@@ -52,6 +60,10 @@ class VerifierSpeedupTests(unittest.TestCase):
             role = spec["role"]
             # Both specs must enter concurrently to pass the barrier.
             barrier.wait()
+            if transient:
+                error = SimpleNamespace(status="transient_error")
+                self.assertTrue(retry_provider(cfg, "par-spec-1", local_ctx, role, {"id": "p1"}, error, 1001))
+                return [], "retry", None
             ran_roles.append(role)
             local_ctx.setdefault("readiness_write_failures", []).append({"role": role})
             vmap = dict(local_ctx.get("verification_results") or {})
@@ -84,6 +96,18 @@ class VerifierSpeedupTests(unittest.TestCase):
 
             with patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
                 after = state_machine._handle_verifying(conn, cfg, run, lambda: 1001)
+                if transient:
+                    self.assertEqual(after["state"], "VERIFYING")
+                    self.assertEqual(after["context"]["verifier_transient_retries"],
+                                     {"code-reviewer:p1": 1, "code-tester:p1": 1})
+                    again = state_machine._handle_verifying(conn, cfg, after, lambda: 1002)
+                    ctx = again["context"]
+                    self.assertEqual(ctx["verifier_exclusions"], {"code-reviewer": ["p1"], "code-tester": ["p1"]})
+                    ctx["verifier_timeout_fallbacks"] = {"code-tester": 1}
+                    state_machine._reset_verifier_round(ctx)
+                    for key in ("verifier_exclusions", "verifier_transient_retries", "verifier_timeout_fallbacks"):
+                        self.assertNotIn(key, ctx)
+                    return
 
             self.assertEqual(after["state"], "GATING")
             self.assertCountEqual([f["role"] for f in after["context"]["readiness_write_failures"]],

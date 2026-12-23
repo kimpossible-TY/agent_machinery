@@ -839,6 +839,40 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(len(gh.statuses), 1)
         self.assertFalse(gh.merged_calls)
 
+    def test_local_worker_waits_for_verified_profile_and_refreshes_on_resume(self):
+        self._fixture()
+        path = Path(self.args[-1])
+        data = json.loads(path.read_text())
+        data["quota_groups"] = {"chatgpt-primary": {"blocked_until": 1200}, "google-primary": {"blocked_until": 1050}}
+        data["profiles"]["codex-sol-62"]["blocked_until"] = 1300
+        path.write_text(json.dumps(data))
+        code, out = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual((code, out["state"], out.get("resume_after")), (10, "PAUSED_QUOTA", 1300), out)
+        code, out = self._run_cli([*self.opts, "resume", "--run-id", out["run_id"]], now_val=1300)
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+
+    def test_base_sync_recovers_between_git_merge_and_checkpoint(self):
+        gh = self._fixture()
+        old = gh.head_sha()
+        gh.advance_main()
+        original = deliver.clean_git
+        def crash(repo, *args, **kwargs):
+            proc = original(repo, *args, **kwargs)
+            if args[:2] == ("merge", "--no-edit"):
+                self.assertEqual(proc.returncode, 0)
+                raise KeyboardInterrupt
+            return proc
+        with patch.object(deliver, "clean_git", side_effect=crash), self.assertRaises(KeyboardInterrupt):
+            self._run_cli([*self.args, "--run-id", "merge-gap", "--authorize"])
+        with closing(store.connect(self.db)) as conn:
+            intent = store.load_run(conn, "merge-gap")["context"]["deliver_base_sync"]
+        self.assertNotIn("new_head", intent)
+        self.assertEqual(gh.head_sha(), old)
+        with patch.object(deliver, "_prepush_guards", wraps=deliver._prepush_guards) as guards:
+            code, out = self._run_cli([*self.opts, "resume", "--run-id", "merge-gap"])
+        self.assertTrue(guards.called)
+        self.assertEqual((code, out["state"]), (0, "DONE"), out)
+
     def test_base_sync_recovers_interruption_inside_prepush_guard(self):
         gh = self._fixture()
         old = gh.head_sha()

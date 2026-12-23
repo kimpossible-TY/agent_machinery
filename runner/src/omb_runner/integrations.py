@@ -368,6 +368,7 @@ def resolve_catalog(
     readiness_path: str,
     output_path: str,
     planning_output: str | None = None,
+    include_cooldowns: bool = False,
     now: int | None = None,
 ) -> tuple[int, dict | None, str]:
     argv = [
@@ -385,6 +386,8 @@ def resolve_catalog(
     ]
     if planning_output:
         argv.extend(["--planning-output", planning_output])
+    if include_cooldowns:
+        argv.append("--include-cooldowns")
     if now is not None:
         argv.extend(["--now", str(now)])
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))

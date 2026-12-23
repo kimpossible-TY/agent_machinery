@@ -12,6 +12,12 @@ from test_observer import (
 
 
 class IntegrationTests(ObserverTestBase):
+    def test_uncertain_base_sync_identifies_merge_even_before_pending_sha_field(self):
+        context = {"pending_approval_step": "DELIVER_SYNC", "deliver_base_sync": {"new_head": SHA_B}}
+        self.paused_run("sync", reason="push_uncertain", current_sha=SHA_A, context=context)
+        item = self.reader().get_run("lagrangian", "sync")["item"]
+        self.assertEqual(item["candidate_sha"], SHA_B)
+
     def test_deliver_push_recheck_is_bound_to_the_pending_repair(self):
         from dispatch import current_hint
         reader = self.reader()

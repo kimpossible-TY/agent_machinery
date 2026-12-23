@@ -383,6 +383,8 @@ def main(argv=None):
     res.add_argument("--no-opengateway-pricing", action="store_true", help="Disable dynamic OpenGateway pricing reorder")
     res.add_argument("--now", type=int, help="Optional Unix epoch timestamp for cooldown evaluation")
     res.add_argument("--planning-output", help="Separate feasibility snapshot after temporary cooldowns expire")
+    res.add_argument("--include-cooldowns", action="store_true",
+                     help="Return recovery deadlines on stdout only; keep the resolved catalog file unchanged")
     res.add_argument("--output", help="Optional file path to atomically write resolved catalog JSON")
 
     sync_og = sub.add_parser("sync-opengateway-pricing", help="Fetch/cache live OpenGateway pricing and print effective-cost ranking")
@@ -526,12 +528,17 @@ def main(argv=None):
             readiness = load_readiness(Path(args.readiness))
             clock = int(time.time()) if args.now is None else args.now
             resolved = resolve_catalog(raw_cat, readiness, now=clock, pricing=pricing)
-            if args.planning_output:
+            if args.planning_output or args.include_cooldowns:
                 timers = _deadlines(readiness, resolved["profiles"], clock)
                 feasible = resolve_catalog(raw_cat, readiness, now=max(timers.values(), default=clock), pricing=pricing)
+            if args.planning_output:
                 write_json_atomic(Path(args.planning_output), feasible)
             if args.output:
                 write_json_atomic(Path(args.output), resolved)
+            if args.include_cooldowns:
+                resolved = {"catalog": resolved, "cooldowns": {
+                    p["id"]: timers[p["id"]] for p in feasible["profiles"]
+                    if p["id"] in timers and p["availability"] == "available"}}
             print(json.dumps(resolved, ensure_ascii=False, indent=2))
             return 0
         if args.command == "sync-opengateway-pricing":

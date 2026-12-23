@@ -315,7 +315,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
     _ensure_private_dir(LOCAL_STATE_ROOT)
     _ensure_private_dir(LOCAL_MIRROR_DIR)
 
-    lock_fd = os.open(LOCAL_PULL_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_fd = os.open(LOCAL_PULL_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if quiet else 0)
         try:

@@ -207,6 +207,13 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
 
 
 class GlobalRunSlotThrottlingTests(unittest.TestCase):
+    def test_custom_vm_root_controls_admission_even_with_private_state(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
+            self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
+            del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
+            self.assertEqual(state_machine._vm_state_dir(cfg), cfg.runner_root / "state")
+
     def test_publisher_and_custom_state_share_vm_shutdown_fence(self):
         vm = self.state_dir / "vm"
         with patch.object(state_machine, "_vm_state_dir", return_value=vm):

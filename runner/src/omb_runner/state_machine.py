@@ -1169,7 +1169,7 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
-def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dict], str | None]:
+def _select_review_only_candidates(ctx: dict, sel_input: dict, *, cooldowns=None, deadlines=None) -> tuple[list[dict], str | None]:
     """Select and deterministically sort eligible local verifier profiles for review_only runs."""
     catalog_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
     if not catalog_path or not Path(catalog_path).is_file():
@@ -1185,12 +1185,15 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
     required_tools = set(sel_input.get("required_tools") or [])
     blocked_groups = set(ctx.get("blocked_quota_groups") or []) | set(sel_input.get("blocked_quota_groups") or [])
     disabled_profiles = set(ctx.get("disabled_profiles") or [])
-    eligible = [p for p in catalog["profiles"] if p["availability"] == "available"
-                 and p["environment"] == "local" and required_tools.issubset(p["tools"])
+    suitable = [p for p in catalog["profiles"]
+                 if p["environment"] == "local" and required_tools.issubset(p["tools"])
                  and (not ctx.get("deliver_mode") or ctx.get("review_only") or p["capability_tier"] >= 2)
                 and p["quota_group"] not in blocked_groups and p["id"] not in disabled_profiles]
 
+    eligible = [p for p in suitable if p["availability"] == "available"]
     if not eligible:
+        if cooldowns and deadlines is not None:
+            deadlines.extend(cooldowns[p["id"]] for p in suitable if p["id"] in cooldowns)
         return [], None
 
     preference = sel_input.get("preference", "balanced")
@@ -1252,7 +1255,24 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
         )
 
     if (ctx.get("review_only") or (ctx.get("deliver_mode") and not ctx.get("live_selector") and not ctx.get("decision_file"))) and not sel_input.get("requested_profile"):
-        candidates, err_reason = _select_review_only_candidates(ctx, sel_input)
+        # Read availability and recovery times from the same Selector snapshot.
+        # This also refreshes the INIT snapshot on every quota resume.
+        deadlines = []
+        cooldowns = {}
+        digest = run.get("resolved_catalog_sha")
+        if ctx.get("readiness_path"):
+            output = rdir / "resolved-catalog.json"
+            rc, snapshot, _ = integrations.resolve_catalog(
+                config, catalog_path=ctx["catalog_path"], readiness_path=ctx["readiness_path"],
+                output_path=str(output), include_cooldowns=True, now=now,
+            )
+            if rc or not snapshot or "cooldowns" not in snapshot:
+                return store.commit_step(conn, run_id, next_state="BLOCKED", reason="resolve_catalog_failed",
+                                         context=ctx, now=now)
+            ctx["resolved_catalog_path"] = str(output)
+            digest = integrations.sha256_file(output)
+            cooldowns = snapshot["cooldowns"]
+        candidates, err_reason = _select_review_only_candidates(ctx, sel_input, cooldowns=cooldowns, deadlines=deadlines)
         if err_reason:
             return store.commit_step(
                 conn,
@@ -1268,12 +1288,25 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
                 ),
                 now=now,
             )
+        if not candidates and deadlines:
+            ctx["paused_from_state"] = "PLAN_VALIDATED"
+            return store.commit_step(
+                conn, run_id, next_state="PAUSED_QUOTA", reason="selector_candidates_cooling",
+                context=ctx, selector_task_id=sel_input["task_id"], pause_reason="quota_exhausted",
+                resume_after=min(deadlines), now=now, resolved_catalog_sha=digest,
+                attempt_record=store.AttemptRecord(
+                    step_name="model_select", attempt=attempt, executor="model-selector", status="quota_429",
+                    exit_code=0, started_at=now, finished_at=now,
+                    result_json={"status": "unavailable", "quota_resets": sorted(set(deadlines))},
+                ),
+            )
         if not candidates:
             return store.commit_step(
                 conn,
                 run_id,
                 next_state="BLOCKED",
                 reason="no_available_eligible_profile",
+                resolved_catalog_sha=digest,
                 context=ctx,
                 selector_task_id=sel_input["task_id"],
                 attempt_record=store.AttemptRecord(
@@ -1302,6 +1335,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             run_id,
             next_state="MODEL_SELECTED",
             reason=sel_reason,
+            resolved_catalog_sha=digest,
             context=ctx,
             selector_task_id=sel_input["task_id"],
             attempt_record=store.AttemptRecord(
@@ -3006,6 +3040,14 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
             for spec_item, local_ctx, recs, okind, _preason in par_results:
                 role = spec_item["role"]
+                # Each task starts with a copy of the same round. A stale
+                # sibling copy must not undo another task's retry or exclusion.
+                for key, count in local_ctx.get("verifier_transient_retries", {}).items():
+                    retries = ctx.setdefault("verifier_transient_retries", {})
+                    retries[key] = max(count, retries.get(key, 0))
+                excluded = local_ctx.get("verifier_exclusions", {}).get(role)
+                if excluded:
+                    ctx.setdefault("verifier_exclusions", {})[role] = excluded
                 ctx.setdefault("readiness_write_failures", []).extend(local_ctx["readiness_write_failures"])
                 attempt_records.extend(recs)
                 if role in (local_ctx.get("verification_results") or {}):
@@ -3782,15 +3824,20 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
+def _reset_verifier_round(ctx):
+    for key in ("verifier_exclusions", "verifier_timeout_fallbacks", "verifier_transient_retries",
+                "pending_verifier_timeouts", "work_item_role_checkouts", "work_item_verified_checkout"):
+        ctx.pop(key, None)
+    ctx["verification_results"] = {}
+    ctx["verifier_substeps"] = {}
+
+
 def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
     ctx["active_candidate_idx"] = 0
     ctx.pop("timeout_fallbacks", None)
-    ctx.pop("verifier_exclusions", None)
-    ctx.pop("verifier_timeout_fallbacks", None)
-    ctx.pop("verifier_transient_retries", None)
-    ctx.pop("pending_verifier_timeouts", None)
+    _reset_verifier_round(ctx)
     ctx.pop("exhausted_workers", None)
     ctx.pop("transient_retries", None)
     if ctx.get("verifier_selections"):
@@ -3810,10 +3857,6 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     reviewers.setdefault(role, {}).setdefault(step, dict(candidate))
                     break
         ctx["previous_reviewers"] = reviewers
-    ctx["verification_results"] = {}
-    ctx.pop("work_item_role_checkouts", None)
-    ctx.pop("work_item_verified_checkout", None)
-    ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
     ctx["gui_background_completed"] = False
     ctx["gui_background_failed"] = False
@@ -3940,7 +3983,6 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         result = deliver.finalize_and_push_fix(conn, config, run, ctx)
     except deliver.PushUncertain as exc:
         ctx["deliver_repair_scope"] = {"base": run["base_sha"], "previous": previous, "head": exc.sha}
-        ctx["deliver_pending_push_sha"] = exc.sha
         return _pause_uncertain_push(conn, run_id, ctx, "DELIVER_PUSH", exc, now, int(now_fn()))
     except (deliver.DeliverError, ValueError, OSError, subprocess.SubprocessError) as exc:
         ctx["deliver_error"] = str(exc)[:400]
@@ -3984,6 +4026,7 @@ def _handle_deliver_push(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
 
 def _pause_uncertain_push(conn, run_id, ctx, step, exc, started, finished):
+    ctx["deliver_pending_push_sha"] = exc.sha
     ctx["pending_approval_step"] = step
     ctx["question"] = str(exc)
     name = step.lower()
@@ -4009,6 +4052,7 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             ctx["deliver_base_sync"] = intent
         if confirmed_head is not None:
             ctx["deliver_current_head_sha"] = confirmed_head
+            ctx.pop("deliver_pending_push_sha", None)
         store.record_deliver_base_sync(conn, run_id, ctx)
 
     try:
@@ -4052,8 +4096,9 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     status = sync_res["status"]
     if status == "ready":
         cand = sync_res["candidate"]
-        for key in ("gate_summary", "work_item_role_checkouts", "work_item_verified_checkout",
-                    "deliver_publication", "verifier_selections", "verification_plan_error", "pending_verifier_timeouts"):
+        _reset_verifier_round(ctx)
+        for key in ("gate_summary", "deliver_pending_push_sha", "deliver_publication",
+                    "verifier_selections", "verification_plan_error"):
             ctx.pop(key, None)
         ctx["verification_policy"] = sync_res["policy"]
         ctx["verification_repo_profile"] = sync_res["profile"]
@@ -4069,9 +4114,6 @@ def _handle_deliver_sync(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         ctx.pop("deliver_pending_base_merge_sha", None)
         ctx.pop("verification_preflight", None)
         ctx.pop("verification_preflight_invalidated", None)
-        ctx["verification_results"] = {}
-        ctx["verifier_substeps"] = {}
-
         merge_identity = {
             "base_sha": cand.base,
             "head_sha": cand.head,
@@ -4268,12 +4310,21 @@ HANDLERS = {
 }
 
 
-def _vm_state_dir():
+def _vm_state_dir(config):
     # Same installation path as the root-owned vm-idle-autostop service.
     # HOME and --state-dir can both be private to an individual publisher.
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        return None
+    root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
+    if root:
+        if not Path(root).is_absolute() or ".." in Path(root).parts:
+            raise RunnerError("invalid_vm_machinery_root")
+        return Path(root) / "runner/state"
+    if Path("/usr/local/sbin/omb-idle-autostop").is_file():
+        return config.runner_root / "state"
     user = pwd.getpwuid(os.getuid()).pw_name
     runner = Path("/home") / user / "Developer/agent_machinery/runner"
-    if Path("/proc/sys/kernel/random/boot_id").is_file() and runner.is_dir():
+    if runner.is_dir():
         return runner / "state"
     return None
 
@@ -4281,7 +4332,7 @@ def _vm_state_dir():
 @contextmanager
 def _run_admission(config: RunnerConfig):
     with ExitStack() as stack:
-        vm = _vm_state_dir()
+        vm = _vm_state_dir(config)
         if vm is not None and vm.resolve() != config.state_dir.resolve():
             stack.enter_context(_admission_lock(vm))
         stack.enter_context(_admission_lock(config.state_dir))

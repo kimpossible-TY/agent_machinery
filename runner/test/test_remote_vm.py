@@ -355,6 +355,11 @@ class RemoteVmDispatchTests(unittest.TestCase):
                   patch.object(vm, "_read_instance_cache", return_value={}),
                   patch.object(vm, "_describe_instance", return_value=running) as describe,
                   patch.object(vm, "_ssh_base_args", return_value=["/bin/sh", "-c"])):
+                vm.LOCAL_PULL_LOCK.symlink_to(root / "unexpected")
+                with self.assertRaises(OSError):
+                    vm.pull_mirror(cfg)
+                self.assertFalse((root / "unexpected").exists())
+                vm.LOCAL_PULL_LOCK.unlink()
                 self.assertEqual(vm.pull_mirror(cfg), 0)
                 meta = json.loads((mirror / "mirror_meta.json").read_text())
                 self.assertEqual(meta["target"], cfg.target)

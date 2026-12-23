@@ -919,6 +919,10 @@ class Reader:
                 pause.get("action") in APPROVAL_FIELDS and context.get("pending_approval_step") == "DELIVER_PUSH")):
             # This approval concerns the unpushed repair, never the old merge.
             candidate = _safe_sha(context.get("deliver_pending_push_sha"))
+            if pause_reason == "push_uncertain" and context.get("pending_approval_step") == "DELIVER_SYNC":
+                sync = context.get("deliver_base_sync")
+                if isinstance(sync, dict):
+                    candidate = _safe_sha(sync.get("new_head")) or candidate
         item: dict[str, Any] = {
             "run_id": run_id,
             "plan_id": plan_id,
