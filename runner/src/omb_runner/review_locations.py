@@ -35,7 +35,9 @@ PATH = re.compile(
     r"(?<![\w.@+\\/-])([\w.@+\\/-]+\.[A-Za-z0-9]{1,12})(?=$|[^A-Za-z0-9_.-]|\.(?:\s|$))"
 )
 LINE = re.compile(r"[:#]L?([0-9]{1,9})(?![0-9])")
-QUOTED_LINE = re.compile(r"[:#]L?([0-9]{1,9})(?:-[0-9]+)?$")
+QUOTED_LINE = re.compile(
+    r"[:#]L?([0-9]{1,9})(?:[-–]L?[0-9]{1,9})?(?:,\s*L?[0-9]{1,9}(?:[-–]L?[0-9]{1,9})?)*$"
+)
 
 
 class Resolver:
@@ -74,6 +76,14 @@ class Resolver:
             if inner:
                 raw = raw[:inner.start()]
             path, confidence, error = self.resolve(raw)
+            if error and match[1] and not line and " " in raw:
+                # A backtick span may be a command rather than a single filename.
+                # Prefer the whole path (including spaces) whenever it resolves.
+                for arg in raw.split():
+                    if "." in arg:
+                        path, confidence, error = self.resolve(arg)
+                        if path is not None:
+                            break
             if error and match[1] and not line and not re.search(r"\.[A-Za-z0-9]{1,12}$", raw):
                 continue
             number = int(line[1]) if line else None

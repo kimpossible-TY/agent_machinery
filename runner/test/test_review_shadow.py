@@ -15,6 +15,13 @@ from omb_runner.review_locations import Resolver
 
 
 class LocationTests(unittest.TestCase):
+    def test_quoted_line_lists_and_commands_preserve_historical_citations(self):
+        resolver = Resolver(["app.py", "tools/check.py", "docs/Text A.md"], [])
+        _, _, sites = resolver.parse(
+            "BLOCKER: `app.py:24,39–42`, `python3 tools/check.py --check`, `docs/Text A.md:35–43, 50`")
+        self.assertEqual([(p, n) for p, n, *_ in sites],
+                         [("app.py", 24), ("tools/check.py", None), ("docs/Text A.md", 35)])
+
     def test_exact_suffix_basename_ambiguity_and_related_external_path(self):
         resolver = Resolver(["lib/reader.py", "deleted.py"], [
             "lib/reader.py", "third/app.py", "other/app.py", "ref/A B.md", "pkg/core/service.py",
