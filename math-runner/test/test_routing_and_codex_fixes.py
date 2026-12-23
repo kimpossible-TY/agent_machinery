@@ -150,11 +150,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                 {
                     "schema_version": 1,
                     "updated_at": 1_700_000_000,
-                    "profiles": {
-                        "codex-sol": {"availability": "available"},
-                        "agy-neon-high": {"availability": "available"},
-                        "opencode-deepseek": {"availability": "available"},
-                    },
+                    "profiles": {},
                     "quota_groups": {
                         "chatgpt-primary": {"blocked_until": 1_700_000_600, "reason": "quota_429"},
                     },
@@ -162,6 +158,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        readiness_path.chmod(0o600)
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
         scope = {"mode": "lines", "subsection_ids": ["S01"], "lines": [86, 96], "document_stage": False}
         fake_sel_out = {

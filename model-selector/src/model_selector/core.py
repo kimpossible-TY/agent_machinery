@@ -4,6 +4,7 @@ import re
 
 from . import floors, routing
 from .diagnostics import diagnostic, spec_signal
+from .selection_policy import candidate, eligible_profile, pinned_pool, preference_key, sort_candidates
 
 POLICY_VERSION = "4"
 SPEC_SUFFICIENT_MIN_NOUL = 0.80
@@ -110,11 +111,9 @@ def requires_cloud(task):
 def eligible(task, catalog):
     cloud = requires_cloud(task)
     return [p for p in catalog["profiles"]
-            if p["availability"] == "available"
-            and (not cloud or p["environment"] == "cloud")
-            and set(task.get("required_tools", [])).issubset(p["tools"])
-            and (not task.get("environment") or p["environment"] == task["environment"])
-            and p["quota_group"] not in task.get("blocked_quota_groups", [])]
+            if (not cloud or p["environment"] == "cloud")
+            and eligible_profile(p, environment=task.get("environment"), tools=task.get("required_tools", []),
+                                 blocked=task.get("blocked_quota_groups", []))]
 
 
 def probability(value):
@@ -202,30 +201,6 @@ def score_min_confidence(metrics):
     return SCORE_MIN_CONFIDENCE
 
 
-def preference_key(profile, preference):
-    if preference == "quality":
-        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
-    if preference == "economy":
-        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
-    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
-
-
-def sort_candidates(candidates, task, catalog):
-    """Order post-filter eligible profiles by fallback flag, optional intent, and preference."""
-    preference = task.get("preference", "balanced")
-    intent = task.get("routing_intent")
-    preferred_order = (catalog.get("routing_preferences") or {}).get(intent, []) if intent else []
-    rank = {}
-    for idx, pid in enumerate(preferred_order):
-        rank.setdefault(pid, idx)
-    default_rank = len(preferred_order)
-    candidates.sort(key=lambda p: (
-        bool(p.get("fallback_only", False)),
-        rank.get(p["id"], default_rank),
-        preference_key(p, preference),
-    ))
-
-
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=()):
     """Return eligible local verifiers in the resolved catalog's price-aware order."""
     strings(required_tools, "required_tools")
@@ -258,16 +233,10 @@ def route(task, catalog, response=None):
     candidates = eligible(task, catalog)
     explicit = task.get("requested_profile")
     if explicit:
-        selected = [p for p in candidates if p["id"] == explicit]
-        if not selected:
+        candidates = pinned_pool(candidates, explicit)
+        if not candidates:
             return stop("unavailable", "requested_profile_not_eligible")
-        chosen = selected[0]
-        fallbacks = [
-            p for p in candidates
-            if p["id"] != chosen["id"]
-            and not p.get("fallback_only", False)
-            and p["capability_tier"] >= chosen["capability_tier"]
-        ]
+        chosen, *fallbacks = candidates
         sort_candidates(fallbacks, task, catalog)
         candidates = [chosen, *fallbacks]
         assessment = {"spec_status": "not_evaluated"}
@@ -378,8 +347,6 @@ def route(task, catalog, response=None):
         assessment["independent_verification_recommended"] = assessment["impact_tier"] >= 3
         sort_candidates(candidates, task, catalog)
         reason = "eligible_profile_meets_rubric"
-    def public(p):
-        return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-    return {**result, "assessment": assessment, "status": "assigned", "selection": public(candidates[0]),
-            "fallbacks": [public(p) for p in candidates[1:]], "reason_codes": [reason],
+    return {**result, "assessment": assessment, "status": "assigned", "selection": candidate(candidates[0]),
+            "fallbacks": [candidate(p) for p in candidates[1:]], "reason_codes": [reason],
             "execution_authorized": False}

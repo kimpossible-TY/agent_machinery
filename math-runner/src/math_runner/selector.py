@@ -8,18 +8,8 @@ from pathlib import Path
 import subprocess
 
 from .config import MathRunnerConfig
+from .selection_policy import DEFAULT_MATH_PROFILE_ORDER, MATH_TOOLS, candidate as project, math_candidates
 from .workspace_guard import sha256_file
-
-# Default ordered profile priority for Math + Typst from GLOBAL.md:
-# 1. codex Sol (high) -> 2. agy Gemini 4 Neon -> 3. opencode Gemini 4 Neon
-# -> 4. agy Gemini 4 Hydrogen (high) -> 5. opencode DeepSeek
-DEFAULT_MATH_PROFILE_ORDER: tuple[str, ...] = (
-    "codex-sol",
-    "agy-neon-high",
-    "opencode-neon-high",
-    "agy-hydrogen-high",
-    "opencode-deepseek",
-)
 
 DIRECT_CLI_DEFAULTS: dict[str, dict[str, str]] = {
     "codex": {
@@ -277,7 +267,7 @@ def build_math_selector_input(
     task_body: dict = {
         "goal": goal,
         "acceptance": acceptance,
-        "required_tools": ["repository", "shell"],
+        "required_tools": list(MATH_TOOLS),
         "preference": "quality",
         "environment": "local",
     }
@@ -330,23 +320,12 @@ def _read_readiness_cooldowns(readiness_path: str | None, *, now: int) -> tuple[
         for pid, pinfo in profs.items():
             if isinstance(pinfo, dict):
                 avail = pinfo.get("availability")
-                if avail in ("unavailable", "blocked", "disabled"):
+                if avail is not None and avail != "available":
                     disabled_profiles.add(str(pid))
                 bu = pinfo.get("blocked_until")
                 if isinstance(bu, int) and bu > now:
                     disabled_profiles.add(str(pid))
     return group_resets, disabled_profiles
-
-
-def _normalize_profile_entry(entry: dict) -> dict:
-    return {
-        "id": str(entry["id"]),
-        "executor": str(entry["executor"]),
-        "model": str(entry["model"]),
-        "effort": str(entry.get("effort") or "default"),
-        "quota_group": str(entry.get("quota_group") or f"{entry['executor']}-default"),
-        "environment": str(entry.get("environment") or "local"),
-    }
 
 
 def _format_selector_question(sel_out: dict, status: str | None) -> str:
@@ -372,47 +351,19 @@ def _resolve_deterministic_catalog_candidates(
     group_resets: dict[str, int],
     resolved_catalog_sha: str | None,
 ) -> dict:
-    profiles_by_id: dict[str, dict] = {}
     cat_source = effective_catalog_path or catalog_path
-    if cat_source and Path(cat_source).is_file():
-        try:
-            cat_data = json.loads(Path(cat_source).read_text(encoding="utf-8"))
-            for p in cat_data.get("profiles", []):
-                if isinstance(p, dict) and "id" in p:
-                    profiles_by_id[str(p["id"])] = p
-        except (OSError, ValueError):
-            pass
-
-    if profile_id and profile_id not in profiles_by_id:
+    if not cat_source:
+        return {"status": "error", "error": "catalog_not_found"}
+    try:
+        catalog = json.loads(Path(cat_source).read_text(encoding="utf-8"))
+        candidates = math_candidates(catalog, profile_id, blocked_groups, readiness_disabled)
+    except (OSError, ValueError):
+        return {"status": "error", "error": "invalid_math_catalog"}
+    if profile_id and not any(p["id"] == profile_id for p in catalog["profiles"]):
         return {"status": "error", "error": f"unknown_profile:{profile_id}"}
 
-    ordered_ids: list[str] = []
-    if profile_id:
-        ordered_ids.append(profile_id)
-    for pid in DEFAULT_MATH_PROFILE_ORDER:
-        if pid in profiles_by_id and pid not in ordered_ids:
-            ordered_ids.append(pid)
-    for pid, p in profiles_by_id.items():
-        if pid not in ordered_ids and p.get("environment", "local") == "local":
-            ordered_ids.append(pid)
-
-    candidates: list[dict] = []
-    for pid in ordered_ids:
-        p = profiles_by_id.get(pid)
-        if not p:
-            continue
-        avail = p.get("availability")
-        # Note: in raw catalog.local.json, provisional profiles have availability="unknown";
-        # only skip explicit "unavailable"/"blocked" or readiness-disabled/cooling profiles.
-        if avail in ("unavailable", "blocked", "disabled") or pid in readiness_disabled:
-            continue
-        norm = _normalize_profile_entry(p)
-        if norm["quota_group"] in blocked_groups:
-            continue
-        candidates.append(norm)
-
     if not candidates:
-        if profiles_by_id and group_resets:
+        if catalog["profiles"] and group_resets:
             return {
                 "status": "paused_quota",
                 "routing_mode": "profile" if profile_id else "catalog_default",
@@ -420,11 +371,7 @@ def _resolve_deterministic_catalog_candidates(
                 "resolved_catalog_sha": resolved_catalog_sha,
                 "resume_after": min(group_resets.values()),
             }
-        if not profiles_by_id:
-            # Synthesize local fallback if catalog is absent
-            candidates = [dict(DIRECT_CLI_DEFAULTS["codex"], id="codex-sol")]
-        else:
-            return {"status": "error", "error": "no_available_profiles"}
+        return {"status": "error", "error": "no_available_profiles"}
 
     return {
         "status": "assigned",
@@ -531,13 +478,11 @@ def resolve_routing_candidates(
     # Resolve catalog with model-selector when readiness file exists
     resolved_catalog_sha = None
     effective_catalog_path = catalog_path
-    if (
-        catalog_path
-        and Path(catalog_path).is_file()
-        and readiness_path
-        and Path(readiness_path).is_file()
-        and (config.model_selector_root / "src" / "model_selector").is_dir()
-    ):
+    if not catalog_path or not Path(catalog_path).is_file():
+        return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
+    if readiness_path and os.path.lexists(readiness_path):
+        if not Path(readiness_path).is_file() or not (config.model_selector_root / "src" / "model_selector").is_dir():
+            return {"status": "error", "error": "readiness_resolution_unavailable"}
         resolved_out = run_dir / "resolved-catalog.json"
         rc_res, _, _ = resolve_catalog(
             config,
@@ -546,14 +491,13 @@ def resolve_routing_candidates(
             output_path=str(resolved_out),
             now=now,
         )
-        if rc_res == 0 and resolved_out.is_file():
-            effective_catalog_path = str(resolved_out)
-            resolved_catalog_sha = sha256_file(resolved_out)
+        if rc_res != 0 or not resolved_out.is_file():
+            return {"status": "error", "error": "readiness_resolution_failed"}
+        effective_catalog_path = str(resolved_out)
+        resolved_catalog_sha = sha256_file(resolved_out)
 
     # 2. Live or decision-file `model-selector recommend`
     if live_selector or decision_file:
-        if not catalog_path or not Path(catalog_path).is_file():
-            return {"status": "error", "error": f"catalog_not_found:{catalog_path}"}
         sel_input = build_math_selector_input(
             target_file=target_file,
             scope=scope,
@@ -582,8 +526,17 @@ def resolve_routing_candidates(
             }
         s_status = sel_out.get("status")
         if s_status == "assigned":
-            raw_cands = [sel_out["selection"], *sel_out.get("fallbacks", [])]
-            candidates = [_normalize_profile_entry(c) for c in raw_cands]
+            if sel_out.get("simulation") or decision_file:
+                return {"status": "error", "error": "simulation_assignment_not_executable"}
+            try:
+                catalog = json.loads(Path(effective_catalog_path).read_text(encoding="utf-8"))
+                pool = math_candidates(catalog, profile_id, blocked_groups, readiness_disabled)
+                candidates = [project(c) for c in (sel_out["selection"], *sel_out.get("fallbacks", []))]
+            except (OSError, KeyError, TypeError, ValueError):
+                return {"status": "error", "error": "invalid_selector_assignment"}
+            if (rc != 0 or any(c not in pool for c in candidates)
+                    or (profile_id and candidates[0]["id"] != profile_id)):
+                return {"status": "error", "error": "ineligible_selector_assignment"}
             return {
                 "status": "assigned",
                 "routing_mode": "selector",
