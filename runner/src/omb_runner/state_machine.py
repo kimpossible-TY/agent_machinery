@@ -442,6 +442,7 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
         "candidate_sha": candidate_sha,
         "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
         "policy_version": profile["verification_policy"]["version"],
+        "merge_findings_version": 1,
     }
     if policy_commit != base_sha:
         identity["policy_commit"] = policy_commit

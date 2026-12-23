@@ -7,6 +7,7 @@ import sys
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from .. import store
+from .merge_findings import FINDER_RULES, MERGE_RULES, SYNTH_RULES, enforce_merge_findings
 
 def _pkg():
     return sys.modules[__package__]
@@ -56,6 +57,9 @@ def _run_code_review_deep(
         return [], "done", None
 
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)
+    merge = ctx.get("merge_candidate")
+    if merge and (effective_base_sha != merge["base_sha"] or run["current_sha"] != merge["candidate_sha"]):
+        review_base_err = "merge_review_revision_mismatch"
     if review_base_err or not effective_base_sha:
         report_path.write_text(
             f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
@@ -84,6 +88,15 @@ def _run_code_review_deep(
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
+    if merge and diff_bundle.get("file_truncated"):
+        reason = "merge_review_full_diff_truncated"
+        report_path.write_text(f"review_status=incomplete\nreview_revision={review_rev_str}\n{reason}\n", encoding="utf-8")
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": [reason], "evidence": [str(report_path)], "unverified_items": [reason],
+            "next_action": "Split the change and repeat the full review.",
+        }
+        return [], "done", None
 
     review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
     review_context_block = (
@@ -161,6 +174,9 @@ def _run_code_review_deep(
             *preflight_context,
             f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
         ])
+        if merge:
+            for lines in (finder1_lines, finder2_lines):
+                lines[-1:-1] = [MERGE_RULES, FINDER_RULES]
         prompts = {
             "finder1": "\n".join(finder1_lines),
             "finder2": "\n".join(finder2_lines),
@@ -223,7 +239,7 @@ def _run_code_review_deep(
     f1 = finders_done["finder1"]
     f2 = finders_done["finder2"]
     unanimous_clean_pass = (
-        bool(spec.get("skip_synth_on_clean_pass", True))
+        not merge and bool(spec.get("skip_synth_on_clean_pass", True))
         and not diff_bundle.get("inline_truncated")
         and not diff_bundle.get("file_truncated")
         and f1.get("verdict") == "pass"
@@ -299,6 +315,8 @@ def _run_code_review_deep(
         *preflight_context,
         f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
     ])
+    if merge:
+        synth_lines[-1:-1] = [MERGE_RULES, SYNTH_RULES]
     synth_prompt = "\n".join(synth_lines)
     st, fn, res = _pkg()._run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
     attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res))
@@ -328,7 +346,13 @@ def _run_code_review_deep(
         return attempt_records, "done", None
 
     synth_out = dict(res.structured_output)
+    if merge:
+        enforce_merge_findings(run["repo_root"], effective_base_sha, run["current_sha"], finders_done, synth_out)
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
+    if synth_out.get("follow_ups"):
+        findings_md += "\n\n## Follow-ups\n" + "\n".join(
+            f"- {key}: {row['finding']}" for key, row in synth_out["follow_ups"].items()
+        )
     report_path.write_text(
         f"review_status=complete\n"
         f"task_id={run['task_id']}\n"

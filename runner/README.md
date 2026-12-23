@@ -15,6 +15,9 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
   - 등록된 PM 작업의 `work_item_id`를 Planner task에 넣으면 `start`가 해당 실행을 작업에 연결합니다. 독립 리뷰에는 `review --repo <PATH> --plan <PLAN> --task-id <TASK>`로 같은 task를 지정하거나 `--work-item-id <ID>`를 전달합니다. 리뷰의 기준 브랜치와 검증 옵션은 기존 방식으로 지정합니다. 두 출처의 ID가 다르면 실행 전에 오류를 반환합니다. ID를 생략하면 실행은 작업 연결 없이 기록됩니다.
   - `logs/code-review-diff.patch`의 최대 크기를 2 MiB로 확장하고 신규 untracked 파일까지 항상 포함하며, 인라인 발췌(24 KiB)가 생략될 때는 전체 `git diff --stat`·변경 파일 목록·명시적 `INLINE DIFF TRUNCATED` 경고와 패치 파일 경로를 Finder 1·Finder 2·Synthesizer·Code Tester 모두에게 전달합니다.
   - `code-review-deep` / `code-test-isolated` 프롬프트에 삭제된 가드·본문 읽기 전 조기 503(DoS), 교차 경계 EOF/재연결·검증기 불일치, 교차 파일 정책 중복, `review_context`(OpenSpec 포함) 준수 감사를 내장했습니다.
+  - 병합 후보의 `code-review-deep`은 두 Finder와 Synth 모두 전체 변경과 기존 호출 경로를 검수합니다. 전체 패치가 잘리거나 어느 한 검수라도 후보 SHA·근거·검수 완료 조건을 충족하지 못하면 차단합니다. 일반 PR의 깨끗한 결과에 대한 Synth 생략은 유지합니다.
+  - `BLOCKER`, `SHOULD_FIX` 및 실패 판정은 종합 단계에서 통과로 바꿀 수 없습니다. 신규·회귀·악화·노출·교차 경계·보안·권한·비용·데이터 무결성·계약 문제와 관련성 불명은 차단합니다. `NIT`는 표현·스타일에 한합니다.
+  - 기존의 독립적인 유지보수 부채는 Finder가 `FOLLOW_UP: path:line | 기존 문제 | base 근거 | 영향 경로 대조 | 후속 작업`으로 기록합니다. Synth는 원본을 확인해 각각 `FOLLOW_UP: finder1.2 | 독립적인 영향 경로 대조`로 확인합니다(번호는 전체 findings의 1부터 시작). 각 설명은 10자 이상입니다. runner는 같은 경로·모드·blob의 일반 UTF-8 파일(2 MiB 이하)과 실제 행, 항목별 확인을 검사합니다(최대 32건). 의미상 무관함은 검수자가 판단합니다. 한 항목이라도 근거가 누락되면 차단합니다. 후속 작업은 실행별 `reports/code-review-deep.md`와 결과의 `follow_ups`에 남으며 이슈를 자동 생성하지 않습니다.
 - **양방향 Readiness 피드백**: 실행·검수 중 `quota_429` 또는 `auth_error` 발생 시 `model-selector update-readiness`를 즉시 갱신하고 다른 `quota_group` 후보로 폴백합니다.
 
 PR 단계의 일반 코드 리뷰는 선행 테스트가 통과한 기준·후보 SHA, 명령, 종료 코드와 로그 경로를 대체 모델에도 전달합니다. `OMB_PR_REVIEW_BUDGET_SEC`에 초를 지정하면 일반 코드 리뷰의 CLI 실행 시간을 재시도까지 합산해 제한합니다. 기본값 0은 합산 제한을 끕니다. 개별 시도의 기존 제한은 계속 적용됩니다.

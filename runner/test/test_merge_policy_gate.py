@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
+from omb_runner.verifiers.merge_findings import enforce_merge_findings
 
 
 class MergePolicyGateTest(unittest.TestCase):
@@ -211,6 +212,8 @@ class MergePolicyGateTest(unittest.TestCase):
             self.assertIn("동일 기준·후보 SHA에서 runner가 직접 통과시킨 검사", request.prompt)
             self.assertIn(self.test_command, request.prompt)
             self.assertIn("policy-preflight-1-0.log", request.prompt)
+            self.assertIn("기존 호출자·의존성", request.prompt)
+            self.assertIn("finder1.2" if request.step_name.endswith(":synth") else "기존 문제", request.prompt)
             return CliResult(
                 status="ok",
                 exit_code=0,
@@ -243,8 +246,67 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(first["verification_results"]["code-reviewer"]["review_base_sha"], self.base_sha)
         self.assertCountEqual(
             [args[0].step_name.rsplit(":", 1)[-1] for args, _ in verifier.call_args_list],
-            ["finder1", "finder2"],
+            ["finder1", "finder2", "synth"],
         )
+
+    def test_follow_up_requires_unchanged_source_and_independent_confirmation(self):
+        self.commit("old.py", "def unused(): pass\n")
+        (self.repo / "link.py").symlink_to("old.py")
+        self.git("add", "link.py")
+        base = self.commit("modified.py", "def other(): pass\n")
+        self.commit("new.py", "def added(): pass\n")
+        head = self.commit("modified.py", "def other(): pass\nchanged = True\n")
+        evidence = (" | unused helper is duplicated | base has two legacy formatters"
+                    " | new entry point imports only the parser | consolidate the old formatters")
+        confirmation = "FOLLOW_UP: finder1.2 | checked the parser imports and its transitive dependencies"
+        report = dict(verdict="pass", checked_sha=head, evidence=["checked callers"], unverified_items=[], findings=[])
+
+        def review(location="old.py:1", confirmations=(confirmation,), note=evidence, **override):
+            first = dict(report, findings=["NIT: spelling", "FOLLOW_UP: " + location + note])
+            first.update(override)
+            synth = dict(report, findings=list(confirmations))
+            enforce_merge_findings(self.repo, base, head, {"finder1": first, "finder2": report}, synth)
+            return synth
+
+        out = review()
+        self.assertEqual(out["verdict"], "pass", out)
+        record = out["follow_ups"]["finder1.2"]
+        self.assertEqual((record["base_sha"], record["candidate_sha"]), (base, head))
+        self.assertIn("consolidate", record["finding"])
+        for loc in ("modified.py:1", "new.py:1", "missing:1", "link.py:1", "old.py:2", "../old.py:1", "old.py:0"):
+            with self.subTest(loc=loc):
+                self.assertEqual(review(loc)["verdict"], "fail")
+        for change in (dict(confirmations=[]), dict(confirmations=[confirmation]*2), dict(note=" | incomplete"),
+                       dict(confirmations=[confirmation.replace("finder1.2", "finder2.2")]),
+                       dict(confirmations=["FOLLOW_UP: finder1.2 | new entry point imports only the parser"]),
+                       dict(checked_sha=base), dict(unverified_items=["caller"]), dict(evidence=[]),
+                       dict(verdict="unverified"), dict(verdict="fail")):
+            with self.subTest(change=change):
+                self.assertEqual(review(**change)["verdict"], "fail")
+
+    def test_no_silent_downgrade_or_promotion_of_failed_review(self):
+        report = dict(verdict="pass", checked_sha=self.base_sha, findings=[], evidence=["checked callers"],
+                      unverified_items=[])
+        for item in ("BLOCKER: auth", "SHOULD_FIX: shared parser", "NIT: x\nSHOULD_FIX: y",
+                     "NIT: BLOCKER: cost", "unknown", "FOLLOW_UP: no proof"):
+            for role in ("finder1", "finder2", "synth"):
+                with self.subTest(role=role, item=item):
+                    reports = {key: dict(report) for key in ("finder1", "finder2", "synth")}
+                    reports[role]["findings"] = [item]
+                    enforce_merge_findings(self.repo, self.base_sha, self.base_sha, reports, reports["synth"])
+                    self.assertEqual(reports["synth"]["verdict"], "fail")
+        fail = dict(report, verdict="fail")
+        enforce_merge_findings(self.repo, self.base_sha, self.base_sha, {}, fail)
+        self.assertEqual(fail, dict(report, verdict="fail"))
+
+    def test_truncated_merge_diff_stops_before_finders(self):
+        candidate = self.commit("src/changed.py", "value = 1")
+        with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 10), patch.object(
+            verifiers, "run_cli", side_effect=AssertionError("no model for truncated diff"),
+        ):
+            code, result = self.merge_review(candidate)
+        self.assertEqual(code, 1, result)
+        self.assertIn("merge_review_full_diff_truncated", str(result))
 
     def test_candidate_mutation_by_a_passing_test_blocks_before_model(self):
         self.git("switch", "-q", "main")
