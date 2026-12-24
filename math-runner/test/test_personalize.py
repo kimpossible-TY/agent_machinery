@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Barrier, Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -532,9 +533,9 @@ class Execution(Example):
         original_match = transaction._matches_publication
         edited = False
 
-        def edit_after_match(path, record):
+        def edit_after_match(paths, path, record):
             nonlocal edited
-            result = original_match(path, record)
+            result = original_match(paths, path, record)
             if result and not edited and Path(path) == self.target:
                 edited = True
                 external_write(self.target, b"External change after verification\n", 0o600)
@@ -787,10 +788,10 @@ class Execution(Example):
                 unlink = Path.unlink
                 replace = os.replace
 
-                def save_then_move(src, dest):
+                def save_then_move(src, dest, **kwargs):
                     if src == target and dest.name == "withdrawn.typ":
                         target.write_bytes(replaced)
-                    rename(src, dest)
+                    rename(src, dest, **kwargs)
 
                 def save_then_unlink(path, *args, **kwargs):
                     if path == target:
@@ -827,13 +828,13 @@ class Execution(Example):
                 self.addCleanup(installed.close)
                 raise gate.GateInputError("Force rollback")
 
-            def save_when_restored(src, dest):
+            def save_when_restored(src, dest, **kwargs):
                 if src.name == "displaced.typ" and dest == original:
                     installed.seek(0)
                     installed.write(saved)
                     installed.truncate()
                     installed.flush()
-                rename(src, dest)
+                rename(src, dest, **kwargs)
 
             self.mock.side_effect = open_editor
             with patch.object(transaction, "_rename_exclusive", side_effect=save_when_restored):
@@ -843,13 +844,101 @@ class Execution(Example):
         self.assertEqual(read(recovery / "withdrawn.typ"), saved)
         self.assertEqual(read(original), self.orig)
 
+    def test_parent_symlink_swap_cannot_displace_an_unrelated_manuscript(self):
+        self.plan()
+        self.select()
+        moved, other = self.root / "moved", self.root / "other"
+        other.mkdir()
+        unrelated = other / self.target.name
+        unrelated.write_bytes(b"= Unrelated manuscript\n")
+        inode = self.target.stat().st_ino
+        rename = transaction._rename_exclusive
+
+        def swap_before_move(src, dest, **kwargs):
+            if src == self.target and dest.name == "displaced.typ":
+                self.repo.rename(moved)
+                self.repo.symlink_to(other, target_is_directory=True)
+            rename(src, dest, **kwargs)
+
+        with patch.object(transaction, "_rename_exclusive", side_effect=swap_before_move), self.connect() as conn:
+            result = self.start(conn)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertEqual(result["personalization"]["rollback"], "conflict")
+        self.assertTrue(unrelated.is_file(), "The unrelated manuscript was displaced")
+        self.assertEqual(read(unrelated), b"= Unrelated manuscript\n")
+        self.assertEqual(read(moved / self.target.name), self.orig)
+        self.assertEqual((moved / self.target.name).stat().st_ino, inode)
+        self.mock.assert_not_called()
+
+    def test_recovery_refuses_a_replaced_parent_after_process_loss(self):
+        self.plan()
+        self.select()
+        rename = transaction._rename_exclusive
+
+        def stop_after_displacing(src, dest, **kwargs):
+            rename(src, dest, **kwargs)
+            if src == self.target and dest.name == "displaced.typ":
+                raise SystemExit("Stopped before publishing")
+
+        with self.connect() as conn:
+            with patch.object(transaction, "_rename_exclusive", side_effect=stop_after_displacing), \
+                 patch.object(transaction, "_fail", side_effect=SystemExit), self.assertRaises(SystemExit):
+                self.start(conn)
+            self.repo.rename(self.root / "moved")
+            self.repo.mkdir()
+            result = transaction.recover(conn, self.config, "a", self.pin)
+        self.assertEqual(result["rollback"], "conflict")
+        self.assertFalse(self.target.exists())
+        self.assertEqual(read(Path(result["recovery_copy"]) / "displaced.typ"), self.orig)
+
+    def test_cross_volume_recovery_staging_is_outside_the_git_work_tree(self):
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        moved_repo = worktree / self.repo.name
+        self.repo.rename(moved_repo)
+        self.repo = moved_repo
+        self.target = moved_repo / self.target.name
+        subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+        self.plan()
+        self.select()
+        runs = self.state / "runs"
+        stat_path, fstat = Path.stat, os.fstat
+
+        def different_device(st):
+            return SimpleNamespace(st_dev=st.st_dev + 1, st_ino=st.st_ino,
+                                   st_mode=st.st_mode, st_uid=st.st_uid)
+
+        def state_device_for_path(path, *args, **kwargs):
+            st = stat_path(path, *args, **kwargs)
+            return different_device(st) if path.parent.parent == runs and path.name.startswith(".reviewed-") else st
+
+        def state_device_for_fd(fd):
+            st = fstat(fd)
+            for journal in runs.glob("*/.reviewed-*"):
+                if st.st_ino == stat_path(journal).st_ino:
+                    return different_device(st)
+            return st
+
+        # Model the device boundary while exercising the real directory
+        # placement, descriptor-relative renames and Git index.
+        with patch.object(Path, "stat", state_device_for_path), \
+             patch.object(os, "fstat", state_device_for_fd), self.connect() as conn:
+            result = self.start(conn)
+        self.assertEqual(result["state"], "DONE", result["personalization"])
+        recovery = Path(result["personalization"]["recovery_copy"])
+        self.assertEqual(recovery.parent, self.root)
+        self.assertEqual(read(recovery / "displaced.typ"), self.orig)
+        subprocess.run(["git", "-C", str(worktree), "add", "-A"], check=True)
+        tracked = subprocess.check_output(["git", "-C", str(worktree), "ls-files"], text=True)
+        self.assertEqual(tracked.splitlines(), [self.target.relative_to(worktree).as_posix()])
+
     def test_recovery_restores_original_if_publication_stops_after_displacing_it(self):
         self.plan()
         self.select()
         rename = transaction._rename_exclusive
 
-        def interrupt_after_displacing(src, dest):
-            rename(src, dest)
+        def interrupt_after_displacing(src, dest, **kwargs):
+            rename(src, dest, **kwargs)
             if src == self.target and dest.name == "displaced.typ":
                 raise SystemExit("Stopped before publishing the candidate")
 
@@ -859,16 +948,16 @@ class Execution(Example):
                 self.start(conn)
             self.assertFalse(self.target.exists())
             self.assertEqual(store.load_run(conn, "a")["state"], "GATING")
-            def interrupt_restore(src, dest):
+            def interrupt_restore(src, dest, **kwargs):
                 if src.name == "displaced.typ" and dest == self.target:
                     raise SystemExit("Stopped before restoring the original")
-                rename(src, dest)
+                rename(src, dest, **kwargs)
 
             with (patch.object(transaction, "_rename_exclusive", side_effect=interrupt_restore),
                   self.assertRaises(SystemExit)):
                 transaction.recover(conn, self.config, "a", self.pin)
             journal = Path(store.load_run(conn, "a")["context"]["personalization"]["journal"])
-            work = transaction._workspace(journal, self.target)
+            work = journal / "publication"
             self.assertEqual(read(work / "candidate.typ"), read(self.path / "bridge.typ"))
             self.assertFalse(self.target.exists())
             result = transaction.recover(conn, self.config, "a", self.pin)
@@ -1060,6 +1149,20 @@ class OfflineIntegration(unittest.TestCase):
     def test_mounted_section_with_real_compile(self):
         self._integration(True, False, "S01")
 
+    def test_book_preview_rejects_a_candidate_the_real_entry_never_reads(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            target = repo / "chapter.typ"
+            raw = b"== A rectangle\n\nCandidate manuscript.\n"
+            (repo / "main.typ").write_bytes(render.HEADER + b"== A rectangle\n\nUnrelated book text.\n")
+            config = MathRunnerConfig.from_env()
+            reports, pdfs = render.compile_pair(
+                config, {"repo": str(repo), "target": str(target)}, raw, True, repo,
+            )
+            self.assertFalse(pdfs)
+            self.assertEqual({theme: report["status"] for theme, report in reports.items()},
+                             dict.fromkeys(render.THEMES, "compile_failed"))
+
     def _integration(self, book, create, subsection):
         content = b"""#let paragraph_tab = h(1em)
 #set math.equation(numbering: "(1)")
@@ -1118,6 +1221,8 @@ $ M = r w h $
                     if book:
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], target.name)
+                        self.assertEqual(argv[argv.index("--compile-mode")+1], "book")
+                        self.assertIn("--verify-input", argv)
                     else:
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], "chapter.typ")
@@ -1139,7 +1244,8 @@ $ M = r w h $
                             continue
                         raw.append(argv[i])
                         i += 1
-                    raw.append("--verify-input")
+                    if not book:
+                        raw.append("--verify-input")
                     rc, _, _, err = original_command(raw, **kwargs)
                     self.assertEqual(rc, 0, err)
                 response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
@@ -1162,6 +1268,7 @@ $ M = r w h $
                 with closing(store.connect(cfg.db_path)) as conn:
                     done = state_machine.start_run(conn, cfg, run_id="isolated", target_file=str(target),
                           repo_root=str(repo), authorized=True, personalized=pick, subsection_id=subsection,
+                          compile_mode="section" if book else None,
                           expect_personalized_sha256=choice["decision_sha256"])
                 self.assertEqual(done["state"], "DONE", (calls, done.get("personalization")))
                 self.assertEqual(read(target), selected)

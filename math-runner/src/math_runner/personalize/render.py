@@ -17,6 +17,7 @@ LIMIT = 40 << 20
 HEADER = b"""#set page(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#14212e")} else {white})
 #set text(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#f2f6ff")} else {rgb("#172535")})
 """
+STANDALONE_ENTRY = HEADER + b'#include "chapter.typ"\n'
 HEADING_LINE = re.compile(r"^\s*(={1,2})\s+(.+?)\s*$")
 
 
@@ -47,7 +48,7 @@ def standalone_book():
     """Use the ordinary two-theme document renderer on the unmodified input."""
     with TemporaryDirectory(prefix="math-personalized-book-") as tmp:
         root = Path(tmp).resolve()
-        storage.write(root / "main.typ", HEADER + b'#include "chapter.typ"\n')
+        storage.write(root / "main.typ", STANDALONE_ENTRY)
         yield root, "chapter.typ"
 
 
@@ -117,10 +118,10 @@ def compile_pair(config, binding, raw, project, parent):
             status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
                                "--repo-root", str(root), "--replace-in-repo", str(rel),
                                "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
-                               "--theme", "both", "--verify-input", "--json"], root,
+                               "--theme", "both", "--compile-mode", "book", "--verify-input", "--json"], root,
                               config.default_gate_timeout_sec)
         elif excerpt:
-            storage.write(folder / "main.typ", HEADER + b'#include "chapter.typ"\n')
+            storage.write(folder / "main.typ", STANDALONE_ENTRY)
             storage.write(source, raw)
             status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
                                "--repo-root", str(folder),

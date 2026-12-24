@@ -10,8 +10,9 @@ import string
 from ..study.active import local
 from ..study.corpus.syntax import Tree
 from ..study.corpus.verify import require
-from ..study.files import digest, read
+from ..study.files import digest
 from ..typst_scope import infer_repo_root, resolve_scope
+from .storage import read_regular
 
 MISSING = "UNCREATED"
 # A scalar like phi_n'' or x^2 is indivisible. In particular, x^2 is not x x.
@@ -28,14 +29,14 @@ def canonical(path):
     return p.parent.resolve(strict=True) / p.name
 
 
-def snapshot(path):
-    require(canonical(path) == path, "Source route changed")
+def snapshot(path, *, dir_fd=None):
+    if dir_fd is None:
+        require(canonical(path) == path, "Source route changed")
     try:
-        st = path.lstat()
+        raw, st = read_regular(path if dir_fd is None else path.name, 1 << 20,
+                               dir_fd=dir_fd, unshared=True)
     except FileNotFoundError:
         return MISSING, None, None
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "Use an unshared regular manuscript")
-    raw = read(path, 1 << 20)
     require(raw and not re.search(br"\r(?!\n)", raw), "Use nonempty UTF-8 with LF or CRLF")
     return digest(raw), raw, stat.S_IMODE(st.st_mode)
 

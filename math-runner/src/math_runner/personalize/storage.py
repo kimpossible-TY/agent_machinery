@@ -1,19 +1,30 @@
 """Local storage for personalization proposals, decisions and journals."""
 from __future__ import annotations
 
-import ctypes
-import errno
 import json
 import os
 from pathlib import Path
 import re
-import sys
+import stat
 from tempfile import TemporaryDirectory
 
+from .._publish import publish_file, rename_exclusive, sync_directory, write
 from ..study.files import decode, read
 
 VALIDATION = Path(__file__).resolve().parents[3] / "validation"
 MAX_JSON = 4 << 20
+
+
+def read_regular(path, limit, *, dir_fd=None, unshared=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or (unshared and st.st_nlink != 1):
+            raise ValueError("Use an unshared regular manuscript" if unshared else "Use a regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Personalization file exceeds size limit")
+    return data, st
 
 
 def state_path(path):
@@ -58,40 +69,6 @@ def load_json(path, limit=MAX_JSON):
         raise ValueError(f"Invalid personalization JSON in {path.name}") from exc
 
 
-def sync_directory(directory):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def write(path, data, mode=0o600):
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fchmod(fh.fileno(), mode)
-        os.fsync(fh.fileno())
-
-
-def rename_exclusive(src, dest):
-    """Move the inode atomically, failing if dest is occupied."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    paths = os.fsencode(src), os.fsencode(dest)
-    if sys.platform == "darwin":
-        result = libc.renamex_np(*paths, 4)  # RENAME_EXCL
-    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
-    else:
-        raise OSError(errno.ENOTSUP, "Exclusive rename is unavailable")
-    if result:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(dest))
-    sync_directory(dest.parent)
-    if src.parent != dest.parent:
-        sync_directory(src.parent)
-
-
 def publish(dest, files):
     dest = state_path(dest)
     if dest.exists():
@@ -109,7 +86,5 @@ def publish(dest, files):
 
 def publish_json(dest, value):
     dest = state_path(dest)
-    with TemporaryDirectory(dir=dest.parent, prefix=".personalize-") as tmp:
-        stage = Path(tmp) / "artifact"
-        write(stage, json_bytes(value))
-        rename_exclusive(stage, dest)
+    with publish_file(dest) as stream:
+        stream.write(json_bytes(value))

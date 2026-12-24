@@ -5,7 +5,7 @@ provisionally, then either verifies those bytes or restores the original.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
@@ -17,8 +17,9 @@ from threading import Event, Thread
 import time
 
 from .. import gate, store
+from .._publish import open_directory
 from ..study.corpus.verify import require
-from ..study.files import digest, read
+from ..study.files import decode, digest, read
 from ..typst_scope import infer_repo_root, resolve_scope
 from . import bundle, render, scope_args, source, storage
 from .storage import rename_exclusive as _rename_exclusive
@@ -56,55 +57,154 @@ def _check_decision(config, run, info):
     return selected
 
 
-def _identity(path):
-    try:
-        st = path.lstat()
-    except FileNotFoundError:
-        return None
-    return st.st_dev, st.st_ino
+def _directory_identity(fd):
+    st = os.fstat(fd)
+    return [st.st_dev, st.st_ino]
 
 
-def _workspace(journal, target):
-    # A rename must stay on the manuscript volume, even with external state storage.
-    if journal.stat().st_dev == target.parent.stat().st_dev:
+def _workspace(journal, repo, *, same_volume):
+    if same_volume:
         return journal / "publication"
-    return target.parent / (".personalize-" + journal.name)
+    # Leave the entire work tree, including an enclosing Git repository if
+    # the Typst project is a subdirectory or a linked worktree.
+    outer = repo
+    for ancestor in (repo, *repo.parents):
+        if (ancestor / ".git").exists():
+            outer = ancestor
+    require(outer != outer.parent, "No recovery directory outside the manuscript project")
+    return outer.parent / (".personalize-" + journal.name)
 
 
-def _private_directory(path):
+class PublicationPaths:
+    """Names used for reporting, with pinned directories for filesystem access."""
+
+    def __init__(self, journal, target, journal_fd, target_fd):
+        self.journal = journal
+        self.target = target
+        self.work = None
+        self.fds = {journal: journal_fd, target.parent: target_fd}
+
+    def stat(self, path):
+        return os.stat(path.name, dir_fd=self.fds[path.parent], follow_symlinks=False)
+
+    def identity(self, path):
+        try:
+            st = self.stat(path)
+        except FileNotFoundError:
+            return None
+        return st.st_dev, st.st_ino
+
+    def snapshot(self, path):
+        return source.snapshot(path, dir_fd=self.fds[path.parent])
+
+    def move(self, src, dest):
+        _rename_exclusive(src, dest, src_dir_fd=self.fds[src.parent], dst_dir_fd=self.fds[dest.parent])
+
+    def write(self, path, data, mode=0o600):
+        storage.write(path, data, mode, dir_fd=self.fds[path.parent])
+
+    def unlink(self, path, *, missing_ok=False):
+        fd = self.fds[path.parent]
+        try:
+            os.unlink(path.name, dir_fd=fd)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+        else:
+            os.fsync(fd)
+
+    def check_route(self):
+        for directory, fd in self.fds.items():
+            with open_directory(directory, canonical=True) as current:
+                require(_directory_identity(current) == _directory_identity(fd), "Source route changed")
+
+    def publication_parents(self):
+        return [_directory_identity(self.fds[path]) for path in (self.target.parent, self.work)]
+
+
+def _open_paths(stack, journal, info, *, create):
+    b = info["binding"]
+    target = Path(b["target"])
+    journal_fd = stack.enter_context(open_directory(journal, canonical=True))
+    record = None if create else _publication(journal, info, journal_fd)
+    if record and "workspace" in record:
+        info["recovery_copy"] = record["workspace"]
+    target_fd = stack.enter_context(open_directory(target.parent, canonical=True))
+    paths = PublicationPaths(journal, target, journal_fd, target_fd)
+    target_id = _directory_identity(target_fd)
+    same_volume = _directory_identity(journal_fd)[0] == target_id[0]
+    legacy_work = target.parent / (".personalize-" + journal.name)
+    if record is None:
+        work = _workspace(journal, Path(b["repo"]), same_volume=same_volume)
+    elif "parents" in record:
+        require(record["parents"][0] == target_id, "Source route changed")
+        work = Path(record["workspace"])
+        require(work == journal / "publication" or work.name == legacy_work.name,
+                "Invalid recovery directory")
+    else:
+        # Older journals used a sibling workspace when state was on a
+        # different device. Continue to recover those installations.
+        work = Path(record["workspace"]) if "workspace" in record else (
+            journal / "publication" if same_volume else legacy_work)
+        require(work in (journal / "publication", legacy_work), "Invalid recovery directory")
     try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    st = path.lstat()
-    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
-            and not st.st_mode & 0o077, "Unsafe publication directory")
-    storage.sync_directory(path.parent)
+        pinned_parent = paths.fds.get(work.parent)
+        parent = (open_directory(work.parent, canonical=True) if pinned_parent is None
+                  else nullcontext(pinned_parent))
+        with parent as parent_fd:
+            parent_device = _directory_identity(parent_fd)[0]
+            if not create and record is None and parent_device != target_id[0]:
+                return paths
+            require(parent_device == target_id[0],
+                    "No recovery directory on the manuscript volume outside its Git work tree")
+            if create or (record is not None and "workspace" not in record):
+                try:
+                    os.mkdir(work.name, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+                os.fsync(parent_fd)
+            fd = os.open(work.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if create or record is not None:
+            raise
+        return paths
+    stack.callback(os.close, fd)
+    st = os.fstat(fd)
+    require(st.st_dev == target_id[0] and st.st_uid == os.getuid() and not st.st_mode & 0o077,
+            "Unsafe publication directory")
+    if record and "parents" in record:
+        require(record["parents"][1] == _directory_identity(fd), "Recovery directory changed")
+    paths.work = work
+    paths.fds[work] = fd
+    return paths
 
 
-def _replace(target, expected, data, mode, expected_mode, *, journal):
+def _replace(target, expected, data, mode, expected_mode, *, paths):
     """Retain the displaced inode before publishing the reviewed manuscript."""
-    work = _workspace(journal, target)
-    _private_directory(work)
+    work, journal = paths.work, paths.journal
     temp = work / "candidate.typ"
-    storage.write(temp, data, mode)
-    candidate = temp.lstat()
-    storage.sync_directory(work)
+    paths.write(temp, data, mode)
+    candidate = paths.stat(temp)
+    os.fsync(paths.fds[work])
     pending = journal / "publication.pending"
-    storage.write(pending, storage.json_bytes({
+    paths.write(pending, storage.json_bytes({
         "device": candidate.st_dev, "inode": candidate.st_ino, "mtime_ns": candidate.st_mtime_ns,
-        "sha256": digest(data), "mode": mode, "workspace": str(work)}))
-    _rename_exclusive(pending, journal / "publication.json")
-    initial = _identity(target)
-    current, _, permissions = source.snapshot(target)
+        "sha256": digest(data), "mode": mode, "workspace": str(work),
+        "parents": paths.publication_parents()}))
+    paths.move(pending, journal / "publication.json")
+    paths.check_route()
+    initial = paths.identity(target)
+    current, _, permissions = paths.snapshot(target)
     require((current, permissions) == (expected, expected_mode), "Concurrent target change")
     if expected != source.MISSING:
         original = work / "displaced.typ"
-        _rename_exclusive(target, original)
-        current, _, permissions = source.snapshot(original)
-        require((_identity(original), current, permissions) == (initial, expected, expected_mode),
+        paths.move(target, original)
+        current, _, permissions = paths.snapshot(original)
+        require((paths.identity(original), current, permissions) == (initial, expected, expected_mode),
                 "Concurrent target change")
-    _rename_exclusive(temp, target)
+    paths.check_route()
+    paths.move(temp, target)
+    paths.check_route()
 
 
 @contextmanager
@@ -149,144 +249,141 @@ def _journal(directory, info):
     return folder
 
 
-def _publication(journal, info, work):
-    path = journal / "publication.json"
+def _publication(journal, info, journal_fd):
     try:
-        record = storage.load_json(path, 4096)
+        raw, _ = storage.read_regular("publication.json", 4096, dir_fd=journal_fd)
+        record = decode(raw)
     except FileNotFoundError:
         return None
     keys = {"device", "inode", "sha256", "mode"}
+    workspace_keys = keys | {"workspace", "mtime_ns"}
     new_mode = info["binding"]["mode"]
     if new_mode is None:
         new_mode = 0o600
-    require(isinstance(record, dict) and set(record) in (keys, keys | {"workspace", "mtime_ns"})
+    require(isinstance(record, dict) and set(record) in (keys, workspace_keys, workspace_keys | {"parents"})
             and type(record["device"]) is int and type(record["inode"]) is int
             and type(record["mode"]) is int and record["mode"] == new_mode
             and record["sha256"] == info["selected_sha256"]
             and type(record.get("mtime_ns", 0)) is int
-            and record.get("workspace", str(work)) == str(work), "Invalid publication record")
+            and ("workspace" not in record or isinstance(record["workspace"], str)),
+            "Invalid publication record")
+    if "parents" in record:
+        parents = record["parents"]
+        require(isinstance(parents, list) and len(parents) == 2 and all(
+            isinstance(pair, list) and len(pair) == 2 and all(type(i) is int for i in pair)
+            for pair in parents), "Invalid publication directory identities")
     return record
 
 
-def _original(journal, work, target, binding, *, legacy):
+def _original(paths, binding, *, legacy):
+    work, target = paths.work, paths.target
     actual = binding["base"], binding["mode"]
     displaced = work / "displaced.typ"
     if binding["base"] == source.MISSING:
         return "creation_removed"
-    if _identity(displaced) is not None:
-        # Put the exact old inode back. An open editor may have saved to it
-        # after publication, in which case the editor's bytes go back too.
-        _rename_exclusive(displaced, target)
+    if paths.identity(displaced) is not None:
+        # An editor can keep writing to the displaced inode. Restore those
+        # bytes along with the original inode.
+        paths.move(displaced, target)
     elif legacy:
-        backup = read(journal / "original.typ", 1 << 20)
+        backup, _ = storage.read_regular("original.typ", 1 << 20, dir_fd=paths.fds[paths.journal])
         require(digest(backup) == binding["base"], "Damaged recovery copy")
         copy = work / "original-copy.typ"
-        if _identity(copy) is None:
+        if paths.identity(copy) is None:
             pending = work / "original-copy.pending"
-            # This private file is never published under its pending name.
-            pending.unlink(missing_ok=True)
-            storage.write(pending, backup, binding["mode"])
-            _rename_exclusive(pending, copy)
-        sha, _, mode = source.snapshot(copy)
+            paths.unlink(pending, missing_ok=True)
+            paths.write(pending, backup, binding["mode"])
+            paths.move(pending, copy)
+        sha, _, mode = paths.snapshot(copy)
         require((sha, mode) == actual, "Damaged staged recovery copy")
-        _rename_exclusive(copy, target)
+        paths.move(copy, target)
     else:
         return "conflict"
-    sha, _, mode = source.snapshot(target)
+    sha, _, mode = paths.snapshot(target)
     return "restored" if (sha, mode) == actual else "conflict"
 
 
-def _legacy_link(withdrawn, target, work, record):
+def _legacy_link(paths, withdrawn, record):
     """Recover an installation interrupted between the old link and unlink."""
-    if "workspace" in record or withdrawn.lstat().st_nlink != 2:
+    if "workspace" in record or paths.stat(withdrawn).st_nlink != 2:
         return
     identity = record["device"], record["inode"]
-    require(_identity(withdrawn) == identity, "Concurrent manuscript replacement")
-    saved = work / "legacy-link.typ"
-    if _identity(saved) is None:
-        alias, = [path for path in target.parent.glob(".personalize-*") if _identity(path) == identity]
-        _rename_exclusive(alias, saved)
-    # Both paths are private here. Only remove the redundant alias if it
-    # still refers to the inode retained under the withdrawn name.
-    require(_identity(saved) == identity, "Concurrent publication alias change")
-    saved.unlink()
-    storage.sync_directory(work)
+    require(paths.identity(withdrawn) == identity, "Concurrent manuscript replacement")
+    parent = paths.target.parent
+    saved = paths.work / "legacy-link.typ"
+    if paths.identity(saved) is None:
+        alias, = [parent / name for name in os.listdir(paths.fds[parent])
+                  if name.startswith(".personalize-") and paths.identity(parent / name) == identity]
+        paths.move(alias, saved)
+    require(paths.identity(saved) == identity, "Concurrent publication alias change")
+    paths.unlink(saved)
 
 
-def _matches_publication(path, record):
-    before = path.lstat()
-    sha, _, mode = source.snapshot(path)
-    st = path.lstat()
+def _matches_publication(paths, path, record):
+    before = paths.stat(path)
+    sha, _, mode = paths.snapshot(path)
+    st = paths.stat(path)
     return (before.st_dev, before.st_ino, before.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns) and (
         st.st_dev, st.st_ino, sha, mode, st.st_mtime_ns) == (
         record["device"], record["inode"], record["sha256"], record["mode"],
         record.get("mtime_ns", st.st_mtime_ns))
 
 
-def _restore(directory, info):
+def _restore(info, paths):
     """Capture the live inode before checking it and never clobber a new file."""
     b = info["binding"]
-    target = Path(b["target"])
-    require(target.parent.resolve(strict=True) == target.parent, "Source route changed")
-    journal = _journal(directory, info)
-    work = _workspace(journal, target)
-    record = _publication(journal, info, work)
-    staged = work / "candidate.typ"
-    if record is not None or _identity(work) is not None:
-        _private_directory(work)
+    journal, work, target = paths.journal, paths.work, paths.target
+    record = _publication(journal, info, paths.fds[journal])
     if record is None:
-        if _identity(staged) is not None:
-            staged.unlink()
-            storage.sync_directory(work)
-        (journal / "publication.pending").unlink(missing_ok=True)
-        storage.sync_directory(journal)
-        current, _, mode = source.snapshot(target)
+        if work is not None:
+            paths.unlink(work / "candidate.typ", missing_ok=True)
+        paths.unlink(journal / "publication.pending", missing_ok=True)
+        current, _, mode = paths.snapshot(target)
         return "original_intact" if (current, mode) == (b["base"], b["mode"]) else "conflict"
 
+    require(work is not None and record.get("workspace", str(work)) == str(work),
+            "Invalid recovery directory")
+    if "parents" in record:
+        require(record["parents"] == paths.publication_parents(), "Recovery directory changed")
     info["recovery_copy"] = str(work)
     identity = record["device"], record["inode"]
-    staged_identity = _identity(staged)
+    staged = work / "candidate.typ"
+    staged_identity = paths.identity(staged)
     unpublished = staged_identity == identity
     require(staged_identity is None or unpublished, "Unexpected staged manuscript")
     withdrawn = work / "withdrawn.typ"
-    initial = _identity(target)
+    initial = paths.identity(target)
     if initial == identity and not unpublished:
-        # A rename into the private directory gives rollback ownership of
-        # the pathname, even if an editor just saved on the same inode.
-        _rename_exclusive(target, withdrawn)
+        paths.move(target, withdrawn)
     elif initial is not None:
-        current, _, mode = source.snapshot(target)
-        if (current, mode) != (b["base"], b["mode"]) or _identity(work / "displaced.typ") is not None:
+        current, _, mode = paths.snapshot(target)
+        if (current, mode) != (b["base"], b["mode"]) or paths.identity(work / "displaced.typ") is not None:
             return "conflict"
-        if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
+        if paths.identity(withdrawn) is not None and not _matches_publication(paths, withdrawn, record):
             return "conflict"
         if unpublished:
-            staged.unlink()
-            storage.sync_directory(work)
+            paths.unlink(staged)
         return "original_intact"
-    elif not unpublished and _identity(withdrawn) is None:
-        # A published candidate disappeared outside rollback. Preserve the
-        # deletion even though we still have the previous manuscript.
+    elif not unpublished and paths.identity(withdrawn) is None:
+        # Preserve an external deletion and retain the previous manuscript.
         return "conflict"
 
-    if _identity(withdrawn) is not None:
+    if paths.identity(withdrawn) is not None:
         try:
-            _legacy_link(withdrawn, target, work, record)
-            matches = _matches_publication(withdrawn, record)
+            _legacy_link(paths, withdrawn, record)
+            matches = _matches_publication(paths, withdrawn, record)
         except (OSError, ValueError):
             matches = False
         if not matches:
-            _rename_exclusive(withdrawn, target)
+            paths.move(withdrawn, target)
             return "conflict"
 
-    # Keep the withdrawn inode as recovery evidence. A writer that already
-    # had it open can still save to it after the rename and validation.
-    result = _original(journal, work, target, b, legacy="workspace" not in record)
-    if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
+    # A writer with the withdrawn inode open may save after validation.
+    result = _original(paths, b, legacy="workspace" not in record)
+    if paths.identity(withdrawn) is not None and not _matches_publication(paths, withdrawn, record):
         return "conflict"
     if unpublished and result != "conflict":
-        staged.unlink()
-        storage.sync_directory(work)
+        paths.unlink(staged)
     return result
 
 
@@ -397,10 +494,10 @@ class TargetLease:
             worker.join()
 
 
-def _final(config, run, info, directory, lease):
+def _final(config, run, info, paths, lease):
     b = info["binding"]
     target = Path(b["target"])
-    staging = _journal(directory, info)
+    staging = paths.journal
     selected = _check_decision(config, run, info)
     snapshot = staging / "selected.typ"
     require(read(snapshot, 1 << 20) == selected, "Changed installation copy")
@@ -411,8 +508,8 @@ def _final(config, run, info, directory, lease):
     pdfs = {t: reports / (t + ".pdf") for t in render.THEMES}
     permission = 0o600 if b["mode"] is None else b["mode"]
     with lease.fenced():
-        info.update(rollback="pending", recovery_copy=str(_workspace(staging, target)))
-        _replace(target, b["base"], selected, permission, b["mode"], journal=staging)
+        info.update(rollback="pending", recovery_copy=str(paths.work))
+        _replace(target, b["base"], selected, permission, b["mode"], paths=paths)
     mounted = str(target.relative_to(b["repo"])) if info["project_render"] else None
     ctx = run["context"]
     info["gate_stage"] = "verification"
@@ -421,9 +518,10 @@ def _final(config, run, info, directory, lease):
                            output_pdf=pdfs["light"], output_dark_pdf=pdfs["dark"],
                            glossary=ctx["glossary"], lexicon=ctx["lexicon"],
                            all_proof_paragraphs=ctx["all_proof_paragraphs"],
-                           compile_mode=ctx["compile_mode"], check_compile=True, dry_run=False,
+                           compile_mode="book" if mounted is not None else ctx["compile_mode"],
+                           check_compile=True, dry_run=False,
                            reports_dir=reports, standalone_themes=not info["project_render"],
-                           no_cache=True)
+                           no_cache=True, verify_book_input=mounted is not None)
     info["gate_stage"] = result.get("failed_stage") or "verification"
     info["final_pdfs"] = _check_gate(result, info, pdfs, snapshot)
     bundle.recheck_inputs(info["path"], info["decision_sha256"])
@@ -434,15 +532,18 @@ def _final(config, run, info, directory, lease):
     return info["selected_sha256"]
 
 
-def _fail(conn, config, run, directory, exc, now, *, lease, recovering=False):
+def _fail(conn, config, run, directory, exc, now, *, lease, recovering=False, paths=None):
     ctx = run["context"]
     info = ctx["personalization"]
     rollback = "not_needed"
     lease_lost = False
     if recovering or info["rollback"] == "pending":
         try:
-            with lease.fenced():
-                rollback = _restore(directory, info)
+            with lease.fenced(), ExitStack() as stack:
+                if paths is None:
+                    paths = _open_paths(stack, _journal(directory, info), info, create=False)
+                rollback = _restore(info, paths)
+                paths.check_route()
         except LeaseLost:
             rollback, lease_lost = "conflict", True
         except (OSError, ValueError):
@@ -481,10 +582,11 @@ def step(conn, config, run, now_fn):
         return store.commit_step(conn, run_id, next_state="MODEL_SELECTED", reason="reviewed_change_bound",
                                  context=ctx, now=int(now_fn()))
     require(state in ("AUTHORING", "GATING"), "Invalid personalized execution state")
-    with _lock(config, run_id) as directory:
+    with _lock(config, run_id) as directory, ExitStack() as stack:
         require(store.load_run(conn, run_id)["state"] == state, "Run moved to another step")
         started = int(now_fn())
         lease = TargetLease(conn, config, run, now_fn)
+        paths = None
         try:
             lease.acquire()
             if state == "AUTHORING":
@@ -492,18 +594,20 @@ def step(conn, config, run, now_fn):
                 return store.commit_step(conn, run_id, next_state="GATING", reason="recovery_record_ready",
                                          context=ctx, now=int(now_fn()))
             with lease.heartbeat():
-                sha = _final(config, run, info, directory, lease)
+                with lease.fenced():
+                    paths = _open_paths(stack, _journal(directory, info), info, create=True)
+                sha = _final(config, run, info, paths, lease)
 
             def verify_commit():
                 b = info["binding"]
-                work = Path(info["recovery_copy"])
+                paths.check_route()
                 if b["base"] != source.MISSING:
-                    original, _, mode = source.snapshot(work / "displaced.typ")
+                    original, _, mode = paths.snapshot(paths.work / "displaced.typ")
                     require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
-                record = _publication(_journal(directory, info), info, work)
-                target = Path(run["target_file"])
-                require(record and _matches_publication(target, record), "Target changed at commit")
-                require(source.snapshot(target)[0] == sha, "Target changed at commit")
+                record = _publication(paths.journal, info, paths.fds[paths.journal])
+                require(record and _matches_publication(paths, paths.target, record), "Target changed at commit")
+                require(paths.snapshot(paths.target)[0] == sha, "Target changed at commit")
+                paths.check_route()
 
             finish = int(now_fn())
             ctx["personalization"] = dict(info, rollback="not_needed")
@@ -519,7 +623,7 @@ def step(conn, config, run, now_fn):
             # an interrupt immediately after the DB transaction.
             ctx["personalization"] = info
             if store.load_run(conn, run_id)["state"] != "DONE":
-                _fail(conn, config, run, directory, exc, int(now_fn()), lease=lease)
+                _fail(conn, config, run, directory, exc, int(now_fn()), lease=lease, paths=paths)
             if not isinstance(exc, Exception):
                 raise
 

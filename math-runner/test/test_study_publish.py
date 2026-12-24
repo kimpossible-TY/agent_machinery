@@ -2,17 +2,41 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from math_runner.study import _publish, behavior, concepts, corpus, learning, paths
+from math_runner import study
+from math_runner.study import _publish, behavior, concepts, corpus, learning, paths, search
 from math_runner.study.active import plans
 
 
 class PublicationRace(unittest.TestCase):
+    def test_interrupted_search_serialization_leaves_output_available_for_retry(self):
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "report.json"
+            result, summary = {"details": [1, 2]}, {"status": "measured"}
+            args = SimpleNamespace(study_command="search-compare", output=dest)
+
+            def interrupted(*args, **kwargs):
+                yield '{"details":'
+                raise KeyboardInterrupt
+
+            with patch.object(search, "command", return_value=(result, summary)):
+                with patch.object(json.JSONEncoder, "iterencode", interrupted), self.assertRaises(KeyboardInterrupt):
+                    study.run(args, None)
+                self.assertFalse(dest.exists())
+                self.assertEqual(list(dest.parent.iterdir()), [])
+                self.assertEqual(study.run(args, None), summary)
+                self.assertEqual(json.loads(dest.read_text()), result)
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(FileExistsError):
+                    study.run(args, None)
+                self.assertEqual(json.loads(dest.read_text()), result)
+
     def test_all_study_publishers_refuse_a_destination_created_before_rename(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

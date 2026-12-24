@@ -1341,6 +1341,7 @@ def run_stage4_document_check(
     logical_target: Path | None = None,
     render_root: Path | None = None,
     no_cache: bool = False,
+    verify_input: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str | None], bool]:
     """Run Engine 2 Stage 2 (`math-agent-linter document-check --theme both`)."""
     if output_pdf is not None:
@@ -1373,6 +1374,8 @@ def run_stage4_document_check(
         argv.extend(["--logical-target", str(logical_target)])
     if no_cache:
         argv.append("--no-cache")
+    if verify_input:
+        argv.append("--verify-input")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -2116,6 +2119,7 @@ def run_gate(
     standalone_themes: bool = False,
     source_snapshot: Path | None = None,
     no_cache: bool = False,
+    verify_book_input: bool = False,
 ) -> dict[str, Any]:
     """Execute the deterministic 4-stage hard gate and return a structured report."""
     gate_input = target_file if source_snapshot is None else source_snapshot
@@ -2297,6 +2301,7 @@ def run_gate(
                     dry_run=dry_run,
                     logical_target=logical_target if source_snapshot is not None else None,
                     no_cache=no_cache,
+                    verify_input=verify_book_input,
                 )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:

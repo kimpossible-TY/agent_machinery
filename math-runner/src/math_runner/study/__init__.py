@@ -100,7 +100,7 @@ def register(sub):
 
 def run(args, config):
     import json
-    import os
+    from .._publish import publish_file
     from . import active, analysis, behavior, concepts, design, experiment, learning, measure, metrics, paths, personal, search
     from .feedback import CHOICES
     from .files import decode, read
@@ -181,8 +181,7 @@ def run(args, config):
         result = experiment.evaluate(args, config)
     if args.output:
         if not getattr(args, "live", False):
-            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            with publish_file(args.output, encoding="utf-8") as stream:
                 json.dump(result, stream, ensure_ascii=False, allow_nan=False, indent=2)
                 stream.write("\n")
         if args.study_command in search.COMMANDS:

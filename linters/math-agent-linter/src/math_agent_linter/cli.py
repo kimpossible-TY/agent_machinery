@@ -491,8 +491,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--replace-in-repo",
         default=None,
         help=(
-            "Relative path inside --repo-root where <file> is mounted in a "
-            "temporary fork before compiling main.typ (e.g. 'chapter 4/4.1.typ')."
+            "Relative mount path inside the layout root (e.g. 'chapter 4/4.1.typ'). "
+            "Defaults to the logical target's path relative to --repo-root."
         ),
     )
     doc.add_argument(
@@ -529,6 +529,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--lines",
         default=None,
         help="Optional line range START:END (e.g. 145:175) for strict localized gating.",
+    )
+    doc.add_argument(
+        "--verify-input", action="store_true",
+        help="Require each compiled book theme to include the mounted file.",
     )
     doc.add_argument(
         "--lexicon",
@@ -1075,10 +1079,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         has_book_main = render_root is not None and (render_root / "main.typ").is_file()
         replace_relpath = args.replace_in_repo
-        if replace_relpath is None and render_root is not None and has_book_main:
+        if replace_relpath is None and repo_root is not None and has_book_main:
             try:
                 logical_norm = logical_path.parent.resolve() / logical_path.name
-                replace_relpath = logical_norm.relative_to(render_root.resolve()).as_posix()
+                replace_relpath = logical_norm.relative_to(repo_root.resolve()).as_posix()
             except ValueError:
                 replace_relpath = None
         use_excerpt_pipeline = (
@@ -1093,6 +1097,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
         )
+        if args.verify_input and (args.pdf is not None or not use_excerpt_pipeline):
+            return _emit_render_failure(
+                "Error: --verify-input requires compilation of a book excerpt.",
+                target_path=target_path,
+                as_json=args.as_json,
+            )
 
         if args.pdf is not None:
             try:
@@ -1136,6 +1146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         theme=args.theme,
                         compile_mode=args.compile_mode,
                         font_paths=args.font_path,
+                        verify_input=args.verify_input,
                     )
                     total_imgs = len(rendered.page_images_base64) + len(
                         rendered.dark_page_images_base64

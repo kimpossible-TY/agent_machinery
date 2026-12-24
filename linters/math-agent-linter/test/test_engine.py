@@ -1194,6 +1194,39 @@ def test_document_check_snapshot_uses_logical_target_and_separate_render_root(
     assert "First Section" in sent and "Layout Section" not in sent
 
 
+    # With no override, the semantic relative path locates the same candidate
+    # in a separate layout tree, even if the snapshot is outside both roots.
+    (layout / "chapters").mkdir()
+    main = layout / "main.typ"
+    main.write_text(main.read_text().replace('"chapter.typ"', '"chapters/sec2.typ"'))
+    args = [
+        "document-check", str(snapshot),
+        "--repo-root", str(repo), "--render-root", str(layout),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--output-pdf", str(out_layout),
+        "--output-dark-pdf", str(tmp_path / "out" / "layout_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ]
+    assert cli_main(args) == 0
+    capsys.readouterr()
+    extracted = subprocess.run(["pdftotext", str(out_layout), "-"], capture_output=True,
+                               text=True, check=True).stdout
+    assert "Swapped draft page A" in extracted
+
+    # An identical heading in dark mode is insufficient. The dark compile
+    # must have actually read the candidate before a model can see the PDF.
+    main.write_text(main.read_text().replace(
+        '#include "chapters/sec2.typ"',
+        '#if dark [== Second Section\n\nUnrelated layout text.] '
+        'else { include "chapters/sec2.typ" }',
+    ))
+    mock.decisions.calls.clear()
+    assert cli_main([*args, "--verify-input"]) == 2
+    failure = capsys.readouterr()
+    assert "did not include the target" in failure.out + failure.err
+    assert not mock.decisions.calls
+
+
 # ---------------------------------------------------------------------------
 # 10. Operator-Transfer Router, Repeated-Tool Contrast, and `reader-check`
 # ---------------------------------------------------------------------------
