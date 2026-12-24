@@ -2720,6 +2720,8 @@ def format_run_human(summary: dict[str, Any]) -> str:
                          f"  rollback={selected['rollback']}  error={selected.get('error') or 'none'}")
         if selected.get("journal"):
             lines.append(f"  Recovery directory  {selected['journal']}")
+        if selected.get("recovery_copy"):
+            lines.append(f"  Preserved manuscripts  {selected['recovery_copy']}")
     if summary.get("pause_reason"):
         lines.append(
             f"  Pause: {summary['pause_reason']}"

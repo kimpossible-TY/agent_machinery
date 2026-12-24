@@ -115,7 +115,6 @@ def compile_pair(config, binding, raw, project, parent):
         else:
             # An isolated proof has no project dependencies or package imports.
             # The planner checks the parsed syntax for imports before rendering.
-            require_standalone_heading(raw)
             _write(source, HEADER + raw)
         for theme, dest in paths.items():
             if not project:

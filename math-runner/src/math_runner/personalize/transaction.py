@@ -6,11 +6,15 @@ provisionally, then either verifies those bytes or restores the original.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 import tempfile
 import time
 
@@ -67,43 +71,81 @@ def _fsync(directory):
         os.close(fd)
 
 
-def _durable(path, data):
+def _durable(path, data, mode=0o600):
     with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as fh:
         fh.write(data)
         fh.flush()
+        os.fchmod(fh.fileno(), mode)
         os.fsync(fh.fileno())
 
 
-def _replace(target, expected, data, mode, expected_mode, *, journal=None, expected_identity=None):
-    """Recheck the last observed bytes at publication. Creation is exclusive."""
-    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".personalize-", delete=False) as f:
-        temp = Path(f.name)
-        try:
-            f.write(data)
-            f.flush()
-            os.fchmod(f.fileno(), mode)
-            os.fsync(f.fileno())
-            stat = os.fstat(f.fileno())
-            if journal is not None:
-                # Record the identity of this installation before publication. A
-                # recovery only removes or replaces the exact inode published here.
-                _durable(journal / "publication.json", _bytes({
-                    "device": stat.st_dev, "inode": stat.st_ino,
-                    "sha256": digest(data), "mode": mode}))
-                _fsync(journal)
-            now, _, permissions = source.snapshot(target)
-            require(now == expected and permissions == expected_mode, "Concurrent target change")
-            if expected_identity is not None:
-                current = target.lstat()
-                require((current.st_dev, current.st_ino) == expected_identity,
-                        "Concurrent target replacement")
-            if expected == source.MISSING:
-                os.link(temp, target)
-            else:
-                os.replace(temp, target)
-        finally:
-            temp.unlink(missing_ok=True)
-    _fsync(target.parent)
+def _rename_exclusive(src, dest):
+    """Move the inode atomically, failing if an editor has occupied dest."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    paths = os.fsencode(src), os.fsencode(dest)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(*paths, 4)  # RENAME_EXCL
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "Exclusive rename is unavailable")
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dest))
+    _fsync(dest.parent)
+    if src.parent != dest.parent:
+        _fsync(src.parent)
+
+
+def _identity(path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _workspace(journal, target):
+    # A rename must stay on the manuscript volume, even with external state storage.
+    if journal.stat().st_dev == target.parent.stat().st_dev:
+        return journal / "publication"
+    return target.parent / (".personalize-" + journal.name)
+
+
+def _private_directory(path):
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+            and not st.st_mode & 0o077, "Unsafe publication directory")
+    _fsync(path.parent)
+
+
+def _replace(target, expected, data, mode, expected_mode, *, journal):
+    """Retain the displaced inode before publishing the reviewed manuscript."""
+    work = _workspace(journal, target)
+    _private_directory(work)
+    temp = work / "candidate.typ"
+    _durable(temp, data, mode)
+    candidate = temp.lstat()
+    _fsync(work)
+    pending = journal / "publication.pending"
+    _durable(pending, _bytes({
+        "device": candidate.st_dev, "inode": candidate.st_ino, "mtime_ns": candidate.st_mtime_ns,
+        "sha256": digest(data), "mode": mode, "workspace": str(work)}))
+    _rename_exclusive(pending, journal / "publication.json")
+    initial = _identity(target)
+    current, _, permissions = source.snapshot(target)
+    require((current, permissions) == (expected, expected_mode), "Concurrent target change")
+    if expected != source.MISSING:
+        original = work / "displaced.typ"
+        _rename_exclusive(target, original)
+        current, _, permissions = source.snapshot(original)
+        require((_identity(original), current, permissions) == (initial, expected, expected_mode),
+                "Concurrent target change")
+    _rename_exclusive(temp, target)
 
 
 @contextmanager
@@ -148,43 +190,134 @@ def _journal(directory, info):
     return folder
 
 
+def _publication(journal, info, work):
+    path = journal / "publication.json"
+    try:
+        record = decode(read(path, 4096))
+    except FileNotFoundError:
+        return None
+    keys = {"device", "inode", "sha256", "mode"}
+    new_mode = info["binding"]["mode"]
+    if new_mode is None:
+        new_mode = 0o600
+    require(isinstance(record, dict) and set(record) in (keys, keys | {"workspace", "mtime_ns"})
+            and type(record["device"]) is int and type(record["inode"]) is int
+            and type(record["mode"]) is int and record["mode"] == new_mode
+            and record["sha256"] == info["selected_sha256"]
+            and type(record.get("mtime_ns", 0)) is int
+            and record.get("workspace", str(work)) == str(work), "Invalid publication record")
+    return record
+
+
+def _original(journal, work, target, binding, *, legacy):
+    actual = binding["base"], binding["mode"]
+    displaced = work / "displaced.typ"
+    if binding["base"] == source.MISSING:
+        return "creation_removed"
+    if _identity(displaced) is not None:
+        # Put the exact old inode back. An open editor may have saved to it
+        # after publication, in which case the editor's bytes go back too.
+        _rename_exclusive(displaced, target)
+    elif legacy:
+        backup = read(journal / "original.typ", 1 << 20)
+        require(digest(backup) == binding["base"], "Damaged recovery copy")
+        copy = work / "original-copy.typ"
+        if _identity(copy) is None:
+            pending = work / "original-copy.pending"
+            # This private file is never published under its pending name.
+            pending.unlink(missing_ok=True)
+            _durable(pending, backup, binding["mode"])
+            _rename_exclusive(pending, copy)
+        sha, _, mode = source.snapshot(copy)
+        require((sha, mode) == actual, "Damaged staged recovery copy")
+        _rename_exclusive(copy, target)
+    else:
+        return "conflict"
+    sha, _, mode = source.snapshot(target)
+    return "restored" if (sha, mode) == actual else "conflict"
+
+
+def _legacy_link(withdrawn, target, work, record):
+    """Recover an installation interrupted between the old link and unlink."""
+    if "workspace" in record or withdrawn.lstat().st_nlink != 2:
+        return
+    identity = record["device"], record["inode"]
+    require(_identity(withdrawn) == identity, "Concurrent manuscript replacement")
+    saved = work / "legacy-link.typ"
+    if _identity(saved) is None:
+        alias, = [path for path in target.parent.glob(".personalize-*") if _identity(path) == identity]
+        _rename_exclusive(alias, saved)
+    # Both paths are private here. Only remove the redundant alias if it
+    # still refers to the inode retained under the withdrawn name.
+    require(_identity(saved) == identity, "Concurrent publication alias change")
+    saved.unlink()
+    _fsync(work)
+
+
+def _matches_publication(path, record):
+    sha, _, mode = source.snapshot(path)
+    st = path.lstat()
+    return (st.st_dev, st.st_ino, sha, mode, st.st_mtime_ns) == (
+        record["device"], record["inode"], record["sha256"], record["mode"],
+        record.get("mtime_ns", st.st_mtime_ns))
+
+
 def _restore(directory, info):
-    """Never replace a third version or a changed permission mode."""
+    """Capture the live inode before checking it and never clobber a new file."""
     b = info["binding"]
     target = Path(b["target"])
-    current, _, mode = source.snapshot(target)
-    if (current, mode) == (b["base"], b["mode"]):
+    require(target.parent.resolve(strict=True) == target.parent, "Source route changed")
+    journal = _journal(directory, info)
+    work = _workspace(journal, target)
+    record = _publication(journal, info, work)
+    unpublished = False
+    if _identity(work) is not None:
+        _private_directory(work)
+        staged = work / "candidate.typ"
+        unpublished = _identity(staged) is not None
+        staged.unlink(missing_ok=True)
+        _fsync(work)
+    if record is None:
+        (journal / "publication.pending").unlink(missing_ok=True)
+        _fsync(journal)
+        current, _, mode = source.snapshot(target)
+        return "original_intact" if (current, mode) == (b["base"], b["mode"]) else "conflict"
+
+    _private_directory(work)
+    info["recovery_copy"] = str(work)
+    identity = record["device"], record["inode"]
+    withdrawn = work / "withdrawn.typ"
+    displaced = work / "displaced.typ"
+    initial = _identity(target)
+    if initial == identity and not unpublished:
+        # A rename into the private directory gives rollback ownership of
+        # the pathname, even if an editor just saved on the same inode.
+        _rename_exclusive(target, withdrawn)
+    elif initial is not None:
+        current, _, mode = source.snapshot(target)
+        if (current, mode) != (b["base"], b["mode"]):
+            return "conflict"
+        if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
+            return "conflict"
         return "original_intact"
-    new_mode = b["mode"] if b["mode"] is not None else 0o600
-    if current != info["selected_sha256"] or mode != new_mode:
-        return "conflict"
-    try:
-        record = decode(read(_journal(directory, info) / "publication.json", 4096))
-        installed = target.lstat()
-        if (not isinstance(record, dict)
-                or set(record) != {"device", "inode", "sha256", "mode"}
-                or type(record["device"]) is not int or type(record["inode"]) is not int
-                or type(record["mode"]) is not int
-                or record["sha256"] != info["selected_sha256"] or record["mode"] != new_mode
-                or (record["device"], record["inode"]) != (installed.st_dev, installed.st_ino)):
+    elif _identity(withdrawn) is None and _identity(displaced) is None:
+        return "original_intact" if b["base"] == source.MISSING else "conflict"
+
+    if _identity(withdrawn) is not None:
+        try:
+            _legacy_link(withdrawn, target, work, record)
+            matches = _matches_publication(withdrawn, record)
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            _rename_exclusive(withdrawn, target)
             return "conflict"
-    except (OSError, ValueError):
+
+    # Keep the withdrawn inode as recovery evidence. A writer that already
+    # had it open can still save to it after the rename and validation.
+    result = _original(journal, work, target, b, legacy="workspace" not in record)
+    if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
         return "conflict"
-    identity = (record["device"], record["inode"])
-    if b["base"] == source.MISSING:
-        current_file = target.lstat()
-        if (current_file.st_dev, current_file.st_ino) != identity:
-            return "conflict"
-        target.unlink()
-        _fsync(target.parent)
-        result = "creation_removed"
-    else:
-        backup = read(_journal(directory, info) / "original.typ", 1 << 20)
-        require(digest(backup) == b["base"], "Damaged recovery copy")
-        _replace(target, current, backup, b["mode"], new_mode, expected_identity=identity)
-        result = "restored"
-    after, _, mode = source.snapshot(target)
-    require((after, mode) == (b["base"], b["mode"]), "Restore did not reproduce the original")
     return result
 
 
@@ -248,6 +381,7 @@ def _final(config, run, info, directory):
     permission = 0o600 if b["mode"] is None else b["mode"]
     info["rollback"] = "pending"
     _replace(target, b["base"], selected, permission, b["mode"], journal=staging)
+    info["recovery_copy"] = str(_workspace(staging, target))
     scope = resolve_scope(target, **b["scope_args"])
     require(scope.to_dict() == b["scope"], "Installed scope differs from the reviewed copy")
     ctx = run["context"]
@@ -299,7 +433,8 @@ def _fail(conn, config, run, directory, exc, now, *, recovering=False):
                       pause_reason="quota_exhausted" if quota else None,
                       resume_after=now + config.default_quota_cooldown_sec if quota else None)
     return {"status": reason, "run_id": run["run_id"], "state": stage, "rollback": rollback,
-            "current_sha256": sha, "journal": info.get("journal")}
+            "current_sha256": sha, "journal": info.get("journal"),
+            "recovery_copy": info.get("recovery_copy")}
 
 
 def step(conn, config, run, now_fn):
@@ -325,6 +460,10 @@ def step(conn, config, run, now_fn):
             finish = int(now_fn())
             _lease(conn, config, run, finish)
             require(source.snapshot(Path(run["target_file"]))[0] == sha, "Target changed at commit")
+            b = info["binding"]
+            if b["base"] != source.MISSING:
+                original, _, mode = source.snapshot(Path(info["recovery_copy"]) / "displaced.typ")
+                require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
             ctx["personalization"] = dict(info, rollback="not_needed")
             return store.commit_step(conn, run_id, next_state="DONE", reason="verified_personalized_change",
                 context=ctx, current_sha256=sha, verified_gate_sha256=sha, now=finish,

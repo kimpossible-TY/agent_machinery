@@ -72,9 +72,9 @@ class Example(unittest.TestCase):
         override = patch.object(corpus, "VALIDATION", self.root)
         override.start()
         self.addCleanup(override.stop)
-        renderer = patch.object(render, "compile_pair", side_effect=synthetic_preview)
-        renderer.start()
-        self.addCleanup(renderer.stop)
+        self.renderer = patch.object(render, "compile_pair", side_effect=synthetic_preview)
+        self.renderer.start()
+        self.addCleanup(self.renderer.stop)
         self.config = MathRunnerConfig.from_env(state_dir=self.state, db_path=self.state/"isolated.sqlite")
         self.repo = self.root / "book"
         self.repo.mkdir()
@@ -84,9 +84,9 @@ class Example(unittest.TestCase):
         self.path = self.state / "plan"
         self.review = self.state / "review.json"
         self.decision = self.state / "decision.json"
-        visual = patch.object(render, "inspect_pdf", side_effect=synthetic_visual)
-        visual.start()
-        self.addCleanup(visual.stop)
+        self.visual = patch.object(render, "inspect_pdf", side_effect=synthetic_visual)
+        self.visual.start()
+        self.addCleanup(self.visual.stop)
         ready = patch.object(gate, "run_scope_stage1_preflight",
                              return_value=(True, [], [], {"failed_stage": None}))
         self.preflight = ready.start()
@@ -575,6 +575,148 @@ class Execution(Example):
             with self.assertRaises(ValueError):
                 transaction.recover(conn, self.config, "a", self.pin)
 
+    def test_creation_is_recovered_after_process_dies_at_publication(self):
+        self.plan(new=True)
+        self.select()
+        publish = getattr(transaction, "_rename_exclusive", None)
+        link = os.link
+
+        def interrupt_after(operation):
+            def move(src, dest, *args, **kwargs):
+                operation(src, dest, *args, **kwargs)
+                if Path(dest) == self.target:
+                    os._exit(42)
+            return move
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch.object(os, "link", side_effect=interrupt_after(link)), \
+                     patch.object(transaction, "_rename_exclusive", side_effect=interrupt_after(publish),
+                                  create=True), self.connect() as conn:
+                    self.start(conn)
+            finally:
+                os._exit(1)
+        _, wait = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(wait), 42)
+        self.assertEqual(read(self.target), read(self.path / "bridge.typ"))
+        with self.connect() as conn:
+            result = transaction.recover(conn, self.config, "a", self.pin)
+        self.assertEqual(result["rollback"], "creation_removed")
+        self.assertFalse(self.target.exists())
+
+    def test_legacy_creation_with_two_links_is_recoverable(self):
+        self.plan(new=True)
+        self.select()
+        with self.connect() as conn:
+            self._prepared_crash(conn)
+            journal = Path(store.load_run(conn, "a")["context"]["personalization"]["journal"])
+            raw = read(journal / "selected.typ")
+            alias = self.target.parent / ".personalize-staged"
+            transaction._durable(alias, raw)
+            installed = alias.stat()
+            (journal / "publication.json").write_bytes(_bytes({
+                "device": installed.st_dev, "inode": installed.st_ino,
+                "sha256": digest(raw), "mode": 0o600}))
+            os.link(alias, self.target)
+            self.assertEqual(self.target.stat().st_nlink, 2)
+            result = transaction.recover(conn, self.config, "a", self.pin)
+        self.assertEqual(result["rollback"], "creation_removed")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(alias.exists())
+
+    def test_rollback_keeps_a_same_inode_save_at_displacement(self):
+        for creating in (False, True):
+            with self.subTest(creating=creating):
+                target = self.repo / f"proof-{creating}.typ"
+                target.write_bytes(self.orig)
+                self.target = target
+                self.path = self.state / f"plan-{creating}"
+                self.decision = self.state / f"decision-{creating}.json"
+                self.plan(new=creating)
+                self.select()
+                replaced = b"= Editor saved new text\n"
+                rename = getattr(transaction, "_rename_exclusive", None)
+                unlink = Path.unlink
+                replace = os.replace
+
+                def save_then_move(src, dest):
+                    if src == target and dest.name == "withdrawn.typ":
+                        target.write_bytes(replaced)
+                    rename(src, dest)
+
+                def save_then_unlink(path, *args, **kwargs):
+                    if path == target:
+                        target.write_bytes(replaced)
+                    return unlink(path, *args, **kwargs)
+
+                def save_then_replace(src, dest):
+                    if dest == target and b"v A = v" in read(target):
+                        target.write_bytes(replaced)
+                    replace(src, dest)
+
+                self.mock.side_effect = gate.GateInputError("Force rollback")
+                with patch.object(transaction, "_rename_exclusive", side_effect=save_then_move, create=True), \
+                     patch.object(Path, "unlink", save_then_unlink), \
+                     patch.object(os, "replace", side_effect=save_then_replace), \
+                     self.connect() as conn:
+                    result = self.start(conn, f"race-{creating}")
+                self.assertEqual(result["state"], "BLOCKED")
+                self.assertEqual(result["personalization"]["rollback"], "conflict")
+                self.assertEqual(read(target), replaced)
+
+    def test_rollback_retains_a_save_through_an_already_open_descriptor(self):
+        self.plan()
+        self.select()
+        rename = transaction._rename_exclusive
+        original = self.target
+        saved = b"= Edited from an open descriptor\n"
+        with self.connect() as conn:
+            installed = None
+
+            def open_editor(*args, **kwargs):
+                nonlocal installed
+                installed = original.open("r+b")
+                self.addCleanup(installed.close)
+                raise gate.GateInputError("Force rollback")
+
+            def save_when_restored(src, dest):
+                if src.name == "displaced.typ" and dest == original:
+                    installed.seek(0)
+                    installed.write(saved)
+                    installed.truncate()
+                    installed.flush()
+                rename(src, dest)
+
+            self.mock.side_effect = open_editor
+            with patch.object(transaction, "_rename_exclusive", side_effect=save_when_restored):
+                result = self.start(conn)
+        recovery = Path(result["personalization"]["recovery_copy"])
+        self.assertEqual(result["personalization"]["rollback"], "conflict")
+        self.assertEqual(read(recovery / "withdrawn.typ"), saved)
+        self.assertEqual(read(original), self.orig)
+
+    def test_recovery_restores_original_if_publication_stops_after_displacing_it(self):
+        self.plan()
+        self.select()
+        rename = transaction._rename_exclusive
+
+        def interrupt_after_displacing(src, dest):
+            rename(src, dest)
+            if src == self.target and dest.name == "displaced.typ":
+                raise SystemExit("Stopped before publishing the candidate")
+
+        with self.connect() as conn:
+            with patch.object(transaction, "_rename_exclusive", side_effect=interrupt_after_displacing), \
+                 patch.object(transaction, "_fail", side_effect=SystemExit), self.assertRaises(SystemExit):
+                self.start(conn)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(store.load_run(conn, "a")["state"], "GATING")
+            result = transaction.recover(conn, self.config, "a", self.pin)
+            self.assertEqual(result["rollback"], "restored")
+            self.assertFalse((Path(result["recovery_copy"]) / "candidate.typ").exists())
+        self.assertEqual(read(self.target), self.orig)
+
     def _prepared_crash(self, conn, name="a"):
         with patch.object(transaction, "_final", side_effect=SystemExit("crash")), \
              patch.object(transaction, "_fail", side_effect=SystemExit("crash")):
@@ -857,6 +999,30 @@ class Proofing(Example):
         self.assertNotIn(str(self.root), sheet)
         self.assertFalse(self.mock.called)
 
+    def test_explanation_compiles_headingless_sheet_in_both_themes(self):
+        from math_runner.personalize import explain
+        self.plan()
+        self.select()
+        dest = self.state / "real-comparison"
+        self.renderer.stop()
+        self.visual.stop()
+        inspect = render.inspect_pdf
+
+        def inspect_pdf(path):
+            if path.parent == self.path:
+                return synthetic_visual(path)
+            return inspect(path)
+
+        with patch.object(render, "inspect_pdf", side_effect=inspect_pdf):
+            explained = explain.publish(self.config, self.decision, self.pin, dest)
+        self.assertEqual(explained["status"], "explained")
+        content = read(dest / "comparison.typ")
+        with self.assertRaisesRegex(ValueError, "heading"):
+            render.require_standalone_heading(content)
+        self.assertTrue(render.distinct(decode(read(dest / "manifest.json"))["previews"]))
+        for theme in render.THEMES:
+            self.assertTrue(read(dest / (theme + ".pdf")).startswith(b"%PDF-"))
+
     def test_book_entry_is_pinned(self):
         main = self.repo/"main.typ"
         main.write_text('#include "test.typ"')
@@ -875,7 +1041,7 @@ class PDFGeometry(unittest.TestCase):
     def xml(*pages):
         chunks = ["<doc>"]
         for page in pages:
-            chunks.append("<page>")
+            chunks.append('<page width="400" height="400">')
             for text, start, y in page:
                 chunks.append("<line>")
                 for i, glyph in enumerate(text.split()):
@@ -934,6 +1100,13 @@ class PDFGeometry(unittest.TestCase):
                 with self.subTest(page=page), patch("subprocess.run", side_effect=fake):
                     with self.assertRaises(ValueError):
                         render.inspect_pdf(path)
+
+    def test_layout_rejects_inverted_word_boxes_before_comparing_equations(self):
+        xml = self.xml([("F = −𝑈 ′", 32, 10), ("v = −μ𝑈 ′", 32, 82)])
+        self.assertIsNotNone(self.measure(xml))
+        for good, bad in ((b'xMax="40"', b'xMax="10"'), (b'yMax="90"', b'yMax="72"')):
+            with self.subTest(box=bad):
+                self.assertIsNone(self.measure(xml.replace(good, bad)))
 
     def test_color_only_pdf_change_changes_visual_digest(self):
         typst = shutil.which("typst") or "typst"

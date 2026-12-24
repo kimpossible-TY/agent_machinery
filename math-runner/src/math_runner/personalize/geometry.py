@@ -1,12 +1,12 @@
 """Descriptive PDF geometry for an explanation. Never an input to the utility model."""
 from __future__ import annotations
 
-from math import dist, isfinite
+from math import dist
 import re
 import subprocess
 from unicodedata import normalize
-from xml.etree import ElementTree
 
+from ..study.measure import pdf_pages, pdf_word_box
 from ..study.corpus.syntax import local_file
 from ..study.corpus.verify import require
 from ..study.files import digest
@@ -27,16 +27,13 @@ def _expected(body):
 
 
 def _lines(xml):
-    for page_no, page in enumerate(ElementTree.fromstring(xml).findall(".//{*}page"), 1):
+    for page_no, (page, _, _) in enumerate(pdf_pages(xml), 1):
         for line in page.findall(".//{*}line"):
             words = line.findall("{*}word")
+            values = [pdf_word_box(word) for word in words]
             glyphs = [_visible("".join(w.itertext())) for w in words]
             if "=" not in "".join(glyphs):
                 continue
-            values = [(float(w.attrib["xMin"]), float(w.attrib["yMin"]),
-                       float(w.attrib["xMax"]), float(w.attrib["yMax"])) for w in words]
-            if not all(isfinite(x) for row in values for x in row):
-                raise ValueError("Nonfinite word coordinate")
             signs = [((x+u)/2, (y+v)/2) for g, (x,y,u,v) in zip(glyphs, values) if g == "="]
             yield ("".join(glyphs), page_no, min(t[0] for t in values), max(t[2] for t in values), signs)
 
@@ -80,7 +77,7 @@ def locate(pdf, premise, conclusion, operation):
                               capture_output=True, timeout=45)
         if not proc.returncode and len(proc.stdout) <= 32 << 20:
             return _extract(proc.stdout, premise, conclusion, operation)
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, ElementTree.ParseError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError):
         pass
     return None
 

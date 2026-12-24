@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BufferedReader, RawIOBase
 from ipaddress import IPv4Network, ip_address
+import os
+from pathlib import Path
 from secrets import token_urlsafe
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ..corpus.verify import require
@@ -69,18 +73,48 @@ class Collector(HTTPServer):
 
     def get_request(self):
         sock,addr=super().get_request()
-        timeout=3
-        if self.deadline is not None:
-            timeout=max(.001,min(3.,self.deadline-monotonic()))
-        sock.settimeout(timeout)
+        sock.settimeout(3)
         return sock,addr
+
+    def remaining(self):
+        return 3.0 if self.deadline is None else self.deadline - monotonic()
 
     def handle_error(self,request,client_address):
         # Never log the private URL, input, address or user agent.
         pass
 
 
+class _DeadlineInput(RawIOBase):
+    def __init__(self, raw, connection, server):
+        self.raw = raw
+        self.connection = connection
+        self.server = server
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self.server.remaining()
+        if remaining <= 0:
+            raise TimeoutError("Collection expired")
+        # BufferedReader may make several raw reads for one readline() or read().
+        self.connection.settimeout(min(3.0, remaining))
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
 class _Receipt(BaseHTTPRequestHandler):
+    rbufsize = 0
+
+    def setup(self):
+        super().setup()
+        self.rfile = BufferedReader(_DeadlineInput(self.rfile, self.connection, self.server))
+
     def log_message(self,*args):
         pass
 
@@ -97,7 +131,14 @@ class _Receipt(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy","frame-ancestors 'none'")
         self.send_header("Content-Length",str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.connection.settimeout(min(3.0, max(.001, self.server.remaining())))
+            self.wfile.write(body)
+
+    def end_headers(self):
+        # Give an expired request one short best-effort write for its status.
+        self.connection.settimeout(min(3.0, max(.001, self.server.remaining())))
+        super().end_headers()
 
     def do_GET(self):
         if not self._valid():
@@ -106,12 +147,8 @@ class _Receipt(BaseHTTPRequestHandler):
             return self.reply(408)
         self.reply(200,self.server.reader,"text/html")
 
-    def _remaining(self):
-        return None if self.server.deadline is None else self.server.deadline-monotonic()
-
     def _expired(self):
-        remaining=self._remaining()
-        return remaining is not None and remaining<=0
+        return self.server.remaining() <= 0
 
     def do_POST(self):
         if (not self._valid() or self.headers.get_all("Origin")!=["http://"+self.server.host]
@@ -121,15 +158,12 @@ class _Receipt(BaseHTTPRequestHandler):
         try:
             size=int(self.headers["Content-length"])
             require(0<size<=(262144 if self.server.check_session else 65536),"Bad length")
-            remaining=self._remaining()
-            if remaining is not None:
-                if remaining<=0:
-                    return self.reply(408)
-                self.connection.settimeout(max(.001,min(3.,remaining)))
+            if self._expired():
+                raise TimeoutError
             raw=self.rfile.read(size)
             require(len(raw)==size,"Incomplete body")
             if self._expired():
-                return self.reply(408)
+                raise TimeoutError
             session=decode(raw)
             require(session["origin"]==self.server.origin,"Mixing browser rehearsals and reader observations")
             if self.server.check_session is None:
@@ -138,21 +172,22 @@ class _Receipt(BaseHTTPRequestHandler):
             else:
                 count=self.server.check_session(self.server.plan,session)
             if self._expired():
-                return self.reply(408)
+                raise TimeoutError
         except TimeoutError:
             return self.reply(408)
         except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
             return self.reply(422)
         try:
-            _write(self.server.target,_bytes(session))
+            with TemporaryDirectory(dir=self.server.target.parent, prefix=".receipt-") as scratch:
+                staged = Path(scratch) / "receipt.json"
+                _write(staged, _bytes(session))
+                if self._expired():
+                    raise TimeoutError
+                os.link(staged, self.server.target)
+        except TimeoutError:
+            return self.reply(408)
         except OSError:
             return self.reply(409)
-        if self._expired():
-            try:
-                self.server.target.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return self.reply(408)
         self.server.saved={"status":"saved","exposed":count,"id":digest(session)[:12]}
         self.reply(200,_bytes(self.server.saved))
 

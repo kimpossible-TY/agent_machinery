@@ -50,6 +50,7 @@ def register(cmd,name):
 # changed after the pilot froze. Pin every other member independently as well.
 PILOT_CODE = "ea00cc5437954c1692d5150495a0e8255fb6aec83d7629dcd09312b271c64e42"
 PILOT_CORE = "af88e50fa8ceae119812b1f04d1d1f260851a4ad3545b9b1dd87cdd8ed1b7a92"
+DEADLINE_CORE = "45f2a1b5c0ae2a8cc35aec9fb0b115fb82d2696ba93101b403535ea57d002f4c"
 BALANCED_CODE = "f6069bf6f540e7321239f75594db2054319818ee54b510433cf60705572f76f7"
 
 
@@ -58,9 +59,9 @@ def protocol(*,pilot=False):
                     HERE.parent/"files.py"])
     members = [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
     scope = {"mode":"natural_reading", "network":"one_explicit_receipt","identification":"no_personal_id"}
-    # Both v0.16 layouts still use the original renderer, scoring and collector.
-    # Changing the outer CLI version must not change sealed pages or evidence.
-    legacy_core = digest([r for r in members if r[0]!="paths/__init__.py"])==PILOT_CORE
+    # The deadline fix only changes transport. These two known builds produce
+    # the same sealed v0.16 pages and use the same evidence and scoring rules.
+    legacy_core = digest([r for r in members if r[0]!="paths/__init__.py"]) in (PILOT_CORE, DEADLINE_CORE)
     if pilot:
         require(legacy_core,"Pilot scoring, display template or collection code changed")
         return {"runner":"0.16.0","code":PILOT_CODE,**scope}

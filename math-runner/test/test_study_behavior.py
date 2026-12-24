@@ -9,8 +9,10 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from socket import create_connection
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -598,6 +600,54 @@ class LocalCommands(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"expired"):
                 collector.collect(plan,reader,dest,1,True)
         self.assertFalse(dest.exists())
+
+    def test_trickling_headers_and_body_cannot_extend_the_collection_window(self):
+        self.prepare()
+        make_server = collector.Collector
+        for phase in ("headers", "body"):
+            with self.subTest(phase=phase):
+                ready, finished = Event(), Event()
+                servers, errors = [], []
+                output = self.home / (phase + ".json")
+
+                def capture_server(*args, **kwargs):
+                    server = make_server(*args, **kwargs)
+                    servers.append(server)
+                    ready.set()
+                    return server
+
+                def collect():
+                    try:
+                        collector.collect(self.plan, self.reader, output, 1, True)
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        finished.set()
+
+                with patch.object(collector, "Collector", side_effect=capture_server), redirect_stderr(StringIO()):
+                    worker = Thread(target=collect, daemon=True)
+                    worker.start()
+                    try:
+                        self.assertTrue(ready.wait(2))
+                        server, = servers
+                        with create_connection(server.server_address, timeout=1) as connection:
+                            headers = (f"POST {server.route} HTTP/1.0\r\nHost: {server.host}\r\n"
+                                       f"Origin: http://{server.host}\r\nContent-Type: application/json\r\n"
+                                       "Content-Length: 1000\r\n")
+                            connection.sendall((headers + ("\r\n" if phase == "body" else "X-Drip: ")).encode())
+                            until = monotonic() + 1.7
+                            while monotonic() < until and not finished.wait(.035):
+                                try:
+                                    connection.sendall(b"x")
+                                except OSError:
+                                    break
+                            self.assertTrue(finished.wait(.1), "The open request extended the deadline")
+                    finally:
+                        worker.join(4)
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], ValueError)
+                self.assertIn("expired", str(errors[0]))
+                self.assertFalse(output.exists())
 
 
 class ConfiguredLinter(unittest.TestCase):

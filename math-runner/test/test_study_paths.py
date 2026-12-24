@@ -497,7 +497,7 @@ class DisplayRevisions(unittest.TestCase):
         self.assertEqual(current["limits"],pilot["limits"])
         with self.assertRaises(ValueError):
             events.validate(current,sample(pilot))
-        with patch.object(paths,"PILOT_CORE","0"*64),self.assertRaises(ValueError):
+        with patch.multiple(paths, PILOT_CORE="0"*64, DEADLINE_CORE="1"*64), self.assertRaises(ValueError):
             paths.materialize(pilot=True)
 
     def test_wrap_only_changes_formula_spacing(self):
