@@ -259,7 +259,8 @@ class Graph:
                     self.edge(legacy_sentences[link["from"]],"contains",eq_at[n["evidence"]["start"]])
         self.counts["sentences"]=len(roles["sentences"])
 
-    def extract(self):
+    def extract(self, syntax=None):
+        """Extract from the pinned tree, retaining the syntax argument for existing callers."""
         from .bindings import annotate
         from .operations import detect
         self.build_math()
