@@ -211,7 +211,7 @@ class MergePolicyGateTest(unittest.TestCase):
         }]}), encoding="utf-8")
 
         changed = collect_changed_paths(self.repo, self.base_sha, candidate, merge=True)
-        default_evidence = [f"reviewed {', '.join(changed)}: verified callers and tests"]
+        default_evidence = [f"{path}: verified callers and tests" for path in changed]
 
         def fake_cli(request, config):
             self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "x")
@@ -320,7 +320,10 @@ class MergePolicyGateTest(unittest.TestCase):
                     " | new entry point imports only the parser | consolidate the old formatters")
         confirmation = "FOLLOW_UP: finder1.2 | checked the parser imports and its transitive dependencies"
         report = dict(verdict="pass", checked_sha=head,
-                      evidence=["modified.py, new.py: checked callers and tests"],
+                      evidence=[
+                          "modified.py: checked callers and tests",
+                          "new.py: verified added entry point and imports",
+                      ],
                       unverified_items=[], findings=[])
 
         def review(location="old.py:1", confirmations=(confirmation,), note=evidence, **override):
@@ -1700,6 +1703,273 @@ class MergePolicyGateTest(unittest.TestCase):
         )
         self.assertEqual(synth["verdict"], "pass", synth)
         self.assertEqual(synth.get("unverified_items", []), [])
+
+    def test_opencode_verdict_order_prefers_later_split_fail_over_earlier_single_pass(self):
+        """Regression for verdict-order: 16 MiB stdout parsing must not pick an earlier single-event pass over a later split fail."""
+        from omb_runner import cli_runner
+        from omb_runner.adapters import CliRequest, get_adapter
+
+        cand = self.commit("src/verdict_order.py", "value = 1\n")
+        early_pass = {
+            "role": "code-reviewer",
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": cand,
+            "evidence": ["src/verdict_order.py: preliminary check"],
+            "unverified_items": [],
+            "next_action": None,
+        }
+        late_fail = {
+            "role": "code-reviewer",
+            "verdict": "fail",
+            "findings": ["BLOCKER [auth]: final check caught missing guard"],
+            "checked_sha": cand,
+            "evidence": ["src/verdict_order.py: verified callers and found missing guard"],
+            "unverified_items": [],
+            "next_action": "Fix the missing auth guard.",
+        }
+        pass_raw = json.dumps(early_pass, ensure_ascii=False)
+        fail_raw = json.dumps(late_fail, ensure_ascii=False)
+        mid = len(fail_raw) // 2
+
+        # (a) Real run_cli subprocess with >64 KiB padding between earlier single-event pass and later split-chunk fail.
+        stream_file = self.state.parent / "opencode-verdict-order.jsonl"
+        lines = [
+            json.dumps({"type": "step_start", "sessionID": "oc-order-1"}),
+            json.dumps({"type": "text", "sessionID": "oc-order-1", "part": {"messageID": "m1", "text": pass_raw}}),
+        ]
+        pad_line = json.dumps({"type": "tool", "sessionID": "oc-order-1", "detail": "x" * 2048})
+        for _ in range(40):  # >80 KiB so 64 KiB tail would drop m1 while 16 MiB keeps both
+            lines.append(pad_line)
+        lines.extend([
+            json.dumps({"type": "text", "sessionID": "oc-order-1", "part": {"messageID": "m2", "text": fail_raw[:mid]}}),
+            json.dumps({"type": "text", "sessionID": "oc-order-1", "part": {"messageID": "m2", "text": fail_raw[mid:]}}),
+            json.dumps({"type": "step_finish", "sessionID": "oc-order-1", "part": {"messageID": "m2", "reason": "stop"}}),
+        ])
+        stream_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        fake_opencode = self.state.parent / "fake-opencode-order"
+        fake_opencode.write_text(
+            f"#!/bin/sh\ncat {str(stream_file)!r}\n",
+            encoding="utf-8",
+        )
+        fake_opencode.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state,
+            db_path=self.state / "runner.sqlite3",
+            opencode_bin=str(fake_opencode),
+            block_on_critical_memory_pressure=False,
+        )
+        req = CliRequest(
+            run_id="run-verdict-order",
+            step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo),
+            executor="opencode",
+            model="provider/model",
+            effort="high",
+            prompt="verify verdict order",
+            read_only=True,
+            result_kind="verifier",
+            timeout_sec=30,
+        )
+        res = cli_runner.run_cli(req, cfg)
+        self.assertEqual(res.status, "ok", res.error_detail)
+        self.assertGreater(Path(res.stdout_log_path).stat().st_size, cli_runner.TAIL_BYTES)
+        self.assertEqual(res.structured_output["verdict"], "fail")
+        self.assertEqual(res.structured_output["findings"], late_fail["findings"])
+
+        oc = get_adapter("opencode")
+        # (b) Earlier split-chunk pass followed by later single-event fail -> fail wins.
+        p_mid = len(pass_raw) // 2
+        stream_b = "\n".join([
+            json.dumps({"type": "text", "part": {"messageID": "m1", "text": pass_raw[:p_mid]}}),
+            json.dumps({"type": "text", "part": {"messageID": "m1", "text": pass_raw[p_mid:]}}),
+            json.dumps({"type": "text", "part": {"messageID": "m2", "text": fail_raw}}),
+        ])
+        _, parsed_b = oc.parse_output(req, stream_b, None)
+        self.assertEqual(parsed_b["verdict"], "fail")
+
+        # (c) Missing messageID (_default) with earlier single-event pass + later split fail -> fail wins.
+        stream_c = "\n".join([
+            json.dumps({"type": "text", "part": {"text": pass_raw}}),
+            json.dumps({"type": "text", "part": {"text": "\n" + fail_raw[:mid]}}),
+            json.dumps({"type": "text", "part": {"text": fail_raw[mid:]}}),
+        ])
+        _, parsed_c = oc.parse_output(req, stream_c, None)
+        self.assertEqual(parsed_c["verdict"], "fail")
+
+        # (d) Interleaved trailing prose on m1 after m2's fail must not resurrect m1's earlier pass.
+        stream_d = "\n".join([
+            json.dumps({"type": "text", "part": {"messageID": "m1", "text": pass_raw}}),
+            json.dumps({"type": "text", "part": {"messageID": "m2", "text": fail_raw}}),
+            json.dumps({"type": "text", "part": {"messageID": "m1", "text": " Done."}}),
+        ])
+        _, parsed_d = oc.parse_output(req, stream_d, None)
+        self.assertEqual(parsed_d["verdict"], "fail")
+
+    def test_file_evidence_requires_per_file_entry_not_bundled_or_out_of_scope(self):
+        """Regression for file-evidence: a single evidence item cannot credit multiple changed files."""
+        self.commit("src/first.py", "a = 1\n")
+        base = self.commit("src/second.py", "b = 1\n")
+        self.base_sha = base
+        self.commit("src/first.py", "a = 2\n")
+        cand = self.commit("src/second.py", "b = 2\n")
+
+        cases = [
+            (
+                ["src/first.py의 호출부를 확인했고 src/second.py는 검토 범위 밖이라 미확인"],
+                ["src/second.py"],
+            ),
+            (
+                ["src/first.py, src/second.py: verified callers and unit tests"],
+                ["src/first.py", "src/second.py"],
+            ),
+            (
+                ["Reviewed src/first.py and src/second.py thoroughly for regressions"],
+                ["src/first.py", "src/second.py"],
+            ),
+            (
+                ["src/first.py: verified callers; src/second.py is out of scope"],
+                ["src/second.py"],
+            ),
+        ]
+        for bad_ev, expected_missing in cases:
+            with self.subTest(evidence=bad_ev):
+                f1 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(bad_ev), "unverified_items": []}
+                f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(bad_ev), "unverified_items": []}
+                synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(bad_ev), "unverified_items": []}
+                enforce_merge_findings(self.repo, base, cand, {"finder1": f1, "finder2": f2}, synth)
+                self.assertEqual(synth["verdict"], "fail", synth)
+                for path in expected_missing:
+                    self.assertIn(f"finder1: missing grounded evidence for {path}", synth.get("unverified_items", []))
+
+        # Legitimate per-file entries where the first file cross-references the second file must pass.
+        cross_ref_good = [
+            "src/first.py: verified caller handoff to src/second.py and error path",
+            "src/second.py: verified callee schema validation and unit tests",
+        ]
+        f1 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(cross_ref_good), "unverified_items": []}
+        f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(cross_ref_good), "unverified_items": []}
+        synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(cross_ref_good), "unverified_items": []}
+        enforce_merge_findings(self.repo, base, cand, {"finder1": f1, "finder2": f2}, synth)
+        self.assertEqual(synth["verdict"], "pass", synth)
+        self.assertEqual(synth.get("unverified_items", []), [])
+
+    def test_stale_finder_preserves_original_findings_and_submitted_sha(self):
+        """Regression for finder-audit: stale Finder findings keep original severity and submitted SHA in audit trail."""
+        base = self.base_sha
+        cand = self.commit("src/audit.py", "value = 1\n")
+        wrong_sha = "0" * 40
+        good_ev = ["src/audit.py: verified callers and unit tests"]
+
+        stale_f1 = {
+            "verdict": "fail",
+            "checked_sha": wrong_sha,
+            "findings": [
+                "BLOCKER [auth]: missing signature verification on src/audit.py:1",
+                "SHOULD_FIX [io]: unclosed handle in helper",
+                "NIT: minor spacing nit",
+            ],
+            "evidence": list(good_ev),
+            "unverified_items": ["stale caller check"],
+        }
+        good_f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(good_ev), "unverified_items": []}
+        synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": list(good_ev), "unverified_items": []}
+        enforce_merge_findings(self.repo, base, cand, {"finder1": stale_f1, "finder2": good_f2}, synth)
+        self.assertEqual(synth["verdict"], "fail")
+        self.assertIn(f"BLOCKER: finder1: missing or stale review (checked_sha={wrong_sha}, expected={cand})", synth["findings"])
+        self.assertIn(
+            f"BLOCKER [auth]: missing signature verification on src/audit.py:1 (from finder1, checked_sha={wrong_sha})",
+            synth["findings"],
+        )
+        self.assertIn(
+            f"SHOULD_FIX [io]: unclosed handle in helper (from finder1, checked_sha={wrong_sha})",
+            synth["findings"],
+        )
+        self.assertFalse(any("NIT: minor spacing nit" in f for f in synth["findings"]))
+        self.assertIn("stale caller check", synth.get("unverified_items", []))
+
+        # Incomplete/exhausted path helper also preserves submitted SHA on stale Finder findings.
+        from omb_runner.verifiers.merge_findings import collect_blocking_findings
+
+        incomplete_preserved = collect_blocking_findings({"finder1": stale_f1}, expected_sha=cand)
+        self.assertIn(
+            f"BLOCKER [auth]: missing signature verification on src/audit.py:1 (from finder1, checked_sha={wrong_sha})",
+            incomplete_preserved,
+        )
+        self.assertIn(
+            f"SHOULD_FIX [io]: unclosed handle in helper (from finder1, checked_sha={wrong_sha})",
+            incomplete_preserved,
+        )
+
+        # End-to-end merge review persists stale Finder original severity + SHA in report and gate_summary.
+        cand2 = self.commit("src/audit.py", "value = 2\n")
+
+        def resp(step):
+            if step == "finder1":
+                return {
+                    "verdict": "fail",
+                    "checked_sha": wrong_sha,
+                    "findings": ["SHOULD_FIX [audit]: preserved defect from stale sha"],
+                    "evidence": list(good_ev),
+                }
+            return {"verdict": "pass", "findings": [], "evidence": list(good_ev)}
+
+        code, result = self.run_deep_review(cand2, resp, check_reuse=False)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        findings = result["verification_results"]["code-reviewer"]["findings"]
+        self.assertIn(
+            f"SHOULD_FIX [audit]: preserved defect from stale sha (from finder1, checked_sha={wrong_sha})",
+            findings,
+        )
+        gate_findings = result["gate_summary"]["failures"][0]["findings"]
+        self.assertIn(
+            f"SHOULD_FIX [audit]: preserved defect from stale sha (from finder1, checked_sha={wrong_sha})",
+            gate_findings,
+        )
+        report_md = (self.state / "runs" / result["run_id"] / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+        self.assertIn(f"SHOULD_FIX [audit]: preserved defect from stale sha (from finder1, checked_sha={wrong_sha})", report_md)
+
+    def test_optional_jscpd_unpaired_utf16_surrogate_degrades_without_aborting_review(self):
+        """Regression for optional-jscpd: JSON-escaped lone UTF-16 surrogates in jscpd report must not crash review."""
+        from omb_runner.verifiers.code_review import _truncate_utf8
+
+        cand = self.commit("src/surrogate_test.py", "x = 1\n")
+        fake_jscpd = self.state.parent / "fake-jscpd-surrogate"
+        fake_jscpd.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'jscpd-report.json').write_text("
+            "'{\"statistics\": {\"total\": {\"note\": \"\\\\ud800bad\"}}, \"duplicates\": []}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        fake_jscpd.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state,
+            db_path=self.state / "runner.sqlite3",
+            jscpd_bin=str(fake_jscpd),
+            block_on_critical_memory_pressure=False,
+        )
+        run = {"run_id": "run-jscpd-surrogate", "repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": cand, "context": {}}
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": True, "review_base": self.base_sha}
+        run_dir = self.state / "runs" / run["run_id"]
+        bundle = verifiers.common._capture_diff_bundle(cfg, run, spec, run_dir, merge=True)
+        self.assertEqual(bundle["jscpd_note"], "optional jscpd skipped (invalid_report_json)")
+        self.assertIsNotNone(bundle["jscpd_summary"])
+        bundle["jscpd_summary"].encode("utf-8")
+
+        # Defensive _truncate_utf8 check with raw lone surrogate.
+        safe, clipped = _truncate_utf8("\ud800abc", 64)
+        self.assertFalse(clipped)
+        safe.encode("utf-8")
+
+        # End-to-end review continues cleanly and passes even with surrogate-producing jscpd.
+        with patch.object(RunnerConfig, "from_env", return_value=cfg):
+            code, result = self.run_deep_review(cand, check_reuse=False)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
 
 
 if __name__ == "__main__":

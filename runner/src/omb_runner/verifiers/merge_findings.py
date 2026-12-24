@@ -9,7 +9,7 @@ from .common import collect_changed_paths
 MERGE_FINDINGS_VERSION = 2
 
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
-checked_sha는 후보 전체 SHA, evidence에는 changed_files의 모든 변경 파일 경로(상대경로) 각각을 공백·문장부호·백틱으로 구분해 적고 실제 확인한 호출·검증 근거를 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
+checked_sha는 후보 전체 SHA, evidence에는 changed_files의 각 변경 파일마다 별도 항목으로 해당 상대경로를 공백·문장부호·백틱으로 구분해 적고 실제 확인한 호출·검증 근거를 기록한다(한 항목당 최대 1개 변경 파일만 인정; 여러 변경 파일 경로를 함께 언급하면 항목 맨 앞의 대상 파일만 인정, 경로 제외 설명 10자 이상·서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
@@ -90,6 +90,10 @@ _SPACED_LEFT = re.escape(_LEAD_WRAPPERS)
 _SPACED_RIGHT = re.escape(_TRAIL_CHARS)
 
 
+_LEADING_BULLET = re.compile(r"^\s*(?:[-•*]|\d+[.)])?\s*[`\"'([{<「『（【]*$")
+_SUBJECT_SEPARATORS = (":", "：", "|", "—", "–", "- ")
+
+
 def _match_target_path(candidate: str, target_paths: set[str]) -> str | None:
     if not candidate:
         return None
@@ -101,24 +105,25 @@ def _match_target_path(candidate: str, target_paths: set[str]) -> str | None:
     return None
 
 
-def _match_token_path(token: str, target_paths: set[str]) -> str | None:
+def _match_token_path_span(token: str, target_paths: set[str]) -> tuple[int, int, str] | None:
     matched = _match_target_path(token, target_paths)
     if matched is not None:
-        return matched
-    cur = token
-    while cur:
-        nxt = cur.lstrip(_LEAD_WRAPPERS)
-        if nxt != cur:
-            cur = nxt
-            matched = _match_target_path(cur, target_paths)
+        return 0, len(token), matched
+    left = 0
+    right = len(token)
+    while left < right:
+        if token[left] in _LEAD_WRAPPERS:
+            while left < right and token[left] in _LEAD_WRAPPERS:
+                left += 1
+            matched = _match_target_path(token[left:right], target_paths)
             if matched is not None:
-                return matched
+                return left, right, matched
             continue
-        if cur[-1] in _TRAIL_CHARS:
-            cur = cur[:-1]
-            matched = _match_target_path(cur, target_paths)
+        if token[right - 1] in _TRAIL_CHARS:
+            right -= 1
+            matched = _match_target_path(token[left:right], target_paths)
             if matched is not None:
-                return matched
+                return left, right, matched
             continue
         break
     return None
@@ -143,8 +148,8 @@ def _extract_cited_paths(
     ev: str,
     target_paths: set[str],
     spaced_matchers: list[tuple[str, re.Pattern[str]]],
-) -> tuple[set[str], str]:
-    matched: set[str] = set()
+) -> tuple[list[tuple[int, int, str]], str]:
+    spans: list[tuple[int, int, str]] = []
     buf = list(ev)
 
     def _blank(start: int, end: int) -> None:
@@ -155,25 +160,58 @@ def _extract_cited_paths(
         inner = match.group(1) or match.group(2) or match.group(3) or ""
         hit = _match_target_path(inner, target_paths)
         if hit is not None:
-            matched.add(hit)
+            spans.append((match.start(), match.end(), hit))
             _blank(match.start(), match.end())
 
     if spaced_matchers:
         cur = "".join(buf)
         for path, pattern in spaced_matchers:
             for match in pattern.finditer(cur):
-                matched.add(path)
+                spans.append((match.start(), match.end(), path))
                 _blank(match.start(), match.end())
             cur = "".join(buf)
 
     cur = "".join(buf)
     for match in re.finditer(r"\S+", cur):
-        hit = _match_token_path(match.group(0), target_paths)
+        hit = _match_token_path_span(match.group(0), target_paths)
         if hit is not None:
-            matched.add(hit)
-            _blank(match.start(), match.end())
+            rel_start, rel_end, path = hit
+            abs_start = match.start() + rel_start
+            abs_end = match.start() + rel_end
+            spans.append((abs_start, abs_end, path))
+            _blank(abs_start, abs_end)
 
-    return matched, "".join(buf)
+    spans.sort(key=lambda item: item[0])
+    return spans, "".join(buf)
+
+
+def _covered_path_for_entry(
+    ev: str,
+    spans: list[tuple[int, int, str]],
+    remainder: str,
+) -> str | None:
+    """Credit at most one changed path per evidence entry with grounded explanation."""
+    if not spans or not _explanation(remainder):
+        return None
+    unique_paths = {path for _, _, path in spans}
+    if len(unique_paths) == 1:
+        return spans[0][2]
+    first_start, first_end, first_path = spans[0]
+    if not _LEADING_BULLET.fullmatch(ev[:first_start]):
+        return None
+    next_other_start = next(start for start, _, path in spans if path != first_path)
+    between_chars = list(ev[first_end:next_other_start])
+    for start, end, path in spans[1:]:
+        if start >= next_other_start:
+            break
+        if path == first_path:
+            for idx in range(max(0, start - first_end), min(len(between_chars), end - first_end)):
+                between_chars[idx] = " "
+    between = "".join(between_chars)
+    after_wrappers = between.lstrip(" `\"')]}」』）】")
+    if after_wrappers.startswith(_SUBJECT_SEPARATORS) or _explanation(between):
+        return first_path
+    return None
 
 
 def _missing_evidence_paths(
@@ -191,13 +229,30 @@ def _missing_evidence_paths(
     for ev in evidence_items:
         if not isinstance(ev, str) or not ev.strip():
             continue
-        matched_paths, remainder = _extract_cited_paths(ev, target_paths, spaced_matchers)
-        if matched_paths and _explanation(remainder):
-            covered.update(matched_paths)
+        spans, remainder = _extract_cited_paths(ev, target_paths, spaced_matchers)
+        hit = _covered_path_for_entry(ev, spans, remainder)
+        if hit is not None:
+            covered.add(hit)
     return sorted(path for path in target_paths if path not in covered)
 
 
-def collect_blocking_findings(finders: dict) -> list[str]:
+def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | None:
+    if isinstance(item, str):
+        text = item.strip()
+        if not text:
+            return None
+        single_line = text.splitlines() == [text]
+        if single_line and text.startswith("NIT:") and text[4:].strip() and not _NESTED_LEVEL.search(text[4:]):
+            return None
+        if single_line and text.startswith("FOLLOW_UP: ") and not _NESTED_LEVEL.search(text.removeprefix("FOLLOW_UP: ")):
+            return None
+        if single_line and _BLOCKING_PREFIX.match(text):
+            return f"{text} (from {role}, checked_sha={sha_label})"
+        return f"BLOCKER: {role}.{index} (checked_sha={sha_label}): {text}"
+    return f"BLOCKER: {role}.{index} (checked_sha={sha_label}): {item}"
+
+
+def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None) -> list[str]:
     """Return deduplicated non-advisory findings from completed Finders in original severity."""
     preserved: list[str] = []
     seen: set[str] = set()
@@ -205,7 +260,17 @@ def collect_blocking_findings(finders: dict) -> list[str]:
         result = finders.get(role) if isinstance(finders, dict) else None
         if not isinstance(result, dict):
             continue
-        for item in result.get("findings") or []:
+        stale = expected_sha is not None and result.get("checked_sha") != expected_sha
+        raw_sha = result.get("checked_sha")
+        sha_label = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing"
+        for index, item in enumerate(result.get("findings") or [], 1):
+            if stale:
+                entry = _format_stale_finding(role, index, item, sha_label)
+                if not entry or entry in seen:
+                    continue
+                seen.add(entry)
+                preserved.append(entry)
+                continue
             if not isinstance(item, str):
                 continue
             text = item.strip()
@@ -270,10 +335,21 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
             added_keys.add(key)
 
     for role, result in (("finder1", finders.get("finder1")), ("finder2", finders.get("finder2")), ("synth", synth)):
-        if not result or result.get("checked_sha") != head:
-            msg = f"{role}: missing or stale review"
+        if not isinstance(result, dict) or not result or result.get("checked_sha") != head:
+            if isinstance(result, dict) and result:
+                raw_sha = result.get("checked_sha")
+                sha_label = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing"
+                msg = f"{role}: missing or stale review (checked_sha={sha_label}, expected={head})"
+            else:
+                sha_label = None
+                msg = f"{role}: missing or stale review"
             errors.append(msg)
             _preserve(f"BLOCKER: {msg}")
+            if role != "synth" and isinstance(result, dict) and sha_label is not None:
+                for index, item in enumerate(result.get("findings") or [], 1):
+                    formatted = _format_stale_finding(role, index, item, sha_label)
+                    if formatted is not None:
+                        _preserve(formatted)
             continue
         role_had_blocking_finding = False
         for index, item in enumerate(result.get("findings") or [], 1):

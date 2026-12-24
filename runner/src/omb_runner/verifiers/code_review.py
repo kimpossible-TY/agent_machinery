@@ -39,9 +39,9 @@ def _pkg():
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
-    encoded = text.encode("utf-8")
+    encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
-        return text, False
+        return encoded.decode("utf-8"), False
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
@@ -235,7 +235,7 @@ def _record_incomplete_deep_review(
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
-    preserved = collect_blocking_findings(finders_done)
+    preserved = collect_blocking_findings(finders_done, expected_sha=run["current_sha"])
     combined_findings = [*failure_reasons, *preserved]
     unverified_items = list(failed_unverified)
     for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
@@ -419,25 +419,21 @@ def _run_code_review_deep(
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
     log_dir = run_dir / "logs"
-    if changed_files_path is None:
-        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        changed_files_path = (
-            log_dir / _merge_artifact_filename("merge-review-changed-files", effective_base_sha, run["current_sha"], "json")
-            if merge else log_dir / "code-review-changed-files.json"
-        )
-        _write_text_atomic(changed_files_path, json.dumps(changed_files, ensure_ascii=False, indent=2) + "\n")
-    if diff_stat_path is None:
-        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        diff_stat_path = (
-            log_dir / _merge_artifact_filename("merge-review-diff-stat", effective_base_sha, run["current_sha"], "txt")
-            if merge else log_dir / "code-review-diff-stat.txt"
-        )
-        _write_text_atomic(diff_stat_path, diff_stat + "\n")
+
     def _artifact_path(prefix: str, ext: str) -> Path:
         return (
             log_dir / _merge_artifact_filename(f"merge-review-{prefix}", effective_base_sha, run["current_sha"], ext)
             if merge else log_dir / f"code-review-{prefix}.{ext}"
         )
+
+    if changed_files_path is None:
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        changed_files_path = _artifact_path("changed-files", "json")
+        _write_text_atomic(changed_files_path, json.dumps(changed_files, ensure_ascii=False, indent=2) + "\n")
+    if diff_stat_path is None:
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        diff_stat_path = _artifact_path("diff-stat", "txt")
+        _write_text_atomic(diff_stat_path, diff_stat + "\n")
 
     task_snapshot_path = _artifact_path("task", "json")
     task_full_json = json.dumps(

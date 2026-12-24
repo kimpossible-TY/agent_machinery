@@ -10,7 +10,6 @@ from .base import (
     CliRequest,
     extract_session_id_from_obj,
     looks_like_expected_result,
-    try_decode_json_dict,
 )
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -235,6 +234,33 @@ def _build_mcp_disable_env(repo_root: str) -> tuple[tuple[str, str], ...]:
     return _build_runtime_env(repo_root)
 
 
+def _extract_last_expected_result_with_end(value, result_kind: str) -> tuple[dict | None, int]:
+    """Return the last valid expected JSON dict in value along with its end offset."""
+    if isinstance(value, dict):
+        return (value, 0) if looks_like_expected_result(value, result_kind) else (None, -1)
+    if not isinstance(value, str) or not value:
+        return None, -1
+    decoder = json.JSONDecoder()
+    last_match: dict | None = None
+    last_end = -1
+    pos = 0
+    length = len(value)
+    while pos < length:
+        brace = value.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(value, brace)
+        except ValueError:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict) and looks_like_expected_result(obj, result_kind):
+            last_match = obj
+            last_end = end
+        pos = end
+    return last_match, last_end
+
+
 class OpencodeAdapter:
     name = "opencode"
 
@@ -289,31 +315,48 @@ class OpencodeAdapter:
                     if isinstance(obj, dict):
                         objs.append(obj)
 
-        text_by_msg: dict[str, list[str]] = {}
-        for obj in objs:
+        structured = None
+        structured_pos = -1
+        text_by_msg: dict[str, list[tuple[int, str]]] = {}
+        for idx, obj in enumerate(objs):
             sid = extract_session_id_from_obj(obj)
             if sid:
                 session_id = sid
             if looks_like_expected_result(obj, req.result_kind):
                 structured = obj
+                structured_pos = idx
                 continue
             part = obj.get("part")
             if isinstance(part, dict):
                 ptext = part.get("text")
                 if isinstance(ptext, str):
                     mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    text_by_msg.setdefault(mid, []).append(ptext)
-                candidate = try_decode_json_dict(ptext)
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
+                    text_by_msg.setdefault(mid, []).append((idx, ptext))
+                candidate, _ = _extract_last_expected_result_with_end(ptext, req.result_kind)
+                if candidate is not None:
                     structured = candidate
+                    structured_pos = idx
             for key in ("structured_output", "text", "content", "message", "result"):
-                candidate = try_decode_json_dict(obj.get(key))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
+                candidate, _ = _extract_last_expected_result_with_end(obj.get(key), req.result_kind)
+                if candidate is not None:
                     structured = candidate
+                    structured_pos = idx
 
-        if structured is None:
-            for chunks in text_by_msg.values():
-                candidate = try_decode_json_dict("".join(chunks))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
+        for entries in text_by_msg.values():
+            if not entries or entries[-1][0] < structured_pos:
+                continue
+            joined = "".join(chunk for _, chunk in entries)
+            candidate, end_offset = _extract_last_expected_result_with_end(joined, req.result_kind)
+            if candidate is None or end_offset <= 0:
+                continue
+            acc = 0
+            cand_pos = entries[-1][0]
+            for ev_idx, chunk in entries:
+                acc += len(chunk)
+                if end_offset <= acc:
+                    cand_pos = ev_idx
+                    break
+            if cand_pos > structured_pos:
+                structured = candidate
+                structured_pos = cand_pos
         return session_id, structured
