@@ -79,7 +79,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
     study.register(sub)
-    personalize.register(sub)
+    personalize.register(sub, _add_shared_state_flags)
 
     review = sub.add_parser("review", help="Preview math advice or evaluate explicitly. See review --help.")
     review.review_prefix = ()

@@ -1,13 +1,13 @@
 """Opt-in local preparation for a reviewed, single-target math-runner run."""
 from __future__ import annotations
 
-import argparse
 from contextlib import closing
 from pathlib import Path
 
 
-def register(sub):
+def register(sub, add_shared_state_flags):
     group = sub.add_parser("personalize", help="Prepare and verify local native Typst alternatives.")
+    add_shared_state_flags(group)
     commands = group.add_subparsers(dest="personal_command", required=True)
     plan = commands.add_parser("plan", help="Compare one premise and its use without changing the target.")
     plan.add_argument("file", type=Path)
@@ -41,8 +41,7 @@ def register(sub):
     recover = commands.add_parser("recover", help="Roll back an interrupted personalized installation.")
     recover.add_argument("--run-id", required=True)
     recover.add_argument("--authorize", action="store_true", required=True)
-    recover.add_argument("--db", default=argparse.SUPPRESS)
-    recover.add_argument("--state-dir", default=argparse.SUPPRESS)
+    add_shared_state_flags(recover)
     for cmd in (verify, explain, recover):
         cmd.add_argument("--expect-decision-sha256", required=True)
     for cmd in (plan, decide, verify, explain, recover):

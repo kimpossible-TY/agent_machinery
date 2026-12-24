@@ -112,7 +112,8 @@ def _statement_matches(card: TheoremCard, statement: tuple[int, str] | None) -> 
     return statement is not None and statement[1].split() == card.statement.split()
 
 
-def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCard]:
+def load_cards(root: Path, *, candidate: bytes | None = None,
+               source_reader: Callable[[Path], bytes] | None = None) -> list[TheoremCard]:
     root = root.resolve()
     path = root / WIKI_PATH
     data = read_project_wiki(root) if candidate is None else candidate
@@ -123,7 +124,8 @@ def load_cards(root: Path, *, candidate: bytes | None = None) -> list[TheoremCar
     for card in cards:
         source = _source_path(root, card)
         if source not in sources:
-            text = read_project_file(root, source.relative_to(root)).decode("utf-8")
+            raw = source_reader(source) if source_reader else read_project_file(root, source.relative_to(root))
+            text = raw.decode("utf-8")
             sources[source] = (text, _label_offsets(text))
         text, offsets = sources[source]
         if not _statement_matches(card, _statement_at(text, offsets.get(card.label, []))):

@@ -115,10 +115,11 @@ def inspect(tag, rerender, check_gate):
                 require(all(rebuilt[t]["visual"] == pair[t]["visual"] for t in render.THEMES),
                         "Rerendered text or picture differs")
             for theme, report in pair.items():
-                pdf = directory / (op + "-" + theme + ".pdf")
+                pdf = read(directory / (op + "-" + theme + ".pdf"), render.LIMIT)
+                require(digest(pdf) == report["sha256"], "Changed preview PDF")
                 actual = render.inspect_pdf(pdf)
                 require(report["visual"] == actual and actual["pages"] == 1, "Unexpected page")
-                text = subprocess.check_output(["pdftotext", "-layout", str(pdf), "-"]).decode()
+                text = subprocess.check_output(["pdftotext", "-layout", "-", "-"], input=pdf, timeout=60).decode()
                 require("�" not in text and "Equation 1" in text and "(1)" in text and "(2)" in text,
                         "Lost references or glyphs")
             data[fam][op] = {"source": digest(raw_variant), "proof": digest(pair)}

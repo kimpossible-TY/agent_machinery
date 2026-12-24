@@ -5,13 +5,11 @@ from difflib import unified_diff
 from pathlib import Path
 
 from .. import __version__
-from ..study import corpus
 from ..study.active import model, plans
 from ..study.corpus.syntax import local_file
 from ..study.corpus.verify import require
-from ..study.files import decode, digest, read
-from ..study.learning import _bytes, _write
-from . import render, scores, source
+from ..study.files import digest, read
+from . import render, scores, source, storage
 
 PLAN = "math-personalize-plan-v1"
 REVIEW = "math-personalize-review-v1"
@@ -19,7 +17,6 @@ DECISION = "math-personalize-decision-v1"
 CHECKS = ("mathematics", "hypotheses", "argument", "references", "light", "dark")
 RULES = {"original": "preserve_baseline", "bridge": "local_transition",
          "recall": "name_object", "cue": "trace_terms"}
-MAX_JSON = 4 << 20
 
 
 def _protocol():
@@ -30,7 +27,7 @@ def _protocol():
 
 
 def _load(path):
-    return decode(read(corpus._directory(path), MAX_JSON))
+    return storage.load_json(storage.state_path(path))
 
 
 def _entrypoint(binding, project):
@@ -45,7 +42,7 @@ def _derive(config, binding, spec, observations, project):
     """Re-evaluate the native source and every declared observation, even on apply."""
     fresh, raw, scope = source.binding(binding["target"], binding["draft"], binding["repo"],
                                        binding["scope_args"])
-    require(_bytes(fresh) == _bytes(binding), "Manuscript, mode, draft or scope changed")
+    require(storage.json_bytes(fresh) == storage.json_bytes(binding), "Manuscript, mode, draft or scope changed")
     require(type(project) is bool, "Invalid preview type")
     if not project:
         render.require_standalone_heading(raw)
@@ -84,7 +81,7 @@ def _template(plan):
 
 
 def create(config, target, draft, repo, scope_args, spec, observations, project, dest):
-    folder = corpus._directory(dest)
+    folder = storage.state_path(dest)
     require(not folder.exists(), "Choose a fresh proposal directory")
     binding, _, _ = source.binding(target, draft, repo, scope_args)
     body, files, _ = _derive(config, binding, spec, observations, project)
@@ -98,9 +95,9 @@ def create(config, target, draft, repo, scope_args, spec, observations, project,
     require(source.binding(target, draft, repo, scope_args)[0] == binding
             and _entrypoint(binding, project) == body["entrypoint_sha256"], "Changed during proofing")
     plan = _seal(body, files, proofs)
-    files["plan.json"] = _bytes(plan)
-    files["review-template.json"] = _bytes(_template(plan))
-    plans.publish(folder, files)
+    files["plan.json"] = storage.json_bytes(plan)
+    files["review-template.json"] = storage.json_bytes(_template(plan))
+    storage.publish(folder, files)
     return {"status": "review_required", "plan": str(folder.resolve()),
             "plan_sha256": plan["fingerprint"], "candidates": list(proofs),
             "compiled_both": [name for name, pair in proofs.items() if render.distinct(pair)],
@@ -109,24 +106,24 @@ def create(config, target, draft, repo, scope_args, spec, observations, project,
 
 
 def restore(config, folder, expected):
-    folder = corpus._directory(folder)
-    plan = decode(local_file(folder, "plan.json", MAX_JSON))
+    folder = storage.state_path(folder)
+    plan = storage.load_json(folder / "plan.json")
     require(plan["fingerprint"] == expected and plan["format"] == PLAN, "Wrong proposal pin")
     body, files, w = _derive(config, plan["binding"], plan["spec"], plan["evidence"]["observations"],
                              plan["project_render"])
     proofs = plan["renderings"]
-    require(_bytes(plan) == _bytes(_seal(body, files, proofs)),
+    require(storage.json_bytes(plan) == storage.json_bytes(_seal(body, files, proofs)),
             "Changed proposal, toolchain, proof or study")
     for filename, expected_data in files.items():
-        require(local_file(folder, filename, MAX_JSON) == expected_data, "Changed Typst source or diff")
+        require(local_file(folder, filename, storage.MAX_JSON) == expected_data, "Changed Typst source or diff")
     for name, pair in proofs.items():
         require(set(pair) == set(render.THEMES), "Missing preview")
         for theme, record in pair.items():
             if record["status"] == "compiled":
                 pdf = local_file(folder, name + "-" + theme + ".pdf", render.LIMIT)
                 require(pdf.startswith(b"%PDF-") and digest(pdf) == record["sha256"], "Changed preview PDF")
-                metrics = render.inspect_pdf(folder / (name + "-" + theme + ".pdf"))
-                require(_bytes(metrics) == _bytes(record["visual"]), "PDF content or theme no longer matches")
+                metrics = render.inspect_pdf(pdf)
+                require(storage.json_bytes(metrics) == storage.json_bytes(record["visual"]), "PDF content or theme no longer matches")
     return plan, files, w
 
 
@@ -188,25 +185,25 @@ def _decision(config, folder, pin, review_path, explicit, rationale):
 
 
 def decide(config, folder, pin, review, explicit, rationale, output):
-    dest = corpus._directory(output)
-    folder = corpus._directory(folder)
-    review = corpus._directory(review)
-    plans.pin(dest, folder)
-    plans.pin(dest, review)
+    dest = storage.state_path(output)
+    folder = storage.state_path(folder)
+    review = storage.state_path(review)
+    storage.pin(dest, folder)
+    storage.pin(dest, review)
     result, _ = _decision(config, folder, pin, review, explicit, rationale)
-    _write(dest, _bytes(result))
+    storage.publish_json(dest, result)
     return {**{k: result[k] for k in ("status", "why", "choice", "can_run", "model", "support", "gates")},
             "decision": str(dest.resolve()), "decision_sha256": result["fingerprint"],
             "source_edited": False, "semantic_calls": 0}
 
 
 def replay(config, path, expected):
-    path = corpus._directory(path)
+    path = storage.state_path(path)
     obj = _load(path)
     require(obj["format"] == DECISION and obj["fingerprint"] == expected, "Wrong decision pin")
-    decision, files = _decision(config, plans.sibling(path, obj["plan"]), obj["plan_sha256"],
-                                plans.sibling(path, obj["review"]), obj["editor_choice"], obj["editor_reason"])
-    require(_bytes(decision) == _bytes(obj), "Decision, review or evidence changed")
+    decision, files = _decision(config, storage.sibling(path, obj["plan"]), obj["plan_sha256"],
+                                storage.sibling(path, obj["review"]), obj["editor_choice"], obj["editor_reason"])
+    require(storage.json_bytes(decision) == storage.json_bytes(obj), "Decision, review or evidence changed")
     selected = files.get(str(obj["choice"]) + ".typ")
     return decision, selected
 
@@ -221,18 +218,18 @@ def guarded(function, *args, **kwargs):
 
 def recheck_inputs(path, pin):
     """The target now contains the candidate. Recheck the retained evidence separately."""
-    path = corpus._directory(path)
+    path = storage.state_path(path)
     decision = _load(path)
     require(decision.pop("fingerprint") == digest(decision) == pin, "Changed decision during verification")
-    folder = plans.sibling(path, decision["plan"])
-    plan = decode(local_file(folder, "plan.json", MAX_JSON))
+    folder = storage.sibling(path, decision["plan"])
+    plan = storage.load_json(folder / "plan.json")
     require(plan.pop("fingerprint") == digest(plan) == decision["plan_sha256"]
-            and _bytes(plan["protocol"]) == _bytes(_protocol()), "Proposal changed during verification")
-    review = _load(plans.sibling(path, decision["review"]))
+            and storage.json_bytes(plan["protocol"]) == storage.json_bytes(_protocol()), "Proposal changed during verification")
+    review = _load(storage.sibling(path, decision["review"]))
     require(digest(review) == decision["review_sha256"], "Changed review during verification")
     for name, row in plan["candidates"].items():
         for ext, sha in ((".typ", row["sha256"]), (".diff", row["diff_sha256"])):
-            require(digest(local_file(folder, name + ext, MAX_JSON)) == sha, "Changed candidate")
+            require(digest(local_file(folder, name + ext, storage.MAX_JSON)) == sha, "Changed candidate")
         for theme, result in plan["renderings"][name].items():
             if result["status"] == "compiled":
                 require(digest(local_file(folder, name + "-" + theme + ".pdf", render.LIMIT)) == result["sha256"],
@@ -242,4 +239,4 @@ def recheck_inputs(path, pin):
     if b["draft"]:
         require(source.snapshot(Path(b["draft"]))[0] == b["original"], "Starting draft changed")
     _, evidence = scores.transport(plan["evidence"]["observations"], plan["spec"]["family"])
-    require(_bytes(evidence) == _bytes(plan["evidence"]), "Changed study evidence")
+    require(storage.json_bytes(evidence) == storage.json_bytes(plan["evidence"]), "Changed study evidence")

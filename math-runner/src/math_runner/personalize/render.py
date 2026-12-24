@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from ..study import measure
 from ..study.corpus.verify import require
 from ..study.files import digest, read
-from ..study.learning import _write
+from . import storage
 
 THEMES = ("light", "dark")
 LIMIT = 40 << 20
@@ -42,7 +42,7 @@ def standalone_book():
     """Use the ordinary two-theme document renderer on the unmodified input."""
     with TemporaryDirectory(prefix="math-personalized-book-") as tmp:
         root = Path(tmp).resolve()
-        _write(root / "main.typ", HEADER + b'#include "chapter.typ"\n')
+        storage.write(root / "main.typ", HEADER + b'#include "chapter.typ"\n')
         yield root, "chapter.typ"
 
 
@@ -61,22 +61,23 @@ def _command(argv, cwd, timeout):
     return "compiled"
 
 
-def inspect_pdf(path):
-    """Compare visible pages and words, independently of PDF metadata."""
-    def capture(*args):
-        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
-        require(proc.returncode == 0 and proc.stdout, "PDF inspection failed")
+def inspect_pdf(pdf):
+    """Compare visible pages and words from the same PDF bytes in every pass."""
+    def capture(limit, *args):
+        proc = subprocess.run(args, input=pdf, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+        require(proc.returncode == 0 and 0 < len(proc.stdout) <= limit, "Invalid PDF inspection output")
         return proc.stdout
     try:
-        pages, layout = measure.parse_pdf_boxes(capture("pdftotext", "-bbox", str(path), "-"))
+        require(isinstance(pdf, bytes) and len(pdf) <= LIMIT and pdf.startswith(b"%PDF-"), "Invalid PDF input")
+        pages, layout = measure.parse_pdf_boxes(capture(32 << 20, "pdftotext", "-bbox", "-", "-"))
         text = ["".join(word for _, word in page) for page in layout]
         require(any(text), "No visible text to verify")
-        # Stream short batches to bound the amount of raster data in memory.
         # RGB pixels keep color-only changes visible in the comparison digest.
         hashes = []
         for first in range(1, len(pages) + 1, 12):
-            raster = capture("pdftoppm", "-scale-to", "480", "-f", str(first),
-                             "-l", str(min(len(pages), first + 11)), str(path))
+            last = min(len(pages), first + 11)
+            limit = (last - first + 1) * (480 * 480 * 3 + 128)
+            raster = capture(limit, "pdftoppm", "-scale-to", "480", "-f", str(first), "-l", str(last), "-")
             require(raster.startswith(b"P6"), "Unreadable raster")
             hashes.append(digest(raster))
         return {"pages": len(pages), "text_sha256": digest(text),
@@ -106,7 +107,7 @@ def compile_pair(config, binding, raw, project, parent):
             rel = Path(binding["target"]).relative_to(root)
             require((root / "main.typ").is_file() and rel != Path("main.typ"),
                     "--project-render needs a section in a Typst book with main.typ")
-            _write(source, raw)
+            storage.write(source, raw)
             status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
                                "--repo-root", str(root), "--replace-in-repo", str(rel),
                                "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
@@ -115,7 +116,7 @@ def compile_pair(config, binding, raw, project, parent):
         else:
             # An isolated proof has no project dependencies or package imports.
             # The planner checks the parsed syntax for imports before rendering.
-            _write(source, HEADER + raw)
+            storage.write(source, HEADER + raw)
         for theme, dest in paths.items():
             if not project:
                 status = _command(["typst", "compile", "--creation-timestamp", "1735689600",
@@ -126,7 +127,7 @@ def compile_pair(config, binding, raw, project, parent):
                 pdf = read(dest, LIMIT) if dest.is_file() else b""
                 if pdf.startswith(b"%PDF-"):
                     try:
-                        result["visual"] = inspect_pdf(dest)
+                        result["visual"] = inspect_pdf(pdf)
                     except ValueError:
                         result["status"] = "visual_unverified"
                     else:

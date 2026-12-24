@@ -5,10 +5,10 @@ from collections import Counter
 from pathlib import Path
 import re
 
-from ..study import corpus
 from ..study.active import local, model, trials
 from ..study.corpus.verify import require
 from ..study.files import digest
+from . import storage
 
 
 def transport(observations, family):
@@ -22,7 +22,7 @@ def transport(observations, family):
     w, counts, totals = model.PRIOR, Counter(), Counter()
     partial = excluded = 0
     for path, pin in observations:
-        path = corpus._directory(Path(path)).resolve()
+        path = storage.state_path(Path(path)).resolve()
         ctx, data = trials.replay(path, pin, trials.UPDATE, "reader")
         _, plan, review = ctx
         groups = trials.groups(plan, review)

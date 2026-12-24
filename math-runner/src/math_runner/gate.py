@@ -890,6 +890,7 @@ def run_stage2_section_check(
     glossary: str | None = None,
     lexicon: str | None = None,
     dry_run: bool = False,
+    logical_target: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 2 Stage 1 (`math-agent-linter section-check`)."""
     argv = [
@@ -907,6 +908,8 @@ def run_stage2_section_check(
         argv.extend(["--glossary", glossary])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1069,6 +1072,7 @@ def run_stage3_reader_check(
     lexicon: str | None = None,
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
+    logical_target: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 3 (`math-agent-linter reader-check`); clean skip if 0 proof paragraphs exist."""
     argv = [
@@ -1088,6 +1092,8 @@ def run_stage3_reader_check(
         argv.extend(["--glossary", glossary])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1302,6 +1308,7 @@ def run_stage4_document_check(
     compile_mode: str | None = None,
     lexicon: str | None = None,
     dry_run: bool = False,
+    logical_target: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str | None], bool]:
     """Run Engine 2 Stage 2 (`math-agent-linter document-check --theme both`)."""
     if output_pdf is not None:
@@ -1328,6 +1335,8 @@ def run_stage4_document_check(
         argv.extend(["--compile-mode", compile_mode])
     if lexicon is not None:
         argv.extend(["--lexicon", lexicon])
+    if logical_target is not None:
+        argv.extend(["--logical-target", str(logical_target)])
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1706,6 +1715,7 @@ def _run_subsections_stage2_stage3_parallel(
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
+    logical_target: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
     """Run Stage 2 (`section-check`) and Stage 3 (`reader-check`) concurrently across subsections.
 
@@ -1721,6 +1731,8 @@ def _run_subsections_stage2_stage3_parallel(
     for sid, sub_ls, sub_le, sub_eff_lines, _ in per_sub_meta:
         tasks.append(("section", sid, sub_ls, sub_le, sub_eff_lines))
         tasks.append(("reader", sid, sub_ls, sub_le, sub_eff_lines))
+
+    source_context = {"logical_target": logical_target} if logical_target is not None else {}
 
     def _exec_task(
         kind: str,
@@ -1740,6 +1752,7 @@ def _run_subsections_stage2_stage3_parallel(
                 glossary=glossary,
                 lexicon=lexicon,
                 dry_run=dry_run,
+                **source_context,
             )
         return run_stage3_reader_check(
             config,
@@ -1752,6 +1765,7 @@ def _run_subsections_stage2_stage3_parallel(
             lexicon=lexicon,
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
+            **source_context,
         )
 
     configured_workers = max(1, int(getattr(config, "max_gate_workers", 4) or 1))
@@ -2057,13 +2071,19 @@ def run_gate(
     dry_run: bool = False,
     reports_dir: Path | None = None,
     standalone_themes: bool = False,
+    source_snapshot: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the deterministic 4-stage hard gate and return a structured report."""
-    if not target_file.is_file():
-        raise GateInputError(f"Target Typst file not found: {target_file}")
-    resolved_target = target_file.resolve()
+    gate_input = target_file if source_snapshot is None else source_snapshot
+    if not gate_input.is_file():
+        raise GateInputError(f"Target Typst file not found: {gate_input}")
+    resolved_target = gate_input.resolve()
+    # The personalized transaction supplies a canonical destination for the
+    # report and a separate private manuscript for every check.
+    logical_target = resolved_target if source_snapshot is None else target_file
+    source_context = {"logical_target": logical_target} if source_snapshot is not None else {}
     try:
-        repo_root = infer_repo_root(resolved_target, repo_root_arg)
+        repo_root = infer_repo_root(logical_target, repo_root_arg)
         scope: ResolvedScope = resolve_scope(
             resolved_target,
             lines_arg=lines_arg,
@@ -2134,8 +2154,9 @@ def run_gate(
     compile_result = None
     if check_compile and not (any_s1_failed or any_lex_failed):
         compiled_sha = sha256_file(resolved_target)
+        compile_root = resolved_target.parent if source_snapshot is not None and standalone_themes else repo_root
         compile_defects = run_scoped_compile(
-            config, resolved_target, repo_root, scope, replace_in_repo, compile_mode,
+            config, resolved_target, compile_root, scope, replace_in_repo, compile_mode,
         )
         if sha256_file(resolved_target) != compiled_sha:
             raise GateInputError("Target changed during compile verification.")
@@ -2171,6 +2192,7 @@ def run_gate(
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
             reports_dir=reports_dir,
+            **source_context,
         )
         subsection_results.extend(par_results)
         collected_defects.extend(par_defects)
@@ -2207,11 +2229,11 @@ def run_gate(
             out_pdf_path = Path(output_pdf) if output_pdf else None
             out_dark_path = Path(output_dark_pdf) if output_dark_pdf else None
             # The document linter emits *both* PDFs through its book path.
-            # Keep stage 1, scope and semantics bound to the real target.
+            # Compile and evaluate the same source as the earlier stages.
             project = nullcontext((repo_root, replace_in_repo))
             if standalone_themes:
                 main = repo_root / "main.typ"
-                if replace_in_repo is not None or (main.exists() and resolved_target != main):
+                if replace_in_repo is not None or (main.exists() and logical_target != main):
                     raise GateInputError("Use the existing project's two-theme gate")
                 from .personalize.render import standalone_book
                 project = standalone_book()
@@ -2227,6 +2249,7 @@ def run_gate(
                     compile_mode=compile_mode,
                     lexicon=lexicon,
                     dry_run=dry_run,
+                    **source_context,
                 )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:
@@ -2287,7 +2310,7 @@ def run_gate(
         "schema_version": 1,
         "tool_version": __version__,
         "command": "gate",
-        "target_file": str(resolved_target),
+        "target_file": str(logical_target),
         "repo_root": str(repo_root),
         "scope": scope.to_dict(),
         "passed": overall_passed,
@@ -2308,6 +2331,8 @@ def run_gate(
         (s.line_start, s.line_end) for s in scope.all_subsections if s.subsection_id in scope.subsection_ids
     ]
     report["reader_style"] = reader_policy.scoped(reader_policy.inspect_file(resolved_target, config), ranges)
+    if source_snapshot is not None:
+        report["source_snapshot"] = str(resolved_target)
     if compile_result is not None:
         if sha256_file(resolved_target) != compile_result["target_sha256"]:
             raise GateInputError("Target changed during compile verification; run the gate again.")

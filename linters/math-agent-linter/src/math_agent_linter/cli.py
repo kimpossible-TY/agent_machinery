@@ -35,7 +35,13 @@ from math_agent_linter.lexicon import (
     discover_lexicon_path,
     load_project_lexicon,
 )
-from math_agent_linter.math_wiki import MAX_WIKI_BYTES, application_questions, inspect_cards, load_cards
+from math_agent_linter.math_wiki import (
+    MAX_WIKI_BYTES,
+    application_questions,
+    inspect_cards,
+    load_cards,
+    read_project_file,
+)
 from math_agent_linter.parser.references import infer_repo_root
 from math_agent_linter.models import EvaluationReport, ParsedDocument
 from math_agent_linter.parser.blocks import extract_blocks
@@ -284,6 +290,7 @@ def _parse_document(
     line_range: tuple[int, int] | None = None,
     all_proof_paragraphs: bool = False,
     lexicon_path: str | Path | None = None,
+    logical_target: Path | None = None,
 ) -> ParsedDocument:
     from math_agent_linter.parser import parse_typst_file
 
@@ -296,6 +303,8 @@ def _parse_document(
     }
     if lexicon_path is not None:
         kwargs["lexicon_path"] = lexicon_path
+    if logical_target is not None:
+        kwargs["logical_target"] = logical_target
     return parse_typst_file(target_path, **kwargs)
 
 
@@ -445,6 +454,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Full-document multimodal gate (text + compiled PDF/page PNGs).",
     )
     doc.add_argument("file", help="Path to target .typ file.")
+    for semantic_check in (sec, rdr, doc):
+        semantic_check.add_argument(
+            "--logical-target", type=Path,
+            help="Project path of the manuscript when file is a private snapshot.",
+        )
     doc.add_argument(
         "--pdf",
         default=None,
@@ -972,6 +986,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if passed else 1
 
     lexicon_arg = getattr(args, "lexicon", None)
+    logical_target = args.logical_target
+    if logical_target is not None:
+        logical_target = logical_target.parent.resolve() / logical_target.name
+    source_context = {"logical_target": logical_target} if logical_target is not None else {}
 
     if mode == "reader-check":
         try:
@@ -984,7 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             if lexicon_arg is not None:
                 parse_kw["lexicon_path"] = lexicon_arg
-            parsed_doc = _parse_document(target_path, **parse_kw)
+            parsed_doc = _parse_document(target_path, **parse_kw, **source_context)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1001,7 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             if lexicon_arg is not None:
                 parse_kw["lexicon_path"] = lexicon_arg
-            parsed_doc = _parse_document(target_path, **parse_kw)
+            parsed_doc = _parse_document(target_path, **parse_kw, **source_context)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1028,7 +1046,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             if lexicon_arg is not None:
                 parse_kw["lexicon_path"] = lexicon_arg
-            parsed_doc = _parse_document(target_path, **parse_kw)
+            parsed_doc = _parse_document(target_path, **parse_kw, **source_context)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1156,7 +1174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         questions = build_questions(parsed_doc, include_multimodal=include_multimodal)
         if mode == "section-check":
             try:
-                cards = load_cards(repo_root or infer_repo_root(target_path))
+                wiki_root = (repo_root or infer_repo_root(logical_target or target_path)).resolve()
+                if logical_target is None:
+                    cards = load_cards(wiki_root)
+                else:
+                    def card_source(source: Path) -> bytes:
+                        if source == logical_target:
+                            return read_project_file(target_path.parent.resolve(), Path(target_path.name))
+                        return read_project_file(wiki_root, source.relative_to(wiki_root))
+
+                    cards = load_cards(wiki_root, source_reader=card_source)
             except (ValueError, OSError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2

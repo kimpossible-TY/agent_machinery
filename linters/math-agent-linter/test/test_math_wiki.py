@@ -6,6 +6,7 @@ from math_agent_linter.cli import main
 from math_agent_linter.engine.cache import DocumentDependencyIndex
 from math_agent_linter.math_wiki import application_questions, inspect_cards, load_cards
 from math_agent_linter.models import BlockSpan, ParsedDocument
+from math_agent_linter.parser import parse_typst_file
 
 
 @pytest.fixture
@@ -28,6 +29,30 @@ def test_author_context_and_stale_source(book, capsys):
     assert main([*argv[:-1], "일차변분이 왜 0이지?"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["label"] == "stationary"
     (book / "main.typ").write_text("#theorem[Changed.] <stationary>")
+    assert main(argv) == 2
+    assert "stale theorem card stationary" in capsys.readouterr().err
+
+
+def test_snapshot_uses_project_context_and_never_reads_live_manuscript_content(book, tmp_path, capsys):
+    logical = book / "main.typ"
+    snapshot = tmp_path / ".review" / "selected.typ"
+    snapshot.parent.mkdir()
+    snapshot.write_text("== Demo\n\n=== Proof\n\n" + logical.read_text()
+                        + "\n#paragraph_tab\nApply @stationary and see @external-label and @live-only.\n")
+    logical.write_text("#theorem[Changed externally.] <stationary>\n$ y = 5 $ <live-only>\n")
+    (book / "other.typ").write_text("$ z = 4 $ <external-label>\n")
+    (book / "rules/lexicon.yaml").write_text('domain_notes:\n  - "Preserve local terminology."\n')
+
+    doc = parse_typst_file(snapshot, logical_target=logical)
+    refs = {ref.target_key: ref.target_excerpt for ref in doc.references}
+    assert "necessary for a minimum" in refs["stationary"]
+    assert "z = 4" in refs["external-label"]
+    assert refs["live-only"] is None
+    assert "Preserve local terminology" in doc.lexicon_summary
+
+    argv = ["section-check", str(snapshot), "--repo-root", str(book), "--dry-run", "--json"]
+    assert main([*argv, "--logical-target", str(logical)]) == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"]
     assert main(argv) == 2
     assert "stale theorem card stationary" in capsys.readouterr().err
 

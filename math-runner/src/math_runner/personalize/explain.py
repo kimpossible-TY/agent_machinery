@@ -3,13 +3,10 @@ from __future__ import annotations
 
 import json
 
-from ..study import corpus
 from ..study.active import model, plans
 from ..study.corpus.verify import require
-from ..study.files import decode, digest
-from ..study.corpus.syntax import local_file
-from ..study.learning import _bytes
-from . import bundle, geometry, render, source
+from ..study.files import digest
+from . import bundle, geometry, render, source, storage
 
 LABEL = {"original": "원본", "bridge": "중간 등식", "recall": "앞 식 병기", "cue": "대응 표시"}
 HEAD = {"manual_review": "원본 검토 필요", "original": "원본 유지",
@@ -163,11 +160,11 @@ def sheet(plan, decision, position=None):
 
 
 def publish(config, path, pin, output):
-    dest = corpus._directory(output)
+    dest = storage.state_path(output)
     require(not dest.exists(), "Choose an unused report directory")
     decision, _ = bundle.replay(config, path, pin)
-    folder = plans.sibling(corpus._directory(path), decision["plan"])
-    plan = decode(local_file(folder, "plan.json", bundle.MAX_JSON))
+    folder = storage.sibling(storage.state_path(path), decision["plan"])
+    plan = storage.load_json(folder / "plan.json")
     require(plan.pop("fingerprint") == digest(plan) == decision["plan_sha256"], "Proposal changed")
     position = geometry.report(plan, folder)
     content = sheet(plan, decision, position)
@@ -176,7 +173,7 @@ def publish(config, path, pin, output):
     require(render.distinct(pair), "Review the summary sheet width and local fonts")
     info = plans.seal({"format": "math-personalized-sheet-v1", "decision": pin,
                        "source": digest(content), "previews": pair, "geometry": position})
-    plans.publish(dest, {"comparison.typ": content, "manifest.json": _bytes(info),
+    storage.publish(dest, {"comparison.typ": content, "manifest.json": storage.json_bytes(info),
                          **{key+".pdf": raw for key, raw in pdfs.items()}})
     return {"status": "explained", "report": str(dest.resolve()), "sha256": info["fingerprint"],
             "source_edited": False, "semantic_calls": 0}

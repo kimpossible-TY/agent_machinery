@@ -130,6 +130,8 @@ def parse_typst_text(
     line_range: tuple[int, int] | None = None,
     all_proof_paragraphs: bool = False,
     lexicon_path: str | Path | None = None,
+    *,
+    source_is_snapshot: bool = False,
 ) -> ParsedDocument:
     """Parse Typst source text into a structured, tagged ParsedDocument."""
     all_blocks = extract_blocks(text)
@@ -138,14 +140,16 @@ def parse_typst_text(
         all_blocks,
         target_path=target_path,
         repo_root=repo_root,
+        exclude_file=Path(target_path) if source_is_snapshot else None,
     )
     signals = compute_quantitative_signals(
         text,
         all_blocks,
         allow_tail_collapse=(mode == "document-check"),
     )
+    lexicon_origin = Path(target_path).parent if source_is_snapshot else target_path
     resolved_lex_path = discover_lexicon_path(
-        target_path if target_path != "<memory>" else None,
+        lexicon_origin if lexicon_origin != "<memory>" else None,
         repo_root=repo_root,
         explicit_lexicon=lexicon_path,
     )
@@ -430,19 +434,22 @@ def parse_typst_file(
     line_range: tuple[int, int] | None = None,
     all_proof_paragraphs: bool = False,
     lexicon_path: str | Path | None = None,
+    *,
+    logical_target: Path | None = None,
 ) -> ParsedDocument:
     """Read and parse a Typst file from disk into a ParsedDocument."""
     file_path = Path(path)
     text = file_path.read_text(encoding="utf-8")
     return parse_typst_text(
         text,
-        target_path=str(file_path),
+        target_path=str(logical_target if logical_target is not None else file_path),
         mode=mode,
         subsection_id=subsection_id,
         repo_root=repo_root,
         line_range=line_range,
         all_proof_paragraphs=all_proof_paragraphs,
         lexicon_path=lexicon_path,
+        source_is_snapshot=logical_target is not None,
     )
 
 

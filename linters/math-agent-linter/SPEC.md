@@ -1,5 +1,7 @@
 # math-agent-linter 설계 및 0단계 명세서 (Phase 0 Specification)
 
+개인화 검증에서 `section-check`, `reader-check`, `document-check`의 입력이 후보 사본이면 `--logical-target`에 프로젝트 내 원고 경로를 지정한다. 참조와 용어집은 그 경로의 프로젝트 문맥에서 찾고, 원고 본문과 해당 원고의 정리 카드는 후보 사본으로 검증한다.
+
 ## 1. 목적 및 도구 간 역할 경계
 
 `math-agent-linter`는 수학 Typst 노트를 작성하는 AI 에이전트가 저자의 탐색적·동기 중심 서술 스타일과 인지적 가독성 기준을 끝까지 일관되게 유지하도록 **`gemini-decision-2` (Gemini Decisions API)** 기반으로 평가·진단하는 의미론적 Linter다.

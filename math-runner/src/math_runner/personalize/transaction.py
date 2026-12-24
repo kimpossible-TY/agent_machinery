@@ -5,30 +5,28 @@ provisionally, then either verifies those bytes or restores the original.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
-import ctypes
-import errno
+from contextlib import closing, contextmanager
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
 import stat
-import sys
+import sqlite3
 import tempfile
+from threading import Event, Thread
 import time
 
 from .. import gate, store
-from ..study import corpus
 from ..study.corpus.verify import require
-from ..study.files import decode, digest, read
+from ..study.files import digest, read
 from ..typst_scope import infer_repo_root, resolve_scope
-from . import bundle, render, scope_args, source
+from . import bundle, render, scope_args, source, storage
+from .storage import rename_exclusive as _rename_exclusive
 
 
 def bind(config, run_id, decision, pin, target, repo, lines, subsection, section):
     require(re.fullmatch(r"[a-zA-Z0-9][\w.-]{0,176}", run_id), "Invalid personalized run ID")
-    path = corpus._directory(decision).resolve()
+    path = storage.state_path(decision).resolve()
     data, content = bundle.guarded(bundle.replay, config, path, pin)
     require(data["can_run"] and content is not None, "No reviewed change to apply")
     file = source.canonical(target)
@@ -58,45 +56,6 @@ def _check_decision(config, run, info):
     return selected
 
 
-def _bytes(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                      separators=(",", ":")).encode()
-
-
-def _fsync(directory):
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _durable(path, data, mode=0o600):
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fchmod(fh.fileno(), mode)
-        os.fsync(fh.fileno())
-
-
-def _rename_exclusive(src, dest):
-    """Move the inode atomically, failing if an editor has occupied dest."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    paths = os.fsencode(src), os.fsencode(dest)
-    if sys.platform == "darwin":
-        result = libc.renamex_np(*paths, 4)  # RENAME_EXCL
-    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
-    else:
-        raise OSError(errno.ENOTSUP, "Exclusive rename is unavailable")
-    if result:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(dest))
-    _fsync(dest.parent)
-    if src.parent != dest.parent:
-        _fsync(src.parent)
-
-
 def _identity(path):
     try:
         st = path.lstat()
@@ -120,7 +79,7 @@ def _private_directory(path):
     st = path.lstat()
     require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
             and not st.st_mode & 0o077, "Unsafe publication directory")
-    _fsync(path.parent)
+    storage.sync_directory(path.parent)
 
 
 def _replace(target, expected, data, mode, expected_mode, *, journal):
@@ -128,11 +87,11 @@ def _replace(target, expected, data, mode, expected_mode, *, journal):
     work = _workspace(journal, target)
     _private_directory(work)
     temp = work / "candidate.typ"
-    _durable(temp, data, mode)
+    storage.write(temp, data, mode)
     candidate = temp.lstat()
-    _fsync(work)
+    storage.sync_directory(work)
     pending = journal / "publication.pending"
-    _durable(pending, _bytes({
+    storage.write(pending, storage.json_bytes({
         "device": candidate.st_dev, "inode": candidate.st_ino, "mtime_ns": candidate.st_mtime_ns,
         "sha256": digest(data), "mode": mode, "workspace": str(work)}))
     _rename_exclusive(pending, journal / "publication.json")
@@ -167,25 +126,25 @@ def _prepare(config, run, info, directory):
     old, original, mode = source.snapshot(Path(b["target"]))
     require((old, mode) == (b["base"], b["mode"]), "Changed original")
     require(mode is None or mode <= 0o777, "Unsupported permission bits")
-    staging = Path(tempfile.mkdtemp(dir=directory, prefix="reviewed-"))
+    staging = Path(tempfile.mkdtemp(dir=directory, prefix=".reviewed-"))
     if original is not None:
-        _durable(staging / "original.typ", original)
+        storage.write(staging / "original.typ", original)
     candidate = staging / "selected.typ"
-    _durable(candidate, data)
+    storage.write(candidate, data, 0o400)
     scope = resolve_scope(candidate, **b["scope_args"])
     require(scope.to_dict() == b["scope"], "Review the new candidate scope")
     ready, _, _, check = gate.run_scope_stage1_preflight(
         config, candidate, scope=scope, repo_root=Path(b["repo"]), lexicon=run["context"]["lexicon"])
     info["gate_stage"] = check["failed_stage"]
     require(ready, "Candidate preflight failed")
-    _fsync(staging)
-    _fsync(directory)
+    storage.sync_directory(staging)
+    storage.sync_directory(directory)
     info.update(journal=str(staging), rollback="prepared", error=None, gate_stage=None)
 
 
 def _journal(directory, info):
     folder = Path(info["journal"])
-    require(folder.parent == directory and folder.name.startswith("reviewed-")
+    require(folder.parent == directory and folder.name.startswith((".reviewed-", "reviewed-"))
             and folder.resolve() == folder and folder.is_dir(), "Recovery directory mismatch")
     return folder
 
@@ -193,7 +152,7 @@ def _journal(directory, info):
 def _publication(journal, info, work):
     path = journal / "publication.json"
     try:
-        record = decode(read(path, 4096))
+        record = storage.load_json(path, 4096)
     except FileNotFoundError:
         return None
     keys = {"device", "inode", "sha256", "mode"}
@@ -226,7 +185,7 @@ def _original(journal, work, target, binding, *, legacy):
             pending = work / "original-copy.pending"
             # This private file is never published under its pending name.
             pending.unlink(missing_ok=True)
-            _durable(pending, backup, binding["mode"])
+            storage.write(pending, backup, binding["mode"])
             _rename_exclusive(pending, copy)
         sha, _, mode = source.snapshot(copy)
         require((sha, mode) == actual, "Damaged staged recovery copy")
@@ -251,13 +210,15 @@ def _legacy_link(withdrawn, target, work, record):
     # still refers to the inode retained under the withdrawn name.
     require(_identity(saved) == identity, "Concurrent publication alias change")
     saved.unlink()
-    _fsync(work)
+    storage.sync_directory(work)
 
 
 def _matches_publication(path, record):
+    before = path.lstat()
     sha, _, mode = source.snapshot(path)
     st = path.lstat()
-    return (st.st_dev, st.st_ino, sha, mode, st.st_mtime_ns) == (
+    return (before.st_dev, before.st_ino, before.st_ctime_ns) == (st.st_dev, st.st_ino, st.st_ctime_ns) and (
+        st.st_dev, st.st_ino, sha, mode, st.st_mtime_ns) == (
         record["device"], record["inode"], record["sha256"], record["mode"],
         record.get("mtime_ns", st.st_mtime_ns))
 
@@ -270,24 +231,24 @@ def _restore(directory, info):
     journal = _journal(directory, info)
     work = _workspace(journal, target)
     record = _publication(journal, info, work)
-    unpublished = False
-    if _identity(work) is not None:
+    staged = work / "candidate.typ"
+    if record is not None or _identity(work) is not None:
         _private_directory(work)
-        staged = work / "candidate.typ"
-        unpublished = _identity(staged) is not None
-        staged.unlink(missing_ok=True)
-        _fsync(work)
     if record is None:
+        if _identity(staged) is not None:
+            staged.unlink()
+            storage.sync_directory(work)
         (journal / "publication.pending").unlink(missing_ok=True)
-        _fsync(journal)
+        storage.sync_directory(journal)
         current, _, mode = source.snapshot(target)
         return "original_intact" if (current, mode) == (b["base"], b["mode"]) else "conflict"
 
-    _private_directory(work)
     info["recovery_copy"] = str(work)
     identity = record["device"], record["inode"]
+    staged_identity = _identity(staged)
+    unpublished = staged_identity == identity
+    require(staged_identity is None or unpublished, "Unexpected staged manuscript")
     withdrawn = work / "withdrawn.typ"
-    displaced = work / "displaced.typ"
     initial = _identity(target)
     if initial == identity and not unpublished:
         # A rename into the private directory gives rollback ownership of
@@ -295,13 +256,18 @@ def _restore(directory, info):
         _rename_exclusive(target, withdrawn)
     elif initial is not None:
         current, _, mode = source.snapshot(target)
-        if (current, mode) != (b["base"], b["mode"]):
+        if (current, mode) != (b["base"], b["mode"]) or _identity(work / "displaced.typ") is not None:
             return "conflict"
         if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
             return "conflict"
+        if unpublished:
+            staged.unlink()
+            storage.sync_directory(work)
         return "original_intact"
-    elif _identity(withdrawn) is None and _identity(displaced) is None:
-        return "original_intact" if b["base"] == source.MISSING else "conflict"
+    elif not unpublished and _identity(withdrawn) is None:
+        # A published candidate disappeared outside rollback. Preserve the
+        # deletion even though we still have the previous manuscript.
+        return "conflict"
 
     if _identity(withdrawn) is not None:
         try:
@@ -318,15 +284,19 @@ def _restore(directory, info):
     result = _original(journal, work, target, b, legacy="workspace" not in record)
     if _identity(withdrawn) is not None and not _matches_publication(withdrawn, record):
         return "conflict"
+    if unpublished and result != "conflict":
+        staged.unlink()
+        storage.sync_directory(work)
     return result
 
 
-def _check_gate(report, info, pdfs):
+def _check_gate(report, info, pdfs, snapshot):
     binding = info["binding"]
     compiled = report["compile_check"]
     doc = report["document_result"]
     rows = report["subsection_results"]
     require(report["command"] == "gate" and report["target_file"] == binding["target"]
+            and report["source_snapshot"] == str(snapshot)
             and report["repo_root"] == binding["repo"] and report["scope"] == binding["scope"]
             and report["dry_run"] is False and report["passed"] is True and report["failed_stage"] is None
             and report["gemini_api_called"] is True and not report["defects"]
@@ -346,71 +316,132 @@ def _check_gate(report, info, pdfs):
         require(reader["status"] == "passed" or
                 (reader["status"] == "skipped_no_proof_paragraphs" and reader["paragraph_count"] == 0),
                 "Reader verification incomplete")
-    stamps = {}
+    stamps, actual = {}, {}
     for theme, path in pdfs.items():
         require(report["output_pdfs"][theme] == str(path) and path.resolve() == path,
                 "Wrong output locations")
         raw = read(path, render.LIMIT)
         require(raw.startswith(b"%PDF-"), "Missing final PDF")
         stamps[theme] = digest(raw)
+        actual[theme] = render.inspect_pdf(raw)
     require(len(set(stamps.values())) == 2, "Same output in both themes")
-    actual = {t: render.inspect_pdf(p) for t, p in pdfs.items()}
     require(render.visible_pair(actual) and actual == info["reviewed_visual"],
             "Final pages differ from the two reviewed renderings")
     return stamps
 
 
-def _lease(conn, config, run, ts):
-    ok, _ = store.acquire_leases(conn, run_id=run["run_id"], owner_step="PERSONALIZED",
-                                 resource_keys=store.build_target_lease_keys(run["target_file"]),
-                                 now=ts, ttl_sec=config.default_lease_ttl_sec)
-    require(ok, "Target lease lost")
+class LeaseLost(ValueError):
+    pass
 
 
-def _final(config, run, info, directory):
+class TargetLease:
+    owner_step = "PERSONALIZED"
+
+    def __init__(self, conn, config, run, now_fn):
+        self.conn = conn
+        self.config = config
+        self.run_id = run["run_id"]
+        self.now = now_fn
+        # The reviewed path is already canonical. Resolve it only during
+        # binding so a later editor save cannot move us to a different key.
+        self.key, = store.build_target_lease_keys(run["target_file"], canonical=True)
+        self.lost = Event()
+
+    def acquire(self):
+        ok, _ = store.acquire_leases(self.conn, run_id=self.run_id, owner_step=self.owner_step,
+                                     resource_keys=[self.key], now=int(self.now()),
+                                     ttl_sec=self.config.default_lease_ttl_sec)
+        if not ok:
+            raise LeaseLost("Target lease lost")
+
+    def renew(self, conn):
+        if self.lost.is_set() or not store.renew_lease(
+                conn, resource_key=self.key, run_id=self.run_id, owner_step=self.owner_step,
+                now=int(self.now()), ttl_sec=self.config.default_lease_ttl_sec):
+            self.lost.set()
+            raise LeaseLost("Target lease lost")
+
+    @contextmanager
+    def fenced(self):
+        # Serialize filesystem mutations with acquisition by other runs.
+        with store.transaction(self.conn):
+            self.renew(self.conn)
+            yield
+
+    @contextmanager
+    def heartbeat(self):
+        stop = Event()
+
+        def maintain():
+            interval = self.config.default_lease_ttl_sec / 4
+            while not stop.wait(interval):
+                try:
+                    with closing(store.connect(self.config.db_path)) as conn:
+                        with store.transaction(conn):
+                            self.renew(conn)
+                except LeaseLost:
+                    return
+                except (OSError, sqlite3.Error):
+                    # Retry transient DB access failures. Both publication
+                    # and rollback still verify ownership under the DB lock.
+                    continue
+
+        worker = Thread(target=maintain, name="personalized-target-lease")
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+
+
+def _final(config, run, info, directory, lease):
     b = info["binding"]
     target = Path(b["target"])
     staging = _journal(directory, info)
     selected = _check_decision(config, run, info)
-    require(read(staging / "selected.typ", 1 << 20) == selected, "Changed installation copy")
+    snapshot = staging / "selected.typ"
+    require(read(snapshot, 1 << 20) == selected, "Changed installation copy")
     if b["base"] != source.MISSING:
         require(digest(read(staging / "original.typ", 1 << 20)) == b["base"], "Recovery copy changed")
     reports = staging / "gate"
     reports.mkdir(mode=0o700)
     pdfs = {t: reports / (t + ".pdf") for t in render.THEMES}
     permission = 0o600 if b["mode"] is None else b["mode"]
-    info["rollback"] = "pending"
-    _replace(target, b["base"], selected, permission, b["mode"], journal=staging)
-    info["recovery_copy"] = str(_workspace(staging, target))
-    scope = resolve_scope(target, **b["scope_args"])
-    require(scope.to_dict() == b["scope"], "Installed scope differs from the reviewed copy")
+    with lease.fenced():
+        info.update(rollback="pending", recovery_copy=str(_workspace(staging, target)))
+        _replace(target, b["base"], selected, permission, b["mode"], journal=staging)
+    mounted = str(target.relative_to(b["repo"])) if info["project_render"] else None
     ctx = run["context"]
     info["gate_stage"] = "verification"
-    result = gate.run_gate(config, target, repo_root_arg=run["repo_root"], **b["scope_args"],
+    result = gate.run_gate(config, target, source_snapshot=snapshot, repo_root_arg=run["repo_root"],
+                           replace_in_repo=mounted, **b["scope_args"],
                            output_pdf=pdfs["light"], output_dark_pdf=pdfs["dark"],
                            glossary=ctx["glossary"], lexicon=ctx["lexicon"],
                            all_proof_paragraphs=ctx["all_proof_paragraphs"],
                            compile_mode=ctx["compile_mode"], check_compile=True, dry_run=False,
                            reports_dir=reports, standalone_themes=not info["project_render"])
     info["gate_stage"] = result.get("failed_stage") or "verification"
-    info["final_pdfs"] = _check_gate(result, info, pdfs)
+    info["final_pdfs"] = _check_gate(result, info, pdfs, snapshot)
     bundle.recheck_inputs(info["path"], info["decision_sha256"])
-    current, _, mode = source.snapshot(target)
-    require((current, mode) == (info["selected_sha256"], permission), "Changed during verification")
     ctx.update(subsection_results=result["subsection_results"], document_result=result["document_result"],
-               output_pdfs=result["output_pdfs"], scope=scope.to_dict(),
-               completed_subsections=scope.subsection_ids)
+               output_pdfs=result["output_pdfs"], scope=result["scope"],
+               completed_subsections=result["scope"]["subsection_ids"])
     info.update(gate_stage="passed", gate_report_sha256=digest(result))
-    return current
+    return info["selected_sha256"]
 
 
-def _fail(conn, config, run, directory, exc, now, *, recovering=False):
+def _fail(conn, config, run, directory, exc, now, *, lease, recovering=False):
     ctx = run["context"]
     info = ctx["personalization"]
     rollback = "not_needed"
+    lease_lost = False
     if recovering or info["rollback"] == "pending":
         try:
-            rollback = _restore(directory, info)
+            with lease.fenced():
+                rollback = _restore(directory, info)
+        except LeaseLost:
+            rollback, lease_lost = "conflict", True
         except (OSError, ValueError):
             rollback = "conflict"
     info.update(rollback=rollback, error="interrupted" if recovering else type(exc).__name__)
@@ -418,7 +449,7 @@ def _fail(conn, config, run, directory, exc, now, *, recovering=False):
     ctx.update(output_pdfs=dict.fromkeys(render.THEMES), completed_subsections=[], subsection_results=[],
                document_result=None)
     try:
-        sha = source.snapshot(Path(run["target_file"]))[0]
+        sha = "UNAVAILABLE" if lease_lost else source.snapshot(Path(run["target_file"]))[0]
     except (OSError, ValueError):
         sha = "UNAVAILABLE"
     conflict = rollback == "conflict"
@@ -450,23 +481,28 @@ def step(conn, config, run, now_fn):
     with _lock(config, run_id) as directory:
         require(store.load_run(conn, run_id)["state"] == state, "Run moved to another step")
         started = int(now_fn())
+        lease = TargetLease(conn, config, run, now_fn)
         try:
-            _lease(conn, config, run, started)
+            lease.acquire()
             if state == "AUTHORING":
                 _prepare(config, run, info, directory)
                 return store.commit_step(conn, run_id, next_state="GATING", reason="recovery_record_ready",
                                          context=ctx, now=int(now_fn()))
-            sha = _final(config, run, info, directory)
+            with lease.heartbeat():
+                sha = _final(config, run, info, directory, lease)
+            with lease.fenced():
+                b = info["binding"]
+                work = Path(info["recovery_copy"])
+                if b["base"] != source.MISSING:
+                    original, _, mode = source.snapshot(work / "displaced.typ")
+                    require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
+                record = _publication(_journal(directory, info), info, work)
+                require(record and _matches_publication(Path(run["target_file"]), record), "Target changed at commit")
             finish = int(now_fn())
-            _lease(conn, config, run, finish)
-            require(source.snapshot(Path(run["target_file"]))[0] == sha, "Target changed at commit")
-            b = info["binding"]
-            if b["base"] != source.MISSING:
-                original, _, mode = source.snapshot(Path(info["recovery_copy"]) / "displaced.typ")
-                require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
             ctx["personalization"] = dict(info, rollback="not_needed")
             return store.commit_step(conn, run_id, next_state="DONE", reason="verified_personalized_change",
                 context=ctx, current_sha256=sha, verified_gate_sha256=sha, now=finish,
+                required_lease=(lease.key, lease.owner_step),
                 attempt_record=store.AttemptRecord(step_name="personalized_gate",
                     attempt=store.next_attempt_number(conn, run_id, "personalized_gate"),
                     status="ok", executor="math-runner", started_at=started, finished_at=finish,
@@ -476,7 +512,7 @@ def step(conn, config, run, now_fn):
             # an interrupt immediately after the DB transaction.
             ctx["personalization"] = info
             if store.load_run(conn, run_id)["state"] != "DONE":
-                _fail(conn, config, run, directory, exc, int(now_fn()))
+                _fail(conn, config, run, directory, exc, int(now_fn()), lease=lease)
             if not isinstance(exc, Exception):
                 raise
 
@@ -492,6 +528,6 @@ def recover(conn, config, run_id, expected):
     with _lock(config, run_id) as directory:
         require(store.load_run(conn, run_id)["state"] == "GATING", "Already finished")
         _journal(directory, info)
-        now = int(time.time())
-        _lease(conn, config, run, now)
-        return _fail(conn, config, run, directory, None, now, recovering=True)
+        lease = TargetLease(conn, config, run, time.time)
+        lease.acquire()
+        return _fail(conn, config, run, directory, None, int(time.time()), lease=lease, recovering=True)

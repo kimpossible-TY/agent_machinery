@@ -203,11 +203,15 @@ def connect(db_path: Path) -> sqlite3.Connection:
         fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
     conn = sqlite3.connect(db_path, timeout=35, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA_SQL)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -216,11 +220,11 @@ def transaction(conn: sqlite3.Connection):
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    else:
         conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def _row_to_run(row: sqlite3.Row) -> dict:
@@ -378,10 +382,19 @@ def commit_step(
     resume_after=_UNSET,
     authorized=_UNSET,
     now: int | None = None,
+    required_lease: tuple[str, str] | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
     encoded_ctx = json.dumps(context, ensure_ascii=False)
     with transaction(conn):
+        if required_lease is not None:
+            key, owner_step = required_lease
+            if conn.execute(
+                """SELECT 1 FROM resource_leases
+                   WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
+                (key, run_id, owner_step, ts),
+            ).fetchone() is None:
+                raise InvalidTransitionError("Target lease lost")
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
@@ -512,9 +525,9 @@ def commit_step(
     return load_run(conn, run_id)
 
 
-def build_target_lease_keys(target_file: str) -> list[str]:
-    resolved = str(Path(target_file).resolve())
-    return [f"write:{resolved}"]
+def build_target_lease_keys(target_file: str, *, canonical: bool = False) -> list[str]:
+    path = target_file if canonical else str(Path(target_file).resolve())
+    return [f"write:{path}"]
 
 
 def acquire_leases(
@@ -553,6 +566,17 @@ def acquire_leases(
                 (key, run_id, owner_step, ts, expires_at),
             )
     return True, []
+
+
+def renew_lease(conn: sqlite3.Connection, *, resource_key: str, run_id: str, owner_step: str,
+                now: int, ttl_sec: int) -> bool:
+    """Extend a lease only while its current owner still holds it."""
+    updated = conn.execute(
+        """UPDATE resource_leases SET expires_at = MAX(expires_at, ?)
+           WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
+        (now + ttl_sec, resource_key, run_id, owner_step, now),
+    )
+    return updated.rowcount == 1
 
 
 def gc_expired_leases(conn: sqlite3.Connection, *, now: int | None = None) -> int:

@@ -463,6 +463,7 @@ def _index_repo_bib_file_cached(
 
 def _compute_repo_signature(
     root: Path,
+    exclude_file: Path | None = None,
 ) -> tuple[tuple[str, str, int, int], ...]:
     """Build `(kind, rel_path, mtime_ns, size)` tuple for cache-safe repo indexing."""
     if not root.exists():
@@ -470,6 +471,8 @@ def _compute_repo_signature(
     sig: list[tuple[str, str, int, int]] = []
     for typ_file in _iter_typst_files(root):
         try:
+            if exclude_file is not None and (typ_file == exclude_file or typ_file.resolve() == exclude_file):
+                continue
             st = typ_file.stat()
         except OSError:
             continue
@@ -511,10 +514,10 @@ def _cached_repo_index(
     return index
 
 
-def index_repo_targets(repo_root: Path) -> dict[str, str]:
+def index_repo_targets(repo_root: Path, *, exclude_file: Path | None = None) -> dict[str, str]:
     """Return mtime/size-validated mapping of label -> excerpt across all .typ/.bib files in repo_root."""
     resolved = repo_root.resolve()
-    sig = _compute_repo_signature(resolved)
+    sig = _compute_repo_signature(resolved, exclude_file)
     return dict(_cached_repo_index(str(resolved), sig))
 
 
@@ -722,6 +725,8 @@ def extract_and_resolve_references(
     blocks: list[BlockSpan],
     target_path: str | Path | None = None,
     repo_root: str | Path | None = None,
+    *,
+    exclude_file: Path | None = None,
 ) -> list[ResolvedReference]:
     """Extract all [R01]..[Rnn] references and resolve their target excerpts."""
     li = LineIndex(text)
@@ -753,7 +758,7 @@ def extract_and_resolve_references(
         resolved_root = infer_repo_root(target_path)
 
     repo_targets: dict[str, str] = (
-        index_repo_targets(resolved_root) if resolved_root is not None else {}
+        index_repo_targets(resolved_root, exclude_file=exclude_file) if resolved_root is not None else {}
     )
     sibling_cache: dict[str, dict[str, str]] = {}
 
@@ -775,7 +780,7 @@ def extract_and_resolve_references(
                 if project_slug not in sibling_cache:
                     sib_dir = _resolve_sibling_project_dir(resolved_root, project_slug)
                     sibling_cache[project_slug] = (
-                        index_repo_targets(sib_dir) if sib_dir is not None else {}
+                        index_repo_targets(sib_dir, exclude_file=exclude_file) if sib_dir is not None else {}
                     )
                 excerpt = sibling_cache[project_slug].get(target_key)
             if excerpt is None:

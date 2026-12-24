@@ -2,21 +2,24 @@
 from __future__ import annotations
 
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import os
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
 from math_runner import cli, gate, reader_policy, state_machine, store
 from math_runner.config import MathRunnerConfig
-from math_runner.personalize import bundle, render, scope_args, scores, source, transaction
+from math_runner.personalize import bundle, render, scope_args, scores, source, storage, transaction
 from math_runner.study import _compat, corpus
 from math_runner.study.active import model, plans
 from math_runner.study.files import decode, digest, read
+from math_runner.study import learning
 from math_runner.study.learning import _bytes
 from math_runner.typst_scope import resolve_scope
 
@@ -34,29 +37,31 @@ def external_write(path, data, mode):
     os.replace(temp, path)
 
 
-def synthetic_visual(path):
-    return {"pages": 1, "raster_sha256": Path(path).stem.split("-")[-1], "text_sha256": "text",
+def synthetic_visual(pdf):
+    theme = pdf.removeprefix(b"%PDF-").removeprefix(b"fixture-")
+    return {"pages": 1, "raster_sha256": "light" if theme.startswith(b"light") else "dark", "text_sha256": "text",
             "extracted_characters": 360, "out_of_page_words": 0}
 
 
 def synthetic_preview(config, binding, raw, project, parent):
     files = {t: b"%PDF-fixture-" + t.encode() + digest(raw).encode() for t in render.THEMES}
-    return {t: dict(sha256=digest(data), status="compiled", visual=synthetic_visual(t))
+    return {t: dict(sha256=digest(data), status="compiled", visual=synthetic_visual(data))
             for t, data in files.items()}, files
 
 
 def synthetic_gate(config, target, **kw):
     assert kw["check_compile"] is True and kw["document_flag"] is True and kw["dry_run"] is False
-    scope = resolve_scope(target, **{k: kw[k] for k in SCOPE}).to_dict()
+    candidate = kw.get("source_snapshot", target)
+    scope = resolve_scope(candidate, **{k: kw[k] for k in SCOPE}).to_dict()
     paths = {"light": str(kw["output_pdf"]), "dark": str(kw["output_dark_pdf"])}
     for theme, path in paths.items():
         assert not Path(path).exists()
         Path(path).write_bytes(b"%PDF-" + theme.encode())
     passed = dict(status="passed", passed=True, tier1_math_gate_passed=True)
-    return dict(passed=True, dry_run=False, target_file=str(target), scope=scope,
+    return dict(passed=True, dry_run=False, target_file=str(target), scope=scope, source_snapshot=str(candidate),
                 repo_root=str(kw["repo_root_arg"]), command="gate", gemini_api_called=True, failed_stage=None,
                 defects=[], output_pdfs=paths, document_result=dict(passed),
-                compile_check=dict(passed=True, target_sha256=digest(read(target))),
+                compile_check=dict(passed=True, target_sha256=digest(read(candidate))),
                 subsection_results=[dict(subsection_id=sid, passed=True, stages={
                     k: dict(passed) for k in ("typst_lint", "section_check", "reader_check")
                 }) for sid in scope["subsection_ids"]])
@@ -69,7 +74,7 @@ class Example(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.state = self.root / "experiment" / "state"
         self.state.mkdir(parents=True)
-        override = patch.object(corpus, "VALIDATION", self.root)
+        override = patch.object(storage, "VALIDATION", self.root)
         override.start()
         self.addCleanup(override.stop)
         self.renderer = patch.object(render, "compile_pair", side_effect=synthetic_preview)
@@ -531,6 +536,119 @@ class Execution(Example):
             self.assertEqual(read(self.target), b"External change\n")
             self.assertEqual(read(Path(info["journal"])/"original.typ"), self.orig)
 
+    def test_external_deletion_after_publication_is_preserved(self):
+        self.plan()
+        self.select()
+
+        def delete_during_gate(*args, **kwargs):
+            self.target.unlink()
+            raise gate.GateInputError("Verification interrupted")
+
+        with self.connect() as conn:
+            for interrupted in (True, False):
+                with self.subTest(interrupted=interrupted):
+                    self.target.write_bytes(self.orig)
+                    name = f"delete-{interrupted}"
+                    self.mock.side_effect = delete_during_gate
+                    if interrupted:
+                        with patch.object(transaction, "_fail", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            self.start(conn, name)
+                        result = transaction.recover(conn, self.config, name, self.pin)
+                        self.assertEqual(result["status"], "recovery_conflict")
+                        info = result
+                    else:
+                        info = self.start(conn, name)["personalization"]
+                    self.assertEqual(info["rollback"], "conflict")
+                    self.assertFalse(self.target.exists())
+                    self.assertEqual(read(Path(info["recovery_copy"]) / "displaced.typ"), self.orig)
+                    self.assertIsNone(store.load_run(conn, name)["verified_gate_sha256"])
+
+    def test_verification_renews_lease_before_a_competitor_can_acquire_it(self):
+        self.plan()
+        self.select()
+        self.config = replace(self.config, default_lease_ttl_sec=4)
+        clock = 1000
+        renewed = Event()
+        renew = getattr(store, "renew_lease", None)
+        keys = store.build_target_lease_keys(str(self.target))
+
+        def track_renewal(*args, **kwargs):
+            result = renew(*args, **kwargs)
+            if result and kwargs["now"] == 1003:
+                renewed.set()
+            return result
+
+        def long_gate(*args, **kwargs):
+            nonlocal clock
+            clock = 1003
+            self.assertTrue(renewed.wait(5), "Lease was not renewed during the gate")
+            clock = 1005
+            with self.connect() as other:
+                claimed, conflicts = store.acquire_leases(other, run_id="competitor", owner_step="EXECUTION",
+                                                            resource_keys=keys, now=clock, ttl_sec=4)
+            self.assertFalse(claimed)
+            self.assertEqual(conflicts[0]["run_id"], "a")
+            return synthetic_gate(*args, **kwargs)
+
+        self.mock.side_effect = long_gate
+        with self.connect() as conn, patch.object(store, "renew_lease", side_effect=track_renewal, create=True):
+            self.start(conn, "competitor", authorized=False, now_fn=lambda: clock)
+            result = self.start(conn, now_fn=lambda: clock)
+        self.assertEqual(result["state"], "DONE", result["personalization"])
+
+    def test_lost_lease_forbids_rollback_after_gate_pass_or_error(self):
+        self.plan()
+        self.select()
+        selected = read(self.path / "bridge.typ")
+        keys = store.build_target_lease_keys(str(self.target))
+        for failed, claimed in ((False, True), (True, True), (True, False)):
+            with self.subTest(gate_failed=failed, lease_claimed=claimed), self.connect() as conn:
+                self.target.write_bytes(self.orig)
+                clock = 1000
+                name = f"expired-{failed}-{claimed}"
+                competitor = f"competitor-{failed}-{claimed}"
+                self.start(conn, competitor, authorized=False, now_fn=lambda: clock)
+
+                def expire_gate(*args, **kwargs):
+                    nonlocal clock
+                    clock += self.config.default_lease_ttl_sec + 1
+                    if claimed:
+                        with self.connect() as other:
+                            ok, _ = store.acquire_leases(other, run_id=competitor, owner_step="EXECUTION",
+                                                         resource_keys=keys, now=clock)
+                            self.assertTrue(ok)
+                    if failed:
+                        raise gate.GateInputError("Verification failed after expiry")
+                    return synthetic_gate(*args, **kwargs)
+
+                self.mock.side_effect = expire_gate
+                result = self.start(conn, name, now_fn=lambda: clock)
+                self.assertEqual(result["personalization"]["rollback"], "conflict")
+                self.assertEqual(store.list_transition_events(conn, name)[-1]["reason"], "recovery_conflict")
+                self.assertEqual(read(self.target), selected)
+                self.assertIsNone(result["verified_gate_sha256"])
+                if claimed:
+                    owner, = conn.execute("SELECT run_id FROM resource_leases").fetchone()
+                    self.assertEqual(owner, competitor)
+                    store.gc_expired_leases(conn, now=clock + self.config.default_lease_ttl_sec)
+
+    def test_identical_external_replacement_during_gate_cannot_commit(self):
+        self.plan()
+        self.select()
+        selected = read(self.path / "bridge.typ")
+
+        def replace_during_gate(*args, **kwargs):
+            result = synthetic_gate(*args, **kwargs)
+            external_write(self.target, selected, self.target.stat().st_mode & 0o777)
+            return result
+
+        self.mock.side_effect = replace_during_gate
+        with self.connect() as conn:
+            result = self.start(conn)
+        self.assertEqual(result["personalization"]["rollback"], "conflict")
+        self.assertIsNone(result["verified_gate_sha256"])
+        self.assertEqual(read(self.target), selected)
+
     def test_quota_can_resume_only_after_rollback(self):
         self.plan()
         self.select()
@@ -613,7 +731,7 @@ class Execution(Example):
             journal = Path(store.load_run(conn, "a")["context"]["personalization"]["journal"])
             raw = read(journal / "selected.typ")
             alias = self.target.parent / ".personalize-staged"
-            transaction._durable(alias, raw)
+            storage.write(alias, raw)
             installed = alias.stat()
             (journal / "publication.json").write_bytes(_bytes({
                 "device": installed.st_dev, "inode": installed.st_ino,
@@ -712,6 +830,18 @@ class Execution(Example):
                 self.start(conn)
             self.assertFalse(self.target.exists())
             self.assertEqual(store.load_run(conn, "a")["state"], "GATING")
+            def interrupt_restore(src, dest):
+                if src.name == "displaced.typ" and dest == self.target:
+                    raise SystemExit("Stopped before restoring the original")
+                rename(src, dest)
+
+            with (patch.object(transaction, "_rename_exclusive", side_effect=interrupt_restore),
+                  self.assertRaises(SystemExit)):
+                transaction.recover(conn, self.config, "a", self.pin)
+            journal = Path(store.load_run(conn, "a")["context"]["personalization"]["journal"])
+            work = transaction._workspace(journal, self.target)
+            self.assertEqual(read(work / "candidate.typ"), read(self.path / "bridge.typ"))
+            self.assertFalse(self.target.exists())
             result = transaction.recover(conn, self.config, "a", self.pin)
             self.assertEqual(result["rollback"], "restored")
             self.assertFalse((Path(result["recovery_copy"]) / "candidate.typ").exists())
@@ -824,14 +954,14 @@ class Execution(Example):
     def test_visual_equivalence_is_checked_independently_of_bytes(self):
         self.plan()
         self.select()
-        same = synthetic_visual("same pixels")
-        def changed_at_gate(path):
-            return same if path.parent.name == "gate" else synthetic_visual(path)
+        same = synthetic_visual(b"%PDF-light")
+        def changed_at_gate(pdf):
+            return synthetic_visual(pdf) if pdf.startswith(b"%PDF-fixture-") else same
         with patch.object(render, "inspect_pdf", side_effect=changed_at_gate), self.connect() as conn:
             self.assertEqual(self.start(conn)["personalization"]["rollback"], "restored")
             self.assertEqual(read(self.target), self.orig)
         for change in (dict(pages=2), dict(text_sha256="other"), dict(out_of_page_words=1)):
-            pair = {"light": same, "dark": dict(synthetic_visual("different"), **change)}
+            pair = {"light": same, "dark": dict(synthetic_visual(b"%PDF-dark"), **change)}
             self.assertFalse(render.visible_pair(pair))
 
     def test_modified_evidence_during_gate_is_stale(self):
@@ -872,6 +1002,18 @@ class Execution(Example):
         done = invoke("approve", "--run-id", ready["run_id"], "--run-now")
         self.assertEqual(done["state"], "DONE")
         self.assertEqual(read(self.target), read(self.path/"cue.typ"))
+
+    def test_recover_accepts_shared_state_flags_before_subcommand(self):
+        self.plan()
+        self.select()
+        with self.connect() as conn:
+            self._prepared_crash(conn)
+        flags = ["--db", str(self.config.db_path), "--state-dir", str(self.state)]
+        with redirect_stdout(StringIO()) as output:
+            rc = cli.main(["personalize", *flags, "recover", "--run-id", "a",
+                           "--expect-decision-sha256", self.pin, "--authorize"])
+        self.assertEqual(rc, 0, output.getvalue())
+        self.assertEqual(decode(output.getvalue())["status"], "interruption_recovered")
 
 
 class OfflineIntegration(unittest.TestCase):
@@ -914,11 +1056,13 @@ $ M = r w h $
             if book:
                 (repo/"main.typ").write_bytes(render.HEADER + b'#include "chapter.typ"\n')
             scope = scope_args(None, subsection, False)
-            cfg = MathRunnerConfig.from_env(state_dir=private, db_path=private/"db")
+            cfg = replace(MathRunnerConfig.from_env(state_dir=private, db_path=private/"db"), max_gate_workers=2)
             spec = dict(family="rectangle", premise=7, at=11, scalar=True, symbol="w")
             dest, review, pick = private/"plan", private/"review.json", private/"choice.json"
             original_command = gate._run_json_command
             calls = []
+            selected = content.replace(b"M = r w h", b"M = r A = r w h")
+            swapped, semantic_reads = Event(), Barrier(2)
             def isolated(argv, **kwargs):
                 mode = argv[1]
                 if mode in ("check-authoring", "compile", "render-excerpt"):
@@ -927,15 +1071,30 @@ $ M = r w h $
                 if mode not in ("section-check", "reader-check", "document-check"):
                     raise AssertionError("Unexpected command " + mode)
                 calls.append(mode)
+                self.assertEqual(argv[argv.index("--logical-target") + 1], str(target))
+                if mode == "section-check":
+                    # Swap the live pathname for both semantic stages, then
+                    # restore the original inode before rendering and commit.
+                    target.rename(repo / "editor-save.typ")
+                    target.write_bytes(content)
+                    swapped.set()
+                if mode == "reader-check":
+                    self.assertTrue(swapped.wait(5))
+                self.assertEqual(read(Path(argv[2])), selected)
+                if mode in ("section-check", "reader-check"):
+                    semantic_reads.wait(5)
+                if mode == "reader-check":
+                    (repo / "editor-save.typ").replace(target)
                 if mode == "document-check":
                     if book:
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
-                        self.assertEqual(argv[2], str(target))
+                        self.assertEqual(argv[argv.index("--replace-in-repo")+1], target.name)
                     else:
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], "chapter.typ")
                     self.assertEqual(argv[argv.index("--theme")+1], "both")
                     # Use the linter's real book fork and two-theme render. No model here.
-                    raw = [argv[0], "render-excerpt", *argv[2:], "--verify-input"]
+                    logical = argv.index("--logical-target")
+                    raw = [argv[0], "render-excerpt", *argv[2:logical], *argv[logical+2:], "--verify-input"]
                     rc, _, _, err = original_command(raw, **kwargs)
                     self.assertEqual(rc, 0, err)
                 response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
@@ -945,7 +1104,7 @@ $ M = r w h $
                                          line_start=10, line_end=11, passed=True, score=.94)
                                 ] if mode == "reader-check" else [])
                 return 0, response, _bytes(response).decode(), ""
-            with patch.object(corpus, "VALIDATION", root), \
+            with patch.object(storage, "VALIDATION", root), \
                  patch.object(gate, "_run_json_command", side_effect=isolated):
                 result = bundle.create(cfg, target, draft, repo, scope, spec, [], book, dest)
                 self.assertEqual(len(result["compiled_both"]), 4)
@@ -960,7 +1119,7 @@ $ M = r w h $
                           repo_root=str(repo), authorized=True, personalized=pick, subsection_id=subsection,
                           expect_personalized_sha256=choice["decision_sha256"])
                 self.assertEqual(done["state"], "DONE", (calls, done.get("personalization")))
-                self.assertEqual(read(target), content.replace(b"M = r w h", b"M = r A = r w h"))
+                self.assertEqual(read(target), selected)
                 self.assertEqual(set(calls), {"check-authoring", "render-excerpt" if book else "compile",
                                               "section-check", "reader-check", "document-check"})
                 self.assertEqual(done["verified_gate_sha256"], digest(read(target)))
@@ -968,6 +1127,48 @@ $ M = r w h $
 
 
 class Proofing(Example):
+    def test_artifacts_use_personalization_storage_and_private_modes(self):
+        with (patch.object(corpus, "_directory", side_effect=AssertionError("Corpus path policy")),
+              patch.object(learning, "_write", side_effect=AssertionError("Study write policy")),
+              patch.object(learning, "_bytes", side_effect=AssertionError("Study JSON policy"))):
+            self.plan()
+            self.select()
+            self.assertEqual(self.replay()[0]["choice"], "bridge")
+        for artifact in (self.path / "plan.json", self.path / "bridge.typ", self.decision):
+            self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+        original = read(self.decision)
+        with self.assertRaises(FileExistsError):
+            self.select()
+        self.assertEqual(read(self.decision), original)
+        alias = self.state / "alias.json"
+        alias.symlink_to(self.decision)
+        for invalid in (self.target, alias):
+            with self.subTest(path=invalid), self.assertRaisesRegex(ValueError, "personalization inputs and outputs"):
+                bundle.replay(self.config, invalid, self.pin)
+        self.decision.write_bytes(b" " * (storage.MAX_JSON + 1))
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            self.replay()
+
+    def test_replay_inspects_the_verified_pdf_buffer(self):
+        self.plan()
+        self.select()
+        path = self.path / "bridge-light.pdf"
+        verified = read(path)
+        original_read = bundle.local_file
+        render.inspect_pdf.reset_mock()
+
+        def swap_after_read(folder, name, limit):
+            raw = original_read(folder, name, limit)
+            if folder == self.path and name == path.name:
+                external_write(path, b"%PDF-replacement", 0o600)
+            return raw
+
+        with patch.object(bundle, "local_file", side_effect=swap_after_read):
+            self.assertEqual(self.replay()[0]["choice"], "bridge")
+        self.assertIn(verified, [call.args[0] for call in render.inspect_pdf.call_args_list])
+        with self.assertRaisesRegex(ValueError, "Changed preview PDF"):
+            self.replay()
+
     def test_visible_lengths_ignore_source_macros_and_comments(self):
         self.plan()
         pairs = decode(read(self.path/"plan.json"))["renderings"]
@@ -1008,10 +1209,10 @@ class Proofing(Example):
         self.visual.stop()
         inspect = render.inspect_pdf
 
-        def inspect_pdf(path):
-            if path.parent == self.path:
-                return synthetic_visual(path)
-            return inspect(path)
+        def inspect_pdf(pdf):
+            if pdf.startswith(b"%PDF-fixture-"):
+                return synthetic_visual(pdf)
+            return inspect(pdf)
 
         with patch.object(render, "inspect_pdf", side_effect=inspect_pdf):
             explained = explain.publish(self.config, self.decision, self.pin, dest)
@@ -1099,7 +1300,34 @@ class PDFGeometry(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, raster, b"")
                 with self.subTest(page=page), patch("subprocess.run", side_effect=fake):
                     with self.assertRaises(ValueError):
-                        render.inspect_pdf(path)
+                        render.inspect_pdf(path.read_bytes())
+
+    def test_poppler_reads_same_pdf_over_stdin_for_every_batch(self):
+        pdf = b"%PDF-1.4\n"
+        page = '<page width="100" height="100"><word xMin="0" xMax="1" yMin="0" yMax="1">A</word></page>'
+        xml = ("<doc>" + page * 13 + "</doc>").encode()
+        with patch("subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, xml),
+                subprocess.CompletedProcess([], 0, b"P6 rgb-batch"),
+                subprocess.CompletedProcess([], 0, b"P6 rgb-page")]) as command:
+            self.assertEqual(render.inspect_pdf(pdf)["pages"], 13)
+        self.assertEqual([call.args[0] for call in command.call_args_list], [
+            ("pdftotext", "-bbox", "-", "-"),
+            ("pdftoppm", "-scale-to", "480", "-f", "1", "-l", "12", "-"),
+            ("pdftoppm", "-scale-to", "480", "-f", "13", "-l", "13", "-"),
+        ])
+        self.assertTrue(all(call.kwargs["input"] == pdf for call in command.call_args_list))
+
+    def test_poppler_rejects_oversized_text_and_raster(self):
+        pdf = b"%PDF-1.4\n"
+        xml = self.xml([("A", 32, 10)])
+        for oversized, outputs in (
+                ("text", (xml + b" " * (32 << 20), b"P6 rgb-page")),
+                ("raster", (xml, b"P6" + b"x" * (480 * 480 * 3 + 128)))):
+            with self.subTest(oversized=oversized), patch("subprocess.run", side_effect=[
+                    subprocess.CompletedProcess([], 0, raw) for raw in outputs]):
+                with self.assertRaises(ValueError):
+                    render.inspect_pdf(pdf)
 
     def test_layout_rejects_inverted_word_boxes_before_comparing_equations(self):
         xml = self.xml([("F = −𝑈 ′", 32, 10), ("v = −μ𝑈 ′", 32, 82)])
@@ -1118,7 +1346,7 @@ class PDFGeometry(unittest.TestCase):
                 source.write_text(f'#set text(fill: rgb("{color}"))\n= Title\n\n$ A = a_n b $\n')
                 subprocess.run([typst, "compile", "--creation-timestamp", "1735689600",
                                 str(source), str(pdf)], check=True, capture_output=True)
-                records.append(render.inspect_pdf(pdf))
+                records.append(render.inspect_pdf(read(pdf)))
         self.assertEqual(records[0]["text_sha256"], records[1]["text_sha256"])
         self.assertNotEqual(records[0]["raster_sha256"], records[1]["raster_sha256"])
 
@@ -1148,7 +1376,7 @@ class EvidenceBoundary(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             path = root/"experiment"/"state"/"final.json"
-            with patch.object(corpus, "VALIDATION", root), \
+            with patch.object(storage, "VALIDATION", root), \
                  patch.object(scores.trials, "replay", return_value=(ctx, {"state": {"history": history}})), \
                  patch.object(scores.trials, "groups", return_value=groups), \
                  patch.object(scores.local, "validate_pool") as validate:

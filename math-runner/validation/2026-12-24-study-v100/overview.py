@@ -5,14 +5,14 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from verify import CONFIG, STATE, MANUSCRIPTS, folder, load
-from math_runner.personalize import bundle, explain, geometry, render
+from math_runner.personalize import bundle, explain, geometry, render, storage
 from math_runner.study.active import plans
 from math_runner.study.corpus.verify import require
 from math_runner.study.files import digest, read
 from math_runner.study.learning import _bytes, _write
 
 
-def sheets(tag):
+def sheets(tag, scratch):
     pins = load(folder(tag + "-choices.json"))["results"]
     pages = {t: [] for t in render.THEMES}
     measurements = {}
@@ -43,27 +43,33 @@ def sheets(tag):
         for t in render.THEMES:
             path = report/(t+".pdf")
             saved = manifest["previews"][t]
-            require(saved["sha256"] == digest(read(path)) and saved["visual"]["pages"] == 1 and
-                    saved["visual"] == render.inspect_pdf(path) == rebuilt[t]["visual"], "Sheet differs")
-            pages[t].append(path)
+            pdf = read(path, render.LIMIT)
+            require(saved["sha256"] == digest(pdf) and saved["visual"]["pages"] == 1 and
+                    saved["visual"] == render.inspect_pdf(pdf) == rebuilt[t]["visual"], "Sheet differs")
+            copy = scratch / (fam + "-" + t + ".pdf")
+            storage.write(copy, pdf)
+            pages[t].append(copy)
     return pages, measurements
 
 
 def collect(tag, replay):
-    pages, measurements = sheets(tag)
     prefix = "overview" if tag == "release" else tag + "-overview"
     summary = folder(prefix + ".json")
     values, hashes = {}, {}
     with TemporaryDirectory(dir=STATE) as d:
+        scratch = Path(d)
+        pages, measurements = sheets(tag, scratch)
         for theme in render.THEMES:
             dest = STATE/(prefix + "-" + theme + ".pdf")
-            temporary = Path(d)/dest.name
+            temporary = scratch/dest.name
             subprocess.run(["pdfunite", *pages[theme], temporary], check=True, timeout=60)
+            rebuilt = read(temporary, render.LIMIT)
             if not replay:
-                _write(dest, read(temporary))
-            hashes[theme] = digest(read(dest))
-            values[theme] = render.inspect_pdf(dest)
-            require(values[theme] == render.inspect_pdf(temporary) and values[theme]["pages"] == len(MANUSCRIPTS),
+                _write(dest, rebuilt)
+            pdf = read(dest, render.LIMIT)
+            hashes[theme] = digest(pdf)
+            values[theme] = render.inspect_pdf(pdf)
+            require(values[theme] == render.inspect_pdf(rebuilt) and values[theme]["pages"] == len(MANUSCRIPTS),
                     "Changed sheet order or appearance")
     require(render.visible_pair(values), "Combined PDFs mismatch")
     check = plans.seal(dict(tag=tag, geometry=measurements, pdf=hashes, visual=values,
