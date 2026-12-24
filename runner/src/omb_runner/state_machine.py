@@ -48,11 +48,12 @@ from . import verification_policy
 from . import verifiers
 from .verifiers.code_review import preserve_exhausted_deep_reviews
 from .verifiers.common import collect_changed_paths
-from .verifiers.merge_findings import MERGE_FINDINGS_VERSION
+from .verifiers.merge_findings import MERGE_FINDINGS_VERSION, collect_blocking_findings
 
 
 def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
-    """Return True only when a BLOCKED merge run failed solely due to transient diff capture failure."""
+    """Return True only when a BLOCKED merge run failed solely due to transient diff capture failure
+    with no completed Finder findings or non-pass verdicts that would be lost on retry."""
     if previous.get("state") != "BLOCKED":
         return False
     prior_ctx = previous.get("context") or {}
@@ -60,6 +61,8 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
     if not failures:
         return False
     v_results = prior_ctx.get("verification_results") or {}
+    substeps = prior_ctx.get("verifier_substeps") or {}
+    failed_roles: set[str] = set()
     for failure in failures:
         if failure.get("gate") != "verifying":
             return False
@@ -68,6 +71,24 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
         if not isinstance(vr, dict):
             return False
         if vr.get("verdict") != "unverified" or vr.get("incomplete_reason") != "merge_review_diff_incomplete":
+            return False
+        if vr.get("findings") != ["merge_review_diff_incomplete"]:
+            return False
+        if vr.get("unverified_items") != ["merge_review_diff_incomplete"]:
+            return False
+        role_sub = substeps.get(role)
+        finders_done = role_sub.get("finders") if isinstance(role_sub, dict) else None
+        if isinstance(finders_done, dict) and finders_done:
+            if collect_blocking_findings(finders_done):
+                return False
+            for finder_res in finders_done.values():
+                if not isinstance(finder_res, dict) or finder_res.get("verdict") != "pass":
+                    return False
+                if finder_res.get("findings") or finder_res.get("unverified_items"):
+                    return False
+        failed_roles.add(role)
+    for role, vr in v_results.items():
+        if role not in failed_roles and (not isinstance(vr, dict) or vr.get("verdict") != "pass"):
             return False
     return True
 

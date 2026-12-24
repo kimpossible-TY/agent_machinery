@@ -5,13 +5,15 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from omb_runner import cli, state_machine, store, verifiers
-from omb_runner.adapters import CliResult
+from omb_runner import cli, cli_runner, state_machine, store, verifiers
+from omb_runner.adapters import CliRequest, CliResult, get_adapter
 from omb_runner.config import RunnerConfig
+from omb_runner.verifiers.code_review import MAX_CLI_PROMPT_BYTES, _finalize_bounded_prompt
 from omb_runner.verifiers.common import collect_changed_paths
 from omb_runner.verifiers.merge_findings import enforce_merge_findings
 
@@ -1485,6 +1487,219 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn("BLOCKER: auth bypass", rep)
         self.assertIn("SHOULD_FIX [race]: shared state", rep)
         self.assertNotIn("NIT: minor style", rep)
+
+        # Because completed Finder blocking findings were preserved, retrying the same candidate must NOT
+        # create a fresh run that could drop those findings after diff capture recovers.
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        with closing(store.connect(config.db_path)) as conn:
+            blocked_row = store.load_run(conn, res["run_id"])
+        self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(blocked_row))
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-diff-retry.json")}), \
+             patch.object(verifiers, "run_cli", side_effect=AssertionError("must not drop preserved Finder findings")):
+            code_cached, cached = self.merge_review(cand, "--catalog", str(catalog))
+        self.assertEqual(code_cached, 1, cached)
+        self.assertEqual(cached["state"], "BLOCKED")
+        self.assertEqual(cached["run_id"], res["run_id"])
+        self.assertIn("BLOCKER: auth bypass", cached["verification_results"]["code-reviewer"]["findings"])
+
+        # Even if vr.findings were somehow only ["merge_review_diff_incomplete"], a non-pass Finder verdict
+        # or Finder finding in verifier_substeps must still forbid automatic retry.
+        for bad_finder in (
+            {"verdict": "fail", "findings": [], "unverified_items": []},
+            {"verdict": "pass", "findings": ["FOLLOW_UP: a.py:1 | old | base | callers | cleanup"], "unverified_items": []},
+        ):
+            synthetic_prev = {
+                "state": "BLOCKED",
+                "context": {
+                    "gate_summary": {"failures": [{"gate": "verifying", "role": "code-reviewer"}]},
+                    "verification_results": {
+                        "code-reviewer": {
+                            "verdict": "unverified",
+                            "incomplete_reason": "merge_review_diff_incomplete",
+                            "findings": ["merge_review_diff_incomplete"],
+                            "unverified_items": ["merge_review_diff_incomplete"],
+                        }
+                    },
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": bad_finder}}},
+                },
+            }
+            self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(synthetic_prev))
+
+    def test_assembled_prompt_stays_below_linux_arg_limit_with_korean_openspec_and_finder_outputs(self):
+        cand = self.commit("src/changed.py", "korean_prompt_bounds = True\n")
+        ev = ["src/changed.py: verified callers and tests completely"]
+        catalog = self.state.parent / "catalog-korean-bounds.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "agy", "model": "gemini-test",
+            "effort": "high", "environment": "local", "quota_group": "google-primary", "availability": "available",
+        }]}), encoding="utf-8")
+
+        big_korean_context = "저장소 불변식 문서 본문 한글 반복 점검 규칙 계약 경계 검증.\n" * 900
+        big_korean_spec = "오픈스펙 계약 요구사항 한글 상세 명세 보호 규칙 준수 확인.\n" * 900
+        big_preflight = [f"선행 테스트 명령 {i}: pytest --strict-verification path/to/module_{i:03d}.py 통과" for i in range(160)]
+        huge_finder_findings = [f"NIT: 스타일 참고 설명 항목 {i:03d} 한글 세부 내용 반복 서술" for i in range(400)]
+
+        captured_prompts: dict[str, str] = {}
+
+        def fake_cli(request, config):
+            step = request.step_name.rsplit(":", 1)[-1]
+            captured_prompts[step] = request.prompt
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "code-reviewer", "verdict": "pass", "checked_sha": cand,
+                    "findings": [] if step == "synth" else huge_finder_findings,
+                    "evidence": ev, "unverified_items": [], "next_action": None,
+                },
+            )
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-korean-bounds.json")}), \
+             patch.object(verifiers.repo_profile, "load_review_context_excerpt", return_value=big_korean_context), \
+             patch.object(verifiers.repo_profile, "load_review_spec_context_excerpt", return_value=big_korean_spec), \
+             patch.object(verifiers.code_review, "review_evidence_lines", return_value=big_preflight), \
+             patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            code, res = self.merge_review(cand, "--catalog", str(catalog))
+
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["state"], "DONE")
+        self.assertEqual(set(captured_prompts.keys()), {"finder1", "finder2", "synth"})
+
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        agy_adapter = get_adapter("agy")
+        oc_adapter = get_adapter("opencode")
+        for step, prompt in captured_prompts.items():
+            self.assertLessEqual(len(prompt.encode("utf-8")), MAX_CLI_PROMPT_BYTES, f"{step} exceeded MAX_CLI_PROMPT_BYTES")
+            for adapter, model in ((agy_adapter, "gemini-test"), (oc_adapter, "provider/model")):
+                req = CliRequest(
+                    run_id=res["run_id"], step_name=f"verify:code-reviewer:{step}", repo_root=str(self.repo),
+                    executor=adapter.name, model=model, effort="high", prompt=prompt,
+                    read_only=True, result_kind="verifier", timeout_sec=60,
+                )
+                cmd = adapter.build_command(req, cfg, str(self.state / "last.json"))
+                max_arg = max(len(arg.encode("utf-8")) + 1 for arg in cmd.argv)
+                self.assertLess(max_arg, 128 * 1024, f"{adapter.name} {step} single argv exceeded Linux 128 KiB: {max_arg}")
+
+        logs_dir = self.state / "runs" / res["run_id"] / "logs"
+        ctx_files = list(logs_dir.glob("merge-review-context-*.txt"))
+        spec_files = list(logs_dir.glob("merge-review-spec-context-*.txt"))
+        pf_files = list(logs_dir.glob("merge-review-preflight-*.txt"))
+        self.assertEqual(len(ctx_files), 1)
+        self.assertEqual(len(spec_files), 1)
+        self.assertEqual(len(pf_files), 1)
+        self.assertEqual(ctx_files[0].read_text(encoding="utf-8"), big_korean_context)
+        self.assertEqual(spec_files[0].read_text(encoding="utf-8"), big_korean_spec)
+        self.assertIn("선행 테스트 명령 159", pf_files[0].read_text(encoding="utf-8"))
+
+        # Verify hard overflow fallback when even non-shrinkable entries exceed max_bytes.
+        overflow = logs_dir / "overflow-prompt.txt"
+        compact = _finalize_bounded_prompt(
+            [
+                ("역할: Synth", False, None, None),
+                ("고정 지시 본문 " * 2000, False, None, None),
+                ("출력 계약: JSON", False, None, None),
+            ],
+            max_bytes=2048,
+            overflow_path=overflow,
+        )
+        self.assertLessEqual(len(compact.encode("utf-8")), 2048)
+        self.assertTrue(overflow.is_file())
+        self.assertIn(str(overflow), compact)
+
+    def test_run_cli_parses_large_1200_file_verifier_stdout_for_agy_and_opencode(self):
+        base_dir = self.repo / "pkg_real_cli_stdout_boundary"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        rel_paths = []
+        for idx in range(1200):
+            rel = f"pkg_real_cli_stdout_boundary/part_{idx // 100:02d}/item_{idx:04d}_service.py"
+            fp = self.repo / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(f"ITEM = {idx}\n", encoding="utf-8")
+            rel_paths.append(rel)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "1200 files for real cli_runner stdout test")
+        cand = self.git("rev-parse", "HEAD")
+
+        payload = {
+            "role": "code-reviewer",
+            "verdict": "pass",
+            "checked_sha": cand,
+            "findings": [],
+            "evidence": [f"`{p}` checked callers and diff completely" for p in rel_paths],
+            "unverified_items": [],
+            "next_action": None,
+        }
+        payload_file = self.state.parent / "large-verifier-payload.json"
+        payload_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        self.assertGreater(payload_file.stat().st_size, cli_runner.TAIL_BYTES)
+
+        fake_agy = self.state.parent / "fake-agy"
+        fake_agy.write_text(
+            f"#!{sys.executable} -B\n"
+            "import json, pathlib\n"
+            f"data = json.loads(pathlib.Path({str(payload_file)!r}).read_text(encoding='utf-8'))\n"
+            "print(json.dumps({'session_id': 'agy-sess-1200', 'structured_output': data}, ensure_ascii=False))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        fake_opencode = self.state.parent / "fake-opencode"
+        fake_opencode.write_text(
+            f"#!{sys.executable} -B\n"
+            "import json, pathlib\n"
+            f"raw = pathlib.Path({str(payload_file)!r}).read_text(encoding='utf-8')\n"
+            "print(json.dumps({'type': 'step_start', 'sessionID': 'oc-sess-1200'}))\n"
+            "chunk = 4096\n"
+            "for i in range(0, len(raw), chunk):\n"
+            "    print(json.dumps({'type': 'text', 'sessionID': 'oc-sess-1200', 'part': {'messageID': 'm1', 'text': raw[i:i+chunk]}}, ensure_ascii=False))\n"
+            "print(json.dumps({'type': 'step_finish', 'sessionID': 'oc-sess-1200', 'part': {'messageID': 'm1', 'reason': 'stop'}}))\n",
+            encoding="utf-8",
+        )
+        fake_opencode.chmod(0o755)
+
+        cfg = RunnerConfig(
+            state_dir=self.state,
+            db_path=self.state / "runner.sqlite3",
+            agy_bin=str(fake_agy),
+            opencode_bin=str(fake_opencode),
+            block_on_critical_memory_pressure=False,
+        )
+        parsed_outputs: dict[str, dict] = {}
+        for executor, model, expected_sid in (
+            ("agy", "gemini-test", "agy-sess-1200"),
+            ("opencode", "provider/model", "oc-sess-1200"),
+        ):
+            req = CliRequest(
+                run_id="run-large-stdout",
+                step_name=f"verify:code-reviewer:{executor}",
+                repo_root=str(self.repo),
+                executor=executor,
+                model=model,
+                effort="high",
+                prompt="verify 1200 changed files",
+                read_only=True,
+                result_kind="verifier",
+                timeout_sec=30,
+            )
+            res = cli_runner.run_cli(req, cfg)
+            self.assertEqual(res.status, "ok", f"{executor} failed: {res.error_detail}")
+            self.assertEqual(res.session_id, expected_sid)
+            self.assertIsNotNone(res.structured_output)
+            self.assertGreater(Path(res.stdout_log_path).stat().st_size, cli_runner.TAIL_BYTES)
+            self.assertEqual(len(res.structured_output["evidence"]), 1200)
+            parsed_outputs[executor] = res.structured_output
+
+        synth = dict(parsed_outputs["agy"])
+        enforce_merge_findings(
+            str(self.repo),
+            self.base_sha,
+            cand,
+            {"finder1": parsed_outputs["agy"], "finder2": parsed_outputs["opencode"]},
+            synth,
+            changed_files=rel_paths,
+        )
+        self.assertEqual(synth["verdict"], "pass", synth)
+        self.assertEqual(synth.get("unverified_items", []), [])
 
 
 if __name__ == "__main__":
