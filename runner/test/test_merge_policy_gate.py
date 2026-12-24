@@ -222,6 +222,9 @@ class MergePolicyGateTest(unittest.TestCase):
             self.assertIn("필수 검증 누락만 unverified_items", request.prompt)
             self.assertNotIn("unverified_items에 참고 사항", request.prompt)
             self.assertNotIn("반드시 unverified_items에만", request.prompt)
+            if request.step_name.endswith(":synth"):
+                self.assertNotIn("Full diff included inline", request.prompt)
+                self.assertIn("Read the full diff snapshot file", request.prompt)
             return CliResult(
                 status="ok",
                 exit_code=0,
@@ -314,7 +317,8 @@ class MergePolicyGateTest(unittest.TestCase):
         evidence = (" | unused helper is duplicated | base has two legacy formatters"
                     " | new entry point imports only the parser | consolidate the old formatters")
         confirmation = "FOLLOW_UP: finder1.2 | checked the parser imports and its transitive dependencies"
-        report = dict(verdict="pass", checked_sha=head, evidence=["modified.py: checked callers and tests"],
+        report = dict(verdict="pass", checked_sha=head,
+                      evidence=["modified.py, new.py: checked callers and tests"],
                       unverified_items=[], findings=[])
 
         def review(location="old.py:1", confirmations=(confirmation,), note=evidence, **override):
@@ -847,6 +851,210 @@ class MergePolicyGateTest(unittest.TestCase):
                 enforce_merge_findings(self.repo, base, head, {"finder1": f1, "finder2": f2}, synth)
                 self.assertEqual(synth["verdict"], "pass", synth)
                 self.assertEqual(synth["follow_ups"]["finder1.1"]["finding"], finding)
+
+    def test_multi_file_merge_requires_grounded_evidence_for_every_changed_file(self):
+        self.commit("src/first.py", "a = 1\n")
+        base = self.commit("src/second.py", "b = 1\n")
+        self.base_sha = base
+
+        partial_only = ["src/first.py: verified callers and unit tests"]
+        unexplained_second = ["src/first.py: verified callers and unit tests", "src/second.py"]
+        for idx, bad_ev in enumerate((partial_only, unexplained_second), 2):
+            self.commit("src/first.py", f"a = {idx}\n")
+            head = self.commit("src/second.py", f"b = {idx}\n")
+            with self.subTest(evidence=bad_ev):
+                code, result = self.run_deep_review(
+                    head, lambda _step, ev=bad_ev: {"evidence": list(ev)}, check_reuse=False,
+                )
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result["state"], "BLOCKED")
+
+        self.commit("src/first.py", "a = 4\n")
+        head_ok = self.commit("src/second.py", "b = 4\n")
+        split_good = [
+            "src/first.py: verified callers and unit tests",
+            "src/second.py: checked edge cases and schema",
+        ]
+        code, result = self.run_deep_review(head_ok, lambda _step: {"evidence": list(split_good)}, check_reuse=False)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+
+    def test_incomplete_finder_or_synth_preserves_completed_finder_findings_deduplicated(self):
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        catalog = self.state.parent / "catalog-incomplete.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol",
+            "executor": "codex",
+            "model": "test-premium-model",
+            "effort": "high",
+            "environment": "local",
+            "quota_group": "test-premium",
+            "availability": "available",
+        }]}), encoding="utf-8")
+        ev = ["src/changed.py: verified callers and tests"]
+
+        def run_case(mode):
+            self.test_marker.unlink(missing_ok=True)
+            cand = self.commit("src/changed.py", f"value = {mode!r}\n")
+
+            def fake_cli(request, config):
+                step = request.step_name.rsplit(":", 1)[-1]
+                if step == "finder1":
+                    return CliResult(
+                        status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                        stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                        structured_output={
+                            "role": "code-reviewer", "verdict": "fail", "checked_sha": cand,
+                            "findings": [
+                                "BLOCKER: auth bypass",
+                                "SHOULD_FIX [race]: shared artifact",
+                                "NIT: minor wording",
+                            ],
+                            "evidence": ev, "unverified_items": ["auth caller check"], "next_action": None,
+                        },
+                    )
+                if step == "finder2":
+                    if mode == "finder2_error":
+                        return CliResult(
+                            status="error", exit_code=1, session_id=None, stdout_log_path=None,
+                            stderr_log_path=None, error_detail="cli crash", retry_after_sec=None,
+                            structured_output=None,
+                        )
+                    return CliResult(
+                        status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                        stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                        structured_output={
+                            "role": "code-reviewer", "verdict": "fail", "checked_sha": cand,
+                            "findings": ["SHOULD_FIX [race]: shared artifact", "BLOCKER: second bug"],
+                            "evidence": ev, "unverified_items": [], "next_action": None,
+                        },
+                    )
+                return CliResult(
+                    status="timeout", exit_code=124, session_id=None, stdout_log_path=None,
+                    stderr_log_path=None, error_detail="timed out", retry_after_sec=None,
+                    structured_output=None,
+                )
+
+            with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness.json")}), patch.object(
+                verifiers, "run_cli", side_effect=fake_cli,
+            ):
+                return self.merge_review(cand, "--catalog", str(catalog))
+
+        code_s, res_s = run_case("synth_timeout")
+        self.assertEqual(code_s, 1, res_s)
+        vr_s = res_s["verification_results"]["code-reviewer"]
+        self.assertEqual(vr_s["verdict"], "unverified")
+        self.assertEqual(
+            vr_s["findings"],
+            [
+                "review_status=incomplete: synthesizer failed (timed out)",
+                "BLOCKER: auth bypass",
+                "SHOULD_FIX [race]: shared artifact",
+                "BLOCKER: second bug",
+            ],
+        )
+        self.assertEqual(res_s["gate_summary"]["failures"][0]["findings"], vr_s["findings"])
+        self.assertEqual(vr_s["unverified_items"], ["code-reviewer:synth", "auth caller check"])
+        rep_s = Path(vr_s["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("BLOCKER: auth bypass", rep_s)
+        self.assertIn("SHOULD_FIX [race]: shared artifact", rep_s)
+        self.assertIn("BLOCKER: second bug", rep_s)
+        self.assertNotIn("NIT: minor wording", rep_s)
+
+        code_f, res_f = run_case("finder2_error")
+        self.assertEqual(code_f, 1, res_f)
+        vr_f = res_f["verification_results"]["code-reviewer"]
+        self.assertEqual(vr_f["verdict"], "unverified")
+        self.assertEqual(
+            vr_f["findings"],
+            [
+                "review_status=incomplete: finder2 failed (cli crash)",
+                "BLOCKER: auth bypass",
+                "SHOULD_FIX [race]: shared artifact",
+            ],
+        )
+        self.assertEqual(res_f["gate_summary"]["failures"][0]["findings"], vr_f["findings"])
+        self.assertEqual(vr_f["unverified_items"], ["code-reviewer:finder2", "auth caller check"])
+        rep_f = Path(vr_f["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("BLOCKER: auth bypass", rep_f)
+        self.assertIn("SHOULD_FIX [race]: shared artifact", rep_f)
+
+    def test_finder_unverified_items_propagate_to_final_result_and_gating(self):
+        candidate = self.commit("src/changed.py", "value = 1\n")
+
+        def response(step):
+            if step == "finder1":
+                return {"unverified_items": ["db migration lock check"]}
+            if step == "finder2":
+                return {"unverified_items": ["db migration lock check", "rollback path"]}
+            return {"verdict": "pass", "unverified_items": []}
+
+        code, result = self.run_deep_review(candidate, response, check_reuse=False)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        review = result["verification_results"]["code-reviewer"]
+        expected = ["db migration lock check", "rollback path"]
+        self.assertEqual(review["unverified_items"], expected)
+        self.assertEqual(result["gate_summary"]["failures"][0]["unverified_items"], expected)
+        rep = Path(review["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("db migration lock check", rep)
+        self.assertIn("rollback path", rep)
+
+    def test_optional_jscpd_non_utf8_output_and_report_do_not_block_merge_review(self):
+        # 1. Non-UTF-8 stdout/stderr from optional jscpd must not fail decoding or block merge review.
+        c1 = self.commit("src/changed.py", "value = 'bad-stdio'\n")
+        fake_stdio = self.state.parent / "fake-jscpd-bad-stdio"
+        fake_stdio.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\xff\\xfe\\x80')\n"
+            "sys.stderr.buffer.write(b'\\x81\\xff')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_stdio.chmod(0o700)
+        with patch.dict(os.environ, {"OMB_JSCPD_BIN": str(fake_stdio)}):
+            code1, res1 = self.run_deep_review(c1, check_reuse=False)
+        self.assertEqual(code1, 0, res1)
+        self.assertIn("optional jscpd skipped (exit_code=1)", res1["verification_results"]["code-reviewer"]["evidence"])
+
+        # 2. Non-UTF-8 report bytes must degrade to invalid_report_json without blocking.
+        c2 = self.commit("src/changed.py", "value = 'bad-report'\n")
+        fake_rep = self.state.parent / "fake-jscpd-bad-report"
+        fake_rep.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "(out / 'jscpd-report.json').write_bytes(b'\\xff\\xfe\\x80')\n",
+            encoding="utf-8",
+        )
+        fake_rep.chmod(0o700)
+        with patch.dict(os.environ, {"OMB_JSCPD_BIN": str(fake_rep)}):
+            code2, res2 = self.run_deep_review(c2, check_reuse=False)
+        self.assertEqual(code2, 0, res2)
+        self.assertIn(
+            "optional jscpd skipped (invalid_report_json)",
+            res2["verification_results"]["code-reviewer"]["evidence"],
+        )
+
+        # 3. Direct UnicodeDecodeError raised while running optional jscpd must also stay advisory.
+        c3 = self.commit("src/changed.py", "value = 'unicode-err'\n")
+        real_run = subprocess.run
+
+        def run_with_unicode_error(args, *a, **kw):
+            if isinstance(args, list) and args and args[0] == str(fake_stdio):
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+            return real_run(args, *a, **kw)
+
+        with patch.dict(os.environ, {"OMB_JSCPD_BIN": str(fake_stdio)}), patch.object(
+            subprocess, "run", side_effect=run_with_unicode_error,
+        ):
+            code3, res3 = self.run_deep_review(c3, check_reuse=False)
+        self.assertEqual(code3, 0, res3)
+        self.assertIn(
+            "optional jscpd skipped (UnicodeDecodeError)",
+            res3["verification_results"]["code-reviewer"]["evidence"],
+        )
 
 
 if __name__ == "__main__":

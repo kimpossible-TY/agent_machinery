@@ -392,7 +392,7 @@ def _capture_diff_bundle(
                 targets = [str(repo)]
             proc = subprocess.run(
                 [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
-                capture_output=True, text=True, timeout=30, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
             )
             if rep.is_file():
                 try:
@@ -410,13 +410,13 @@ def _capture_diff_bundle(
                         raise TypeError("jscpd duplicates must be list")
                     dups = raw_dups[:10]
                     jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
-                except (ValueError, TypeError, AttributeError):
+                except (UnicodeError, ValueError, TypeError, AttributeError):
                     jscpd_note = "optional jscpd skipped (invalid_report_json)"
                     jscpd_summary = json.dumps({"status": "skipped", "reason": "invalid_report_json"}, ensure_ascii=False)
             elif proc.returncode != 0:
                 jscpd_note = f"optional jscpd skipped (exit_code={proc.returncode})"
                 jscpd_summary = json.dumps({"status": "skipped", "returncode": proc.returncode}, ensure_ascii=False)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             jscpd_note = f"optional jscpd skipped ({type(exc).__name__})"
             jscpd_summary = json.dumps(
                 {"status": "skipped", "reason": type(exc).__name__, "detail": str(exc)[:200]},

@@ -8,7 +8,15 @@ import sys
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from .. import store
-from .merge_findings import FINDER_RULES, MERGE_FINDINGS_VERSION, MERGE_RULES, SYNTH_RULES, enforce_merge_findings
+from .merge_findings import (
+    FINDER_RULES,
+    MERGE_FINDINGS_VERSION,
+    MERGE_RULES,
+    SYNTH_RULES,
+    collect_blocking_findings,
+    collect_unverified_items,
+    enforce_merge_findings,
+)
 
 _SANDBOX_NOTE = (
     "읽기 전용 샌드박스 규칙: 임시 파일 생성, 소켓 바인딩, 선택적 외부 도구가 필요한 테스트를 직접 실행하지 못한 "
@@ -144,6 +152,7 @@ def _run_code_review_deep(
     pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
+    prompt_changed_files = changed_files if merge else changed_files[:200]
     if pending_finders:
         cand = pick_candidate_fn(ctx, spec)
         if cand is None:
@@ -155,7 +164,7 @@ def _run_code_review_deep(
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
             f"변경 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(prompt_changed_files, ensure_ascii=False)}",
             f"diff 요약(git diff --stat):\n{diff_stat}",
             f"전체 diff 스냅샷 파일: {diff_path}",
             truncation_banner,
@@ -214,7 +223,7 @@ def _run_code_review_deep(
             raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
 
         needs_retry = False
-        failed_finder = None
+        failed_finders: list[tuple[str, str]] = []
         for fkey, att, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
@@ -223,7 +232,7 @@ def _run_code_review_deep(
                 _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
                 needs_retry = True
             else:
-                failed_finder = (fkey, res.error_detail or res.status)
+                failed_finders.append((fkey, res.error_detail or res.status))
 
         sub["finders"] = finders_done
         substeps[role] = sub
@@ -231,23 +240,34 @@ def _run_code_review_deep(
 
         if needs_retry:
             return attempt_records, "retry", None
-        if failed_finder is not None:
-            fkey, err = failed_finder
+        if failed_finders:
+            preserved = collect_blocking_findings(finders_done)
+            failure_reasons = [f"review_status=incomplete: {fkey} failed ({err})" for fkey, err in failed_finders]
+            combined_findings = [*failure_reasons, *preserved]
+            unverified_items = [f"{role}:{fkey}" for fkey, _ in failed_finders]
+            for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
+                if item not in unverified_items:
+                    unverified_items.append(item)
+            failed_summary = "\n".join(f"Failed finder: {fkey} ({err})" for fkey, err in failed_finders)
+            findings_md = "\n".join(f"- {item}" for item in combined_findings)
+            unverified_md = "\n".join(f"- {item}" for item in unverified_items)
             report_path.write_text(
                 f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
                 f"finder1={'completed' if 'finder1' in finders_done else 'failed'}\n"
                 f"finder2={'completed' if 'finder2' in finders_done else 'failed'}\n\n"
-                f"Failed finder: {fkey} ({err})\n",
+                f"{failed_summary}\n\n"
+                f"## Findings\n{findings_md}\n\n"
+                f"## Unverified Items\n{unverified_md}\n",
                 encoding="utf-8",
             )
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
                 "role": role,
                 "verdict": "unverified",
-                "findings": [f"review_status=incomplete: {fkey} failed ({err})"],
+                "findings": combined_findings,
                 "checked_sha": run["current_sha"],
                 "evidence": [str(report_path)],
-                "unverified_items": [f"{role}:{fkey}"],
+                "unverified_items": unverified_items,
                 "next_action": "inspect finder logs and re-run deep code review",
             }
             ctx["verification_results"] = results
@@ -313,15 +333,32 @@ def _run_code_review_deep(
         return attempt_records, "no_candidate", None
 
     synth_att = next_attempt_fn(conn, run_id, f"verify:{role}:synth")
+    if diff_bundle.get("file_truncated"):
+        synth_diff_banner = (
+            f"[WARNING: FULL DIFF SNAPSHOT TRUNCATED — diff body is not included inline for Synthesizer "
+            f"({diff_bundle['total_chars']} chars across {len(changed_files)} changed file(s)). "
+            f"Read {diff_path} and all changed_files directly before judging!]"
+        )
+    elif diff_bundle.get("inline_truncated"):
+        synth_diff_banner = (
+            f"[WARNING: INLINE DIFF TRUNCATED — diff body is not included inline for Synthesizer "
+            f"({diff_bundle['total_chars']} chars across {len(changed_files)} changed file(s)). "
+            f"Read the full diff snapshot file ({diff_path}) and all changed_files directly before judging!]"
+        )
+    else:
+        synth_diff_banner = (
+            f"[Diff body is not included inline for Synthesizer ({diff_bundle['total_chars']} chars across "
+            f"{len(changed_files)} changed file(s)). Read the full diff snapshot file ({diff_path}) and all changed_files directly.]"
+        )
     synth_lines = [
         "역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
         f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}",
         f"원래 목표: {task['goal']}",
         f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(changed_files[:200], ensure_ascii=False)}",
+        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(prompt_changed_files, ensure_ascii=False)}",
         f"diff 요약(git diff --stat):\n{diff_stat}",
         f"전체 diff 스냅샷 파일: {diff_path}",
-        truncation_banner,
+        synth_diff_banner,
         f"Finder 1 (정확성·회귀·교차경계): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
         f"Finder 2 (재사용·설계·중복): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
     ]
@@ -330,7 +367,7 @@ def _run_code_review_deep(
     if review_spec_context_block:
         synth_lines.append(review_spec_context_block)
     synth_lines.extend([
-        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 인라인 diff가 잘린 경우(INLINE DIFF TRUNCATED) 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 diff_path/파일을 확인해 반영하라.",
+        "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 반드시 전체 diff 스냅샷 파일(diff_path)과 changed_files의 모든 변경 파일을 직접 열어 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 확인해 반영하라.",
         "findings의 BLOCKER:/SHOULD_FIX:/NIT: 항목에는 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
         *([MERGE_RULES, SYNTH_RULES] if merge else [_SANDBOX_NOTE]),
         *preflight_context,
@@ -347,18 +384,28 @@ def _run_code_review_deep(
     results = dict(ctx.get("verification_results") or {})
     if res.status != "ok":
         err = res.error_detail or res.status
+        preserved = collect_blocking_findings(finders_done)
+        combined_findings = [f"review_status=incomplete: synthesizer failed ({err})", *preserved]
+        unverified_items = [f"{role}:synth"]
+        for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
+            if item not in unverified_items:
+                unverified_items.append(item)
+        findings_md = "\n".join(f"- {item}" for item in combined_findings)
+        unverified_md = "\n".join(f"- {item}" for item in unverified_items)
         report_path.write_text(
             f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
-            f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n",
+            f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n\n"
+            f"## Findings\n{findings_md}\n\n"
+            f"## Unverified Items\n{unverified_md}\n",
             encoding="utf-8",
         )
         results[role] = {
             "role": role,
             "verdict": "unverified",
-            "findings": [f"review_status=incomplete: synthesizer failed ({err})"],
+            "findings": combined_findings,
             "checked_sha": run["current_sha"],
             "evidence": [str(report_path)],
-            "unverified_items": [f"{role}:synth"],
+            "unverified_items": unverified_items,
             "next_action": "inspect synthesizer logs",
         }
         ctx["verification_results"] = results
@@ -372,6 +419,10 @@ def _run_code_review_deep(
         )
         synth_out["merge_findings_version"] = MERGE_FINDINGS_VERSION
     findings_md = "\n".join(f"- {item}" for item in synth_out.get("findings", [])) or "- (none)"
+    if synth_out.get("unverified_items"):
+        findings_md += "\n\n## Unverified Items\n" + "\n".join(
+            f"- {item}" for item in synth_out["unverified_items"]
+        )
     if synth_out.get("follow_ups"):
         findings_md += "\n\n## Follow-ups\n" + "\n".join(
             f"- {key}: {row['finding']}" for key, row in synth_out["follow_ups"].items()

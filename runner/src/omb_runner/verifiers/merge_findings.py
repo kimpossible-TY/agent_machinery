@@ -9,7 +9,7 @@ from .common import collect_changed_paths
 MERGE_FINDINGS_VERSION = 2
 
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
-checked_sha는 후보 전체 SHA, evidence에는 실제 확인한 변경 파일 경로(changed_files의 상대경로)와 호출·검증 근거를 함께 한 건 이상 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
+checked_sha는 후보 전체 SHA, evidence에는 changed_files의 모든 변경 파일 경로(상대경로) 각각에 대해 실제 확인한 호출·검증 근거를 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
@@ -79,28 +79,74 @@ def _explanation(value):
     return len(value.strip()) >= 10 and len(set(value.strip())) >= 5
 
 
-def _compile_path_matchers(changed_paths: list[str]) -> list[re.Pattern[str]]:
+def _compile_path_matchers(changed_paths: list[str]) -> list[tuple[str, re.Pattern[str]]]:
     return [
-        re.compile(rf"(?<![\w./-]){re.escape(path)}(?![A-Za-z0-9_./-])")
+        (path, re.compile(rf"(?<![\w./-]){re.escape(path)}(?![A-Za-z0-9_./-])"))
         for path in sorted(set(changed_paths), key=len, reverse=True)
     ]
 
 
-def _has_grounded_evidence(evidence_items, matchers: list[re.Pattern[str]]) -> bool:
+def _has_grounded_evidence(evidence_items, matchers: list[tuple[str, re.Pattern[str]]]) -> bool:
     if not isinstance(evidence_items, list) or not matchers:
         return False
+    covered: set[str] = set()
     for ev in evidence_items:
         if not isinstance(ev, str) or not ev.strip():
             continue
-        matched = False
+        matched_paths: list[str] = []
         remainder = ev
-        for pattern in matchers:
+        for path, pattern in matchers:
             if pattern.search(remainder):
-                matched = True
+                matched_paths.append(path)
                 remainder = pattern.sub(" ", remainder)
-        if matched and _explanation(remainder):
-            return True
-    return False
+        if matched_paths and _explanation(remainder):
+            covered.update(matched_paths)
+    return len(covered) == len(matchers)
+
+
+def collect_blocking_findings(finders: dict) -> list[str]:
+    """Return deduplicated non-advisory findings from completed Finders in original severity."""
+    preserved: list[str] = []
+    seen: set[str] = set()
+    for role in ("finder1", "finder2"):
+        result = finders.get(role) if isinstance(finders, dict) else None
+        if not isinstance(result, dict):
+            continue
+        for item in result.get("findings") or []:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if not text or text in seen:
+                continue
+            single_line = text.splitlines() == [text]
+            if single_line and text.startswith("NIT:") and text[4:].strip() and not _NESTED_LEVEL.search(text[4:]):
+                continue
+            if single_line and text.startswith("FOLLOW_UP: ") and not _NESTED_LEVEL.search(text.removeprefix("FOLLOW_UP: ")):
+                continue
+            seen.add(text)
+            preserved.append(text)
+    return preserved
+
+
+def collect_unverified_items(results_by_role) -> list[str]:
+    """Collect deduplicated concrete unverified_items across reviewer outputs."""
+    items: list[str] = []
+    seen: set[str] = set()
+    for role, result in results_by_role:
+        if not isinstance(result, dict):
+            continue
+        raw = result.get("unverified_items")
+        if not raw:
+            continue
+        entries = raw if isinstance(raw, list) else [raw]
+        for entry in entries:
+            text = entry.strip() if isinstance(entry, str) else f"{role}: {entry}"
+            if not text:
+                text = f"{role}: unverified"
+            if text not in seen:
+                seen.add(text)
+                items.append(text)
+    return items
 
 
 def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
@@ -190,6 +236,13 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
         msg = f"{key}: missing independent confirmation: {pending[key]['finding']}"
         errors.append(msg)
         _preserve(f"BLOCKER: {msg}")
+    propagated_unverified = collect_unverified_items((
+        ("synth", synth),
+        ("finder1", finders.get("finder1")),
+        ("finder2", finders.get("finder2")),
+    ))
+    if propagated_unverified:
+        synth["unverified_items"] = propagated_unverified
     if confirmed:
         synth["follow_ups"] = confirmed
     if errors and synth.get("verdict") == "pass":
