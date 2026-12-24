@@ -11,6 +11,7 @@ from typing import Any
 
 from . import __version__
 from . import aci
+from . import reader_policy
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import MathRunnerConfig
@@ -139,6 +140,8 @@ def _build_authoring_prompt(
         "Authoring Task:",
         user_prompt.strip(),
         "",
+        reader_policy.prompt(),
+        "",
         "Hard Constraints:",
         f"1. Modify ONLY {target_file}. Creating, modifying, or deleting any other file in the repository triggers an automatic SHA-256 rollback and BLOCKS the run.",
         "2. Follow project Typst invariants: parenthesized math scripts `$X^(i)$`, blank line before `#paragraph_tab`, blank line after `#proof[...]`, concise citation-free theorem `title:`, no bullet/numbered lists or `Given:`/`Gap:`/`Check 1:` labels inside `#proof[...]`, and text-only `#highlight[...]`.",
@@ -217,6 +220,7 @@ def _build_scoped_fix_prompt(
         "",
         "Scoped Enclosing Context & Numbered Source Excerpt:",
         *context_blocks,
+        reader_policy.repair_prompt(text,config,[(a,b) for a,b,_ in merged_windows[:8]]),
         "Hard Constraints:",
         f"1. Modify ONLY {target_file}, making surgical edits restricted to the failing repair target window(s). Touching, creating, or deleting ANY other file in the repository triggers an automatic SHA-256 rollback and BLOCKS the run.",
         "2. Preserve all deterministic Typst rules: parenthesized scripts `$X^(i)$`, blank line before `#paragraph_tab`, blank line after `#proof[...]`, NO bullet/numbered lists (`-`, `+`, `1.`) and NO mechanical labels (`Given:`, `Gap:`, `Check 1:`) inside `#proof[...]`, citation-free block `title:`, and text-only `#highlight[...]`.",
@@ -332,6 +336,8 @@ def start_run(
     document_flag: bool = False,
     prompt_text: str | None = None,
     prompt_file: str | None = None,
+    personalized: Path | None = None,
+    expect_personalized_sha256: str | None = None,
     repo_root: str | None = None,
     replace_in_repo: str | None = None,
     cli: str | None = None,
@@ -371,6 +377,21 @@ def start_run(
     elif prompt_text is not None:
         authoring_prompt = prompt_text
 
+    if (personalized is None) != (expect_personalized_sha256 is None):
+        raise RunnerError("Supply --personalized and --expect-personalized-sha256 together")
+    reviewed = None
+    if personalized is not None:
+        if live_selector or any(v is not None for v in (
+            authoring_prompt, cli, model, effort, profile_id, catalog_path, readiness_path, selector_state_path,
+            decision_file, replace_in_repo, output_pdf, output_dark_pdf,
+        )):
+            raise RunnerError("A reviewed change owns its authoring step, target, and private PDF paths")
+        from .personalize.transaction import bind
+        reviewed = bind(config, run_id, personalized, expect_personalized_sha256, target_file, repo_root,
+                        lines_arg, subsection_id, section_flag)
+        section_flag = reviewed["binding"]["scope_args"]["section_flag"]
+        document_flag = check_compile = True
+        authoring_prompt = "Apply the locally reviewed, pinned version only."
     raw_target = Path(target_file)
     resolved_target = raw_target.resolve() if raw_target.exists() else (raw_target.parent.resolve() / raw_target.name)
     if resolved_target.suffix != ".typ":
@@ -481,6 +502,9 @@ def start_run(
         "boundary_violation": None,
         "last_worker_result": None,
     }
+
+    if reviewed is not None:
+        context["personalization"] = reviewed
 
     store.create_run(
         conn,
@@ -2402,7 +2426,10 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
         st = run["state"]
         if st in store.TERMINAL_OR_PAUSED:
             return build_summary(conn, config, run_id)
-        if st == "INIT":
+        if run["context"].get("personalization") and st not in ("INIT", "MODEL_SELECTED"):
+            from .personalize.transaction import step
+            step(conn, config, run, now_fn)
+        elif st == "INIT":
             _handle_init(conn, config, run, now_fn)
         elif st == "SCOPE_VALIDATED":
             _handle_scope_validated(conn, config, run, now_fn)
@@ -2487,6 +2514,8 @@ def resume_run(
     ctx = dict(run["context"])
     rreq = dict(ctx.get("routing_request") or {})
     override_routing = bool(cli or model or profile_id or readiness_path or live_selector)
+    if ctx.get("personalization") and (override_routing or readiness_path is not None):
+        raise RunnerError("A reviewed change cannot switch workers on resume")
     if cli is not None:
         rreq["cli"] = cli
     if model is not None:
@@ -2660,6 +2689,8 @@ def build_summary(
         "created_at": run["created_at"],
         "updated_at": run["updated_at"],
     }
+    if ctx.get("personalization"):
+        summary["personalization"] = ctx["personalization"]
     if include_history:
         summary["step_attempts"] = step_rows
         summary["transitions"] = store.list_transition_events(conn, run_id)
@@ -2678,6 +2709,17 @@ def format_run_human(summary: dict[str, Any]) -> str:
         f"  Routing: {(summary.get('routing') or {}).get('mode')} -> {cand_txt}",
         f"  Retries: {summary['retry_count']}/{summary['max_retries']} | Attempts: {summary['attempts_count']}",
     ]
+    if selected := summary.get("personalization"):
+        lines.extend([
+            f"  Reviewed change  {selected['choice']} ({selected['why']})",
+            f"  Model choice  {selected['model_choice']} ({selected['model_reason']})",
+            f"  Decision  {selected['path']}  {selected['decision_sha256']}",
+        ])
+        if selected.get("gate_stage") or selected.get("error"):
+            lines.append(f"  Verification  {selected.get('gate_stage') or 'preparation'}"
+                         f"  rollback={selected['rollback']}  error={selected.get('error') or 'none'}")
+        if selected.get("journal"):
+            lines.append(f"  Recovery directory  {selected['journal']}")
     if summary.get("pause_reason"):
         lines.append(
             f"  Pause: {summary['pause_reason']}"

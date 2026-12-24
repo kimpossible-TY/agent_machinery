@@ -1,0 +1,243 @@
+"""Reconstructible proposals, operator judgments, and paired decisions."""
+from __future__ import annotations
+
+from difflib import unified_diff
+from pathlib import Path
+
+from .. import __version__
+from ..study import corpus
+from ..study.active import model, plans
+from ..study.corpus.syntax import local_file
+from ..study.corpus.verify import require
+from ..study.files import decode, digest, read
+from ..study.learning import _bytes, _write
+from . import render, scores, source
+
+PLAN = "math-personalize-plan-v1"
+REVIEW = "math-personalize-review-v1"
+DECISION = "math-personalize-decision-v1"
+CHECKS = ("mathematics", "hypotheses", "argument", "references", "light", "dark")
+RULES = {"original": "preserve_baseline", "bridge": "local_transition",
+         "recall": "name_object", "cue": "trace_terms"}
+MAX_JSON = 4 << 20
+
+
+def _protocol():
+    here = Path(__file__).resolve().parent
+    return {"version": __version__, "code": digest([(p.name, digest(read(p))) for p in
+             sorted(here.glob("*.py"))]), "study": plans.protocol(), "checks": list(CHECKS),
+            "rule_ids": RULES, "uncertainty": model.POLICY["uncertainty_penalty"]}
+
+
+def _load(path):
+    return decode(read(corpus._directory(path), MAX_JSON))
+
+
+def _entrypoint(binding, project):
+    root = Path(binding["repo"])
+    main = root / "main.typ"
+    book = main != Path(binding["target"]) and main.exists()
+    require(project == book, "Use --project-render for a book section, omit it for standalone material")
+    return digest(local_file(root, "main.typ", 4 << 20)) if book else None
+
+
+def _derive(config, binding, spec, observations, project):
+    """Re-evaluate the native source and every declared observation, even on apply."""
+    fresh, raw, scope = source.binding(binding["target"], binding["draft"], binding["repo"],
+                                       binding["scope_args"])
+    require(_bytes(fresh) == _bytes(binding), "Manuscript, mode, draft or scope changed")
+    require(type(project) is bool, "Invalid preview type")
+    syntax = Path(config.typst_lint_bin).resolve().parent
+    entrypoint = _entrypoint(binding, project)
+    dossier, cards = source.generate(raw, syntax, scope, spec)
+    require(project or not dossier["needs_project"], "A standalone preview cannot evaluate project dependencies")
+    weights, evidence = scores.transport(observations, spec["family"])
+    files = {}
+    rows = {}
+    for name, (content, patch) in cards.items():
+        diff = "".join(unified_diff(raw.decode().splitlines(True), content.decode().splitlines(True),
+                                    fromfile="original.typ", tofile=name + ".typ")).encode()
+        files[name + ".typ"] = content
+        files[name + ".diff"] = diff
+        rows[name] = {"sha256": digest(content), "diff_sha256": digest(diff), "change": patch,
+                      "guidance": RULES[name]}
+    body = {"format": PLAN, "protocol": _protocol(), "binding": fresh, "project_render": project,
+            "entrypoint_sha256": entrypoint, "spec": spec, "site": dossier,
+            "evidence": evidence, "candidates": rows}
+    return body, files, weights
+
+
+def _seal(body, files, proofs):
+    require(set(proofs) == set(body["candidates"]), "Incomplete proof set")
+    for key, row in scores.designs(files["original.typ"], body["spec"], proofs).items():
+        body["candidates"][key]["design"] = row
+    return plans.seal(dict(body, renderings=proofs))
+
+
+def _template(plan):
+    return {"format": REVIEW, "plan": plan["fingerprint"], "checks": {
+        name: {"proof": digest([card, plan["renderings"][name]]),
+               "results": dict.fromkeys(CHECKS), "note": ""}
+        for name, card in plan["candidates"].items()}}
+
+
+def create(config, target, draft, repo, scope_args, spec, observations, project, dest):
+    folder = corpus._directory(dest)
+    require(not folder.exists(), "Choose a fresh proposal directory")
+    binding, _, _ = source.binding(target, draft, repo, scope_args)
+    body, files, _ = _derive(config, binding, spec, observations, project)
+    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    proofs = {}
+    for name in body["candidates"]:
+        proofs[name], pdfs = render.compile_pair(config, binding, files[name + ".typ"], project, folder.parent)
+        for theme, content in pdfs.items():
+            files[name + "-" + theme + ".pdf"] = content
+    require(sum(map(len, files.values())) <= 128 << 20, "Choose a smaller section for proofing")
+    require(source.binding(target, draft, repo, scope_args)[0] == binding
+            and _entrypoint(binding, project) == body["entrypoint_sha256"], "Changed during proofing")
+    plan = _seal(body, files, proofs)
+    files["plan.json"] = _bytes(plan)
+    files["review-template.json"] = _bytes(_template(plan))
+    plans.publish(folder, files)
+    return {"status": "review_required", "plan": str(folder.resolve()),
+            "plan_sha256": plan["fingerprint"], "candidates": list(proofs),
+            "compiled_both": [name for name, pair in proofs.items() if render.distinct(pair)],
+            "omitted": plan["site"]["omitted"], "support": plan["evidence"]["support"],
+            "source_edited": False, "semantic_calls": 0}
+
+
+def restore(config, folder, expected):
+    folder = corpus._directory(folder)
+    plan = decode(local_file(folder, "plan.json", MAX_JSON))
+    require(plan["fingerprint"] == expected and plan["format"] == PLAN, "Wrong proposal pin")
+    body, files, w = _derive(config, plan["binding"], plan["spec"], plan["evidence"]["observations"],
+                             plan["project_render"])
+    proofs = plan["renderings"]
+    require(_bytes(plan) == _bytes(_seal(body, files, proofs)),
+            "Changed proposal, toolchain, proof or study")
+    for filename, expected_data in files.items():
+        require(local_file(folder, filename, MAX_JSON) == expected_data, "Changed Typst source or diff")
+    for name, pair in proofs.items():
+        require(set(pair) == set(render.THEMES), "Missing preview")
+        for theme, record in pair.items():
+            if record["status"] == "compiled":
+                pdf = local_file(folder, name + "-" + theme + ".pdf", render.LIMIT)
+                require(pdf.startswith(b"%PDF-") and digest(pdf) == record["sha256"], "Changed preview PDF")
+                metrics = render.inspect_pdf(folder / (name + "-" + theme + ".pdf"))
+                require(_bytes(metrics) == _bytes(record["visual"]), "PDF content or theme no longer matches")
+    return plan, files, w
+
+
+def gate_reviews(plan, review):
+    template = _template(plan)
+    require(set(review) == set(template) and review["format"] == REVIEW
+            and review["plan"] == plan["fingerprint"]
+            and set(review["checks"]) == set(template["checks"]), "Wrong review or incomplete comparison")
+    gates = {}
+    for op, expected in template["checks"].items():
+        check = review["checks"][op]
+        require(set(check) == set(expected) and check["proof"] == expected["proof"]
+                and set(check["results"]) == set(CHECKS)
+                and all(v is None or type(v) is bool for v in check["results"].values())
+                and type(check["note"]) is str and len(check["note"]) <= 1200,
+                "Review must bind to both previews and use true, false, or null")
+        missing = [k for k in CHECKS if check["results"][k] is None]
+        failed = [k for k in CHECKS if check["results"][k] is False]
+        if not check["note"].strip():
+            missing.append("reason")
+        if not render.distinct(plan["renderings"][op]):
+            failed.append("two_distinct_compiles")
+        gates[op] = {"ok": not (missing or failed), "missing": missing, "failed": failed}
+    return gates
+
+
+def _decision(config, folder, pin, review_path, explicit, rationale):
+    plan, files, w = restore(config, folder, pin)
+    review = _load(review_path)
+    gates = gate_reviews(plan, review)
+    evidence = plan["evidence"]
+    designs = {k: v["design"] for k, v in plan["candidates"].items()}
+    recommendation = scores.evaluate(w, evidence, designs, gates)
+    pick = recommendation["choice"]
+    reason = recommendation["reason"]
+    require((explicit is None and rationale is None) or
+            (explicit in gates and type(rationale) is str and 0 < len(rationale.strip()) <= 600),
+            "An exact operator choice needs its reason")
+    if explicit is not None:
+        require(pick is not None and gates[explicit]["ok"], "A direct choice cannot waive review")
+        pick = explicit
+        reason = "explicit_editor_choice"
+    selected = plan["candidates"].get(pick)
+    new_target = plan["binding"]["base"] == source.MISSING
+    status = ("manual_review" if pick is None else "author_draft" if new_target
+              else "keep_original" if pick == "original" else "reviewed_edit")
+    return plans.seal({
+        "format": DECISION, "status": status, "why": reason, "choice": pick,
+        "original_sha256": plan["binding"]["original"], "binding": plan["binding"],
+        "project_render": plan["project_render"],
+        "reviewed_visual": {t: v["visual"] for t, v in plan["renderings"][pick].items()} if pick else None,
+        "plan": folder.name, "plan_sha256": pin, "review": review_path.name, "review_sha256": digest(review),
+        "editor_choice": explicit, "editor_reason": rationale, "model": recommendation,
+        "gates": gates, "support": evidence["support"], "family": plan["spec"]["family"],
+        "selected_sha256": selected["sha256"] if selected else None,
+        "change": selected["change"] if selected else None,
+        "can_run": status in ("reviewed_edit", "author_draft"), "approval_required": True,
+        "source_edited": False, "live_gate_completed": False}), files
+
+
+def decide(config, folder, pin, review, explicit, rationale, output):
+    dest = corpus._directory(output)
+    folder = corpus._directory(folder)
+    review = corpus._directory(review)
+    plans.pin(dest, folder)
+    plans.pin(dest, review)
+    result, _ = _decision(config, folder, pin, review, explicit, rationale)
+    _write(dest, _bytes(result))
+    return {**{k: result[k] for k in ("status", "why", "choice", "can_run", "model", "support", "gates")},
+            "decision": str(dest.resolve()), "decision_sha256": result["fingerprint"],
+            "source_edited": False, "semantic_calls": 0}
+
+
+def replay(config, path, expected):
+    path = corpus._directory(path)
+    obj = _load(path)
+    require(obj["format"] == DECISION and obj["fingerprint"] == expected, "Wrong decision pin")
+    decision, files = _decision(config, plans.sibling(path, obj["plan"]), obj["plan_sha256"],
+                                plans.sibling(path, obj["review"]), obj["editor_choice"], obj["editor_reason"])
+    require(_bytes(decision) == _bytes(obj), "Decision, review or evidence changed")
+    selected = files.get(str(obj["choice"]) + ".typ")
+    return decision, selected
+
+
+def guarded(function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except (AttributeError, KeyError, TypeError, IndexError, StopIteration, RecursionError,
+            OverflowError, ZeroDivisionError) as exc:
+        raise ValueError("Malformed proposal, observation or review") from exc
+
+
+def recheck_inputs(path, pin):
+    """The target now contains the candidate. Recheck the retained evidence separately."""
+    path = corpus._directory(path)
+    decision = _load(path)
+    require(decision.pop("fingerprint") == digest(decision) == pin, "Changed decision during verification")
+    folder = plans.sibling(path, decision["plan"])
+    plan = decode(local_file(folder, "plan.json", MAX_JSON))
+    require(plan.pop("fingerprint") == digest(plan) == decision["plan_sha256"]
+            and _bytes(plan["protocol"]) == _bytes(_protocol()), "Proposal changed during verification")
+    review = _load(plans.sibling(path, decision["review"]))
+    require(digest(review) == decision["review_sha256"], "Changed review during verification")
+    for name, row in plan["candidates"].items():
+        for ext, sha in ((".typ", row["sha256"]), (".diff", row["diff_sha256"])):
+            require(digest(local_file(folder, name + ext, MAX_JSON)) == sha, "Changed candidate")
+        for theme, result in plan["renderings"][name].items():
+            if result["status"] == "compiled":
+                require(digest(local_file(folder, name + "-" + theme + ".pdf", render.LIMIT)) == result["sha256"],
+                        "Changed PDF during verification")
+    b = plan["binding"]
+    require(_entrypoint(b, plan["project_render"]) == plan["entrypoint_sha256"], "Book entry changed")
+    if b["draft"]:
+        require(source.snapshot(Path(b["draft"]))[0] == b["original"], "Starting draft changed")
+    _, evidence = scores.transport(plan["evidence"]["observations"], plan["spec"]["family"])
+    require(_bytes(evidence) == _bytes(plan["evidence"]), "Changed study evidence")

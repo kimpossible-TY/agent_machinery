@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>수학 노트</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:#fbfaf6;--fg:#22251f;--muted:#545c59;--accent:#066554;--soft:#e7f2ec;--rule:#b6beb7;--border:#d7dcd6;--panel:#fffefa;--on:#fff;
+  font:100%/1.75 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;
+  background:var(--bg);color:var(--fg);-webkit-text-size-adjust:100%;text-size-adjust:100%;word-break:keep-all;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark){
+  :root{--bg:#181e20;--panel:#22292c;--fg:#edece5;--muted:#bbc7c6;--accent:#88e5c9;--soft:#243b37;--rule:#778786;--border:#3e4e4e;--on:#142a25}
+}
+*{box-sizing:border-box}
+body,h1,h2,p,fieldset,legend,figure{margin:0;padding:0}
+[hidden]{display:none!important}
+button,a{font:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button{background:none;color:var(--accent);border:1px solid var(--border);border-radius:12px;font-weight:600;min-height:46px;font-size:.97rem;line-height:1.35;padding:.7em .9em}
+button:active{background:var(--soft)}
+button[disabled]{opacity:.65;cursor:default}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+:focus:not(:focus-visible){outline:none}
+a{color:var(--accent)}
+.action,.ratings [aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on)}
+.plain{border:none;font-weight:500}
+.shell{max-width:39rem;margin:auto;padding-inline:max(1.32rem,env(safe-area-inset-left)) max(1.32rem,env(safe-area-inset-right))}
+.panel{max-width:30rem;margin:auto;padding:clamp(2rem,10vh,8rem) 1.4rem calc(2rem + env(safe-area-inset-bottom))}
+.kicker{color:var(--accent);font-weight:650;font-size:.86rem;letter-spacing:.05em}
+.panel h2{font-size:1.65rem;font-weight:700;line-height:1.35;letter-spacing:-.035em;margin:.75rem 0 1.1rem}
+.panel p{margin:.75rem 0}
+.small{color:var(--muted);font-size:.91rem;line-height:1.65}
+.stack{display:grid;gap:.6rem;margin-top:1.5rem}
+#top{position:sticky;top:0;background:var(--bg);z-index:2;border-bottom:1px solid var(--border);padding-top:env(safe-area-inset-top)}
+#top .shell{display:flex;justify-content:space-between;align-items:center;min-height:3.25rem;gap:.5rem}
+#top button{padding:.48rem .25rem;font-size:.87rem;min-height:44px}
+article{font-size:1.09rem;line-height:1.84;letter-spacing:-.012em;padding-top:2.1rem}
+h1,h2{font-weight:700;line-height:1.4;letter-spacing:-.035em}
+h1{font-size:clamp(1.62rem,6vw,2.12rem);margin-bottom:1.15rem;text-wrap:balance}
+article h2{font-size:1.28em;margin:0 0 .8rem}
+article section{display:flow-root}
+article section+section{margin-top:1.08rem}
+article section:has(h2){margin-top:2.65rem}
+article p+p,article .line+p,.recall+p,.plots+p{margin-top:.95rem}
+.math,svg text{font-family:"STIX Two Text","Times New Roman","Apple Symbols",serif;font-variant-numeric:lining-nums;letter-spacing:0}
+.math{font-size:1.1em}
+p .math{display:inline-block;vertical-align:baseline;max-width:100%;line-height:1.42}
+.math sup{font-size:.73em;line-height:0}
+.accent,.plot b{color:var(--accent);font-weight:600}
+.line{font-size:clamp(1.075rem,5.02vw,1.38rem);line-height:1.76;white-space:nowrap;overflow-x:auto;padding:1px .05rem;text-align:center;overscroll-behavior-inline:contain}
+p+.line,h2+.line{margin-top:.75rem}
+.tail{padding-left:2.3rem}
+.recall{display:block;margin:.4rem auto 0;border:0;font-size:.88rem;font-weight:500;min-height:44px;padding:.3rem .8rem;text-decoration:underline;text-underline-offset:.22rem;text-decoration-thickness:1px}
+.recall span{font-size:1.15rem;padding-right:.15rem}
+.plots{display:grid;gap:1.05rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,15em),1fr));padding-block:.35rem}
+.plot{min-width:0}
+.plot b{font-size:.9rem}
+svg{display:block;width:100%;margin:.45rem auto 0}
+svg text{font-size:16px;fill:var(--muted)}
+.curve{stroke-linecap:round;stroke-linejoin:round;fill:none}
+.original{stroke:var(--muted);stroke-width:1.55;stroke-dasharray:4 5}
+.new{stroke:var(--accent);stroke-width:2.6}
+footer{padding:1.5rem 0 calc(3rem + env(safe-area-inset-bottom));margin-top:2.4rem;border-top:1px solid var(--border)}
+footer button{width:100%}
+dialog{width:min(calc(100% - 2rem),27rem);max-height:80vh;background:var(--panel);color:inherit;border:1px solid var(--border);padding:1.25rem;border-radius:18px}
+dialog::backdrop{background:#06121578}
+dialog h2{font-size:1.08rem;margin-bottom:.9rem}
+dialog button{width:100%;margin-top:1.2rem}
+body:has(dialog[open]){overflow:hidden}
+fieldset{border:0;margin-top:1.15rem;min-width:0}
+legend{font-weight:600;font-size:.96rem}
+.ratings{display:grid;gap:.48rem;grid-template-columns:repeat(3,1fr);margin-top:.5rem}
+.ratings button{font-size:.9rem;padding:.55rem .15rem}
+#warning{padding:.8rem;border-radius:.7rem;background:var(--soft);font-size:.93rem}
+#backup{font: .77rem/1.5 monospace;display:block;width:100%;height:7rem;padding:.7rem;color:var(--fg);background:var(--panel);border:1px solid var(--border)}
+@media(max-width:350px){.shell,.panel{padding-left:1rem;padding-right:1rem}article{font-size:1.015rem}.line{font-size:1.05rem}}
+@media(min-width:680px){article{font-size:1.16rem}}
+@media(max-height:700px){.panel{padding-top:1.8rem}.panel h2{margin:.35rem 0 .7rem}.stack{margin-top:1.1rem}}
+@media print{#intro,#top,footer,#end,#done,.recall,dialog{display:none!important}#reading[hidden]{display:block!important}}
+</style>
+<body>
+<main>
+<div class="panel" id="intro">
+  <div class="kicker">수학 노트</div>
+  <h2 id="title"></h2>
+  <p>평소처럼 편하게 읽어 줘. 풀 문제는 없어. 원하는 곳에서 그만 읽어도 돼.</p>
+  <p class="small">기록을 켜면 화면에 머문 글의 위치와 시간, 스크롤 구간, 앞 식을 펼친 횟수를 남겨. 다른 앱을 보거나 화면을 확대하는 동안은 구분해 둬.</p>
+  <p class="small">시선이나 터치 좌표는 수집하지 않아. <span id="to">직접 저장해야 이 기기에 파일이 생겨.</span> 저장 전에는 탭을 닫아도 전송되지 않아.</p>
+  <div class="stack"><button class="action" id="start">기록하며 읽기</button>
+    <button id="free">기록 없이 읽기</button></div>
+</div>
+<div id="reading" hidden>
+  <header id="top"><div class="shell"><span class="kicker">수학 노트</span>
+    <button class="plain" id="stop">기록 마치기</button></div></header>
+  <div class="shell">
+    <article tabindex="-1"><!--NOTE--></article>
+    <footer><button id="finish" class="action">기록 마치기</button>
+      <p hidden class="small" id="untracked">기록 없이 읽고 있어.</p></footer>
+  </div>
+</div>
+<dialog id="sheet" aria-labelledby="sheetname">
+  <h2 id="sheetname"></h2><div id="copy"></div><button id="close">닫기</button>
+</dialog>
+<div class="panel" id="end" hidden>
+  <div class="kicker">읽기 기록</div>
+  <h2 tabindex="-1" id="finishTitle">여기까지 저장할게.</h2>
+  <p id="limit" hidden>기록 공간을 다 썼어. 지금까지 저장한 뒤 계속 읽을 수 있어.</p>
+  <p class="small">두 항목 모두 선택 사항이야. 비워 둬도 되고, 고른 칸을 다시 눌러 지울 수도 있어.</p>
+  <div id="feelings">
+    <fieldset><legend>머릿속으로 빠진 식이나 이유를 보충한 수고</legend><div class="ratings" id="mental"></div></fieldset>
+    <fieldset><legend>필요한 항이나 앞의 식을 눈으로 찾은 수고</legend><div class="ratings" id="visual"></div></fieldset>
+  </div>
+  <div class="stack"><button class="action" id="save">기록 저장</button>
+    <button id="resume">이어서 읽기</button>
+    <button id="drop" class="plain">기록을 버리고 글만 보기</button></div>
+  <p role="status" id="message"></p>
+  <div id="warning" hidden>
+    <p id="notice"></p><a id="download" download="reading.json">기록 파일 내려받기</a>
+    <details><summary>직접 복사하기</summary><textarea id="backup" readonly aria-label="기록 원본"></textarea></details>
+  </div>
+</div>
+<div class="panel" id="done" hidden>
+  <div class="kicker">수학 노트</div><h2 id="receipt" tabindex="-1">저장 완료</h2>
+  <p>이제 탭을 닫아도 돼. 글은 기록 없이 다시 볼 수 있어.</p>
+  <div class="stack"><button id="again">글로 돌아가기</button></div>
+</div>
+</main>
+<noscript>브라우저에서 JavaScript를 켜면 글을 볼 수 있어.</noscript>
+<script>
+'use strict';
+const plan=/*PLAN*/, L=plan.limits;
+const $=id=>document.getElementById(id);
+const note=document.querySelector('article');
+const parts=[...note.querySelectorAll('section[data-block]')];
+const phone=location.protocol==='http:'&&/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(location.hostname);
+const local=(phone||location.hostname==='127.0.0.1')&&location.protocol==='http:'&&!!location.port&&/^\/[a-zA-Z0-9_-]{32}$/.test(location.pathname);
+const rehearsal=navigator.webdriver===true||location.hash==='#rehearsal';
+const now=()=>Math.round(performance.now());
+const inactive=new Set(['away','gap','suspended','scale','reflow','outside']);
+const same=(a,b)=>a.length===b.length&&a.every((v,j)=>v===b[j]);
+const labels={mental:null,visual:null};
+let mode='intro',record=null,pending=null,clock=0,timer=0,first=0,returnY=0,blurred=false;
+let moving=0,reflow=0,previousTop=null,panel=null,linkStarted=false,exportURL=null;
+let encodedLayouts=[],busy=false;
+$('title').textContent=document.title=note.querySelector('h1').textContent;
+if(local)$('to').textContent='직접 저장할 때만 '+(phone?'이 글을 보낸 Mac':'이 컴퓨터')+'에 기록을 보내.';
+$('save').textContent=local?(phone?'Mac에 기록 저장':'이 컴퓨터에 기록 저장'):'저장할 기록 파일 만들기';
+if('scrollRestoration' in history) history.scrollRestoration='manual';
+
+function show(id,y=0){
+  for(const part of ['intro','reading','end','done']) $(part).hidden=part!==id;
+  if(id==='reading') note.focus({preventScroll:true});
+  if(id==='end') $('finishTitle').focus({preventScroll:true});
+  if(id==='done') $('receipt').focus({preventScroll:true});
+  window.scrollTo(0,y);
+}
+function articleOnly(y){
+  mode='off';
+  clearInterval(timer);
+  record=null;pending=null;encodedLayouts=[];
+  clearBackup();
+  $('stop').hidden=$('finish').hidden=true;
+  $('untracked').hidden=false;
+  show('reading',y);
+}
+function sameTab(){
+  // A one-bit reminder in this tab only. No stable browser identifier.
+  try{
+    const key='opened:'+plan.fingerprint;
+    const prior=sessionStorage.getItem(key);
+    sessionStorage.setItem(key,'yes');
+    return prior?'seen':'new_tab';
+  }catch{return 'unknown'}
+}
+function start(){
+  if(mode!=='intro')return;
+  record={format:plan.format,origin:rehearsal?'rehearsal':'reader',plan_sha256:plan.fingerprint,
+    prior:sameTab(),theme:matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light',
+    finish:'toolbar',elapsed_ms:0,layouts:[],intervals:[],effort:labels};
+  show('reading');
+  first=clock=now();
+  mode='reading';
+  blurred=document.hidden;
+  pending=snapshot(first);
+  timer=setInterval(tick,120);
+}
+function add(ms,key){
+  if(ms<=0)return;
+  const rows=record.intervals, last=rows.at(-1), [name,...rest]=key;
+  if(last&&last[0]===name&&same(last.slice(2),rest))last[1]+=ms;
+  else rows.push([name,ms,...rest]);
+  if(name==='reference')linkStarted=true;
+  record.elapsed_ms+=ms;
+}
+function measure(){
+  const root=document.documentElement;
+  const y=window.scrollY;
+  const rects=parts.map(p=>p.getBoundingClientRect());
+  const boxes=rects.map(r=>[Math.round(r.top+y),Math.round(r.bottom+y)]);
+  const width=root.clientWidth;
+  const height=Math.max(root.scrollHeight,boxes.at(-1)[1]);
+  if(width<100||width>50000||height<100||height>1000000||
+     boxes.some(([a,b],i)=>a<0||b<=a||(i>0&&a<boxes[i-1][1])))return null;
+  const overflow=[];
+  parts.forEach((p,i)=>{
+    if(p.scrollWidth>p.clientWidth+1||[...p.querySelectorAll('.line')].some(e=>e.scrollWidth>e.clientWidth+1))
+      overflow.push(i);
+  });
+  const layout={width,height,boxes,overflow}, encoded=JSON.stringify(layout);
+  let index=encodedLayouts.indexOf(encoded);
+  if(index===-1){
+    if(encodedLayouts.length>=L.max_layouts)return -1;
+    index=encodedLayouts.push(encoded)-1;
+    record.layouts.push(layout);
+  }
+  return index;
+}
+function snapshot(t){
+  if(document.hidden||blurred)return ['away'];
+  const vp=window.visualViewport;
+  if(vp&&Math.abs(vp.scale-1)>.02)return ['scale'];
+  if(panel)return [linkStarted?'panel':'reference',...panel];
+  if(t<reflow)return ['reflow'];
+  const y=window.scrollY;
+  if(previousTop===null)previousTop=y;
+  if(Math.abs(y-previousTop)>1){moving=t+L.settle_ms;previousTop=y}
+  if(t<moving)return ['move'];
+  const index=measure();
+  if(index===-1)return null;
+  if(index===null)return ['outside'];
+  const top=Math.max(0,Math.round(previousTop+Math.max($('top').getBoundingClientRect().bottom,vp?.offsetTop||0)));
+  const lower=vp?vp.offsetTop+vp.height:innerHeight;
+  const bottom=Math.min(record.layouts[index].height,Math.floor(previousTop+lower));
+  if(bottom<=top||bottom-top>50000)return ['outside'];
+  return ['view',index,top,bottom-top];
+}
+// Record runs of stable page regions. Scroll events only invalidate the previous position.
+function tick(){
+  if(mode!=='reading')return;
+  const t=Math.min(now(),first+L.max_ms), elapsed=t-clock;
+  if(elapsed>0){
+    const stale=elapsed>L.gap_ms&&!inactive.has(pending[0]);
+    add(elapsed,stale?['gap']:pending);
+    clock=t;
+  }
+  if(record.intervals.length>=L.max_intervals||t-first>=L.max_ms){freeze('limit');return}
+  const next=snapshot(t);
+  if(!next){freeze('limit');return}
+  pending=next;
+}
+function changeFocus(lost){
+  blurred=lost;
+  previousTop=null;
+  tick();
+}
+document.addEventListener('visibilitychange',()=>changeFocus(document.hidden));
+window.addEventListener('pagehide',()=>changeFocus(true));
+window.addEventListener('pageshow',()=>changeFocus(false));
+window.addEventListener('blur',()=>changeFocus(true));
+window.addEventListener('focus',()=>changeFocus(false));
+window.addEventListener('scroll',()=>{if(mode==='reading'&&!panel&&now()>=moving-L.settle_ms+35)tick()},{passive:true});
+let lastWidth=document.documentElement.clientWidth;
+window.addEventListener('resize',()=>{
+  const width=document.documentElement.clientWidth;
+  if(width!==lastWidth){reflow=now()+L.settle_ms;previousTop=null;lastWidth=width}
+  tick();
+});
+if(window.visualViewport)window.visualViewport.addEventListener('resize',tick);
+for(const button of note.querySelectorAll('.recall')){
+  button.addEventListener('click',()=>{
+    if(!['off','reading'].includes(mode))return;
+    const from=Number(button.dataset.from), to=Number(button.dataset.to);
+    if(!plan.dependencies[from].includes(to))return;
+    $('sheetname').textContent=button.textContent.trim().replace(/^↶\s*/,'');
+    $('copy').replaceChildren(...[...parts[to].querySelectorAll('.line')].map(line=>line.cloneNode(true)));
+    panel=[from,to];linkStarted=false;
+    tick();
+    if(['reading','off'].includes(mode))$('sheet').showModal();
+  });
+}
+$('close').onclick=()=>$('sheet').close();
+$('sheet').addEventListener('close',()=>{
+  panel=null;previousTop=null;moving=0;
+  tick();
+});
+function freeze(reason){
+  if(mode!=='reading')return;
+  mode='end';clearInterval(timer);
+  if(!record.elapsed_ms)add(1,['outside']);
+  record.finish=reason;
+  if($('sheet').open)$('sheet').close();
+  panel=null;
+  returnY=scrollY;
+  $('resume').hidden=reason==='limit';
+  $('limit').hidden=reason!=='limit';
+  show('end');
+}
+function finish(reason){
+  tick();
+  freeze(reason);
+}
+function resume(){
+  if(busy||mode!=='end'||record.finish==='limit')return;
+  clearBackup();
+  $('message').textContent='';
+  show('reading',returnY);
+  pending=['suspended'];previousTop=null;moving=0;
+  mode='reading';blurred=document.hidden;
+  tick();
+  if(mode==='reading')timer=setInterval(tick,120);
+}
+$('start').onclick=start;
+$('free').onclick=()=>articleOnly(0);
+$('stop').onclick=()=>finish('toolbar');
+$('finish').onclick=()=>finish('footer');
+$('resume').onclick=resume;
+$('drop').onclick=$('again').onclick=()=>articleOnly(returnY);
+for(const group of Object.keys(labels)){
+  for(const [value,caption] of [['low','거의 없음'],['some','조금'],['high','많이']]){
+    const choice=document.createElement('button');
+    choice.setAttribute('aria-pressed','false');
+    choice.textContent=caption;
+    choice.dataset.value=value;
+    choice.onclick=()=>{
+      if(busy)return;
+      clearBackup();
+      labels[group]=labels[group]===value?null:value;
+      for(const c of $(group).children)c.setAttribute('aria-pressed',String(c.dataset.value===labels[group]));
+    };
+    $(group).append(choice);
+  }
+}
+function clearBackup(){
+  if(exportURL)URL.revokeObjectURL(exportURL);
+  exportURL=null;$('backup').value='';$('download').removeAttribute('href');
+  $('warning').hidden=true;
+}
+function fallback(payload){
+  clearBackup();
+  $('notice').textContent=local?'저장 확인을 받지 못했어. 연결을 확인하고 다시 시도하거나 이 기기에 파일을 보관할 수 있어.':'아래 링크로 이 기기에 파일을 저장할 수 있어.';
+  $('backup').value=payload;
+  exportURL=URL.createObjectURL(new Blob([payload],{type:'application/json'}));
+  $('download').href=exportURL;
+  $('warning').hidden=false;
+}
+$('save').onclick=async()=>{
+  if(busy||mode!=='end')return;
+  const payload=JSON.stringify(record);
+  if(!local){fallback(payload);return}
+  busy=true;
+  for(const b of $('end').querySelectorAll('button'))b.disabled=true;
+  $('message').textContent='저장 중…';
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),10000);
+  try{
+    const reply=await fetch(location.pathname,{method:'POST',body:payload,credentials:'omit',
+      cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json'},
+      signal:controller.signal});
+    if(!reply.ok||(await reply.json()).status!=='saved')throw new Error();
+    mode='done';record=null;pending=null;encodedLayouts=[];
+    clearBackup();
+    show('done');
+  }catch{fallback(payload)}
+  finally{
+    clearTimeout(timeout);busy=false;
+    $('message').textContent='';
+    for(const b of $('end').querySelectorAll('button'))b.disabled=false;
+  }
+};
+</script>
+</body>
+</html>

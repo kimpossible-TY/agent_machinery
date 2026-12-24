@@ -1,4 +1,4 @@
-# `math-runner` (v0.1.0)
+# `math-runner` (v1.0.0)
 
 Standalone pure-Python (`python3 -B` stdlib) + SQLite WAL deterministic state machine for 4-stage mathematical Typst gating, authoring, and two-tier context-isolated repair (`ARCHITECT_REWRITE` + `SCOPED_FIX_LOOP`) over an In-Memory Span-Splicing ACI.
 
@@ -32,6 +32,30 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
 ---
 
 ## CLI Commands
+
+### Reviewed writing and revision in v1.0
+
+[Personalization](docs/STUDY-V100.md) compares an existing Typst section or
+a new draft with three local alternatives. Pick an earlier equality and the
+line that uses it. `personalize plan` writes native candidates, diffs and
+light and dark PDFs under a private `validation/<name>/state/` folder.
+`personalize decide` combines explicit checks with uncertainty relative to
+the original. `personalize explain` puts the equations and estimates on one
+page. `personalize verify` replays the decision. Observations are opt-in.
+
+Only `run --personalized … --expect-personalized-sha256 …` can install the
+selected version, after ordinary authorization. The exact file, scope and
+reviewed renderings are pinned. A fresh full gate is mandatory. On failure
+the runner restores its own provisional edit and preserves conflicting
+changes. `personalize recover` is for interrupted installations only.
+See [validation](validation/2026-12-24-study-v100/README.md) for the scope
+of the experiments and the local-only tests.
+
+The study and personalization commands use the existing Typst syntax adapter.
+Set `MATH_RUNNER_TYPST_LINT_BIN` to the installed `typst-lint` executable beside
+`syntax_client.py`. Install Typst, Poppler and `math-agent-linter` for rendering.
+Run `bin/math-runner study --help` to list local study tools. Reader records,
+prior surveys and generated reports stay outside version control.
 
 ### Manuscript review
 

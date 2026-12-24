@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>수식 읽기 실험 · math-runner</title>
+<style>
+:root{color-scheme:light;--ink:#162d39;--bg:#f4f6f3;--paper:#fff;--muted:#4d6268;--edge:#c4d1d1;--accent:#006958;--tint:#e1f3ee;--mark:#8c4000;--paint:#ffedd8;--focus:#4754b6;--heading:#112934}
+:root.dark{color-scheme:dark;--ink:#ebf4fb;--bg:#101c26;--paper:#182936;--muted:#afc6d4;--edge:#425e70;--accent:#83e8ce;--tint:#1c463f;--mark:#ffbe78;--paint:#50381e;--focus:#b7caff;--heading:#f5f9ff}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:750px;padding:26px 19px 42px;color:var(--ink);background:var(--bg);font:16px/1.58 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;word-break:keep-all;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}
+header,.row,.tools{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-weight:700;letter-spacing:.08em;color:var(--accent);font-size:12px}
+#track{height:4px;border-radius:4px;background:var(--edge);margin:13px 0 22px}
+#fill{height:100%;background:var(--accent)}
+main{background:var(--paper);border:1px solid var(--edge);border-radius:15px;padding:26px 28px;box-shadow:0 8px 32px #162e3505}
+h1,h2,h3,p{margin:0}
+h1,h2,h3{line-height:1.35;letter-spacing:-.03em;color:var(--heading)}
+h1{font-size:29px}h2{font-size:23px}h3{font-size:19px}
+p{margin-top:12px}
+.hint,small,footer{font-size:14px;color:var(--muted)}
+footer{margin:18px 0}
+.kicker{font-size:13px;color:var(--accent);font-weight:700;margin-bottom:10px}
+button,select,textarea{color:var(--ink);font:inherit;border:1px solid var(--edge);border-radius:9px;background:var(--paper);min-height:45px;padding:9px 14px}
+button,select{touch-action:manipulation;cursor:pointer}
+button{font-weight:600;line-height:1.42}
+button:disabled{cursor:default;opacity:.52}
+button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+button.primary{background:var(--accent);color:var(--paper);border-color:var(--accent);width:100%;padding:13px 16px;margin-top:16px}
+button.lite{font-size:14px;font-weight:500;min-height:42px;color:var(--muted);padding:6px 11px}
+@media(hover:hover){button:not(:disabled):hover{border-color:var(--accent)}}
+button:active:not(:disabled){opacity:.8}
+.config,.grid,.pairs,.choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.config{margin:18px 0 8px}
+.config label{display:grid;gap:4px;color:var(--muted);font-size:14px;font-weight:600}
+.config select{font-size:16px;width:100%}
+.note{background:var(--tint);padding:14px 16px;border-radius:9px;margin:16px 0;color:var(--ink)}
+.steps{margin:12px 0;padding:0;list-style:none}
+.steps li{display:flex;gap:12px;align-items:baseline;padding:7px 0}
+.steps b{min-width:50px;color:var(--accent)}
+.math{font:22px/1.59 "STIX Two Math","Cambria Math","Times New Roman","Apple Symbols","Apple SD Gothic Neo",serif;letter-spacing:.01em;word-break:normal;text-align:center;overflow-wrap:normal;font-variant-numeric:lining-nums}
+.formula{background:var(--bg);padding:11px 9px;border-radius:8px;margin:15px 0}
+.formula .math+.math{margin-top:4px}
+.stem{font-size:17px;margin:0}
+.question{font-size:18px;font-weight:650;margin-bottom:13px}
+.grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:16px;gap:11px}
+.grid button{position:relative;min-height:78px;padding:13px 4px;line-height:1.2;font-size:29px}
+.grid .ink{display:inline-block;padding:3px 6px;border-bottom:3px solid transparent;border-radius:4px}
+.grid .ink.on{color:var(--mark);background:var(--paint);border-bottom-color:currentColor}
+.grid button[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--accent);background:var(--tint);border-color:var(--accent)}
+.grid button[aria-pressed=true]:after{position:absolute;right:5px;top:2px;font:bold 15px sans-serif;color:var(--accent);content:"✓"}
+.answers{display:grid;gap:8px}
+.answers button{text-align:left;font-size:16px;font-weight:500}
+.answers button b{display:inline-block;width:27px;color:var(--accent);font-variant-numeric:tabular-nums}
+.tools{margin-top:18px;border-top:1px solid var(--edge);padding-top:12px}
+.tag{color:var(--accent);font-size:16px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-weight:700}
+.arm{display:grid;grid-template-columns:26px 1fr;align-items:center;gap:6px;padding:10px 11px;background:var(--bg);border-radius:8px;min-height:101px;margin-top:9px}
+.arm .math{font-size:21px}
+.pairs{margin-top:16px;gap:9px}
+.choices{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:9px}
+.choices button,.weak button{font-size:14px;padding:9px 3px;font-weight:500}
+.pairs button{border-color:var(--accent)}
+.weak button{border-color:var(--edge);color:var(--muted)}
+.pause{text-align:center;max-width:535px;margin:auto;padding:16px 0}
+.pause p{margin:16px 0 23px}
+#wait{color:var(--accent);min-height:1.6em;font-size:14px}
+textarea{height:112px;width:100%;font:12px/1.5 monospace;word-break:break-all;margin-top:12px}
+details{margin-top:13px}
+summary{cursor:pointer;color:var(--accent);font-weight:600}
+@media(max-width:530px){body{padding:15px 10px 20px}main{padding:17px 14px}h1{font-size:24px}h2{font-size:21px}header{font-size:11px}#track{margin:10px 0 14px}.hint,footer{font-size:13px}
+.config{gap:9px}.config select{padding:6px 5px;font-size:15px}.steps li{font-size:14px;padding:5px 0;gap:6px}
+.grid{gap:7px}.grid button{font-size:24px;min-height:69px}.grid .ink{padding:3px}
+.formula{padding:10px 4px;margin:13px 0}.math{font-size:19px}.question{font-size:16px}.stem{font-size:16px}
+.pairs,.choices{gap:6px}.arm{min-height:86px;grid-template-columns:18px 1fr;padding:8px 5px}.arm .math{font-size:18px}
+.tools{margin-top:13px}.tools button{font-size:13px}.answers button{padding:9px;font-size:15px}.answers button b{width:20px}}
+@media(max-width:360px){.arm .math,.math{font-size:16px}.grid button{font-size:22px}.choices button{font-size:13px}main{padding:14px 10px}}
+</style>
+<header><span>MATH RUNNER　/　0.15</span><span id="counter">읽기 실험</span></header>
+<div id="track"><div id="fill" style="width:0"></div></div>
+<main id="card"></main>
+<footer id="foot"></footer>
+<script>
+'use strict';
+const plan=/*READER*/;
+const $=id=>document.getElementById(id);
+const card=$('card'),count=$('counter'),foot=$('foot');
+const phone=location.protocol==='http:'&&/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(location.hostname);
+const local=(phone||location.hostname==='127.0.0.1')&&location.protocol==='http:'&&!!location.port&&/^\/[a-zA-Z0-9_-]{32}$/.test(location.pathname);
+const rehearsal=navigator.webdriver===true||location.hash==='#rehearsal';
+let session,active=null,token=0,step=0,frame,receipt=null;
+const dark=window.matchMedia('(prefers-color-scheme: dark)').matches;
+const phases={calibration:'연습',search:'항 찾기',reason:'근거 이해',preference:'선호'};
+const keyFor=q=>'mr15:'+plan.fingerprint+':'+q.id;
+const escapeText=v=>v.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+function control(name,label,values,preset){
+  return '<label>'+label+'<select id="'+name+'">'+Object.entries(values).map(([k,t])=>
+   '<option '+(preset===k?'selected ':'')+'value="'+k+'">'+t+'</option>').join('')+'</select></label>';
+}
+function applyTheme(t){document.documentElement.classList.toggle('dark',t==='dark')}
+function resetView(){window.scrollTo(0,0);document.activeElement?.blur()}
+function start(){
+  applyTheme(dark?'dark':'light');
+  card.innerHTML='<div class="kicker">연습 3회　·　본 문항 18개　·　약 3분</div><h1>수식을 읽을 때 무엇이 도움이 될까?</h1>'+
+   '<ul class="steps"><li><b>찾기 8</b>식을 보고 해당하는 두 항을 누르세요.</li><li><b>이해 6</b>식의 근거나 적용에 관한 답을 고르세요.</li><li><b>선호 4</b>노트에 남기고 싶은 문안을 고르세요.</li></ul>'+
+   '<div class="note">문항을 열면 시간이 시작돼요. 정답과 속도를 모두 기록하니 평소 속도로 읽어 주세요. 문항 사이에는 쉬거나 그만둘 수 있어요.</div>'+
+   '<div class="config">'+control('device','사용 기기',{unknown:'선택 안 함',computer:'컴퓨터',tablet:'태블릿',phone:'스마트폰'},phone?'phone':'unknown')+
+   control('theme','화면 테마',{light:'밝게',dark:'어둡게'},dark?'dark':'light')+
+   control('zoom','브라우저 확대율',{unknown:'잘 모름',smaller:'100% 미만','100':'100%',larger:'100% 초과'},'unknown')+
+   control('seen','이 실험의 문항을',{first:'처음 봄',repeat:'이미 봄',unknown:'모르겠음'},'first')+'</div>'+
+   '<p class="hint">선택 순서·시간·입력 방식과 화면 크기, 배율, 탭 이탈, 같은 문항을 열어 본 횟수를 기록해요. 시선과 마우스 경로, 이름은 수집하지 않아요. 새로고침하면 앞선 답이 사라져요.</p>'+
+   '<button class="primary" id="begin">동의하고 연습 시작</button>';
+  foot.textContent=local?(phone?'마지막에 직접 저장할 때만 Tailnet으로 연결된 Mac에 응답을 보내요.':'마지막에 직접 저장할 때만 이 컴퓨터의 실험 폴더에 응답을 보내요.'):'오프라인 문서예요. 마지막에 기록을 복사하거나 파일로 저장할 수 있어요.';
+  $('theme').onchange=e=>applyTheme(e.target.value);
+  $('begin').onclick=()=>{
+    session={format:plan.response,plan_sha256:plan.fingerprint,origin:rehearsal?'rehearsal':'reader',
+      device:$('device').value,theme:$('theme').value,zoom:$('zoom').value,seen:$('seen').value,rows:[],end:null,effort:null};
+    step=0;prepare();
+  };
+}
+function progress(){
+  $('fill').style.width=(100*step/plan.trials.length)+'%';
+}
+function prepare(){
+  const q=plan.trials[step],phase=q.phase;
+  const block=plan.trials.filter(t=>t.phase===phase);
+  const n=block.indexOf(q)+1;
+  progress();
+  count.textContent=phases[phase]+'　'+n+' / '+block.length;
+  const title={calibration:'채워진 점 두 개를 찾아보세요',search:'식을 보고 두 항을 고르세요',
+               reason:'식의 근거나 적용을 확인해요',preference:'노트에 남길 쪽을 골라 주세요'};
+  const help={calibration:'처음 누른 칸은 다시 누르면 취소돼요. 서로 다른 두 칸을 누르면 답이 확정돼요.',
+    search:'두 번째 항을 누르면 확정돼요. 표시는 일부에만 있을 수 있으니 식을 확인하세요.',
+    reason:'보기 하나를 누르면 확정돼요. 모르겠다면 판단을 보류할 수 있어요.',
+    preference:'둘 다 괜찮으면 동등, 둘 다 마음에 들지 않으면 둘 다 별로를 골라 주세요. 덜 아쉬운 쪽을 고를 수도 있어요.'};
+  card.innerHTML='<div class="pause"><div class="kicker">'+(n===1?'시작 전 안내':'잠시 쉬어도 돼요')+'</div><h2>'+title[phase]+'</h2>'+
+     '<p>'+help[phase]+'</p><button class="primary" id="open">'+(phase==='calibration'?'연습':'문항')+' 보기</button></div>'+
+     (step?'<button class="lite" id="stop">여기까지 마치기</button>':'');
+  foot.textContent='지금은 시간을 재지 않아요.';
+  resetView();
+  $('open').onclick=()=>show(q);
+  if(step)$('stop').onclick=()=>finish(true);
+}
+function math(lines){return lines.map(s=>'<div class="math">'+escapeText(s)+'</div>').join('')}
+function opt(i,text,cls=''){return '<button class="'+cls+'" data-index="'+i+'">'+text+'</button>'}
+function view(q){
+  const v=q.view,phase=q.phase;
+  if(phase==='calibration'||phase==='search'){
+    return '<div class="kicker">'+(v.topic||'두 칸 선택')+'</div><h3>'+escapeText(v.ask)+'</h3>'+
+      (phase==='search'?'<div class="formula">'+math([v.stem])+'</div>':'')+
+      '<div class="grid">'+v.opts.map((s,i)=>opt(i,'<span class="ink'+(v.marked.includes(i)?' on':'')+'">'+escapeText(s)+'</span>','math')).join('')+
+      '</div><p id="picked" class="hint" aria-live="polite">선택 0 / 2</p>';
+  }
+  const stem='<p class="stem">'+escapeText(v.stem)+'</p>';
+  if(phase==='reason')return stem+'<div class="formula">'+math(v.lines)+'</div><div class="question">'+escapeText(v.ask)+'</div>'+
+     '<div class="answers">'+v.opts.map((s,i)=>opt(i,'<b>'+(i+1)+'</b>'+escapeText(s))).join('')+opt(3,'판단 보류','lite')+'</div>';
+  return stem+v.arms.map((arm,i)=>'<div class="arm"><div class="tag">'+'AB'[i]+'</div><div>'+math(arm)+'</div></div>').join('')+
+    '<div class="pairs">'+opt(0,'A')+opt(1,'B')+'</div><div class="choices">'+opt(2,'동등')+opt(3,'둘 다 별로')+opt(4,'판단 보류')+'</div>'+
+    '<div class="pairs weak">'+opt(5,'그나마 A')+opt(6,'그나마 B')+'</div>';
+}
+function displayState(){
+  return [innerWidth,innerHeight,devicePixelRatio?Math.round(devicePixelRatio*100):null,
+          window.visualViewport?.scale?Math.round(window.visualViewport.scale*100):null];
+}
+function flag(t){if(active&&!active.raw.flags.includes(t))active.raw.flags.push(t)}
+for(const [source,type,kind] of [[document,'visibilitychange','background'],[window,'blur','focus'],
+    [window,'resize','resize'],[window,'scroll','scroll'],[window,'pagehide','interrupted'],
+    [window.visualViewport,'resize','resize']]){
+  source?.addEventListener(type,()=>flag(kind),{passive:true});
+}
+function at(){
+  const now=performance.now();
+  if(!active)return 0;
+  active.max=Math.max(active.max,now-active.last);
+  return Math.max(0,Math.round(now-active.t0));
+}
+function watch(){
+  if(!active)return;
+  at(); active.last=performance.now();
+  frame=requestAnimationFrame(watch);
+}
+function show(q){
+  const id=++token;
+  foot.textContent='';resetView();
+  card.style.visibility='hidden';
+  card.innerHTML=view(q)+'<div class="tools"><button class="lite" id="skip">건너뛰기</button>'+
+     '<button class="lite" id="stop">여기까지 마치기</button></div>';
+  const pair=['search','calibration'].includes(q.phase);
+  const fresh=new Set();
+  for(const button of card.querySelectorAll('[data-index]')){
+    if(pair)button.setAttribute('aria-pressed','false');
+    button.onclick=e=>{
+      if(!active||id!==token)return;
+      const i=Number(button.dataset.index);
+      const pointer=e.detail===0?'keyboard':(e.pointerType||active.lastType||'unknown');
+      const t=at();
+      active.raw.events.push([t,['mouse','touch','pen','keyboard'].includes(pointer)?pointer:'unknown',i]);
+      if(!pair){advance('answer',t);return}
+      if(fresh.has(i))fresh.delete(i);else fresh.add(i);
+      if(fresh.size===2){advance('answer',t);return}
+      if(active.raw.events.length===plan.max_events){advance('skip',t);return}
+      button.setAttribute('aria-pressed',String(fresh.has(i)));
+      $('picked').textContent='선택 '+fresh.size+' / 2';
+    };
+    button.onpointerdown=e=>{if(active)active.lastType=e.pointerType};
+  }
+  $('skip').onclick=()=>advance('skip',at());
+  $('stop').onclick=()=>advance('stop',at());
+  // The rendered layout is ready before marking the first visible frame. No countdown animation.
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    if(id!==token)return;
+    let previous=0,failed=false;
+    try{
+      const k=keyFor(q),seen=Number(sessionStorage.getItem(k)||0);
+      if(Number.isSafeInteger(seen)&&seen>=0)previous=Math.min(100000,seen);
+      sessionStorage.setItem(k,String(previous+1));
+    }catch{failed=true}
+    const raw={id:q.id,ms:0,status:null,events:[],flags:[],frame_ms:0,previous,environment:displayState()};
+    const bounds=card.getBoundingClientRect();
+    const t0=performance.now();
+    active={raw,t0,wall:Date.now(),max:0,last:t0,lastType:null};
+    if(failed)flag('no_storage');
+    if(document.hidden)flag('background');
+    if(!document.hasFocus())flag('focus');
+    if(bounds.bottom>innerHeight+1||bounds.top<0||card.scrollWidth>card.clientWidth+1)flag('overflow');
+    card.style.visibility='visible';
+    frame=requestAnimationFrame(watch);
+  }));
+}
+function advance(status,t){
+  if(!active)return;
+  if(Math.abs(Date.now()-active.wall-t)>1000)flag('clock');
+  if(displayState().join('/')!==active.raw.environment.join('/'))flag('resize');
+  const raw=active.raw;
+  raw.ms=Math.min(t,86400000);raw.frame_ms=Math.min(raw.ms,Math.round(active.max));raw.status=status;
+  for(const e of raw.events)e[0]=Math.min(e[0],raw.ms);
+  if(raw.ms!==t)flag('clock');
+  session.rows.push(raw);
+  cancelAnimationFrame(frame);active=null;token++;step++;
+  if(status==='stop'||step===plan.trials.length)finish(status==='stop');else prepare();
+}
+function finish(closed){
+  session.end=closed?'closed':'complete';
+  progress();count.textContent='마무리';
+  const n=session.rows.filter(x=>x.status==='answer').length;
+  card.innerHTML='<div class="kicker">기록 확인</div><h2>'+n+'개에 답했어요</h2><p>건너뛴 문항과 읽지 않은 문항은 따로 남겨요. 이 응답은 검증에만 사용해요.</p>'+
+   '<div class="config">'+control('effort','전체 부담은 어땠나요?',{'0':'응답 안 함','1':'1　매우 가벼움','2':'2　가벼움','3':'3　보통','4':'4　부담됨','5':'5　매우 부담됨'},'0')+'</div>'+
+   (local?'<button id="save" class="primary">'+(phone?'Mac에 기록 저장':'이 컴퓨터에 기록 저장')+'</button>':'')+
+   '<p id="wait" role="status"></p><details id="export" '+(local?'':'open')+'><summary>직접 내보내기</summary>'+
+   '<p class="hint">클릭 시간과 응답이 담긴 기록이에요. 복사해 대화로 전달하거나 파일로 보관할 수 있어요.</p>'+
+   '<textarea id="output" aria-label="응답 기록" readonly></textarea><div class="pairs">'+
+   '<button id="copy">복사하기</button><button id="download">파일로 저장</button></div></details>';
+  foot.textContent='이 창을 닫기 전에 기록을 저장하거나 복사하세요.';resetView();
+  const update=()=>{
+    session.effort=Number($('effort').value)||null;
+    receipt=JSON.stringify(session);
+    $('output').value=receipt;
+  };
+  update();$('effort').onchange=update;
+  $('copy').onclick=async()=>{
+    try{await navigator.clipboard.writeText(receipt);$('wait').textContent='응답 기록을 복사했어요.'}
+    catch{$('output').select();$('wait').textContent='선택된 내용을 직접 복사해 주세요.'}
+  };
+  $('download').onclick=()=>{
+    const a=document.createElement('a'),url=URL.createObjectURL(new Blob([receipt],{type:'application/json'}));
+    a.href=url;a.download='math-reader-015.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
+  };
+  if(local)$('save').onclick=async()=>{
+    $('save').disabled=true;$('effort').disabled=true;$('wait').textContent='기록 확인 중…';
+    try{
+      const reply=await fetch(location.pathname,{method:'POST',body:receipt,credentials:'omit',
+                       cache:'no-store',headers:{'Content-Type':'application/json'}});
+      if(!reply.ok)throw Error();
+      const ack=await reply.json();
+      if(ack.status!=='saved'||ack.exposed!==session.rows.length)throw Error();
+      $('wait').textContent='저장했어요. 이 창을 닫아도 돼요.';
+      $('save').textContent='저장 완료';
+      foot.textContent='로컬 기록 번호　'+ack.id;
+    }catch{
+      $('wait').textContent='저장을 확인하지 못했어요. 아래에서 기록을 복사해 주세요.';
+      $('export').open=true;$('save').disabled=false;$('effort').disabled=false;
+    }
+  };
+}
+start();
+</script></html>

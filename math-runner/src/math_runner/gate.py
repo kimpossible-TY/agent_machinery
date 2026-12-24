@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 from typing import Any
 
 from . import __version__
+from . import reader_policy
 from .config import MathRunnerConfig
 from .typst_scope import ResolvedScope, extract_structure, infer_repo_root, resolve_scope
 from .workspace_guard import sha256_file
@@ -1952,6 +1954,7 @@ def run_pending_subsections_gate(
             sem_warnings_by_sid.setdefault(str(w["subsection_id"]), []).append(w)
 
     out_reports: list[dict[str, Any]] = []
+    reader_notes = reader_policy.inspect_file(resolved_target, config)
     for sid, sub_ls, sub_le, sub_eff_lines, sub_lines_arg, step_name in per_sub_info:
         s1_summary, s1_defects = s1_by_sid[sid]
         if not s1_summary["passed"] or s1_summary.get("lexicon_failed"):
@@ -2017,6 +2020,7 @@ def run_pending_subsections_gate(
             {
                 "subsection_id": sid,
                 "scoped_lines": sub_lines_arg,
+                "reader_style": reader_policy.scoped(reader_notes,[sub_eff_lines or (sub_ls,sub_le)]),
                 "step_name": step_name,
                 "passed": sub_passed,
                 "failed_stage": failed_stage,
@@ -2052,6 +2056,7 @@ def run_gate(
     check_compile: bool = False,
     dry_run: bool = False,
     reports_dir: Path | None = None,
+    standalone_themes: bool = False,
 ) -> dict[str, Any]:
     """Execute the deterministic 4-stage hard gate and return a structured report."""
     if not target_file.is_file():
@@ -2201,18 +2206,28 @@ def run_gate(
         else:
             out_pdf_path = Path(output_pdf) if output_pdf else None
             out_dark_path = Path(output_dark_pdf) if output_dark_pdf else None
-            s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(
-                config,
-                resolved_target,
-                repo_root=repo_root,
-                replace_in_repo=replace_in_repo,
-                output_pdf=out_pdf_path,
-                output_dark_pdf=out_dark_path,
-                all_subsections=scope.all_subsections,
-                compile_mode=compile_mode,
-                lexicon=lexicon,
-                dry_run=dry_run,
-            )
+            # The document linter emits *both* PDFs through its book path.
+            # Keep stage 1, scope and semantics bound to the real target.
+            project = nullcontext((repo_root, replace_in_repo))
+            if standalone_themes:
+                main = repo_root / "main.typ"
+                if replace_in_repo is not None or (main.exists() and resolved_target != main):
+                    raise GateInputError("Use the existing project's two-theme gate")
+                from .personalize.render import standalone_book
+                project = standalone_book()
+            with project as (render_root, mounted):
+                s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(
+                    config,
+                    resolved_target,
+                    repo_root=render_root,
+                    replace_in_repo=mounted,
+                    output_pdf=out_pdf_path,
+                    output_dark_pdf=out_dark_path,
+                    all_subsections=scope.all_subsections,
+                    compile_mode=compile_mode,
+                    lexicon=lexicon,
+                    dry_run=dry_run,
+                )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:
                 (reports_dir / "document-check.json").write_text(
@@ -2288,6 +2303,11 @@ def run_gate(
         "warnings": deduped_warnings,
         "repair_targets": repair_targets,
     }
+    # This report never enters defect consolidation, retries, or repair routing.
+    ranges = [scope.lines] if scope.lines else [
+        (s.line_start, s.line_end) for s in scope.all_subsections if s.subsection_id in scope.subsection_ids
+    ]
+    report["reader_style"] = reader_policy.scoped(reader_policy.inspect_file(resolved_target, config), ranges)
     if compile_result is not None:
         if sha256_file(resolved_target) != compile_result["target_sha256"]:
             raise GateInputError("Target changed during compile verification; run the gate again.")
@@ -2366,4 +2386,14 @@ def format_gate_human(report: dict[str, Any]) -> str:
             rx = w.get("prescription")
             if rx:
                 lines.append(f"        -> {rx}")
+    style = report.get("reader_style") or {}
+    if style.get("status") == "unavailable":
+        lines.append("  Local reader advice unavailable. Gate unchanged.")
+    elif style.get("findings"):
+        lines.append("  Local reader advice (optional)")
+        locations = dict.fromkeys((x["line"], x["rule"]) for x in style["findings"])
+        for line, key in list(locations)[:10]:
+            lines.append(f"    L{line} [{key}] {style['guidance'][key]}")
+        if len(locations) > 10 or style.get("truncated"):
+            lines.append("    See study measure --structure for full evidence.")
     return "\n".join(lines)

@@ -1,0 +1,875 @@
+"""v1.0 supplied decisions. Synthetic labels and gates, no real project or network."""
+from __future__ import annotations
+
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from math_runner import cli, gate, reader_policy, state_machine, store
+from math_runner.config import MathRunnerConfig
+from math_runner.personalize import bundle, render, scope_args, scores, source, transaction
+from math_runner.study import _compat, corpus
+from math_runner.study.active import model, plans
+from math_runner.study.files import decode, digest, read
+from math_runner.study.learning import _bytes
+from math_runner.typst_scope import resolve_scope
+
+TEXT = "= Title\n\n== First\n\n$ A = a_n b $ <premise>\n\n=== Second\n\nBy @premise we obtain\n\n$ C = v a_n b $ <answer>\n"
+SPEC = dict(family="new-geometry", premise=5, at=11, symbol="a_n", scalar=True)
+SCOPE = scope_args(None, None, True)
+
+
+def synthetic_visual(path):
+    return {"pages": 1, "raster_sha256": Path(path).stem.split("-")[-1], "text_sha256": "text",
+            "extracted_characters": 360, "out_of_page_words": 0}
+
+
+def synthetic_preview(config, binding, raw, project, parent):
+    files = {t: b"%PDF-fixture-" + t.encode() + digest(raw).encode() for t in render.THEMES}
+    return {t: dict(sha256=digest(data), status="compiled", visual=synthetic_visual(t))
+            for t, data in files.items()}, files
+
+
+def synthetic_gate(config, target, **kw):
+    assert kw["check_compile"] is True and kw["document_flag"] is True and kw["dry_run"] is False
+    scope = resolve_scope(target, **{k: kw[k] for k in SCOPE}).to_dict()
+    paths = {"light": str(kw["output_pdf"]), "dark": str(kw["output_dark_pdf"])}
+    for theme, path in paths.items():
+        assert not Path(path).exists()
+        Path(path).write_bytes(b"%PDF-" + theme.encode())
+    passed = dict(status="passed", passed=True, tier1_math_gate_passed=True)
+    return dict(passed=True, dry_run=False, target_file=str(target), scope=scope,
+                repo_root=str(kw["repo_root_arg"]), command="gate", gemini_api_called=True, failed_stage=None,
+                defects=[], output_pdfs=paths, document_result=dict(passed),
+                compile_check=dict(passed=True, target_sha256=digest(read(target))),
+                subsection_results=[dict(subsection_id=sid, passed=True, stages={
+                    k: dict(passed) for k in ("typst_lint", "section_check", "reader_check")
+                }) for sid in scope["subsection_ids"]])
+
+
+class Example(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.state = self.root / "experiment" / "state"
+        self.state.mkdir(parents=True)
+        override = patch.object(corpus, "VALIDATION", self.root)
+        override.start()
+        self.addCleanup(override.stop)
+        renderer = patch.object(render, "compile_pair", side_effect=synthetic_preview)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        self.config = MathRunnerConfig.from_env(state_dir=self.state, db_path=self.state/"isolated.sqlite")
+        self.repo = self.root / "book"
+        self.repo.mkdir()
+        self.target = self.repo / "test.typ"
+        self.target.write_text(TEXT)
+        self.orig = read(self.target)
+        self.path = self.state / "plan"
+        self.review = self.state / "review.json"
+        self.decision = self.state / "decision.json"
+        visual = patch.object(render, "inspect_pdf", side_effect=synthetic_visual)
+        visual.start()
+        self.addCleanup(visual.stop)
+        ready = patch.object(gate, "run_scope_stage1_preflight",
+                             return_value=(True, [], [], {"failed_stage": None}))
+        self.preflight = ready.start()
+        self.addCleanup(ready.stop)
+        self.gate = patch.object(gate, "run_gate", side_effect=synthetic_gate)
+        self.mock = self.gate.start()
+        self.addCleanup(self.gate.stop)
+
+    def generate(self, spec=None, scope=None):
+        return source.generate(read(self.target), Path(self.config.typst_lint_bin).resolve().parent,
+                               resolve_scope(self.target, **(scope or SCOPE)), spec or SPEC)
+
+    def plan(self, new=False, scope=None, spec=None):
+        self.draft = None
+        if new:
+            self.draft = self.state / "starter.typ"
+            self.target.rename(self.draft)
+        self.sc = scope or SCOPE
+        self.out = bundle.create(self.config, self.target, self.draft, self.repo, self.sc,
+                                 spec or SPEC, [], False, self.path)
+        self.form = decode(read(self.path/"review-template.json"))
+        for check in self.form["checks"].values():
+            check.update(note="Fixture only", results=dict.fromkeys(bundle.CHECKS, True))
+        self.review.write_bytes(_bytes(self.form))
+
+    def select(self, pick="bridge", dest=None):
+        self.review.write_bytes(_bytes(self.form))
+        answer = bundle.decide(self.config, self.path, self.out["plan_sha256"], self.review, pick,
+                               "Explicit fixture" if pick else None, dest or self.decision)
+        self.pin = answer["decision_sha256"]
+        return answer
+
+    def replay(self):
+        return bundle.replay(self.config, self.decision, self.pin)
+
+    def start(self, conn, name="a", **kwargs):
+        args = dict(self.sc, repo_root=str(self.repo), target_file=str(self.target),
+                    personalized=self.decision, expect_personalized_sha256=self.pin, authorized=True)
+        args.update(kwargs)
+        return state_machine.start_run(conn, self.config, run_id=name, **args)
+
+    def connect(self):
+        return closing(store.connect(self.config.db_path))
+
+
+class Source(Example):
+    def test_reversibility_and_reference(self):
+        site, cards = self.generate()
+        self.assertEqual(site["omitted"], {})
+        self.assertEqual(set(cards), {"original", "bridge", "recall", "cue"})
+        self.assertIn(b"$ C = v A = v a_n b $ <answer>", cards["bridge"][0])
+        self.assertIn(b"quad (A = a_n b)", cards["recall"][0])
+        self.assertEqual(cards["cue"][0].count(b"underline(a_n)"), 2)
+        for op, (data, change) in cards.items():
+            self.assertIn(b"By @premise", data)
+            if op != "original":
+                self.assertEqual(change["roundtrip_sha256"], digest(self.orig))
+
+    def test_signs_primes_subscripts_and_multiplicities(self):
+        mid, proof = source._bridge("-phi_n'' = n^2 phi_n", "b_n'' phi_n = -n^2 b_n phi_n")
+        self.assertEqual((mid, proof["factor"]), ("b_n phi_n''", "-b_n"))
+        self.assertEqual(source._bridge("A = u u", "C = u u u")[0], "A u")
+        self.assertEqual(source._bridge("S = -a", "C = a b")[0], "-S b")
+        self.assertEqual(source._bridge("-A = -a b", "C = a b z")[0], "A z")
+        for problem in ("C = u", "C = u^2", "C = u + u", "C = u/u", "C = #u u", "C = uu", "C = u u = t"):
+            with self.subTest(problem=problem), self.assertRaises(ValueError):
+                source._bridge("A = u u", problem)
+
+    def test_ambiguity_and_existing_step(self):
+        for sym in ("a", "n", "a_n", "w"):
+            with self.assertRaises(ValueError):
+                source._mark("$ v = a_n a_n $", sym)
+        self.assertEqual(source._mark("$ v = -w $", "w"), "$ v = -underline(w) $")
+        with self.assertRaises(ValueError):
+            source._bridge("A = a b", "v A = a b v")
+        with self.assertRaises(ValueError):
+            source._bridge("a b = b a", "v = a b")
+
+    def test_native_scope_restricts_all_marked_occurrences(self):
+        info, cards = self.generate(scope=scope_args("11:11", None, False))
+        self.assertIn("bridge", cards)
+        self.assertEqual(info["omitted"]["cue"], "outside_approved_scope")
+        self.assertNotIn("cue", cards)
+        self.assertEqual(cards["bridge"][0].splitlines()[:10], self.orig.splitlines()[:10])
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.generate(scope=scope_args("5:5", None, False))
+        info, cards = self.generate(spec=dict(SPEC, scalar=False, symbol=None))
+        self.assertNotIn("bridge", cards)
+        self.assertNotIn("cue", cards)
+
+    def test_unsupported_math_never_guesses(self):
+        for expression in ("// $ A = a_n b $", "`$ A = a_n b $`", "$A=a_n b$", "$ A = a_n + b $",
+                           "$ A = a_n b $ $ z = t $", "#let f = [$ A = a_n b $]", "$ A = #x b $"):
+            self.target.write_text(TEXT.replace("$ A = a_n b $", expression))
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                self.generate()
+
+    def test_non_ascii_crlf_and_display_spans(self):
+        self.orig = TEXT.replace("Title", "열과 파동").replace("\n", "\r\n").encode()
+        self.target.write_bytes(self.orig)
+        _, cards = self.generate()
+        self.assertEqual(cards["bridge"][0], self.orig.replace(b"C = v", b"C = v A = v"))
+        self.assertEqual(cards["bridge"][1]["edits"][0]["span"]["line"], 11)
+
+    def test_paths(self):
+        other = self.repo / "alias.typ"
+        other.symlink_to(self.target)
+        with self.assertRaises(ValueError):
+            source.binding(other, None, self.repo, SCOPE)
+        other.unlink()
+        os.link(self.target, other)
+        with self.assertRaises(ValueError):
+            source.snapshot(self.target)
+        other.unlink()
+        with self.assertRaises(ValueError):
+            source.binding(self.target, None, self.state, SCOPE)
+        with self.assertRaises(ValueError):
+            source.binding(self.target, self.target, self.repo, SCOPE)
+        with self.assertRaises(ValueError):
+            source.binding(other, self.target, self.repo, scope_args("1:4", None, False))
+
+    def test_compatibility_requires_exact_manifest(self):
+        self.assertEqual(plans.protocol()["code"], _compat.ISSUED)
+        self.assertNotEqual(_compat.active_protocol([("active/plans.py", "unrecognized")])["code"], _compat.ISSUED)
+        self.assertIn("local_transition", reader_policy.prompt())
+        self.assertNotIn("posterior", reader_policy.prompt())
+
+
+class Choices(Example):
+    def test_inadequate_support_keeps_original(self):
+        self.plan()
+        answer = self.select(None)
+        self.assertEqual(answer["choice"], "original")
+        self.assertFalse(answer["can_run"])
+        self.assertEqual(answer["model"]["reason"], "insufficient_evidence")
+        self.assertEqual(len(answer["model"]["comparisons"]), 4)
+        self.assertFalse(self.mock.called)
+        with self.connect() as conn, self.assertRaises(ValueError):
+            self.start(conn)
+        self.assertEqual(read(self.target), self.orig)
+
+    def test_declared_and_model_choices_are_not_pooled(self):
+        self.plan()
+        result = self.select()
+        self.assertEqual(result["choice"], "bridge")
+        self.assertEqual(result["model"]["choice"], "original")
+        data, selected = self.replay()
+        self.assertEqual(data["why"], "explicit_editor_choice")
+        self.assertEqual(data["change"]["witness"]["middle"], "v A")
+        self.assertIn(b"v A = v", selected)
+        self.assertFalse(self.mock.called)
+
+    def test_checks_are_required_for_original_and_editor(self):
+        self.plan()
+        for item in bundle.CHECKS:
+            row = self.form["checks"]["original"]["results"]
+            row[item] = None
+            self.assertEqual(self.select(None, self.state/(item+".json"))["status"], "manual_review")
+            with self.assertRaises(ValueError):
+                self.select("bridge")
+            row[item] = True
+        self.form["checks"]["bridge"]["results"]["argument"] = False
+        with self.assertRaisesRegex(ValueError, "cannot waive"):
+            self.select()
+        self.form["checks"]["bridge"]["results"]["argument"] = 1
+        with self.assertRaises(ValueError):
+            self.select()
+        self.form["checks"]["bridge"]["results"]["argument"] = True
+        self.form["checks"]["bridge"]["note"] = "   "
+        with self.assertRaises(ValueError):
+            self.select()
+
+    def test_compiler_failure_or_identical_themes_never_eligible(self):
+        self.plan()
+        plan = decode(read(self.path/"plan.json"))
+        for pair in ({"light": dict(status="compiled", sha256="same"),
+                      "dark": dict(status="compiled", sha256="same")},
+                     {"light": dict(status="compiled", sha256="x"),
+                      "dark": dict(status="compile_failed", sha256=None)}):
+            plan["renderings"]["bridge"] = pair
+            self.form["checks"]["bridge"]["proof"] = digest([plan["candidates"]["bridge"], pair])
+            self.assertFalse(bundle.gate_reviews(plan, self.form)["bridge"]["ok"])
+
+    def test_mutations_cannot_be_substituted(self):
+        self.plan()
+        self.select()
+        for path in (self.target, self.path/"bridge.typ", self.path/"original.typ", self.path/"cue.diff",
+                     self.path/"plan.json", self.path/"bridge-light.pdf", self.path/"recall-dark.pdf",
+                     self.review, self.decision):
+            old = read(path)
+            try:
+                path.write_bytes(old + b"!")
+                with self.subTest(name=path.name), self.assertRaises(ValueError):
+                    self.replay()
+            finally:
+                path.write_bytes(old)
+        changed = decode(read(self.decision))
+        changed["choice"] = "cue"
+        changed.pop("fingerprint")
+        changed = plans.seal(changed)
+        self.decision.write_bytes(_bytes(changed))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bundle.replay(self.config, self.decision, changed["fingerprint"])
+
+    def test_reviews_cannot_move_or_be_reused(self):
+        self.plan()
+        result = self.select()
+        with self.assertRaises(ValueError):
+            bundle.replay(self.config, self.decision, "0"*64)
+        with self.assertRaises(FileExistsError):
+            self.select()
+        with self.assertRaises(ValueError):
+            bundle.decide(self.config, self.path, self.out["plan_sha256"], self.review, "cue",
+                          None, self.state/"other.json")
+        verdict = decode(read(self.decision))
+        verdict["review"] = "../review.json"
+        verdict.pop("fingerprint")
+        verdict = plans.seal(verdict)
+        self.decision.write_bytes(_bytes(verdict))
+        with self.assertRaises(ValueError):
+            bundle.replay(self.config, self.decision, verdict["fingerprint"])
+        self.assertTrue(result["can_run"])
+
+    def test_model_requires_positive_paired_gain_and_absolute_support(self):
+        self.plan()
+        plan = decode(read(self.path/"plan.json"))
+        rows = {k: c["design"] for k,c in plan["candidates"].items() if k in ("original", "bridge")}
+        ok = {k: {"ok": True} for k in rows}
+        beneficent = tuple(float(w == (-1.,)*5) for w in model.HYPOTHESES)
+        adverse = tuple(float(w == (1.,)*5) for w in model.HYPOTHESES)
+        for w, a, b, chosen in ((beneficent, 4, 4, "bridge"), (beneficent, 4, 3, "original"),
+                                (beneficent, 1, 8, "original"), (beneficent, 8, 1, "original"),
+                                (model.PRIOR, 4, 4, "original"), (adverse, 10, 10, "original")):
+            evidence = {"support": {"original": a, "bridge": b},
+                        "burden_quarters": {"original": 3*a, "bridge": b}}
+            self.assertEqual(scores.evaluate(w, evidence, rows, ok)["choice"], chosen)
+        ok["bridge"]["ok"] = False
+        self.assertEqual(scores.evaluate(beneficent, evidence, rows, ok)["choice"], "original")
+        ok["original"]["ok"] = False
+        self.assertIsNone(scores.evaluate(beneficent, evidence, rows, ok)["choice"])
+
+    def test_all_low_reports_do_not_promote_a_variant(self):
+        raw = {k: dict(id=k, operation=k, distance=.6, load=.45, extra=padding)
+               for k, padding in (("original", 0), ("bridge", .06))}
+        actions = [model.prepare(dict(row, seconds=30)) for row in raw.values()]
+        w = model.PRIOR
+        for action in actions * 4:
+            w = model.update(w, action, {"mental": "low", "visual": "low"})
+        stats = dict(support={"original": 4, "bridge": 4},
+                     burden_quarters={"original": 0, "bridge": 0})
+        result = scores.evaluate(w, stats, raw, {k: {"ok": True} for k in raw})
+        self.assertEqual(result["model_only_choice"], "bridge")
+        self.assertEqual(result["choice"], "original")
+        self.assertEqual(result["reason"], "no_observed_advantage")
+        self.assertEqual(result["comparisons"][1]["reported_gap"], 0.)
+
+    def test_direction_uses_per_topic_averages_and_can_only_veto(self):
+        raw = {k: dict(id=k, operation=k, distance=.6, load=.45, extra=0)
+               for k in ("original", "bridge", "recall")}
+        gates = {k: {"ok": True} for k in raw}
+        w = tuple(float(h == (-1.,)*5) for h in model.HYPOTHESES)
+        stats = dict(support={"original": 6, "bridge": 2, "recall": 3},
+                     burden_quarters={"original": 6, "bridge": 3, "recall": 1})
+        result = scores.evaluate(w, stats, raw, gates)
+        gaps = {row["id"]: row["reported_gap"] for row in result["comparisons"]}
+        self.assertAlmostEqual(gaps["bridge"], -.125)
+        self.assertAlmostEqual(gaps["recall"], 1 / 6)
+        self.assertEqual(result["model_only_choice"], "bridge")
+        self.assertEqual(result["choice"], "recall")
+        self.assertEqual(scores.evaluate(model.PRIOR, stats, raw, gates)["choice"], "original")
+
+    def test_no_default_ledger(self):
+        with patch.object(scores.trials, "replay", side_effect=AssertionError):
+            w, stats = scores.transport([], "new-family")
+            self.assertEqual(w, model.PRIOR)
+            self.assertEqual(stats["support"], {})
+            self.plan()
+            self.select()
+        self.assertFalse(self.mock.called)
+
+    def test_topic_exclusion_and_double_counting(self):
+        self.plan()
+        update = self.state / "obs.json"
+        plan = {"spec": {"entries": [{"article": {"family": "parent-topic"}}]}}
+        row = {"family": "parent-topic", "events_sha256": "abc", "axes_used": 0}
+        pair = ((self.state, plan, {}), {"state": {"history": [row]}})
+        obs = [[str(update), "pin"]]
+        with patch.object(scores.trials, "replay", return_value=pair) as replay, \
+             patch.object(scores.trials, "groups", return_value={}):
+            with self.assertRaisesRegex(ValueError, "fresh topic"):
+                scores.transport(obs, "parent-topic")
+            with self.assertRaisesRegex(ValueError, "Overlapping"):
+                scores.transport(obs * 2, "new-topic")
+            self.assertEqual(replay.call_args.args[-1], "reader")
+
+
+class Execution(Example):
+    def test_no_execution_before_approval_then_exact_install(self):
+        self.plan()
+        self.select()
+        with self.connect() as conn:
+            summary = self.start(conn, authorized=False)
+            self.assertEqual(summary["state"], "PAUSED_APPROVAL")
+            self.assertEqual(read(self.target), self.orig)
+            self.mock.assert_not_called()
+            done = state_machine.approve_run(conn, self.config, "a", run_now=True)
+            self.assertEqual(done["state"], "DONE", done["personalization"])
+            self.assertEqual(done["target_sha256"], done["verified_gate_sha256"])
+            self.assertEqual(read(self.target), read(self.path/"bridge.typ"))
+            self.assertEqual(done["routing"]["mode"], "reviewed_local_change")
+            self.mock.assert_called_once()
+            history = store.list_transition_events(conn, "a")
+            self.assertEqual(history[-1]["from_state"], "GATING")
+            self.assertEqual(conn.execute("select count(*) from resource_leases").fetchone()[0], 0)
+
+    def test_private_draft_can_create_or_restore_absence(self):
+        self.plan(new=True)
+        self.select(None)
+        self.mock.side_effect = gate.GateInputError("Synthetic")
+        with self.connect() as conn:
+            stopped = self.start(conn)
+            self.assertEqual(stopped["state"], "BLOCKED")
+            self.assertEqual(stopped["personalization"]["rollback"], "creation_removed")
+            self.assertFalse(self.target.exists())
+            self.mock.side_effect = synthetic_gate
+            done = self.start(conn, "b")
+            self.assertEqual(done["state"], "DONE", done["personalization"])
+            self.assertEqual(read(self.target), read(self.draft))
+            self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+
+    def test_approval_revalidates_stale_inputs(self):
+        self.plan()
+        self.select()
+        with self.connect() as conn:
+            summary = self.start(conn, dry_run=True)
+            self.assertEqual(summary["state"], "PAUSED_APPROVAL")
+            self.target.write_bytes(self.orig + b"\nAn independent change.\n")
+            abort = state_machine.approve_run(conn, self.config, "a", run_now=True)
+            self.assertEqual(abort["state"], "BLOCKED")
+            self.assertIn(b"independent", read(self.target))
+            self.mock.assert_not_called()
+
+    def test_different_scope_or_worker_refused(self):
+        self.plan(scope=scope_args("11", None, False))
+        self.select()
+        with self.connect() as conn:
+            for addition in (dict(lines_arg="5:11"), dict(cli="codex"), dict(prompt_text="more edits"),
+                             dict(output_pdf="wrong.pdf"), dict(replace_in_repo="swap.typ"),
+                             dict(repo_root=str(self.root)), dict(expect_personalized_sha256=None),
+                             dict(expect_personalized_sha256="tampered")):
+                with self.subTest(args=addition), self.assertRaises((ValueError, state_machine.RunnerError)):
+                    self.start(conn, **addition)
+            self.assertEqual(store.list_runs(conn), [])
+            self.assertEqual(self.start(conn)["state"], "DONE")
+            self.assertEqual(self.mock.call_args.kwargs["lines_arg"], "11")
+
+    def test_other_target_and_worker_cannot_compete(self):
+        self.plan()
+        self.select()
+        with self.connect() as conn:
+            self.start(conn, "a", authorized=False)
+            self.assertTrue(store.acquire_leases(conn, run_id="a", owner_step="test",
+                resource_keys=store.build_target_lease_keys(str(self.target)))[0])
+            blocked = self.start(conn, "b")
+            self.assertEqual(blocked["pause_reason"], "resource_conflict")
+            self.assertEqual(read(self.target), self.orig)
+            self.mock.assert_not_called()
+
+    def test_gate_error_restores_original_mode_and_crlf(self):
+        self.orig = self.orig.replace(b"\n", b"\r\n")
+        self.target.write_bytes(self.orig)
+        self.target.chmod(0o640)
+        self.plan()
+        self.select()
+
+        def interrupted(config, target, **kw):
+            self.assertIn(b"v A = v", read(target))
+            raise gate.GateInputError("Synthetic fault")
+        self.mock.side_effect = interrupted
+        with self.connect() as conn:
+            result = self.start(conn)
+            self.assertEqual(result["state"], "BLOCKED")
+            self.assertEqual(result["personalization"]["error"], "GateInputError")
+            self.assertEqual(result["personalization"]["rollback"], "restored")
+            self.assertIsNone(result["verified_gate_sha256"])
+            self.assertEqual(read(self.target), self.orig)
+            self.assertEqual(self.target.stat().st_mode & 0o777, 0o640)
+
+    def test_gate_with_invalid_proof_cannot_finish(self):
+        self.plan()
+        self.select()
+        for i, fault in enumerate(("dry_run", "bad_sha", "skipped", "no_api", "wrong_target", "math",
+                                   "cover", "compile", "stale_pdf", "same_pdf", "incomplete", "failed")):
+            def fault_gate(*args, **kwargs):
+                r = synthetic_gate(*args, **kwargs)
+                if fault == "dry_run":
+                    r["dry_run"] = True
+                if fault == "bad_sha":
+                    r["compile_check"]["target_sha256"] = digest(self.orig)
+                if fault == "skipped":
+                    r["subsection_results"][0]["stages"]["section_check"]["status"] = "skipped"
+                if fault == "no_api":
+                    r["gemini_api_called"] = False
+                if fault == "wrong_target":
+                    r["target_file"] = "unrelated"
+                if fault == "math":
+                    r["document_result"]["tier1_math_gate_passed"] = False
+                if fault == "cover":
+                    r["subsection_results"] = []
+                if fault == "compile":
+                    r["compile_check"]["passed"] = False
+                if fault == "stale_pdf":
+                    r["output_pdfs"]["dark"] = str(self.path/"bridge-dark.pdf")
+                if fault == "same_pdf":
+                    kwargs["output_dark_pdf"].write_bytes(read(kwargs["output_pdf"]))
+                if fault == "incomplete":
+                    kwargs["output_dark_pdf"].unlink()
+                if fault == "failed":
+                    r["passed"] = False
+                return r
+            self.mock.side_effect = fault_gate
+            with self.subTest(fault=fault), self.connect() as conn:
+                done = self.start(conn, f"bad{i}")
+                self.assertEqual(done["state"], "BLOCKED")
+                self.assertEqual(done["personalization"]["rollback"], "restored")
+                self.assertIsNone(done["verified_gate_sha256"])
+                self.assertEqual(read(self.target), self.orig)
+
+    def test_never_overwrite_an_independent_edit(self):
+        self.plan()
+        self.select()
+        def concurrent(*args, **kwargs):
+            result = synthetic_gate(*args, **kwargs)
+            self.target.write_bytes(b"External change\n")
+            return result
+        self.mock.side_effect = concurrent
+        with self.connect() as conn:
+            result = self.start(conn)
+            self.assertEqual(result["state"], "BLOCKED")
+            info = result["personalization"]
+            self.assertEqual(info["rollback"], "conflict")
+            self.assertEqual(read(self.target), b"External change\n")
+            self.assertEqual(read(Path(info["journal"])/"original.typ"), self.orig)
+
+    def test_quota_can_resume_only_after_rollback(self):
+        self.plan()
+        self.select()
+        self.mock.side_effect = gate.GateQuotaError("synthetic quota")
+        with self.connect() as conn:
+            paused = self.start(conn)
+            self.assertEqual(paused["state"], "PAUSED_QUOTA")
+            self.assertEqual(read(self.target), self.orig)
+            with self.assertRaises(state_machine.RunnerError):
+                state_machine.resume_run(conn, self.config, "a", cli="codex")
+            self.mock.side_effect = synthetic_gate
+            done = state_machine.resume_run(conn, self.config, "a")
+            self.assertEqual(done["state"], "DONE", done["personalization"])
+            self.assertNotEqual(done["personalization"]["journal"], paused["personalization"]["journal"])
+
+    def test_interrupt_restores_and_propagates(self):
+        self.plan()
+        self.select()
+        self.mock.side_effect = KeyboardInterrupt()
+        with self.connect() as conn:
+            with self.assertRaises(KeyboardInterrupt):
+                self.start(conn)
+            self.assertEqual(read(self.target), self.orig)
+            self.assertEqual(store.load_run(conn, "a")["state"], "BLOCKED")
+
+    def test_recovery_after_process_loss_is_rollback_only(self):
+        self.plan()
+        self.select()
+        with self.connect() as conn:
+            with patch.object(transaction, "_fail", side_effect=SystemExit):
+                self.mock.side_effect = KeyboardInterrupt()
+                with self.assertRaises(SystemExit):
+                    self.start(conn)
+            self.assertIn(b"v A = v", read(self.target))
+            self.assertEqual(store.load_run(conn, "a")["state"], "GATING")
+            with self.assertRaises(ValueError):
+                transaction.recover(conn, self.config, "a", "bad")
+            with transaction._lock(self.config, "a"), self.assertRaises(ValueError):
+                transaction.recover(conn, self.config, "a", self.pin)
+            self.assertEqual(transaction.recover(conn, self.config, "a", self.pin)["rollback"], "restored")
+            self.assertEqual(read(self.target), self.orig)
+            with self.assertRaises(ValueError):
+                transaction.recover(conn, self.config, "a", self.pin)
+
+    def test_preflight_failure_has_no_visible_effect(self):
+        self.plan()
+        self.select()
+        self.preflight.return_value = False, [], [], {"failed_stage": "typst-lint"}
+        with self.connect() as conn:
+            result = self.start(conn)
+            self.assertEqual(result["state"], "BLOCKED")
+            self.assertEqual(result["personalization"]["gate_stage"], "typst-lint")
+            self.assertEqual(result["personalization"]["rollback"], "not_needed")
+            self.assertEqual(read(self.target), self.orig)
+            self.mock.assert_not_called()
+
+    def test_visual_equivalence_is_checked_independently_of_bytes(self):
+        self.plan()
+        self.select()
+        same = synthetic_visual("same pixels")
+        def changed_at_gate(path):
+            return same if path.parent.name == "gate" else synthetic_visual(path)
+        with patch.object(render, "inspect_pdf", side_effect=changed_at_gate), self.connect() as conn:
+            self.assertEqual(self.start(conn)["personalization"]["rollback"], "restored")
+            self.assertEqual(read(self.target), self.orig)
+        for change in (dict(pages=2), dict(text_sha256="other"), dict(out_of_page_words=1)):
+            pair = {"light": same, "dark": dict(synthetic_visual("different"), **change)}
+            self.assertFalse(render.visible_pair(pair))
+
+    def test_modified_evidence_during_gate_is_stale(self):
+        self.plan()
+        self.select()
+        def mutate(*args, **kwargs):
+            result = synthetic_gate(*args, **kwargs)
+            (self.path/"original-dark.pdf").write_bytes(b"%PDF-exchanged")
+            return result
+        self.mock.side_effect = mutate
+        with self.connect() as conn:
+            result = self.start(conn)
+            self.assertEqual(result["state"], "BLOCKED")
+            self.assertEqual(read(self.target), self.orig)
+
+    def test_cli_approval_and_replay(self):
+        def invoke(*args, expected=0):
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = cli.main(["--db", str(self.config.db_path), "--state-dir", str(self.state),
+                                 *map(str, args), "--json"])
+            self.assertEqual(code, expected, (out.getvalue(), err.getvalue()))
+            return decode(out.getvalue())
+        planned = invoke("personalize", "plan", self.target, "--repo-root", self.repo, "--family", "fresh",
+                         "--premise", "5", "--at", "11", "--symbol", "a_n", "--scalar", "--output", self.path)
+        form = decode(read(self.path/"review-template.json"))
+        for entry in form["checks"].values():
+            entry.update(note="Synthetic", results=dict.fromkeys(bundle.CHECKS, True))
+        self.review.write_bytes(_bytes(form))
+        dec = invoke("personalize", "decide", "--plan", self.path, "--expect-plan-sha256",
+                     planned["plan_sha256"], "--review", self.review, "--choose", "cue",
+                     "--reason", "Fixture", "--output", self.decision)
+        self.assertEqual(invoke("personalize", "verify", "--decision", self.decision, "--expect-decision-sha256",
+                                dec["decision_sha256"])["choice"], "cue")
+        ready = invoke("run", self.target, "--repo-root", self.repo, "--personalized", self.decision,
+                       "--expect-personalized-sha256", dec["decision_sha256"], "--dry-run", expected=11)
+        self.assertEqual(ready["state"], "PAUSED_APPROVAL")
+        self.mock.assert_not_called()
+        done = invoke("approve", "--run-id", ready["run_id"], "--run-now")
+        self.assertEqual(done["state"], "DONE")
+        self.assertEqual(read(self.target), read(self.path/"cue.typ"))
+
+
+class OfflineIntegration(unittest.TestCase):
+    """Real native parser, typst-lint, compile, render, SQLite and gate assembly.
+
+    The three semantic responses are deterministic fixtures. They cannot be
+    selected by the CLI, and the entire temporary DB is discarded.
+    """
+    def test_local_stack_with_synthetic_semantics(self):
+        self._integration(False, False, None)
+
+    def test_private_draft_with_real_compile(self):
+        self._integration(False, True, None)
+
+    def test_mounted_section_with_real_compile(self):
+        self._integration(True, False, "S01")
+
+    def _integration(self, book, create, subsection):
+        content = b"""#let paragraph_tab = h(1em)
+#set math.equation(numbering: "(1)")
+== A rectangle
+=== Uniform density
+#paragraph_tab
+Let $w$ and $h$ be the side lengths. Its area is
+$ A = w h $ <area>
+
+#paragraph_tab
+The density $r$ is constant. By @area the mass is
+$ M = r w h $
+"""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "manuscript"
+            private = root / "fixture" / "state"
+            private.mkdir(parents=True)
+            repo.mkdir()
+            target = repo / "chapter.typ"
+            draft = private/"initial.typ" if create else None
+            (draft or target).write_bytes(content)
+            if book:
+                (repo/"main.typ").write_bytes(render.HEADER + b'#include "chapter.typ"\n')
+            scope = scope_args(None, subsection, False)
+            cfg = MathRunnerConfig.from_env(state_dir=private, db_path=private/"db")
+            spec = dict(family="rectangle", premise=7, at=11, scalar=True, symbol="w")
+            dest, review, pick = private/"plan", private/"review.json", private/"choice.json"
+            original_command = gate._run_json_command
+            calls = []
+            def isolated(argv, **kwargs):
+                mode = argv[1]
+                if mode in ("check-authoring", "compile", "render-excerpt"):
+                    calls.append(mode)
+                    return original_command(argv, **kwargs)
+                if mode not in ("section-check", "reader-check", "document-check"):
+                    raise AssertionError("Unexpected command " + mode)
+                calls.append(mode)
+                if mode == "document-check":
+                    if book:
+                        self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
+                        self.assertEqual(argv[2], str(target))
+                    else:
+                        self.assertEqual(argv[argv.index("--replace-in-repo")+1], "chapter.typ")
+                    self.assertEqual(argv[argv.index("--theme")+1], "both")
+                    # Use the linter's real book fork and two-theme render. No model here.
+                    raw = [argv[0], "render-excerpt", *argv[2:], "--verify-input"]
+                    rc, _, _, err = original_command(raw, **kwargs)
+                    self.assertEqual(rc, 0, err)
+                response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
+                                subsection_scores={"S01": .94}, defects=[], raw_answers={"Q": {"noul": .94}},
+                                quantitative_signals={}, reader_paragraphs=[
+                                    dict(block_id="P", parent_block_id="B", subsection_id="S01",
+                                         line_start=10, line_end=11, passed=True, score=.94)
+                                ] if mode == "reader-check" else [])
+                return 0, response, _bytes(response).decode(), ""
+            with patch.object(corpus, "VALIDATION", root), \
+                 patch.object(gate, "_run_json_command", side_effect=isolated):
+                result = bundle.create(cfg, target, draft, repo, scope, spec, [], book, dest)
+                self.assertEqual(len(result["compiled_both"]), 4)
+                form = decode(read(dest / "review-template.json"))
+                for row in form["checks"].values():
+                    row.update(note="Synthetic review", results=dict.fromkeys(bundle.CHECKS, True))
+                review.write_bytes(_bytes(form))
+                choice = bundle.decide(cfg, dest, result["plan_sha256"], review, "bridge",
+                                       "Expose the area in the mass formula", pick)
+                with closing(store.connect(cfg.db_path)) as conn:
+                    done = state_machine.start_run(conn, cfg, run_id="isolated", target_file=str(target),
+                          repo_root=str(repo), authorized=True, personalized=pick, subsection_id=subsection,
+                          expect_personalized_sha256=choice["decision_sha256"])
+                self.assertEqual(done["state"], "DONE", (calls, done.get("personalization")))
+                self.assertEqual(read(target), content.replace(b"M = r w h", b"M = r A = r w h"))
+                self.assertEqual(set(calls), {"check-authoring", "render-excerpt" if book else "compile",
+                                              "section-check", "reader-check", "document-check"})
+                self.assertEqual(done["verified_gate_sha256"], digest(read(target)))
+                self.assertEqual(len(done["personalization"]["final_pdfs"]), 2)
+
+
+class Proofing(Example):
+    def test_visible_lengths_ignore_source_macros_and_comments(self):
+        self.plan()
+        pairs = decode(read(self.path/"plan.json"))["renderings"]
+        for report in pairs["bridge"].values():
+            report["visual"]["extracted_characters"] += 4
+        before = scores.designs(self.orig, SPEC, pairs)
+        after = scores.designs(self.orig.replace(b"By @premise", b"// hidden " + b"a"*4000), SPEC, pairs)
+        self.assertEqual(before["bridge"]["load"], after["bridge"]["load"])
+        self.assertEqual(after["bridge"]["load"], 360/900)
+        self.assertEqual(after["bridge"]["added_characters"], 4)
+        self.assertEqual(after["cue"]["extra"], 0)
+        pairs["original"]["dark"]["status"] = "compile_failed"
+        self.assertEqual(set(scores.designs(self.orig, SPEC, pairs).values()), {None})
+
+    def test_explanation_uses_reviewed_formulas_and_no_raw_labels(self):
+        from math_runner.personalize import explain
+        self.plan()
+        reason = 'Prefer this one ] #panic("example")'
+        result = bundle.decide(self.config, self.path, self.out["plan_sha256"], self.review,
+                               "bridge", reason, self.decision)
+        target = self.state/"explanation"
+        info = explain.publish(self.config, self.decision, result["decision_sha256"], target)
+        self.assertEqual(info["status"], "explained")
+        sheet = read(target/"comparison.typ").decode()
+        self.assertIn("C = v A = v a_n b", sheet)
+        self.assertIn("평균 − 표준편차", sheet)
+        self.assertIn("underline(a_n)", sheet)
+        self.assertIn(explain.quoted(reason), sheet)
+        self.assertNotIn(str(self.root), sheet)
+        self.assertFalse(self.mock.called)
+
+    def test_book_entry_is_pinned(self):
+        main = self.repo/"main.typ"
+        main.write_text('#include "test.typ"')
+        with self.assertRaises(ValueError):
+            self.plan()
+        planned = bundle.create(self.config, self.target, None, self.repo, SCOPE, SPEC, [], True, self.path)
+        main.write_text("// new context")
+        with self.assertRaises(ValueError):
+            bundle.restore(self.config, self.path, planned["plan_sha256"])
+
+
+class PDFGeometry(unittest.TestCase):
+    """Layout evidence never supplies a reader label."""
+
+    @staticmethod
+    def xml(*pages):
+        chunks = ["<doc>"]
+        for page in pages:
+            chunks.append("<page>")
+            for text, start, y in page:
+                chunks.append("<line>")
+                for i, glyph in enumerate(text.split()):
+                    x = start + i * 10
+                    chunks.append(f'<word xMin="{x}" xMax="{x+8}" yMin="{y}" yMax="{y+8}">{glyph}</word>')
+                chunks.append("</line>")
+            chunks.append("</page>")
+        return "".join(chunks + ["</doc>"]).encode()
+
+    def measure(self, xml, op="original"):
+        from math_runner.personalize import geometry
+        import subprocess
+        result = subprocess.CompletedProcess(["pdftotext"], 0, xml, b"")
+        with patch.object(subprocess, "run", return_value=result):
+            return geometry.locate(b"pdf", "F = -U'", "v = -mu U'", op)
+
+    def test_measures_equation_anchor_and_width(self):
+        first, last = ("𝐹 = −𝑈 ′", 32, 10), ("𝑣 = −𝜇𝑈 ′", 32, 82)
+        m = self.measure(self.xml([first, last]))
+        self.assertAlmostEqual(m["equals_gap_mm"], 25.4)
+        self.assertEqual(m["display_width_mm"], round(38 * 25.4 / 72, 3))
+        split = self.measure(self.xml([first], [last]))
+        self.assertIsNone(split["equals_gap_mm"])
+        self.assertEqual((split["first_page"], split["target_page"]), (1, 2))
+
+    def test_adjacent_copy_is_measured_and_must_be_collinear(self):
+        first, last = ("F = −𝑈 ′", 32, 10), ("v = −μ𝑈 ′", 32, 82)
+        side = "(𝐹 = −𝑈 ′ )"
+        joined = self.measure(self.xml([first, (last[0]+" "+side, 32, 82)]), "recall")
+        apart = self.measure(self.xml([first, last, (side, 72, 82)]), "recall")
+        self.assertEqual(apart, joined)
+        self.assertEqual(apart["reference"], "adjacent_copy")
+        self.assertEqual(apart["equals_gap_mm"], round(40 * 25.4 / 72, 3))
+        self.assertGreater(apart["display_width_mm"], self.measure(self.xml([first, last]))["display_width_mm"])
+        self.assertIsNone(self.measure(self.xml([first, last, (side, 72, 110)]), "recall"))
+        self.assertIsNone(self.measure(self.xml([first, last], [(side, 72, 82)]), "recall"))
+
+    def test_unknown_or_repeated_text_has_no_distance(self):
+        first, last = ("F = −𝑈 ′", 32, 10), ("𝑣 = −𝜇𝑈 ′", 32, 82)
+        for rows in ([first], [first, first, last], [first, last, last],
+                     [first, ("v=−μU′", 32, 82)], [first, ("M = μU′", 32, 82)],
+                     [first, (last[0], 90, 10)], [first, ("v = −μU′ Q", 32, 82)]):
+            self.assertIsNone(self.measure(self.xml(rows)))
+        self.assertIsNone(self.measure(b"not XML"))
+
+
+class EvidenceBoundary(unittest.TestCase):
+    def test_not_seen_partial_and_complete_have_different_roles(self):
+        row = dict(id="one", operation="bridge", distance=.25, load=.33, extra=.10, seconds=30)
+        action = model.prepare(row)
+        examples = [
+            ("unseen", 0, {"mental": "low", "visual": "low"}),
+            ("partial", 1, {"mental": None, "visual": "high"}),
+            ("complete", 2, {"mental": "low", "visual": "some"}),
+        ]
+        history = [dict(family=k, action="one", events_sha256=digest(k),
+                        axes_used=used, effort=effort) for k, used, effort in examples]
+        plan = {"spec": {"entries": [{"article": {"family": k}} for k, _, _ in examples]}}
+        ctx = (None, plan, {})
+        groups = {k: [action] for k, _, _ in examples}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root/"experiment"/"state"/"final.json"
+            with patch.object(corpus, "VALIDATION", root), \
+                 patch.object(scores.trials, "replay", return_value=(ctx, {"state": {"history": history}})), \
+                 patch.object(scores.trials, "groups", return_value=groups), \
+                 patch.object(scores.local, "validate_pool") as validate:
+                posterior, info = scores.transport([[path, "pin"]], "unrelated")
+                validate.assert_called_once()
+                self.assertEqual(len(validate.call_args.args[0]["entries"]), 3)
+        expected = model.update(model.update(model.PRIOR, action, examples[1][2]), action, examples[2][2])
+        self.assertEqual(expected, posterior)
+        self.assertEqual(info["burden_quarters"], {"bridge": 1})
+        self.assertEqual(info["support"], {"bridge": 1})
+        self.assertEqual([info[k] for k in ("excluded", "partial", "complete")], [1, 1, 1])
+        self.assertFalse(info["implicit_labels"])
+
+    def test_factor_witness_with_repeated_interleaved_atoms_and_signs(self):
+        # Independent numeric evaluation on a small multiplicatively independent vocabulary.
+        from itertools import product
+        from math import prod
+        atoms = {"U'": 2, "k_0": 3, "n^2": 5}
+        def value(expression, env):
+            sign = -1 if expression.startswith("-") else 1
+            return sign * prod(env[k] for k in expression.lstrip("-").split())
+        for n in (1, 2, 3):
+            for rhs, extra, signs in product(product(atoms, repeat=n), atoms, product((1, -1), repeat=3)):
+                left, first, last = signs
+                l = "-A" if left < 0 else "A"
+                r = ("-" if first < 0 else "") + " ".join(rhs)
+                fact = l + " = " + r
+                for i in range(n+1):
+                    final = ("-" if last < 0 else "") + " ".join((*rhs[:i], extra, *rhs[i:]))
+                    term, witness = source._bridge(fact, "C = " + final)
+                    env = dict(atoms, A=left * value(r, atoms))
+                    self.assertEqual(value(term, env), value(final, env))
+                    self.assertEqual(value(witness["factor"], env) * value(l, env), value(term, env))
+                if n >= 2:
+                    with self.assertRaises(ValueError):
+                        source._bridge(fact, "C = " + " ".join(rhs[:-1]))

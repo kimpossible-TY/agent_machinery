@@ -1,0 +1,132 @@
+"""Local previews. Only an authorized run may request the live document gate."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
+
+from ..study.corpus.verify import require
+from ..study.files import digest, read
+from ..study.learning import _write
+
+THEMES = ("light", "dark")
+LIMIT = 40 << 20
+HEADER = b"""#set page(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#14212e")} else {white})
+#set text(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#f2f6ff")} else {rgb("#172535")})
+"""
+
+
+@contextmanager
+def standalone_book():
+    """Use the ordinary two-theme document renderer on the unmodified input."""
+    with TemporaryDirectory(prefix="math-personalized-book-") as tmp:
+        root = Path(tmp).resolve()
+        _write(root / "main.typ", HEADER + b'#include "chapter.typ"\n')
+        yield root, "chapter.typ"
+
+
+def _command(argv, cwd, timeout):
+    try:
+        result = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "unavailable"
+    if result.returncode:
+        return "compile_failed"
+    if result.stderr.strip():
+        return "diagnostic"
+    return "compiled"
+
+
+def inspect_pdf(path):
+    """Compare visible pages and words, independently of PDF metadata."""
+    def capture(*args):
+        proc = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        require(proc.returncode == 0 and proc.stdout, "PDF inspection failed")
+        return proc.stdout
+    try:
+        xml = ElementTree.fromstring(capture("pdftotext", "-bbox", str(path), "-"))
+        pages = xml.findall(".//{*}page")
+        require(pages, "No PDF pages")
+        text, edges = [], []
+        for page in pages:
+            words = page.findall(".//{*}word")
+            text.append("".join("".join(word.itertext()) for word in words))
+            width, height = float(page.attrib["width"]), float(page.attrib["height"])
+            edges.append(sum(not (-.5 <= float(w.attrib["xMin"]) <= float(w.attrib["xMax"]) <= width + .5
+                             and -.5 <= float(w.attrib["yMin"]) <= float(w.attrib["yMax"]) <= height + .5)
+                             for w in words))
+        require(any(text), "No visible text to verify")
+        # Stream short batches to bound the amount of raster data in memory.
+        hashes = []
+        for first in range(1, len(pages) + 1, 12):
+            gray = capture("pdftoppm", "-gray", "-scale-to", "480", "-f", str(first),
+                           "-l", str(min(len(pages), first + 11)), str(path))
+            require(gray.startswith(b"P5"), "Unreadable raster")
+            hashes.append(digest(gray))
+        return {"pages": len(pages), "text_sha256": digest(text), "raster_sha256": digest(hashes),
+                "extracted_characters": sum(len("".join(t.split())) for t in text),
+                "out_of_page_words": sum(edges)}
+    except (OSError, ValueError, ElementTree.ParseError, KeyError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Cannot inspect PDF pages with pdftotext and pdftoppm") from exc
+
+
+def visible_pair(pair):
+    light, dark = pair["light"], pair["dark"]
+    return (light["pages"] == dark["pages"] and light["text_sha256"] == dark["text_sha256"]
+            and light["raster_sha256"] != dark["raster_sha256"]
+            and light["out_of_page_words"] == dark["out_of_page_words"] == 0)
+
+
+def compile_pair(config, binding, raw, project, parent):
+    """A book uses the linter's source fork. A standalone file gets only theme defaults."""
+    reports, outputs = {}, {}
+    with TemporaryDirectory(dir=parent, prefix=".preview-") as d:
+        folder = Path(d).resolve()
+        source = folder / "preview.typ"
+        paths = {t: folder / (t + ".pdf") for t in THEMES}
+        if project:
+            root = Path(binding["repo"])
+            rel = Path(binding["target"]).relative_to(root)
+            require((root / "main.typ").is_file() and rel != Path("main.typ"),
+                    "--project-render needs a section in a Typst book with main.typ")
+            _write(source, raw)
+            status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
+                               "--repo-root", str(root), "--replace-in-repo", str(rel),
+                               "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
+                               "--theme", "both", "--verify-input", "--json"], root,
+                              config.default_gate_timeout_sec)
+        else:
+            # An isolated proof has no project dependencies or package imports.
+            # The planner checks the parsed syntax for imports before rendering.
+            _write(source, HEADER + raw)
+        for theme, dest in paths.items():
+            if not project:
+                status = _command(["typst", "compile", "--creation-timestamp", "1735689600",
+                                   "--root", str(folder), "--input", "theme=" + theme,
+                                   "--diagnostic-format", "short", str(source), str(dest)], folder, 45)
+            result = {"status": status, "sha256": None}
+            if status == "compiled":
+                pdf = read(dest, LIMIT) if dest.is_file() else b""
+                if pdf.startswith(b"%PDF-"):
+                    try:
+                        result["visual"] = inspect_pdf(dest)
+                    except ValueError:
+                        result["status"] = "visual_unverified"
+                    else:
+                        result["sha256"] = digest(pdf)
+                        outputs[theme] = pdf
+                else:
+                    result["status"] = "missing_pdf"
+            reports[theme] = result
+    return reports, outputs
+
+
+def distinct(reports):
+    return (set(reports) == set(THEMES) and all(r["status"] == "compiled" and r["sha256"]
+            for r in reports.values()) and reports["light"]["sha256"] != reports["dark"]["sha256"]
+            and visible_pair({k: v["visual"] for k, v in reports.items()}))
