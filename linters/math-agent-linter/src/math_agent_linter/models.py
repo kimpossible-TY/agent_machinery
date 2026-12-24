@@ -118,6 +118,7 @@ class EvaluationReport(BaseModel):
     defects: list[DefectItem] = Field(default_factory=list)
     low_confidence_review_flags: list[dict[str, Any]] = Field(default_factory=list)
     raw_answers: dict[str, DecisionAnswer] = Field(default_factory=dict)
+    api_called: bool = False
     scoped_line_range: tuple[int, int] | None = None
     scoped_score: float | None = None
     scoped_passed: bool | None = None

@@ -14,8 +14,10 @@ import subprocess
 import sys
 import unittest
 
+from types import SimpleNamespace
 from math_runner.cli import main
-from math_runner.study import corpus, concepts
+from math_runner.config import MathRunnerConfig
+from math_runner.study import corpus, concepts, direct
 from math_runner.study.concepts import evidence
 from math_runner.study.concepts.evidence import AXES, Case, catalogue, lexical, observe
 from math_runner.study.corpus.syntax import INDEXES
@@ -358,6 +360,18 @@ $ S /(W + T) + W = 0 $
             self.assertGreater(held["scored"], 0)
             self.assertIn("cases_sha256", held)
             self.assertEqual(held["fingerprint"], digest({k: v for k, v in held.items() if k != "fingerprint"}))
+            self.assertEqual(held["format"], direct.TEST)
+            self.assertEqual(held["resolution_sha256"],
+                             digest(Path(direct.__file__).read_bytes()))
+            direct_out = self.state/"concepts-direct-test.json"
+            concepts.command(SimpleNamespace(
+                study_command="concept-test", run=self.run, output=direct_out,
+                expect_run_sha256=summary["run_sha256"], root=self.root, dataset=self.ds,
+                lineage=None, renderings=None, as_json=True), MathRunnerConfig.from_env())
+            direct_record = get(direct_out)
+            self.assertEqual(direct_record["format"], direct.TEST)
+            self.assertEqual(direct_record["resolution_sha256"],
+                             digest(Path(direct.__file__).read_bytes()))
             changed = self.state/"held-edit.json"
             cli("concept-edit", "--run", self.run, *expected, "--report", out,
                 "--expect-report-sha256", held["fingerprint"], "--case", held["trace"][0]["case"],

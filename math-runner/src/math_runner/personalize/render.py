@@ -28,13 +28,18 @@ def _clean_heading(raw):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def require_standalone_heading(raw):
-    """Match the excerpt renderer's `=`/`==` heading condition before approval."""
+def _has_standalone_heading(raw):
     for line in raw.decode().splitlines():
         match = HEADING_LINE.match(line)
         if match and _clean_heading(match.group(2)):
-            return
-    raise ValueError("Standalone material needs a `=` or `==` heading with a title")
+            return True
+    return False
+
+
+def require_standalone_heading(raw):
+    """Match the excerpt renderer's `=`/`==` heading condition before approval."""
+    if not _has_standalone_heading(raw):
+        raise ValueError("Standalone material needs a `=` or `==` heading with a title")
 
 
 @contextmanager
@@ -96,11 +101,12 @@ def visible_pair(pair):
 
 
 def compile_pair(config, binding, raw, project, parent):
-    """A book uses the linter's source fork. A standalone file gets only theme defaults."""
+    """A book uses the linter's source fork. A standalone manuscript uses the same excerpt path."""
     reports, outputs = {}, {}
     with TemporaryDirectory(dir=parent, prefix=".preview-") as d:
         folder = Path(d).resolve()
-        source = folder / "preview.typ"
+        excerpt = project or _has_standalone_heading(raw)
+        source = folder / ("chapter.typ" if not project and excerpt else "preview.typ")
         paths = {t: folder / (t + ".pdf") for t in THEMES}
         if project:
             root = Path(binding["repo"])
@@ -113,12 +119,20 @@ def compile_pair(config, binding, raw, project, parent):
                                "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
                                "--theme", "both", "--verify-input", "--json"], root,
                               config.default_gate_timeout_sec)
+        elif excerpt:
+            storage.write(folder / "main.typ", HEADER + b'#include "chapter.typ"\n')
+            storage.write(source, raw)
+            status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
+                               "--repo-root", str(folder),
+                               "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
+                               "--theme", "both", "--compile-mode", "book", "--verify-input", "--json"],
+                              folder, config.default_gate_timeout_sec)
         else:
-            # An isolated proof has no project dependencies or package imports.
-            # The planner checks the parsed syntax for imports before rendering.
+            # A headingless standalone document (such as the explanation sheet)
+            # has no project dependencies or package imports.
             storage.write(source, HEADER + raw)
         for theme, dest in paths.items():
-            if not project:
+            if not excerpt:
                 status = _command(["typst", "compile", "--creation-timestamp", "1735689600",
                                    "--root", str(folder), "--input", "theme=" + theme,
                                    "--diagnostic-format", "short", str(source), str(dest)], folder, 45)

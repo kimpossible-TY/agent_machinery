@@ -135,12 +135,17 @@ def parse_typst_text(
 ) -> ParsedDocument:
     """Parse Typst source text into a structured, tagged ParsedDocument."""
     all_blocks = extract_blocks(text)
+    exclude_file = (
+        Path(target_path).resolve()
+        if source_is_snapshot and str(target_path) != "<memory>"
+        else None
+    )
     all_refs = extract_and_resolve_references(
         text,
         all_blocks,
         target_path=target_path,
         repo_root=repo_root,
-        exclude_file=Path(target_path) if source_is_snapshot else None,
+        exclude_file=exclude_file,
     )
     signals = compute_quantitative_signals(
         text,

@@ -110,6 +110,7 @@ def evaluate_document(
         media_blocks=media_blocks,
         glossary_text=glossary_text,
     )
+    core_request_attempted = bool(client.last_request_attempted)
     report = score_document(
         doc,
         q_list,
@@ -117,11 +118,16 @@ def evaluate_document(
         config=scoring_config,
         line_range=line_range,
     )
+    report.api_called = core_request_attempted
     if doc.mode == "reader-check":
         core_stats = dict(client.last_cache_stats)
         report.reader_tool_advisory = assess_tool_introductions(doc, report, client, line_range)
+        report.api_called = core_request_attempted or bool(
+            report.reader_tool_advisory.get("request_attempted")
+        )
         # Existing cache statistics describe the scored questions; advisory statistics are separate.
         client.last_cache_stats = core_stats
+        client.last_request_attempted = core_request_attempted
     return report
 
 

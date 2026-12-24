@@ -60,6 +60,7 @@ def synthetic_gate(config, target, **kw):
     passed = dict(status="passed", passed=True, tier1_math_gate_passed=True)
     return dict(passed=True, dry_run=False, target_file=str(target), scope=scope, source_snapshot=str(candidate),
                 repo_root=str(kw["repo_root_arg"]), command="gate", gemini_api_called=True, failed_stage=None,
+                semantic_cache_policy="disabled", semantic_cache={"hits": 0, "misses": 1, "total": 1},
                 defects=[], output_pdfs=paths, document_result=dict(passed),
                 compile_check=dict(passed=True, target_sha256=digest(read(candidate))),
                 subsection_results=[dict(subsection_id=sid, passed=True, stages={
@@ -484,7 +485,8 @@ class Execution(Example):
         self.plan()
         self.select()
         for i, fault in enumerate(("dry_run", "bad_sha", "skipped", "no_api", "wrong_target", "math",
-                                   "cover", "compile", "stale_pdf", "same_pdf", "incomplete", "failed")):
+                                   "cover", "compile", "stale_pdf", "same_pdf", "incomplete", "failed",
+                                   "cache_policy", "cache_hits")):
             def fault_gate(*args, **kwargs):
                 r = synthetic_gate(*args, **kwargs)
                 if fault == "dry_run":
@@ -511,6 +513,10 @@ class Execution(Example):
                     kwargs["output_dark_pdf"].unlink()
                 if fault == "failed":
                     r["passed"] = False
+                if fault == "cache_policy":
+                    r["semantic_cache_policy"] = "enabled"
+                if fault == "cache_hits":
+                    r["semantic_cache"] = {"hits": 1, "misses": 0, "total": 1}
                 return r
             self.mock.side_effect = fault_gate
             with self.subTest(fault=fault), self.connect() as conn:
@@ -519,6 +525,29 @@ class Execution(Example):
                 self.assertEqual(done["personalization"]["rollback"], "restored")
                 self.assertIsNone(done["verified_gate_sha256"])
                 self.assertEqual(read(self.target), self.orig)
+
+    def test_edit_after_final_file_check_cannot_commit_approved_hash(self):
+        self.plan()
+        self.select()
+        original_match = transaction._matches_publication
+        edited = False
+
+        def edit_after_match(path, record):
+            nonlocal edited
+            result = original_match(path, record)
+            if result and not edited and Path(path) == self.target:
+                edited = True
+                external_write(self.target, b"External change after verification\n", 0o600)
+            return result
+
+        with patch.object(transaction, "_matches_publication", side_effect=edit_after_match), \
+                self.connect() as conn:
+            result = self.start(conn)
+        self.assertTrue(edited)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertEqual(result["personalization"]["rollback"], "conflict")
+        self.assertIsNone(result["verified_gate_sha256"])
+        self.assertEqual(read(self.target), b"External change after verification\n")
 
     def test_never_overwrite_an_independent_edit(self):
         self.plan()
@@ -1090,11 +1119,27 @@ $ M = r w h $
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], target.name)
                     else:
+                        self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], "chapter.typ")
+                        self.assertIn("--render-root", argv)
                     self.assertEqual(argv[argv.index("--theme")+1], "both")
+                    self.assertIn("--no-cache", argv)
                     # Use the linter's real book fork and two-theme render. No model here.
-                    logical = argv.index("--logical-target")
-                    raw = [argv[0], "render-excerpt", *argv[2:logical], *argv[logical+2:], "--verify-input"]
+                    raw, i = [argv[0], "render-excerpt"], 2
+                    while i < len(argv):
+                        if argv[i] == "--logical-target":
+                            i += 2
+                            continue
+                        if argv[i] == "--no-cache":
+                            i += 1
+                            continue
+                        if argv[i] == "--render-root":
+                            raw[raw.index("--repo-root") + 1] = argv[i + 1]
+                            i += 2
+                            continue
+                        raw.append(argv[i])
+                        i += 1
+                    raw.append("--verify-input")
                     rc, _, _, err = original_command(raw, **kwargs)
                     self.assertEqual(rc, 0, err)
                 response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
@@ -1335,6 +1380,16 @@ class PDFGeometry(unittest.TestCase):
         for good, bad in ((b'xMax="40"', b'xMax="10"'), (b'yMax="90"', b'yMax="72"')):
             with self.subTest(box=bad):
                 self.assertIsNone(self.measure(xml.replace(good, bad)))
+
+    def test_standalone_cover_preview_uses_the_final_excerpt_pages(self):
+        raw = b"#pagebreak()\n\n= Title\n\n$ A = a_n b $\n"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = MathRunnerConfig.from_env(state_dir=root, db_path=root/"db")
+            reports, outputs = render.compile_pair(cfg, {}, raw, False, root)
+        self.assertEqual(set(outputs), set(render.THEMES))
+        self.assertTrue(render.distinct(reports))
+        self.assertEqual({r["visual"]["pages"] for r in reports.values()}, {1})
 
     def test_color_only_pdf_change_changes_visual_digest(self):
         typst = shutil.which("typst") or "typst"

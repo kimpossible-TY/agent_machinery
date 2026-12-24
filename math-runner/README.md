@@ -45,7 +45,9 @@ page. `personalize verify` replays the decision. Observations are opt-in.
 
 Only `run --personalized … --expect-personalized-sha256 …` can install the
 selected version, after ordinary authorization. The exact file, scope and
-reviewed renderings are pinned. A fresh full gate is mandatory. On failure
+reviewed renderings are pinned, including the same excerpt layout for
+standalone material. A fresh full gate with semantic cache disabled is
+mandatory; actual API calls are distinguished from cached reuse. On failure
 the runner restores its own provisional edit and preserves conflicting
 changes. `personalize recover` is for interrupted installations only.
 See [validation](validation/2026-12-24-study-v100/README.md) for the scope

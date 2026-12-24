@@ -468,10 +468,11 @@ def _compute_repo_signature(
     """Build `(kind, rel_path, mtime_ns, size)` tuple for cache-safe repo indexing."""
     if not root.exists():
         return ()
+    excluded = Path(exclude_file).resolve() if exclude_file is not None else None
     sig: list[tuple[str, str, int, int]] = []
     for typ_file in _iter_typst_files(root):
         try:
-            if exclude_file is not None and (typ_file == exclude_file or typ_file.resolve() == exclude_file):
+            if excluded is not None and typ_file.resolve() == excluded:
                 continue
             st = typ_file.stat()
         except OSError:
@@ -517,7 +518,8 @@ def _cached_repo_index(
 def index_repo_targets(repo_root: Path, *, exclude_file: Path | None = None) -> dict[str, str]:
     """Return mtime/size-validated mapping of label -> excerpt across all .typ/.bib files in repo_root."""
     resolved = repo_root.resolve()
-    sig = _compute_repo_signature(resolved, exclude_file)
+    excluded = Path(exclude_file).resolve() if exclude_file is not None else None
+    sig = _compute_repo_signature(resolved, excluded)
     return dict(_cached_repo_index(str(resolved), sig))
 
 

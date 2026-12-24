@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +56,23 @@ def test_snapshot_uses_project_context_and_never_reads_live_manuscript_content(b
     assert json.loads(capsys.readouterr().out)["dry_run"]
     assert main(argv) == 2
     assert "stale theorem card stationary" in capsys.readouterr().err
+
+    # Relative and symlink logical paths still exclude the live manuscript itself.
+    alias = book / "alias"
+    alias.symlink_to(book, target_is_directory=True)
+    original = Path.cwd()
+    try:
+        import os
+        os.chdir(book.parent)
+        rel_doc = parse_typst_file(snapshot, logical_target=Path(book.name) / "main.typ")
+        link_doc = parse_typst_file(snapshot, logical_target=alias / "main.typ")
+    finally:
+        os.chdir(original)
+    for doc in (rel_doc, link_doc):
+        refs = {ref.target_key: ref.target_excerpt for ref in doc.references}
+        assert refs["live-only"] is None
+        assert "z = 4" in refs["external-label"]
+        assert "necessary for a minimum" in refs["stationary"]
 
 
 def test_application_evidence_scope_and_cache(book):

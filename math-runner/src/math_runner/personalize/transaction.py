@@ -300,6 +300,8 @@ def _check_gate(report, info, pdfs, snapshot):
             and report["repo_root"] == binding["repo"] and report["scope"] == binding["scope"]
             and report["dry_run"] is False and report["passed"] is True and report["failed_stage"] is None
             and report["gemini_api_called"] is True and not report["defects"]
+            and report.get("semantic_cache_policy", "disabled") == "disabled"
+            and not int((report.get("semantic_cache") or {}).get("hits") or 0)
             and compiled["passed"] is True and compiled["target_sha256"] == info["selected_sha256"]
             and doc["passed"] is True and doc["status"] == "passed" and doc["tier1_math_gate_passed"] is True,
             "Final verification failed")
@@ -420,7 +422,8 @@ def _final(config, run, info, directory, lease):
                            glossary=ctx["glossary"], lexicon=ctx["lexicon"],
                            all_proof_paragraphs=ctx["all_proof_paragraphs"],
                            compile_mode=ctx["compile_mode"], check_compile=True, dry_run=False,
-                           reports_dir=reports, standalone_themes=not info["project_render"])
+                           reports_dir=reports, standalone_themes=not info["project_render"],
+                           no_cache=True)
     info["gate_stage"] = result.get("failed_stage") or "verification"
     info["final_pdfs"] = _check_gate(result, info, pdfs, snapshot)
     bundle.recheck_inputs(info["path"], info["decision_sha256"])
@@ -490,19 +493,23 @@ def step(conn, config, run, now_fn):
                                          context=ctx, now=int(now_fn()))
             with lease.heartbeat():
                 sha = _final(config, run, info, directory, lease)
-            with lease.fenced():
+
+            def verify_commit():
                 b = info["binding"]
                 work = Path(info["recovery_copy"])
                 if b["base"] != source.MISSING:
                     original, _, mode = source.snapshot(work / "displaced.typ")
                     require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
                 record = _publication(_journal(directory, info), info, work)
-                require(record and _matches_publication(Path(run["target_file"]), record), "Target changed at commit")
+                target = Path(run["target_file"])
+                require(record and _matches_publication(target, record), "Target changed at commit")
+                require(source.snapshot(target)[0] == sha, "Target changed at commit")
+
             finish = int(now_fn())
             ctx["personalization"] = dict(info, rollback="not_needed")
             return store.commit_step(conn, run_id, next_state="DONE", reason="verified_personalized_change",
                 context=ctx, current_sha256=sha, verified_gate_sha256=sha, now=finish,
-                required_lease=(lease.key, lease.owner_step),
+                required_lease=(lease.key, lease.owner_step), commit_guard=verify_commit,
                 attempt_record=store.AttemptRecord(step_name="personalized_gate",
                     attempt=store.next_attempt_number(conn, run_id, "personalized_gate"),
                     status="ok", executor="math-runner", started_at=started, finished_at=finish,

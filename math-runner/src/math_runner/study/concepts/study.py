@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from ... import __version__
+from .._compat import preserved_code
 from ..corpus.verify import require
 from ..files import digest, read
 from ..learning import data, examples, network
@@ -24,7 +25,7 @@ def protocol():
     scope = sorted([*here.glob("*.py"), *(here.parent/"learning").glob("*.py"),
                     *(here.parent/"corpus").glob("*.py"), here.parent/"search/masked.py",
                     here.parent/"files.py", here.parent/"numeric.py"])
-    code = digest([(str(p.relative_to(here.parent)), digest(read(p))) for p in scope])
+    code = preserved_code(digest([(str(p.relative_to(here.parent)), digest(read(p))) for p in scope]))
     return {"format": "math-concept-protocol-v1", "code_sha256": code,
             "runner": __version__, "numpy": np.__version__, "concepts": catalogue(),
             "tasks": list(TASKS), "binary_axes": list(AXES), "seeds": list(encoder.SEEDS),

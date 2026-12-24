@@ -153,6 +153,24 @@ def _run_json_command(
     return proc.returncode, parsed, stdout, stderr
 
 
+def _cache_stats(payload: dict[str, Any] | None) -> dict[str, int]:
+    raw = payload.get("cache_stats") if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        return {"hits": 0, "misses": 0, "total": 0}
+    return {key: int(raw.get(key) or 0) for key in ("hits", "misses", "total")}
+
+
+def _payload_api_called(payload: dict[str, Any], *, dry_run: bool) -> bool:
+    if dry_run:
+        return False
+    if "api_called" in payload:
+        return bool(payload["api_called"])
+    stats = payload.get("cache_stats")
+    if isinstance(stats, dict) and int(stats.get("total") or 0) > 0:
+        return int(stats.get("misses") or 0) > 0
+    return bool(payload.get("raw_answers"))
+
+
 def run_stage1_typst_lint(
     config: MathRunnerConfig,
     target_file: Path,
@@ -891,6 +909,7 @@ def run_stage2_section_check(
     lexicon: str | None = None,
     dry_run: bool = False,
     logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 2 Stage 1 (`math-agent-linter section-check`)."""
     argv = [
@@ -910,6 +929,8 @@ def run_stage2_section_check(
         argv.extend(["--lexicon", lexicon])
     if logical_target is not None:
         argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -919,7 +940,7 @@ def run_stage2_section_check(
         _classify_linter_failure(rc, stdout, stderr, "section-check")
     assert payload is not None
 
-    api_called = (not dry_run) and bool(payload.get("raw_answers"))
+    api_called = _payload_api_called(payload, dry_run=dry_run)
     gate_verdict = payload.get("gate_verdict")
     local_conc_ok, concentrated_blocks = _extract_local_concentration_verdict(
         gate_verdict,
@@ -1055,6 +1076,8 @@ def run_stage2_section_check(
         "tier1_math_gate_passed": tier1_ok,
         "gate_verdict": gate_verdict,
         "defect_count": len(defects),
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
         "raw": payload,
     }
     return summary, defects, api_called
@@ -1073,6 +1096,7 @@ def run_stage3_reader_check(
     all_proof_paragraphs: bool = False,
     dry_run: bool = False,
     logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Run Engine 3 (`math-agent-linter reader-check`); clean skip if 0 proof paragraphs exist."""
     argv = [
@@ -1094,6 +1118,8 @@ def run_stage3_reader_check(
         argv.extend(["--lexicon", lexicon])
     if logical_target is not None:
         argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1129,13 +1155,15 @@ def run_stage3_reader_check(
                 "gate_verdict": payload.get("gate_verdict"),
                 "defect_count": 0,
                 "reader_paragraphs": [],
+                "api_called": advisory_called,
+                "cache_stats": _cache_stats(payload),
                 "raw": payload,
             },
             [],
             advisory_called,
         )
 
-    api_called = advisory_called or ((not dry_run) and bool(payload.get("raw_answers")))
+    api_called = advisory_called or _payload_api_called(payload, dry_run=dry_run)
     if line_range is not None and payload.get("scoped_passed") is not None:
         raw_defects = payload.get("scoped_defects") or []
         passed = bool(payload["scoped_passed"])
@@ -1283,6 +1311,8 @@ def run_stage3_reader_check(
         "gate_verdict": payload.get("gate_verdict"),
         "defect_count": len(defects),
         "reader_paragraphs": reader_paragraphs,
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
         "raw": payload,
     }
     return summary, defects, api_called
@@ -1309,6 +1339,8 @@ def run_stage4_document_check(
     lexicon: str | None = None,
     dry_run: bool = False,
     logical_target: Path | None = None,
+    render_root: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str | None], bool]:
     """Run Engine 2 Stage 2 (`math-agent-linter document-check --theme both`)."""
     if output_pdf is not None:
@@ -1325,6 +1357,8 @@ def run_stage4_document_check(
         "--theme",
         "both",
     ]
+    if render_root is not None:
+        argv.extend(["--render-root", str(render_root)])
     if replace_in_repo:
         argv.extend(["--replace-in-repo", replace_in_repo])
     if output_pdf is not None:
@@ -1337,6 +1371,8 @@ def run_stage4_document_check(
         argv.extend(["--lexicon", lexicon])
     if logical_target is not None:
         argv.extend(["--logical-target", str(logical_target)])
+    if no_cache:
+        argv.append("--no-cache")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -1374,6 +1410,8 @@ def run_stage4_document_check(
                 "defect_count": len(c_defects),
                 "subsection_scores": {},
                 "quantitative_signals": {},
+                "api_called": False,
+                "cache_stats": {"hits": 0, "misses": 0, "total": 0},
                 "raw": {
                     "mode": "document-check",
                     "passed": False,
@@ -1387,7 +1425,7 @@ def run_stage4_document_check(
         _classify_linter_failure(rc, stdout, stderr, "document-check")
     assert payload is not None
 
-    api_called = (not dry_run) and bool(payload.get("raw_answers"))
+    api_called = _payload_api_called(payload, dry_run=dry_run)
     raw_defects = payload.get("defects") or []
 
     def _sub_for_line(line_no: int) -> str:
@@ -1511,6 +1549,8 @@ def run_stage4_document_check(
         "defect_count": len(defects),
         "subsection_scores": payload.get("subsection_scores") or {},
         "quantitative_signals": payload.get("quantitative_signals") or {},
+        "api_called": api_called,
+        "cache_stats": _cache_stats(payload),
         "raw": payload,
     }
     return summary, defects, {"light": light_str, "dark": dark_str}, api_called
@@ -1716,6 +1756,7 @@ def _run_subsections_stage2_stage3_parallel(
     dry_run: bool = False,
     reports_dir: Path | None = None,
     logical_target: Path | None = None,
+    no_cache: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
     """Run Stage 2 (`section-check`) and Stage 3 (`reader-check`) concurrently across subsections.
 
@@ -1752,6 +1793,7 @@ def _run_subsections_stage2_stage3_parallel(
                 glossary=glossary,
                 lexicon=lexicon,
                 dry_run=dry_run,
+                no_cache=no_cache,
                 **source_context,
             )
         return run_stage3_reader_check(
@@ -1765,6 +1807,7 @@ def _run_subsections_stage2_stage3_parallel(
             lexicon=lexicon,
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
+            no_cache=no_cache,
             **source_context,
         )
 
@@ -2072,6 +2115,7 @@ def run_gate(
     reports_dir: Path | None = None,
     standalone_themes: bool = False,
     source_snapshot: Path | None = None,
+    no_cache: bool = False,
 ) -> dict[str, Any]:
     """Execute the deterministic 4-stage hard gate and return a structured report."""
     gate_input = target_file if source_snapshot is None else source_snapshot
@@ -2192,6 +2236,7 @@ def run_gate(
             all_proof_paragraphs=all_proof_paragraphs,
             dry_run=dry_run,
             reports_dir=reports_dir,
+            no_cache=no_cache,
             **source_context,
         )
         subsection_results.extend(par_results)
@@ -2237,19 +2282,21 @@ def run_gate(
                     raise GateInputError("Use the existing project's two-theme gate")
                 from .personalize.render import standalone_book
                 project = standalone_book()
-            with project as (render_root, mounted):
+            with project as (layout_root, mounted):
                 s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(
                     config,
                     resolved_target,
-                    repo_root=render_root,
+                    repo_root=repo_root,
+                    render_root=layout_root if standalone_themes else None,
                     replace_in_repo=mounted,
                     output_pdf=out_pdf_path,
                     output_dark_pdf=out_dark_path,
                     all_subsections=scope.all_subsections,
-                    compile_mode=compile_mode,
+                    compile_mode="book" if standalone_themes else compile_mode,
                     lexicon=lexicon,
                     dry_run=dry_run,
-                    **source_context,
+                    logical_target=logical_target if source_snapshot is not None else None,
+                    no_cache=no_cache,
                 )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:
@@ -2306,6 +2353,21 @@ def run_gate(
         )
     )
 
+    semantic_cache = {"hits": 0, "misses": 0, "total": 0}
+    cache_holders = [
+        stage
+        for entry in subsection_results
+        for stage in (entry.get("stages") or {}).values()
+        if isinstance(stage, dict)
+    ]
+    if isinstance(doc_public, dict):
+        cache_holders.append(doc_public)
+    for holder in cache_holders:
+        stats = holder.get("cache_stats")
+        if isinstance(stats, dict):
+            for key in semantic_cache:
+                semantic_cache[key] += int(stats.get(key) or 0)
+
     report = {
         "schema_version": 1,
         "tool_version": __version__,
@@ -2316,6 +2378,8 @@ def run_gate(
         "passed": overall_passed,
         "dry_run": bool(dry_run),
         "gemini_api_called": gemini_api_called,
+        "semantic_cache_policy": "disabled" if no_cache else "enabled",
+        "semantic_cache": semantic_cache,
         "failed_stage": None if overall_passed else failed_stage,
         "subsection_results": subsection_results,
         "document_result": doc_public,

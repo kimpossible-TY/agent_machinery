@@ -9,6 +9,7 @@ import json
 import re
 
 from .._compat import active_protocol
+from .._publish import publish_new
 from .. import corpus, paths
 from ..corpus.syntax import local_file
 from ..corpus.verify import require
@@ -59,7 +60,7 @@ def publish(dest,files):
             require(Path(name).name==name and name not in (".","..",""),"Invalid artifact")
             _write(stage/name,data)
         require(not dest.exists() and not dest.is_symlink(),"Destination changed")
-        stage.rename(dest)
+        publish_new(stage,dest,"Destination changed")
 
 
 def evidence(path):

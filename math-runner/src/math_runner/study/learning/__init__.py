@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .. import corpus
+from .._publish import publish_new
 from ..corpus.syntax import local_file
 from ..corpus.verify import require, verify
 from ..files import decode, digest
@@ -53,7 +54,7 @@ def _commit(dest, reports, fingerprint, protocol):
         stamp = digest(index)
         _write(Path(scratch)/"index.json", _bytes({**index, "fingerprint": stamp}))
         require(not dest.exists() and not dest.is_symlink(), "Choose a fresh graph run")
-        Path(scratch).rename(dest)
+        publish_new(Path(scratch), dest, "Choose a fresh graph run")
     return stamp
 
 

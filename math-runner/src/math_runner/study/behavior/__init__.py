@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 from ... import __version__
 from .. import corpus
+from .._compat import preserved_code
+from .._publish import publish_new
 from ..corpus.syntax import local_file
 from ..corpus.verify import require
 from ..files import decode, digest, read
@@ -57,7 +59,7 @@ def _code(ignore=()):
 
 
 def protocol():
-    return {"runner":__version__,"code":_code(),
+    return {"runner":__version__,"code":preserved_code(_code()),
             "format":PLAN,"scope":"one_reader","theme":"one_per_session","network":"loopback_or_tailnet_iphone"}
 
 
@@ -117,7 +119,7 @@ def _command(args):
             _write(scratch/"plan.json",_bytes(plan))
             _write(scratch/"reader.html",reader)
             require(plan["protocol"]==protocol() and not dest.exists(),"Plan changed during publication")
-            scratch.rename(dest)
+            publish_new(scratch,dest,"Plan changed during publication")
         return {"status":"frozen","run_sha256":plan["fingerprint"],"reader_sha256":digest(reader),
                 "counts":plan["counts"],"independent_replay":args.replay,**design.STATUS}
     if name=="relation-compare":

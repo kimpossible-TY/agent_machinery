@@ -9,6 +9,8 @@ import re
 from tempfile import TemporaryDirectory
 
 from ... import __version__
+from .._compat import preserved_code
+from .._publish import publish_new
 from ..files import decode, digest, read
 from .bindings import resolve_references
 from .graph import Graph
@@ -74,7 +76,7 @@ def _version():
              ("measure.py","_syntax.py","structure.py","sentence_roles.py","visual_search.py",
               "visual_steps.py","files.py","writing.py","writing_feedback.py","relations.py")]
     return {"runner":__version__,"extractor":"corpus-v1",
-            "code_sha256":digest([(p.name,digest(read(p))) for p in sorted(sources)])}
+            "code_sha256":preserved_code(digest([(p.name,digest(read(p))) for p in sorted(sources)]))}
 
 
 def _variants(path):
@@ -123,9 +125,7 @@ def build(root,syntax,dest,*,seed=DEFAULT_SEED,lineage=None,renderings=None):
     dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     with TemporaryDirectory(prefix=".extract-",dir=dest.parent) as temp:
         result=_extract(root,syntax,Path(temp),seed,lineage,renderings)
-        if dest.exists() or dest.is_symlink():
-            raise ValueError("Another run created the dataset")
-        Path(temp).rename(dest)
+        publish_new(Path(temp),dest,"Another run created the dataset")
     return result
 
 

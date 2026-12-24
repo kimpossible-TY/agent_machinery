@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from ... import __version__
+from .._compat import preserved_code
 from ..files import digest, read
 from . import examples, network, scores, trainer
 from .graph import GROUPS, WIDTH
@@ -22,7 +23,7 @@ def protocol():
     folder = Path(__file__).resolve().parent
     code = sorted(folder.glob("*.py")) + [folder.parent/"search/masked.py", folder.parent/"files.py"]
     return {"format": "math-graph-protocol-v1", "runner": __version__, "numpy": np.__version__,
-            "code_sha256": digest([(p.name, digest(read(p))) for p in code]),
+            "code_sha256": preserved_code(digest([(p.name, digest(read(p))) for p in code])),
             "seeds": list(trainer.SEEDS), "arms": list(trainer.ARMS), "fold_arms": list(trainer.REDUCED),
             "hidden": network.HIDDEN, "layers": network.DEPTH, "input_width": WIDTH,
             "message_scale": network.MESSAGE_SCALE, "relations": {k: list(v) for k, v in GROUPS.items()},

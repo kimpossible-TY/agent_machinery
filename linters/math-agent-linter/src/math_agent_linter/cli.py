@@ -56,24 +56,27 @@ def _is_within_dir(path: Path, directory: Path) -> bool:
         return False
 
 
-def _infer_book_repo_root(target_path: Path) -> Path | None:
-    """Infer enclosing Typst book root (`main.typ`) when `<file>` lives inside a multi-file book."""
-    resolved = target_path.resolve()
+def _infer_book_repo_root(
+    target_path: Path, *, content_path: Path | None = None
+) -> Path | None:
+    """Infer enclosing Typst book root (`main.typ`) from the logical manuscript path."""
+    logical = target_path.parent.resolve() / target_path.name
+    source = Path(content_path) if content_path is not None else logical
     try:
-        target_src = resolved.read_text(encoding="utf-8")
+        target_src = source.read_text(encoding="utf-8")
     except OSError:
         return None
 
-    parent = resolved.parent
+    parent = logical.parent
     for cand in (parent, *list(parent.parents)[:3]):
         main_typ = cand / "main.typ"
-        if not main_typ.is_file() or main_typ.resolve() == resolved:
+        if not main_typ.is_file() or main_typ.resolve() == logical.resolve():
             continue
         try:
             main_src = main_typ.read_text(encoding="utf-8")
         except OSError:
             continue
-        if resolved.name in main_src or '#import "../' in target_src:
+        if logical.name in main_src or '#import "../' in target_src:
             return cand
     return None
 
@@ -467,7 +470,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     doc.add_argument(
         "--repo-root",
         default=None,
-        help="Optional Typst project root for references, imports, and fonts.",
+        help="Optional Typst project root for semantic references and lexicon discovery.",
+    )
+    doc.add_argument(
+        "--render-root",
+        type=Path,
+        default=None,
+        help=(
+            "Optional Typst layout root when compilation uses a separate temporary "
+            "project (defaults to --repo-root)."
+        ),
     )
     doc.add_argument(
         "--font-path",
@@ -1035,8 +1047,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
 
+        logical_path = logical_target if logical_target is not None else target_path
         if repo_root is None:
-            repo_root = _infer_book_repo_root(target_path)
+            repo_root = _infer_book_repo_root(logical_path, content_path=target_path)
 
         try:
             parse_kw = {
@@ -1055,15 +1068,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         media_blocks = []
         include_multimodal = False
 
-        has_book_main = repo_root is not None and (repo_root / "main.typ").is_file()
+        render_root = (
+            args.render_root.parent.resolve() / args.render_root.name
+            if args.render_root is not None
+            else repo_root
+        )
+        has_book_main = render_root is not None and (render_root / "main.typ").is_file()
+        replace_relpath = args.replace_in_repo
+        if replace_relpath is None and render_root is not None and has_book_main:
+            try:
+                logical_norm = logical_path.parent.resolve() / logical_path.name
+                replace_relpath = logical_norm.relative_to(render_root.resolve()).as_posix()
+            except ValueError:
+                replace_relpath = None
         use_excerpt_pipeline = (
             args.replace_in_repo is not None
             or (
                 has_book_main
                 and (
-                    args.output_pdf is not None
+                    replace_relpath is not None
+                    or args.output_pdf is not None
                     or args.output_dark_pdf is not None
-                    or _is_within_dir(target_path, repo_root)  # type: ignore[arg-type]
+                    or _is_within_dir(logical_path, render_root)  # type: ignore[arg-type]
                 )
             )
         )
@@ -1073,7 +1099,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rendered = render_typst_document(
                     target_path,
                     pdf_path=args.pdf,
-                    repo_root=repo_root,
+                    repo_root=render_root,
                     font_paths=args.font_path,
                 )
                 total_imgs = len(rendered.page_images_base64) + len(
@@ -1099,12 +1125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         elif not args.dry_run:
             if use_excerpt_pipeline:
-                assert repo_root is not None
+                assert render_root is not None
                 try:
                     rendered = render_section_excerpt(
                         target_path,
-                        repo_root,
-                        replace_relpath=args.replace_in_repo,
+                        render_root,
+                        replace_relpath=replace_relpath,
                         output_pdf=args.output_pdf,
                         output_dark_pdf=args.output_dark_pdf,
                         theme=args.theme,
@@ -1138,7 +1164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 try:
                     rendered = render_typst_document(
                         target_path,
-                        repo_root=repo_root,
+                        repo_root=render_root,
                         font_paths=args.font_path,
                     )
                     total_imgs = len(rendered.page_images_base64) + len(
@@ -1217,6 +1243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.as_json:
                 out_data = report.model_dump(mode="json")
                 out_data["cache_stats"] = dry_stats
+                out_data["api_called"] = False
                 out_data["dry_run"] = True
                 out_data["question_count"] = len(questions)
                 out_data["batch_count"] = len(payloads)

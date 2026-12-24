@@ -383,6 +383,7 @@ def commit_step(
     authorized=_UNSET,
     now: int | None = None,
     required_lease: tuple[str, str] | None = None,
+    commit_guard=None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
     encoded_ctx = json.dumps(context, ensure_ascii=False)
@@ -413,6 +414,8 @@ def commit_step(
         new_verified_sha = (
             row["verified_gate_sha256"] if verified_gate_sha256 is _UNSET else verified_gate_sha256
         )
+        if commit_guard is not None:
+            commit_guard()
 
         # Enforce hard invariant at DB commit level: DONE requires GATING source state
         # AND a fresh passing gate matching current_sha256.

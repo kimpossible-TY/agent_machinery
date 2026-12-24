@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from ... import __version__
 from .. import corpus
+from .._publish import publish_new
 from ..corpus.syntax import local_file
 from ..corpus.verify import require
 from ..files import decode, digest, read
@@ -127,7 +128,7 @@ def _publish(plan,html,target):
         pilot = plan["protocol"]["code"]==PILOT_CODE
         require(not target.exists() and not target.is_symlink() and plan["protocol"]==protocol(pilot=pilot),
                 "Destination or code changed")
-        stage.rename(target)
+        publish_new(stage,target,"Destination or code changed")
 
 
 def _record(plan,path,simulation):

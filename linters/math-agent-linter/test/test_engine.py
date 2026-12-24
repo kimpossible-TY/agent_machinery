@@ -1114,6 +1114,86 @@ def test_render_section_excerpt_fork_compile_slice_and_cli(
     assert len(img_blocks) == 2
 
 
+@pytest.mark.skipif(
+    any(shutil.which(b) is None for b in ("typst", "pdftotext", "qpdf", "pdftoppm")),
+    reason="typst, pdftotext, qpdf, and pdftoppm required for excerpt integration test",
+)
+def test_document_check_snapshot_uses_logical_target_and_separate_render_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import subprocess
+
+    repo, replacement = _make_mini_book_repo(tmp_path)
+    (repo / "chapters" / "sec1.typ").write_text(
+        "== First Section <label-in-first>\n\nAlpha marker page one.\n", encoding="utf-8"
+    )
+    snapshot = tmp_path / "private" / "selected.typ"
+    snapshot.parent.mkdir()
+    snapshot.write_text(
+        "== Second Section\n\nSwapped draft page A @label-in-first.\n\n"
+        "#pagebreak()\n\nSwapped draft page B.\n",
+        encoding="utf-8",
+    )
+    mock = MockGenAIClient()
+    monkeypatch.setattr(
+        "math_agent_linter.cli.DecisionClient",
+        lambda *a, **kw: DecisionClient(client=mock, no_cache=True),
+    )
+
+    # Infer the book root and candidate placement from --logical-target.
+    out = tmp_path / "out" / "inferred.pdf"
+    rc = cli_main([
+        "document-check", str(snapshot),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--output-pdf", str(out), "--output-dark-pdf", str(tmp_path / "out" / "inferred_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert payload["api_called"] is True and payload["cache_stats"]["hits"] == 0
+    extracted = subprocess.run(["pdftotext", str(out), "-"], capture_output=True, text=True,
+                               check=True).stdout
+    assert "Swapped draft page A" in extracted
+    assert "Alpha marker page one." not in extracted
+    assert any("First Section" in str(part.get("text", ""))
+               for part in mock.decisions.calls[-1]["input"] if isinstance(part, dict))
+
+    # Keep the layout root separate from the semantic project root.
+    layout = tmp_path / "layout"
+    layout.mkdir()
+    (layout / "other.typ").write_text(
+        '#set math.equation(numbering: "(1)")\n$ x = 1 $ <label-in-first>\n',
+        encoding="utf-8",
+    )
+    (layout / "main.typ").write_text(
+        '#let dark = sys.inputs.at("theme", default: "light") == "dark"\n'
+        '#set page(fill: if dark { rgb("#111111") } else { white })\n'
+        '#set text(fill: if dark { white } else { black })\n'
+        '#include "other.typ"\n#include "chapter.typ"\n',
+        encoding="utf-8",
+    )
+    out_layout = tmp_path / "out" / "layout.pdf"
+    mock.decisions.calls.clear()
+    rc2 = cli_main([
+        "document-check", str(snapshot),
+        "--repo-root", str(repo), "--render-root", str(layout),
+        "--logical-target", str(repo / "chapters" / "sec2.typ"),
+        "--replace-in-repo", "chapter.typ",
+        "--output-pdf", str(out_layout),
+        "--output-dark-pdf", str(tmp_path / "out" / "layout_dark.pdf"),
+        "--theme", "both", "--compile-mode", "book", "--no-cache", "--json",
+    ])
+    assert rc2 == 0
+    capsys.readouterr()
+    assert out_layout.is_file()
+    sent = "\n".join(str(part.get("text", ""))
+                     for part in mock.decisions.calls[-1]["input"] if isinstance(part, dict))
+    assert "First Section" in sent and "Layout Section" not in sent
+
+
 # ---------------------------------------------------------------------------
 # 10. Operator-Transfer Router, Repeated-Tool Contrast, and `reader-check`
 # ---------------------------------------------------------------------------
