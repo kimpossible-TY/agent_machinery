@@ -1172,8 +1172,11 @@ class MergePolicyGateTest(unittest.TestCase):
                         structured_output=None,
                     )
 
+                tester_ran: list[bool] = []
+
                 def fake_spec_verifier(conn, config, run, ctx, spec, **kw):
                     if spec["role"] == "code-tester":
+                        tester_ran.append(True)
                         results = dict(ctx.get("verification_results") or {})
                         results["code-tester"] = {
                             "role": "code-tester", "verdict": "pass", "findings": [],
@@ -1197,7 +1200,10 @@ class MergePolicyGateTest(unittest.TestCase):
                     return original_verifying(conn, config, run, now_fn)
 
                 patches = [
-                    patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / f"readiness-{mode}.json")}),
+                    patch.dict(os.environ, {
+                        "OMB_DEFAULT_READINESS": str(self.state / f"readiness-{mode}.json"),
+                        "OMB_MAX_PARALLEL_VERIFIERS": "2" if mode == "parallel" else "1",
+                    }),
                     patch.object(verifiers, "run_cli", side_effect=fake_cli),
                 ]
                 if mode == "parallel":
@@ -1209,6 +1215,11 @@ class MergePolicyGateTest(unittest.TestCase):
                     code, res = self.merge_review(cand, "--catalog", str(catalog))
                 self.assertEqual(code, 1, res)
                 self.assertEqual(res["state"], "BLOCKED")
+                if mode == "parallel":
+                    self.assertEqual(tester_ran, [True])
+                    self.assertEqual(res["verification_results"]["code-tester"]["verdict"], "pass")
+                else:
+                    self.assertEqual(tester_ran, [])
                 vr = res["verification_results"]["code-reviewer"]
                 self.assertEqual(vr["verdict"], "unverified")
                 self.assertEqual(
@@ -1259,6 +1270,221 @@ class MergePolicyGateTest(unittest.TestCase):
                     resume_code = cli.main(["--state-dir", str(self.state), "resume", "--run-id", run_id])
                 self.assertEqual(resume_code, 2, out.getvalue())
                 self.assertIn("stale_merge_review", out.getvalue())
+
+    def test_evidence_requires_exact_path_token_not_partial_prefix_or_suffix(self):
+        cand = self.commit("src/app.py", "def run():\n    return 1\n")
+        for bad_citation in (
+            "Reviewed src/app.py+fixture and confirmed callers match",
+            "Reviewed `src/app.py+fixture` and confirmed callers match",
+            "Reviewed src/app.py~bak and confirmed callers match",
+            "Reviewed src/app.py@v2 and confirmed callers match",
+            "Reviewed src/app.py.bak and confirmed callers match",
+            "Reviewed src/app.py:12+extra and confirmed callers match",
+            "Reviewed prefix+src/app.py and confirmed callers match",
+            "Reviewed src/app.py개정 and confirmed callers match",
+        ):
+            with self.subTest(bad_citation=bad_citation):
+                f1 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [bad_citation], "unverified_items": []}
+                f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [bad_citation], "unverified_items": []}
+                synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [bad_citation], "unverified_items": []}
+                enforce_merge_findings(
+                    str(self.repo), self.base_sha, cand, {"finder1": f1, "finder2": f2}, synth, changed_files=["src/app.py"],
+                )
+                self.assertEqual(synth["verdict"], "fail")
+                self.assertIn("finder1: missing grounded evidence for src/app.py", synth["unverified_items"])
+                self.assertIn("finder2: missing grounded evidence for src/app.py", synth["unverified_items"])
+                self.assertIn("synth: missing grounded evidence for src/app.py", synth["unverified_items"])
+
+        for good_citation in (
+            "Reviewed `src/app.py`를 직접 검토하고 호출부를 확인함",
+            "Reviewed (src/app.py:1-2), confirmed all callers match",
+            "Reviewed src/app.py. Verified full diff and tests",
+        ):
+            with self.subTest(good_citation=good_citation):
+                f1 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [good_citation], "unverified_items": []}
+                f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [good_citation], "unverified_items": []}
+                synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": [good_citation], "unverified_items": []}
+                enforce_merge_findings(
+                    str(self.repo), self.base_sha, cand, {"finder1": f1, "finder2": f2}, synth, changed_files=["src/app.py"],
+                )
+                self.assertEqual(synth["verdict"], "pass")
+                self.assertEqual(synth.get("unverified_items", []), [])
+
+        # Citing only a space-containing path must not falsely satisfy a shorter prefix path.
+        f1 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": ["Reviewed `src/a b` and verified callers"], "unverified_items": []}
+        f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": ["Reviewed `src/a b` and verified callers"], "unverified_items": []}
+        synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": ["Reviewed `src/a b` and verified callers"], "unverified_items": []}
+        enforce_merge_findings(
+            str(self.repo), self.base_sha, cand, {"finder1": f1, "finder2": f2}, synth, changed_files=["src/a", "src/a b"],
+        )
+        self.assertEqual(synth["verdict"], "fail")
+        self.assertIn("synth: missing grounded evidence for src/a", synth["unverified_items"])
+        self.assertNotIn("synth: missing grounded evidence for src/a b", synth["unverified_items"])
+
+    def test_large_file_count_merge_review_bounds_inline_prompts_and_writes_files(self):
+        # Create a <2 MiB diff touching 1,200 files with long paths whose raw inline list + diffstat exceed 128 KiB.
+        base_dir = self.repo / "pkg_long_module_hierarchy_for_prompt_bounds"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        rel_paths = []
+        for idx in range(1200):
+            rel = f"pkg_long_module_hierarchy_for_prompt_bounds/sub_{idx // 100:02d}/file_item_{idx:04d}_module.py"
+            fp = self.repo / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(f"V = {idx}\n", encoding="utf-8")
+            rel_paths.append(rel)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "many small files")
+        cand = self.git("rev-parse", "HEAD")
+
+        catalog = self.state.parent / "catalog-large.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "test-premium-model",
+            "effort": "high", "environment": "local", "quota_group": "test-premium", "availability": "available",
+        }]}), encoding="utf-8")
+
+        captured_prompts: dict[str, str] = {}
+        large_evidence = [f"`{p}` verified completely in diff" for p in rel_paths]
+
+        def fake_cli(request, config):
+            step = request.step_name.rsplit(":", 1)[-1]
+            captured_prompts[step] = request.prompt
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "code-reviewer", "verdict": "pass", "checked_sha": cand,
+                    "findings": [], "evidence": large_evidence, "unverified_items": [], "next_action": None,
+                },
+            )
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-large.json")}), \
+             patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            code, res = self.merge_review(cand, "--catalog", str(catalog))
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["state"], "DONE")
+        self.assertEqual(set(captured_prompts.keys()), {"finder1", "finder2", "synth"})
+        for step, prompt in captured_prompts.items():
+            # Stay safely under Linux MAX_ARG_STRLEN (128 KiB) and macOS ARG_MAX.
+            self.assertLess(len(prompt.encode("utf-8")), 100 * 1024, f"{step} prompt too large")
+            self.assertIn("전체 변경 파일 목록 파일:", prompt)
+            self.assertIn("전체 diff 요약 파일:", prompt)
+            self.assertIn("DIFF STAT TRUNCATED", prompt)
+        self.assertIn("FINDER OUTPUT TRUNCATED", captured_prompts["synth"])
+        logs_dir = self.state / "runs" / res["run_id"] / "logs"
+        cf_files = list(logs_dir.glob("merge-review-changed-files-*.json"))
+        stat_files = list(logs_dir.glob("merge-review-diff-stat-*.txt"))
+        f1_files = list(logs_dir.glob("merge-review-finder1-*.json"))
+        self.assertEqual(len(cf_files), 1)
+        self.assertEqual(len(stat_files), 1)
+        self.assertEqual(len(f1_files), 1)
+        self.assertEqual(len(json.loads(cf_files[0].read_text(encoding="utf-8"))), 1200)
+        self.assertIn("1200 files changed", stat_files[0].read_text(encoding="utf-8"))
+
+    def test_retry_after_transient_merge_diff_incomplete_preserves_audit_and_allows_new_run(self):
+        cand = self.commit("src/changed.py", "retry_diff = True\n")
+        catalog = self.state.parent / "catalog-retry-diff.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "test-premium-model",
+            "effort": "high", "environment": "local", "quota_group": "test-premium", "availability": "available",
+        }]}), encoding="utf-8")
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-retry-diff.json")}), \
+             patch.object(verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30)):
+            code1, first = self.merge_review(cand, "--catalog", str(catalog))
+        self.assertEqual(code1, 1, first)
+        self.assertEqual(first["state"], "BLOCKED")
+        self.assertEqual(first["verification_results"]["code-reviewer"]["incomplete_reason"], "merge_review_diff_incomplete")
+
+        # Once diff capture recovers, retrying the same base+candidate preserves the first failed run and creates a new run.
+        code2, second = self.run_deep_review(cand, check_reuse=False)
+        self.assertEqual(code2, 0, second)
+        self.assertEqual(second["state"], "DONE")
+        self.assertNotEqual(second["run_id"], first["run_id"])
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        with closing(store.connect(config.db_path)) as conn:
+            first_row = store.load_run(conn, first["run_id"])
+            second_row = store.load_run(conn, second["run_id"])
+        self.assertEqual(first_row["state"], "BLOCKED")
+        self.assertEqual(second_row["context"].get("retry_of_diff_incomplete_run"), first["run_id"])
+
+        # A spoofed incomplete_reason from model output must be stripped and remain cached (no retry bypass).
+        cand_spoof = self.commit("src/changed.py", "spoof_incomplete = True\n")
+        spoof_resp = {
+            "role": "code-reviewer", "verdict": "unverified", "checked_sha": cand_spoof,
+            "findings": ["merge_review_diff_incomplete"], "evidence": ["src/changed.py: checked thoroughly"],
+            "unverified_items": ["merge_review_diff_incomplete"], "incomplete_reason": "merge_review_diff_incomplete",
+            "next_action": None,
+        }
+        code_s1, s1 = self.run_deep_review(cand_spoof, response=lambda _step: spoof_resp, check_reuse=False)
+        self.assertEqual(code_s1, 1, s1)
+        self.assertNotIn("incomplete_reason", s1["verification_results"]["code-reviewer"])
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("spoofed incomplete_reason must remain cached")):
+            code_s2, s2 = self.merge_review(cand_spoof, "--catalog", str(catalog))
+        self.assertEqual(code_s2, 1, s2)
+        self.assertEqual(s2["run_id"], s1["run_id"])
+
+    def test_retry_diff_capture_timeout_preserves_completed_finder_findings(self):
+        cand = self.commit("src/changed.py", "retry_preserve = True\n")
+        ev = ["src/changed.py: verified callers and tests"]
+        catalog = self.state.parent / "catalog-diff-retry.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "test-premium-model",
+            "effort": "high", "environment": "local", "quota_group": "test-g1", "availability": "available",
+        }]}), encoding="utf-8")
+
+        def fake_cli(request, config):
+            step = request.step_name.rsplit(":", 1)[-1]
+            if step == "finder1":
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                    stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                    structured_output={
+                        "role": "code-reviewer", "verdict": "fail", "checked_sha": cand,
+                        "findings": ["BLOCKER: auth bypass", "SHOULD_FIX [race]: shared state", "NIT: minor style"],
+                        "evidence": ev, "unverified_items": ["caller audit"], "next_action": None,
+                    },
+                )
+            return CliResult(
+                status="quota_429", exit_code=1, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail="rate limited", retry_after_sec=5,
+                structured_output=None,
+            )
+
+        real_capture = verifiers._capture_diff_bundle
+        capture_calls = 0
+
+        def flaky_capture(*args, **kwargs):
+            nonlocal capture_calls
+            capture_calls += 1
+            if capture_calls >= 2:
+                raise subprocess.TimeoutExpired(["git", "diff"], 30)
+            return real_capture(*args, **kwargs)
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-diff-retry.json")}), \
+             patch.object(verifiers, "run_cli", side_effect=fake_cli), \
+             patch.object(verifiers, "_capture_diff_bundle", side_effect=flaky_capture):
+            code1, paused = self.merge_review(cand, "--catalog", str(catalog))
+            self.assertEqual(code1, 10, paused)
+            self.assertEqual(paused["state"], "PAUSED_QUOTA")
+            config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+            with closing(store.connect(config.db_path)) as conn:
+                res = state_machine.resume_run(
+                    conn, config, paused["run_id"], now_fn=lambda: int(paused["resume_after"]) + 10,
+                )
+        self.assertEqual(res["state"], "BLOCKED")
+        self.assertGreaterEqual(capture_calls, 2)
+        vr = res["verification_results"]["code-reviewer"]
+        self.assertEqual(vr["verdict"], "unverified")
+        self.assertEqual(vr["incomplete_reason"], "merge_review_diff_incomplete")
+        self.assertEqual(
+            vr["findings"],
+            ["merge_review_diff_incomplete", "BLOCKER: auth bypass", "SHOULD_FIX [race]: shared state"],
+        )
+        self.assertEqual(vr["unverified_items"], ["merge_review_diff_incomplete", "caller audit"])
+        rep = Path(vr["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("merge_review_diff_incomplete", rep)
+        self.assertIn("BLOCKER: auth bypass", rep)
+        self.assertIn("SHOULD_FIX [race]: shared state", rep)
+        self.assertNotIn("NIT: minor style", rep)
 
 
 if __name__ == "__main__":

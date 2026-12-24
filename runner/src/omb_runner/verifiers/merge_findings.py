@@ -80,31 +80,121 @@ def _explanation(value):
     return len(value.strip()) >= 10 and len(set(value.strip())) >= 5
 
 
-def _compile_path_matchers(changed_paths: list[str]) -> list[tuple[str, re.Pattern[str]]]:
+_LINE_SUFFIX = re.compile(r":[1-9]\d{0,7}(?:-[1-9]\d{0,7})?$")
+_DELIMITED_SPAN = re.compile(r"`([^`\n]+)`|\"([^\"\n]+)\"|(?<!\w)'([^'\n]+)'(?!\w)")
+_LEAD_WRAPPERS = "`\"'([{<「『（【"
+_TRAIL_WRAPPERS = "`\"')]} >」』）】".replace(" ", "")
+_TRAIL_PUNCT = ",;:."
+_TRAIL_CHARS = _TRAIL_WRAPPERS + _TRAIL_PUNCT
+_SPACED_LEFT = re.escape(_LEAD_WRAPPERS)
+_SPACED_RIGHT = re.escape(_TRAIL_CHARS)
+
+
+def _match_target_path(candidate: str, target_paths: set[str]) -> str | None:
+    if not candidate:
+        return None
+    if candidate in target_paths:
+        return candidate
+    stripped = _LINE_SUFFIX.sub("", candidate)
+    if stripped != candidate and stripped in target_paths:
+        return stripped
+    return None
+
+
+def _match_token_path(token: str, target_paths: set[str]) -> str | None:
+    matched = _match_target_path(token, target_paths)
+    if matched is not None:
+        return matched
+    cur = token
+    while cur:
+        nxt = cur.lstrip(_LEAD_WRAPPERS)
+        if nxt != cur:
+            cur = nxt
+            matched = _match_target_path(cur, target_paths)
+            if matched is not None:
+                return matched
+            continue
+        if cur[-1] in _TRAIL_CHARS:
+            cur = cur[:-1]
+            matched = _match_target_path(cur, target_paths)
+            if matched is not None:
+                return matched
+            continue
+        break
+    return None
+
+
+def _compile_spaced_path_matchers(target_paths: set[str]) -> list[tuple[str, re.Pattern[str]]]:
+    spaced = [path for path in target_paths if any(ch.isspace() for ch in path)]
     return [
-        (path, re.compile(rf"(?<![\w./-]){re.escape(path)}(?![\w./-])"))
-        for path in sorted(set(changed_paths), key=len, reverse=True)
+        (
+            path,
+            re.compile(
+                rf"(?<![^\s{_SPACED_LEFT}])"
+                rf"{re.escape(path)}(?::[1-9]\d{{0,7}}(?:-[1-9]\d{{0,7}})?)?"
+                rf"(?=$|\s|[{_SPACED_RIGHT}]+(?=$|\s))"
+            ),
+        )
+        for path in sorted(spaced, key=len, reverse=True)
     ]
 
 
-def _missing_evidence_paths(evidence_items, matchers: list[tuple[str, re.Pattern[str]]]) -> list[str]:
-    if not matchers:
+def _extract_cited_paths(
+    ev: str,
+    target_paths: set[str],
+    spaced_matchers: list[tuple[str, re.Pattern[str]]],
+) -> tuple[set[str], str]:
+    matched: set[str] = set()
+    buf = list(ev)
+
+    def _blank(start: int, end: int) -> None:
+        for idx in range(start, end):
+            buf[idx] = " "
+
+    for match in _DELIMITED_SPAN.finditer(ev):
+        inner = match.group(1) or match.group(2) or match.group(3) or ""
+        hit = _match_target_path(inner, target_paths)
+        if hit is not None:
+            matched.add(hit)
+            _blank(match.start(), match.end())
+
+    if spaced_matchers:
+        cur = "".join(buf)
+        for path, pattern in spaced_matchers:
+            for match in pattern.finditer(cur):
+                matched.add(path)
+                _blank(match.start(), match.end())
+            cur = "".join(buf)
+
+    cur = "".join(buf)
+    for match in re.finditer(r"\S+", cur):
+        hit = _match_token_path(match.group(0), target_paths)
+        if hit is not None:
+            matched.add(hit)
+            _blank(match.start(), match.end())
+
+    return matched, "".join(buf)
+
+
+def _missing_evidence_paths(
+    evidence_items,
+    target_paths: set[str],
+    spaced_matchers: list[tuple[str, re.Pattern[str]]] | None = None,
+) -> list[str]:
+    if not target_paths:
         return ["<changed_files>"]
     if not isinstance(evidence_items, list):
-        return sorted(path for path, _ in matchers)
+        return sorted(target_paths)
+    if spaced_matchers is None:
+        spaced_matchers = _compile_spaced_path_matchers(target_paths)
     covered: set[str] = set()
     for ev in evidence_items:
         if not isinstance(ev, str) or not ev.strip():
             continue
-        matched_paths: list[str] = []
-        remainder = ev
-        for path, pattern in matchers:
-            if pattern.search(remainder):
-                matched_paths.append(path)
-                remainder = pattern.sub(" ", remainder)
+        matched_paths, remainder = _extract_cited_paths(ev, target_paths, spaced_matchers)
         if matched_paths and _explanation(remainder):
             covered.update(matched_paths)
-    return sorted(path for path, _ in matchers if path not in covered)
+    return sorted(path for path in target_paths if path not in covered)
 
 
 def collect_blocking_findings(finders: dict) -> list[str]:
@@ -161,7 +251,8 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
             target_paths = []
     else:
         target_paths = [p for p in changed_files if isinstance(p, str) and p]
-    path_matchers = _compile_path_matchers(target_paths)
+    target_path_set = set(target_paths)
+    spaced_matchers = _compile_spaced_path_matchers(target_path_set)
 
     pending = {}
     confirmed = {}
@@ -224,7 +315,7 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
                 _preserve(f"BLOCKER: {msg}")
             else:
                 pending[key] = {"base_sha": base, "candidate_sha": head, "finding": item}
-        missing_paths = _missing_evidence_paths(result.get("evidence"), path_matchers)
+        missing_paths = _missing_evidence_paths(result.get("evidence"), target_path_set, spaced_matchers)
         incomplete = bool(result.get("unverified_items")) or bool(missing_paths)
         for path in missing_paths:
             item = f"{role}: missing grounded evidence for {path}"

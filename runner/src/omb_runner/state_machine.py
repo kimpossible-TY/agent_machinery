@@ -51,6 +51,27 @@ from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import MERGE_FINDINGS_VERSION
 
 
+def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
+    """Return True only when a BLOCKED merge run failed solely due to transient diff capture failure."""
+    if previous.get("state") != "BLOCKED":
+        return False
+    prior_ctx = previous.get("context") or {}
+    failures = (prior_ctx.get("gate_summary") or {}).get("failures") or []
+    if not failures:
+        return False
+    v_results = prior_ctx.get("verification_results") or {}
+    for failure in failures:
+        if failure.get("gate") != "verifying":
+            return False
+        role = failure.get("role")
+        vr = v_results.get(role) if isinstance(role, str) else None
+        if not isinstance(vr, dict):
+            return False
+        if vr.get("verdict") != "unverified" or vr.get("incomplete_reason") != "merge_review_diff_incomplete":
+            return False
+    return True
+
+
 def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
     merge = ctx.get("merge_candidate")
     if not merge:
@@ -729,6 +750,10 @@ def start_review_run(
                 spec_successors.validate_cached_merge(conn, config, Path(target_repo), previous, work_item_id)
             except ValueError:
                 context["retry_of_spec_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
+            if _is_retryable_diff_incomplete_merge(previous):
+                context["retry_of_diff_incomplete_run"] = run_id
                 run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
                 continue
             if (previous["state"] != "BLOCKED" or not checks

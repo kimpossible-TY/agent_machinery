@@ -8,6 +8,7 @@ import sys
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from .. import store
+from .common import _merge_artifact_filename, _write_text_atomic
 from .merge_findings import (
     FINDER_RULES,
     MERGE_FINDINGS_VERSION,
@@ -18,14 +19,89 @@ from .merge_findings import (
     enforce_merge_findings,
 )
 
+MAX_INLINE_CHANGED_FILES_BYTES = 6 * 1024
+MAX_INLINE_DIFF_STAT_BYTES = 6 * 1024
+MAX_INLINE_FINDER_BYTES = 24 * 1024
+
 _SANDBOX_NOTE = (
     "읽기 전용 샌드박스 규칙: 임시 파일 생성, 소켓 바인딩, 선택적 외부 도구가 필요한 테스트를 직접 실행하지 못한 "
     "사실은 unverified_items에 참고 사항으로만 기록하라. 테스트 실행 검증은 code-tester와 GATING이 담당한다. "
     "이 사유만으로 verdict를 'unverified'로 내리지 말고 코드 검수가 완료되고 차단 결함이 없으면 'pass'로 판정하라."
 )
 
+
 def _pkg():
     return sys.modules[__package__]
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _format_inline_path_list(
+    paths: list[str],
+    max_bytes: int,
+    full_file_path: Path | None = None,
+    *,
+    max_items: int | None = None,
+) -> str:
+    preview: list[str] = []
+    used = 2
+    limit = len(paths) if max_items is None else min(len(paths), max_items)
+    for item in paths[:limit]:
+        piece = json.dumps(item, ensure_ascii=False)
+        extra = len(piece.encode("utf-8")) + (2 if preview else 0)
+        if preview and used + extra > max_bytes:
+            break
+        if not preview and used + extra > max_bytes:
+            clipped, _ = _truncate_utf8(item, max(64, max_bytes - 16))
+            preview.append(clipped + "...")
+            break
+        preview.append(item)
+        used += extra
+    rendered = json.dumps(preview, ensure_ascii=False)
+    omitted = len(paths) - len(preview)
+    if omitted > 0:
+        ref = f" — 전체 목록은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+        return f"{rendered} ... ({omitted}개 생략{ref})"
+    return rendered
+
+
+def _format_inline_diff_stat(diff_stat: str, max_bytes: int, full_file_path: Path | None = None) -> str:
+    clipped, truncated = _truncate_utf8(diff_stat, max_bytes)
+    if not truncated:
+        return clipped
+    ref = f" — 전체 요약은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+    return f"{clipped}\n... [DIFF STAT TRUNCATED at {max_bytes} UTF-8 bytes{ref}]"
+
+
+def _format_inline_finder_output(
+    label: str,
+    payload: dict,
+    snapshot_path: Path,
+    max_bytes: int,
+) -> str:
+    raw = json.dumps(payload, ensure_ascii=False)
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return f"{label}: {raw}"
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_text_atomic(snapshot_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    summary = {
+        "verdict": payload.get("verdict"),
+        "checked_sha": payload.get("checked_sha"),
+        "findings_count": len(payload.get("findings") or []),
+        "evidence_count": len(payload.get("evidence") or []),
+        "unverified_items_count": len(payload.get("unverified_items") or []),
+        "full_output_path": str(snapshot_path),
+    }
+    clipped, _ = _truncate_utf8(raw, max(1024, max_bytes - 512))
+    return (
+        f"{label} (전체 JSON 파일: {snapshot_path}, 요약: {json.dumps(summary, ensure_ascii=False)}):\n"
+        f"{clipped}\n... [FINDER OUTPUT TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 findings/evidence를 확인하라]"
+    )
 
 
 def _record_incomplete_deep_review(
@@ -39,6 +115,7 @@ def _record_incomplete_deep_review(
     failed_unverified: list[str],
     status_lines: list[str],
     next_action: str,
+    incomplete_reason: str | None = None,
 ) -> None:
     run_dir = config.state_dir / "runs" / run["run_id"]
     reports_dir = run_dir / "reports"
@@ -63,7 +140,7 @@ def _record_incomplete_deep_review(
         encoding="utf-8",
     )
     results = dict(ctx.get("verification_results") or {})
-    results[role] = {
+    entry = {
         "role": role,
         "verdict": "unverified",
         "findings": combined_findings,
@@ -72,6 +149,9 @@ def _record_incomplete_deep_review(
         "unverified_items": unverified_items,
         "next_action": next_action,
     }
+    if incomplete_reason:
+        entry["incomplete_reason"] = incomplete_reason
+    results[role] = entry
     ctx["verification_results"] = results
 
 
@@ -150,22 +230,17 @@ def _run_code_review_deep(
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
-        report_path.write_text(
-            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
-            f"repo_profile_error={exc}\n",
-            encoding="utf-8",
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=[f"invalid_repo_profile: {exc}"],
+            failed_unverified=[f"{role}:repo_profile"],
+            status_lines=[f"repo_profile_error={exc}"],
+            next_action="fix invalid or symlink repository profile and re-run review",
         )
-        results = dict(ctx.get("verification_results") or {})
-        results[role] = {
-            "role": role,
-            "verdict": "unverified",
-            "findings": [f"invalid_repo_profile: {exc}"],
-            "checked_sha": run["current_sha"],
-            "evidence": [str(report_path)],
-            "unverified_items": [f"{role}:repo_profile"],
-            "next_action": "fix invalid or symlink repository profile and re-run review",
-        }
-        ctx["verification_results"] = results
         return [], "done", None
 
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)
@@ -173,22 +248,17 @@ def _run_code_review_deep(
     if merge and (effective_base_sha != merge["base_sha"] or run["current_sha"] != merge["candidate_sha"]):
         review_base_err = "merge_review_revision_mismatch"
     if review_base_err or not effective_base_sha:
-        report_path.write_text(
-            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
-            f"review_base_error={review_base_err}\n",
-            encoding="utf-8",
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=[review_base_err or "invalid_review_base"],
+            failed_unverified=[f"{role}:review_base"],
+            status_lines=[f"review_base_error={review_base_err}"],
+            next_action="specify a valid --review-base ref/SHA and re-run review",
         )
-        results = dict(ctx.get("verification_results") or {})
-        results[role] = {
-            "role": role,
-            "verdict": "unverified",
-            "findings": [review_base_err or "invalid_review_base"],
-            "checked_sha": run["current_sha"],
-            "evidence": [str(report_path)],
-            "unverified_items": [f"{role}:review_base"],
-            "next_action": "specify a valid --review-base ref/SHA and re-run review",
-        }
-        ctx["verification_results"] = results
         return [], "done", None
 
     ctx["review_base_sha"] = effective_base_sha
@@ -208,21 +278,55 @@ def _run_code_review_deep(
         elif merge and diff_bundle["changed_files"] != ctx["verification_plan"].get("changed_paths"):
             reason = "merge_review_diff_incomplete"
     if reason:
-        report_path.write_text(f"review_status=incomplete\nreview_revision={review_rev_str}\n{reason}\n", encoding="utf-8")
-        results = dict(ctx.get("verification_results") or {})
-        results[role] = {
-            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
-            "findings": [reason], "evidence": [str(report_path)], "unverified_items": [reason],
-            "next_action": "Restore the complete candidate diff and repeat the full review.",
-        }
-        ctx["verification_results"] = results
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=[reason],
+            failed_unverified=[reason],
+            status_lines=[
+                f"review_revision={review_rev_str}",
+                f"finder1={'completed' if 'finder1' in finders_done else 'not_run'}",
+                f"finder2={'completed' if 'finder2' in finders_done else 'not_run'}",
+                reason,
+            ],
+            next_action="Restore the complete candidate diff and repeat the full review.",
+            incomplete_reason=reason,
+        )
         return [], "done", None
     diff_path = diff_bundle["diff_path"]
+    changed_files_path = diff_bundle.get("changed_files_path")
+    diff_stat_path = diff_bundle.get("diff_stat_path")
     diff_excerpt = diff_bundle["inline_excerpt"]
     jscpd_summary = diff_bundle["jscpd_summary"]
     changed_files = diff_bundle["changed_files"]
     diff_stat = diff_bundle["diff_stat"]
     truncation_banner = diff_bundle["truncation_banner"]
+    log_dir = run_dir / "logs"
+    if changed_files_path is None:
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        changed_files_path = (
+            log_dir / _merge_artifact_filename("merge-review-changed-files", effective_base_sha, run["current_sha"], "json")
+            if merge else log_dir / "code-review-changed-files.json"
+        )
+        _write_text_atomic(changed_files_path, json.dumps(changed_files, ensure_ascii=False, indent=2) + "\n")
+    if diff_stat_path is None:
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        diff_stat_path = (
+            log_dir / _merge_artifact_filename("merge-review-diff-stat", effective_base_sha, run["current_sha"], "txt")
+            if merge else log_dir / "code-review-diff-stat.txt"
+        )
+        _write_text_atomic(diff_stat_path, diff_stat + "\n")
+    inline_write_paths = _format_inline_path_list(list(task.get("write_paths") or []), MAX_INLINE_CHANGED_FILES_BYTES)
+    inline_changed_files = _format_inline_path_list(
+        changed_files,
+        MAX_INLINE_CHANGED_FILES_BYTES,
+        changed_files_path,
+        max_items=None if merge else 200,
+    )
+    inline_diff_stat = _format_inline_diff_stat(diff_stat, MAX_INLINE_DIFF_STAT_BYTES, diff_stat_path)
 
     review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
     review_context_block = (
@@ -249,7 +353,6 @@ def _run_code_review_deep(
     pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
-    prompt_changed_files = changed_files if merge else changed_files[:200]
     if pending_finders:
         cand = pick_candidate_fn(ctx, spec)
         if cand is None:
@@ -260,9 +363,11 @@ def _run_code_review_deep(
             + (f" (review_base={review_base_ref})" if review_base_ref else ""),
             f"원래 목표: {task['goal']}",
             f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-            f"변경 허용 파일(write_paths): {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(prompt_changed_files, ensure_ascii=False)}",
-            f"diff 요약(git diff --stat):\n{diff_stat}",
+            f"변경 허용 파일(write_paths): {inline_write_paths}",
+            f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {inline_changed_files}",
+            f"전체 변경 파일 목록 파일: {changed_files_path}",
+            f"diff 요약(git diff --stat):\n{inline_diff_stat}",
+            f"전체 diff 요약 파일: {diff_stat_path}",
             f"전체 diff 스냅샷 파일: {diff_path}",
             truncation_banner,
             f"--- DIFF EXCERPT ---\n{diff_excerpt}",
@@ -422,30 +527,44 @@ def _run_code_review_deep(
         synth_diff_banner = (
             f"[WARNING: FULL DIFF SNAPSHOT TRUNCATED — diff body is not included inline for Synthesizer "
             f"({diff_bundle['total_chars']} chars across {len(changed_files)} changed file(s)). "
-            f"Read {diff_path} and all changed_files directly before judging!]"
+            f"Read {diff_path}, {changed_files_path}, and {diff_stat_path} directly before judging!]"
         )
     elif diff_bundle.get("inline_truncated"):
         synth_diff_banner = (
             f"[WARNING: INLINE DIFF TRUNCATED — diff body is not included inline for Synthesizer "
             f"({diff_bundle['total_chars']} chars across {len(changed_files)} changed file(s)). "
-            f"Read the full diff snapshot file ({diff_path}) and all changed_files directly before judging!]"
+            f"Read the full diff snapshot file ({diff_path}), {changed_files_path}, and {diff_stat_path} directly before judging!]"
         )
     else:
         synth_diff_banner = (
             f"[Diff body is not included inline for Synthesizer ({diff_bundle['total_chars']} chars across "
-            f"{len(changed_files)} changed file(s)). Read the full diff snapshot file ({diff_path}) and all changed_files directly.]"
+            f"{len(changed_files)} changed file(s)). Read the full diff snapshot file ({diff_path}), {changed_files_path}, and {diff_stat_path} directly.]"
         )
+    finder1_snapshot = (
+        log_dir / _merge_artifact_filename("merge-review-finder1", effective_base_sha, run["current_sha"], "json")
+        if merge else log_dir / "code-review-finder1.json"
+    )
+    finder2_snapshot = (
+        log_dir / _merge_artifact_filename("merge-review-finder2", effective_base_sha, run["current_sha"], "json")
+        if merge else log_dir / "code-review-finder2.json"
+    )
     synth_lines = [
         "역할: Code Reviewer 종합기(Synthesizer). 두 독립 Finder의 결과를 원본 diff 및 요구사항과 대조해 중복 제거 후 최종 판정하라.",
         f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}",
         f"원래 목표: {task['goal']}",
         f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {json.dumps(prompt_changed_files, ensure_ascii=False)}",
-        f"diff 요약(git diff --stat):\n{diff_stat}",
+        f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {inline_changed_files}",
+        f"전체 변경 파일 목록 파일: {changed_files_path}",
+        f"diff 요약(git diff --stat):\n{inline_diff_stat}",
+        f"전체 diff 요약 파일: {diff_stat_path}",
         f"전체 diff 스냅샷 파일: {diff_path}",
         synth_diff_banner,
-        f"Finder 1 (정확성·회귀·교차경계): {json.dumps(finders_done['finder1'], ensure_ascii=False)}",
-        f"Finder 2 (재사용·설계·중복): {json.dumps(finders_done['finder2'], ensure_ascii=False)}",
+        _format_inline_finder_output(
+            "Finder 1 (정확성·회귀·교차경계)", finders_done["finder1"], finder1_snapshot, MAX_INLINE_FINDER_BYTES,
+        ),
+        _format_inline_finder_output(
+            "Finder 2 (재사용·설계·중복)", finders_done["finder2"], finder2_snapshot, MAX_INLINE_FINDER_BYTES,
+        ),
     ]
     if review_context_block:
         synth_lines.append(review_context_block)
@@ -488,6 +607,7 @@ def _run_code_review_deep(
     results = dict(ctx.get("verification_results") or {})
 
     synth_out = dict(res.structured_output)
+    synth_out.pop("incomplete_reason", None)
     if merge:
         enforce_merge_findings(
             run["repo_root"], effective_base_sha, run["current_sha"], finders_done, synth_out,

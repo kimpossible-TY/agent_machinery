@@ -120,11 +120,15 @@ def _collect_untracked_files(repo: Path) -> list[str]:
             out.append(rel)
     return out
 
-def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
+def _merge_artifact_filename(prefix: str, base_sha: str, head_sha: str, ext: str) -> str:
     safe_base = re.sub(r"[^0-9A-Za-z._-]", "_", base_sha)[:40] or "base"
     safe_head = re.sub(r"[^0-9A-Za-z._-]", "_", head_sha)[:40] or "head"
     digest = hashlib.sha256(f"{base_sha}\0{head_sha}".encode("utf-8")).hexdigest()[:12]
-    return f"merge-review-diff-{safe_base}-{safe_head}-{digest}.patch"
+    return f"{prefix}-{safe_base}-{safe_head}-{digest}.{ext}"
+
+
+def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
+    return _merge_artifact_filename("merge-review-diff", base_sha, head_sha, "patch")
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -362,18 +366,37 @@ def _capture_diff_bundle(
             written_text += f"\n\n... [DIFF FILE TRUNCATED AT {len(written_text)} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
     _write_text_atomic(diff_path, written_text)
 
-    inline_truncated = total_chars > _pkg().MAX_INLINE_DIFF_BYTES
-    inline_excerpt = diff_text[:_pkg().MAX_INLINE_DIFF_BYTES]
+    diff_bytes = diff_text.encode("utf-8")
+    inline_truncated = len(diff_bytes) > _pkg().MAX_INLINE_DIFF_BYTES
+    inline_excerpt = (
+        diff_bytes[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", errors="ignore")
+        if inline_truncated else diff_text
+    )
     changed_files = sorted(set(changed_files))
+    effective_diff_stat = diff_stat or "(no git diff --stat)"
+    changed_files_path = (
+        log_dir / _merge_artifact_filename("merge-review-changed-files", effective_base, run["current_sha"], "json")
+        if merge else log_dir / "code-review-changed-files.json"
+    )
+    diff_stat_path = (
+        log_dir / _merge_artifact_filename("merge-review-diff-stat", effective_base, run["current_sha"], "txt")
+        if merge else log_dir / "code-review-diff-stat.txt"
+    )
+    _write_text_atomic(changed_files_path, json.dumps(changed_files, ensure_ascii=False, indent=2) + "\n")
+    _write_text_atomic(diff_stat_path, effective_diff_stat + "\n")
 
     if inline_truncated:
         truncation_banner = (
             f"[WARNING: INLINE DIFF TRUNCATED — showing {len(inline_excerpt)} / {total_chars} chars across {len(changed_files)} changed file(s). "
-            f"Full diff file: {diff_path} (file_truncated={file_truncated}). "
-            f"You MUST read {diff_path} and inspect EVERY file in changed_files directly before returning verdict='pass'.]"
+            f"Full diff file: {diff_path} (file_truncated={file_truncated}); "
+            f"changed_files file: {changed_files_path}; diff_stat file: {diff_stat_path}. "
+            f"You MUST read {diff_path} and inspect EVERY file in {changed_files_path} directly before returning verdict='pass'.]"
         )
     else:
-        truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
+        truncation_banner = (
+            f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s). "
+            f"changed_files file: {changed_files_path}; diff_stat file: {diff_stat_path}.]"
+        )
 
     jscpd_summary = None
     jscpd_note = None
@@ -426,7 +449,9 @@ def _capture_diff_bundle(
     return {
         "diff_base_sha": effective_base,
         "diff_path": diff_path,
-        "diff_stat": diff_stat or "(no git diff --stat)",
+        "changed_files_path": changed_files_path,
+        "diff_stat_path": diff_stat_path,
+        "diff_stat": effective_diff_stat,
         "changed_files": changed_files,
         "inline_excerpt": inline_excerpt,
         "inline_truncated": inline_truncated,
