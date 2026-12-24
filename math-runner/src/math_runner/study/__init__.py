@@ -178,7 +178,7 @@ def run(args, config):
     elif args.study_command == "reliability":
         result = metrics.reliability([decode(read(path)) for path in args.reports], args.threshold)
     else:
-        result = experiment.evaluate(args)
+        result = experiment.evaluate(args, config)
     if args.output:
         if not getattr(args, "live", False):
             fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

@@ -7,6 +7,7 @@ from copy import deepcopy
 from http.client import HTTPConnection
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -134,6 +135,22 @@ class Assignment(unittest.TestCase):
         self.assertNotIn(b"navigator.sendBeacon",page)
         plan["trials"][0]["view"]["ask"] = "</script><div id=leak>"
         self.assertNotIn(b"</script><div id=leak>",behavior.reader_page(plan))
+
+    def test_previous_protocol_plan_restores_from_issued_pin(self):
+        plan, page = behavior.materialize(design.SEED, 0, previous=True)
+        self.assertEqual(plan["protocol"]["runner"], "0.15.0")
+        self.assertEqual(plan["protocol"]["code"], behavior.TASK_015)
+        self.assertEqual(behavior._code(("__init__.py", "collector.py")), behavior.CORE_015)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "experiment" / "state" / "issued"
+            folder.mkdir(parents=True)
+            (folder / "plan.json").write_text(json.dumps(plan, ensure_ascii=True, allow_nan=False))
+            (folder / "reader.html").write_bytes(page)
+            with patch.object(corpus, "VALIDATION", root):
+                restored, html = behavior.restore(folder, plan["fingerprint"])
+            self.assertEqual(restored, plan)
+            self.assertEqual(html, page)
 
     def test_different_seeds_and_bounds(self):
         a,b = design.make(1),design.make(2)
@@ -521,6 +538,59 @@ class LocalCommands(unittest.TestCase):
         visit(404,method="GET")
         self.assertEqual(decode(read(path)),session)
 
+    def test_receipt_deadline_applies_during_processing_and_saving(self):
+        self.prepare()
+        session = synthetic(self.plan)
+        payload = json.dumps(session).encode()
+
+        class Clock:
+            now = 10.0
+            def __call__(self):
+                return self.now
+
+        original_write = collector._write
+        for stage in ("check", "write"):
+            with self.subTest(stage=stage):
+                clock = Clock()
+                path = self.home / ("expired-" + stage + ".json")
+                def slow_check(_plan, _session):
+                    clock.now = 101.5
+                    return 21
+                def slow_write(target, data):
+                    original_write(target, data)
+                    clock.now = 101.5
+
+                server = collector.Collector(
+                    self.plan, self.reader, path, True,
+                    check_session=slow_check if stage == "check" else None,
+                )
+                server.deadline = 101.0
+                patches = [patch.object(collector, "monotonic", clock)]
+                if stage == "write":
+                    patches.append(patch.object(collector, "_write", slow_write))
+                for item in patches:
+                    item.start()
+                thread = Thread(target=server.serve_forever, args=(.02,), daemon=True)
+                thread.start()
+                try:
+                    sock = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                    try:
+                        sock.request("POST", server.route, payload, {
+                            "Origin": "http://" + server.host, "Content-Type": "application/json"})
+                        response = sock.getresponse()
+                        self.assertEqual(response.status, 408)
+                        response.read()
+                    finally:
+                        sock.close()
+                    self.assertIsNone(server.saved)
+                    self.assertFalse(path.exists())
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(3)
+                    for item in patches:
+                        item.stop()
+
     def test_expiry_does_not_manufacture_answers(self):
         plan,reader = behavior.materialize(1000,0)
         dest = self.home/"expired.json"
@@ -528,6 +598,40 @@ class LocalCommands(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"expired"):
                 collector.collect(plan,reader,dest,1,True)
         self.assertFalse(dest.exists())
+
+
+class ConfiguredLinter(unittest.TestCase):
+    def test_study_uses_configured_linter_environment(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            python = bin_dir / "python"
+            python.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "packets = json.load(sys.stdin)\n"
+                "print(json.dumps([{'status': 'preview', 'call_count': 0,\n"
+                "  'keys': ['k%d' % j for j in range(len(packet['items']))],\n"
+                "  'requests': [{'packet': i}],\n"
+                "  'request_sha256': '%064x' % (i + 1), 'model': 'fake-model'}\n"
+                "  for i, packet in enumerate(packets)]))\n"
+            )
+            python.chmod(0o755)
+            linter = bin_dir / "math-agent-linter"
+            linter.write_text("#!/bin/sh\nexit 0\n")
+            linter.chmod(0o755)
+            left, right = root / "left.txt", root / "right.txt"
+            left.write_text("A short synthetic passage.")
+            right.write_text("A different synthetic passage.")
+            out, err = StringIO(), StringIO()
+            with patch.dict(os.environ, {"MATH_RUNNER_MATH_LINTER_BIN": str(linter)}), \
+                 redirect_stdout(out), redirect_stderr(err):
+                code = main(["study", "compare", str(left), str(right), "--json"])
+            self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["status"], "preview")
+            self.assertEqual(report["model"], "fake-model")
 
 
 class PrivateTransport(unittest.TestCase):

@@ -267,6 +267,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _json_by_default(raw_argv: list[str]) -> bool:
+    """personalize and study always emit JSON, on success and on failure."""
+    if "--json" in raw_argv:
+        return True
+    index = 0
+    while index < len(raw_argv):
+        arg = raw_argv[index]
+        if arg in ("--db", "--state-dir"):
+            index += 2
+            continue
+        if arg.startswith("--db=") or arg.startswith("--state-dir="):
+            index += 1
+            continue
+        return arg in ("study", "personalize")
+    return False
+
+
 def _emit(payload: dict, *, as_json: bool, human_text: str | None = None) -> None:
     if as_json or human_text is None:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -299,7 +316,7 @@ def _review(args):
 
 def main(argv=None, *, now_fn=time.time) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    json_requested = "--json" in raw_argv
+    json_requested = _json_by_default(raw_argv)
     parser = build_arg_parser()
     try:
         args = parser.parse_args(raw_argv)

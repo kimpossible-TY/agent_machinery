@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ import time
 from .. import gate, store
 from ..study import corpus
 from ..study.corpus.verify import require
-from ..study.files import digest, read
+from ..study.files import decode, digest, read
 from ..typst_scope import infer_repo_root, resolve_scope
 from . import bundle, render, scope_args, source
 
@@ -53,6 +54,11 @@ def _check_decision(config, run, info):
     return selected
 
 
+def _bytes(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                      separators=(",", ":")).encode()
+
+
 def _fsync(directory):
     fd = os.open(directory, os.O_RDONLY)
     try:
@@ -68,7 +74,7 @@ def _durable(path, data):
         os.fsync(fh.fileno())
 
 
-def _replace(target, expected, data, mode, expected_mode):
+def _replace(target, expected, data, mode, expected_mode, *, journal=None, expected_identity=None):
     """Recheck the last observed bytes at publication. Creation is exclusive."""
     with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".personalize-", delete=False) as f:
         temp = Path(f.name)
@@ -77,8 +83,20 @@ def _replace(target, expected, data, mode, expected_mode):
             f.flush()
             os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
+            stat = os.fstat(f.fileno())
+            if journal is not None:
+                # Record the identity of this installation before publication. A
+                # recovery only removes or replaces the exact inode published here.
+                _durable(journal / "publication.json", _bytes({
+                    "device": stat.st_dev, "inode": stat.st_ino,
+                    "sha256": digest(data), "mode": mode}))
+                _fsync(journal)
             now, _, permissions = source.snapshot(target)
             require(now == expected and permissions == expected_mode, "Concurrent target change")
+            if expected_identity is not None:
+                current = target.lstat()
+                require((current.st_dev, current.st_ino) == expected_identity,
+                        "Concurrent target replacement")
             if expected == source.MISSING:
                 os.link(temp, target)
             else:
@@ -140,14 +158,30 @@ def _restore(directory, info):
     new_mode = b["mode"] if b["mode"] is not None else 0o600
     if current != info["selected_sha256"] or mode != new_mode:
         return "conflict"
+    try:
+        record = decode(read(_journal(directory, info) / "publication.json", 4096))
+        installed = target.lstat()
+        if (not isinstance(record, dict)
+                or set(record) != {"device", "inode", "sha256", "mode"}
+                or type(record["device"]) is not int or type(record["inode"]) is not int
+                or type(record["mode"]) is not int
+                or record["sha256"] != info["selected_sha256"] or record["mode"] != new_mode
+                or (record["device"], record["inode"]) != (installed.st_dev, installed.st_ino)):
+            return "conflict"
+    except (OSError, ValueError):
+        return "conflict"
+    identity = (record["device"], record["inode"])
     if b["base"] == source.MISSING:
+        current_file = target.lstat()
+        if (current_file.st_dev, current_file.st_ino) != identity:
+            return "conflict"
         target.unlink()
         _fsync(target.parent)
         result = "creation_removed"
     else:
         backup = read(_journal(directory, info) / "original.typ", 1 << 20)
         require(digest(backup) == b["base"], "Damaged recovery copy")
-        _replace(target, current, backup, b["mode"], new_mode)
+        _replace(target, current, backup, b["mode"], new_mode, expected_identity=identity)
         result = "restored"
     after, _, mode = source.snapshot(target)
     require((after, mode) == (b["base"], b["mode"]), "Restore did not reproduce the original")
@@ -213,7 +247,7 @@ def _final(config, run, info, directory):
     pdfs = {t: reports / (t + ".pdf") for t in render.THEMES}
     permission = 0o600 if b["mode"] is None else b["mode"]
     info["rollback"] = "pending"
-    _replace(target, b["base"], selected, permission, b["mode"])
+    _replace(target, b["base"], selected, permission, b["mode"], journal=staging)
     scope = resolve_scope(target, **b["scope_args"])
     require(scope.to_dict() == b["scope"], "Installed scope differs from the reviewed copy")
     ctx = run["context"]
@@ -257,12 +291,13 @@ def _fail(conn, config, run, directory, exc, now, *, recovering=False):
     quota = isinstance(exc, gate.GateQuotaError) and not conflict
     stage = "PAUSED_QUOTA" if quota else "BLOCKED"
     reason = ("recovery_conflict" if conflict else "interruption_recovered" if recovering
-              else "quota_restored" if quota else "personalization_verification_failed")
+              else "quota_exhausted" if quota else "personalization_verification_failed")
     if quota:
         ctx["paused_from_state"] = "AUTHORING"
     store.commit_step(conn, run["run_id"], next_state=stage, reason=reason, context=ctx,
                       current_sha256=sha, verified_gate_sha256=None, now=now,
-                      pause_reason=reason, resume_after=now + config.default_quota_cooldown_sec if quota else None)
+                      pause_reason="quota_exhausted" if quota else None,
+                      resume_after=now + config.default_quota_cooldown_sec if quota else None)
     return {"status": reason, "run_id": run["run_id"], "state": stage, "rollback": rollback,
             "current_sha256": sha, "journal": info.get("journal")}
 

@@ -5,7 +5,9 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+import subprocess
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,15 @@ from math_runner.typst_scope import resolve_scope
 TEXT = "= Title\n\n== First\n\n$ A = a_n b $ <premise>\n\n=== Second\n\nBy @premise we obtain\n\n$ C = v a_n b $ <answer>\n"
 SPEC = dict(family="new-geometry", premise=5, at=11, symbol="a_n", scalar=True)
 SCOPE = scope_args(None, None, True)
+
+
+def external_write(path, data, mode):
+    with NamedTemporaryFile(dir=path.parent, prefix=".external-", delete=False) as stream:
+        stream.write(data)
+        stream.flush()
+        os.fchmod(stream.fileno(), mode)
+        temp = Path(stream.name)
+    os.replace(temp, path)
 
 
 def synthetic_visual(path):
@@ -564,6 +575,98 @@ class Execution(Example):
             with self.assertRaises(ValueError):
                 transaction.recover(conn, self.config, "a", self.pin)
 
+    def _prepared_crash(self, conn, name="a"):
+        with patch.object(transaction, "_final", side_effect=SystemExit("crash")), \
+             patch.object(transaction, "_fail", side_effect=SystemExit("crash")):
+            with self.assertRaises(SystemExit):
+                self.start(conn, name)
+        run = store.load_run(conn, name)
+        self.assertEqual(run["state"], "GATING")
+        self.assertEqual(run["context"]["personalization"]["rollback"], "prepared")
+
+    def test_recovery_does_not_remove_another_editors_identical_file(self):
+        self.plan(new=True)
+        self.select("bridge")
+        selected = read(self.path / "bridge.typ")
+        with self.connect() as conn:
+            self._prepared_crash(conn)
+            external_write(self.target, selected, 0o600)
+            result = transaction.recover(conn, self.config, "a", self.pin)
+            self.assertEqual(result["rollback"], "conflict")
+            self.assertEqual(result["state"], "BLOCKED")
+            self.assertEqual(read(self.target), selected)
+            self.assertIsNone(store.load_run(conn, "a")["pause_reason"])
+
+    def test_recovery_does_not_overwrite_an_existing_identical_edit(self):
+        self.plan()
+        self.select("bridge")
+        selected = read(self.path / "bridge.typ")
+        mode = self.target.stat().st_mode & 0o777
+        with self.connect() as conn:
+            self._prepared_crash(conn)
+            external_write(self.target, selected, mode)
+            result = transaction.recover(conn, self.config, "a", self.pin)
+            self.assertEqual(result["rollback"], "conflict")
+            self.assertEqual(read(self.target), selected)
+            self.assertEqual(self.target.stat().st_mode & 0o777, mode)
+
+    def test_failed_publication_preserves_a_concurrent_identical_edit(self):
+        self.plan()
+        self.select("bridge")
+        selected = read(self.path / "bridge.typ")
+        mode = self.target.stat().st_mode & 0o777
+        original_replace = transaction._replace
+
+        def racing_replace(target, expected, data, mode_, expected_mode, **kwargs):
+            external_write(target, data, mode_)
+            return original_replace(target, expected, data, mode_, expected_mode, **kwargs)
+
+        with patch.object(transaction, "_replace", side_effect=racing_replace), \
+             self.connect() as conn:
+            result = self.start(conn)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertEqual(result["personalization"]["rollback"], "conflict")
+        self.assertEqual(read(self.target), selected)
+        self.assertEqual(self.target.stat().st_mode & 0o777, mode)
+
+    def test_blocked_and_quota_pause_contracts(self):
+        self.plan()
+        self.select()
+        self.mock.side_effect = gate.GateInputError("Synthetic fault")
+        with self.connect() as conn:
+            blocked = self.start(conn, "blocked")
+        self.assertEqual(blocked["state"], "BLOCKED")
+        self.assertIsNone(blocked["pause_reason"])
+        self.assertIsNone(blocked["resume_after"])
+        self.assertNotIn("Pause:", state_machine.format_run_human(blocked))
+        self.mock.side_effect = gate.GateQuotaError("synthetic quota")
+        with self.connect() as conn:
+            paused = self.start(conn, "quota")
+            history = store.list_transition_events(conn, "quota")
+        self.assertEqual(paused["state"], "PAUSED_QUOTA")
+        self.assertEqual(paused["pause_reason"], "quota_exhausted")
+        self.assertIsNotNone(paused["resume_after"])
+        self.assertEqual(history[-1]["reason"], "quota_exhausted")
+
+    def test_parse_and_runtime_errors_follow_json_default(self):
+        for argv in (["personalize", "verify"], ["study", "compare"]):
+            with self.subTest(argv=argv):
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(decode(out.getvalue())["status"], "error")
+                self.assertEqual(err.getvalue(), "")
+
+    def test_standalone_heading_is_required_before_preview(self):
+        titleless = TEXT.replace("= Title", "// Title").replace("== First", "=== First")
+        self.target.write_text(titleless)
+        with self.assertRaisesRegex(ValueError, "heading"):
+            self.plan()
+        self.assertFalse(self.path.exists())
+        render.require_standalone_heading(b"= Title\n\nText\n")
+        render.require_standalone_heading(b"== Title\n\nText\n")
+
     def test_preflight_failure_has_no_visible_effect(self):
         self.plan()
         self.select()
@@ -809,6 +912,42 @@ class PDFGeometry(unittest.TestCase):
         self.assertGreater(apart["display_width_mm"], self.measure(self.xml([first, last]))["display_width_mm"])
         self.assertIsNone(self.measure(self.xml([first, last, (side, 72, 110)]), "recall"))
         self.assertIsNone(self.measure(self.xml([first, last], [(side, 72, 82)]), "recall"))
+
+    def test_inspect_pdf_rejects_invalid_page_and_word_geometry(self):
+        pages = [
+            '<page width="inf" height="100"><word xMin="0" xMax="1" yMin="0" yMax="1">A</word></page>',
+            '<page width="0" height="100"><word xMin="0" xMax="1" yMin="0" yMax="1">A</word></page>',
+            '<page width="100" height="-1"><word xMin="0" xMax="1" yMin="0" yMax="1">A</word></page>',
+            '<page width="100" height="100"><word xMin="20" xMax="10" yMin="0" yMax="1">A</word></page>',
+            '<page width="100" height="100"><word xMin="nan" xMax="10" yMin="0" yMax="1">A</word></page>',
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.pdf"
+            path.write_bytes(b"%PDF-1.4\n")
+            for page in pages:
+                xml = ("<doc>" + page + "</doc>").encode()
+                def fake(cmd, **kwargs):
+                    if cmd[0] == "pdftotext":
+                        return subprocess.CompletedProcess(cmd, 0, xml, b"")
+                    raster = b"P5 1 1 255 0 " if "-gray" in cmd else b"P6 1 1 255 0 0 0 0 0 0 "
+                    return subprocess.CompletedProcess(cmd, 0, raster, b"")
+                with self.subTest(page=page), patch("subprocess.run", side_effect=fake):
+                    with self.assertRaises(ValueError):
+                        render.inspect_pdf(path)
+
+    def test_color_only_pdf_change_changes_visual_digest(self):
+        typst = shutil.which("typst") or "typst"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = []
+            for name, color in (("blue", "#0000ff"), ("slate", "#002050")):
+                source, pdf = root / (name + ".typ"), root / (name + ".pdf")
+                source.write_text(f'#set text(fill: rgb("{color}"))\n= Title\n\n$ A = a_n b $\n')
+                subprocess.run([typst, "compile", "--creation-timestamp", "1735689600",
+                                str(source), str(pdf)], check=True, capture_output=True)
+                records.append(render.inspect_pdf(pdf))
+        self.assertEqual(records[0]["text_sha256"], records[1]["text_sha256"])
+        self.assertNotEqual(records[0]["raster_sha256"], records[1]["raster_sha256"])
 
     def test_unknown_or_repeated_text_has_no_distance(self):
         first, last = ("F = −𝑈 ′", 32, 10), ("𝑣 = −𝜇𝑈 ′", 32, 82)

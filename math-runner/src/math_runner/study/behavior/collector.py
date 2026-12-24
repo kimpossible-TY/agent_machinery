@@ -56,6 +56,7 @@ class Collector(HTTPServer):
         self.target=target
         self.origin="rehearsal" if rehearsal else "reader"
         self.saved=None
+        self.deadline=None
         self.route="/"+token_urlsafe(24)
         host,peer=tailnet() if iphone else ("127.0.0.1","127.0.0.1")
         self.allowed_peer=host if rehearsal else peer
@@ -68,7 +69,10 @@ class Collector(HTTPServer):
 
     def get_request(self):
         sock,addr=super().get_request()
-        sock.settimeout(3)
+        timeout=3
+        if self.deadline is not None:
+            timeout=max(.001,min(3.,self.deadline-monotonic()))
+        sock.settimeout(timeout)
         return sock,addr
 
     def handle_error(self,request,client_address):
@@ -98,7 +102,16 @@ class _Receipt(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._valid():
             return self.reply(404)
+        if self._expired():
+            return self.reply(408)
         self.reply(200,self.server.reader,"text/html")
+
+    def _remaining(self):
+        return None if self.server.deadline is None else self.server.deadline-monotonic()
+
+    def _expired(self):
+        remaining=self._remaining()
+        return remaining is not None and remaining<=0
 
     def do_POST(self):
         if (not self._valid() or self.headers.get_all("Origin")!=["http://"+self.server.host]
@@ -108,8 +121,15 @@ class _Receipt(BaseHTTPRequestHandler):
         try:
             size=int(self.headers["Content-length"])
             require(0<size<=(262144 if self.server.check_session else 65536),"Bad length")
+            remaining=self._remaining()
+            if remaining is not None:
+                if remaining<=0:
+                    return self.reply(408)
+                self.connection.settimeout(max(.001,min(3.,remaining)))
             raw=self.rfile.read(size)
             require(len(raw)==size,"Incomplete body")
+            if self._expired():
+                return self.reply(408)
             session=decode(raw)
             require(session["origin"]==self.server.origin,"Mixing browser rehearsals and reader observations")
             if self.server.check_session is None:
@@ -117,12 +137,22 @@ class _Receipt(BaseHTTPRequestHandler):
                 count=len(seen)
             else:
                 count=self.server.check_session(self.server.plan,session)
+            if self._expired():
+                return self.reply(408)
+        except TimeoutError:
+            return self.reply(408)
         except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
             return self.reply(422)
         try:
             _write(self.server.target,_bytes(session))
         except OSError:
             return self.reply(409)
+        if self._expired():
+            try:
+                self.server.target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return self.reply(408)
         self.server.saved={"status":"saved","exposed":count,"id":digest(session)[:12]}
         self.reply(200,_bytes(self.server.saved))
 
@@ -135,6 +165,7 @@ def collect(plan,reader,dest,seconds,rehearsal=False,iphone=False,*,check_sessio
         print(("Open on iPhone " if iphone and not rehearsal else "Open locally ")+server.url+suffix,
               file=sys.stderr,flush=True)
         deadline=monotonic()+seconds
+        server.deadline=deadline
         while server.saved is None:
             remaining=deadline-monotonic()
             require(remaining>0,"Session expired without a saved response")

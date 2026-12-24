@@ -47,6 +47,8 @@ def _derive(config, binding, spec, observations, project):
                                        binding["scope_args"])
     require(_bytes(fresh) == _bytes(binding), "Manuscript, mode, draft or scope changed")
     require(type(project) is bool, "Invalid preview type")
+    if not project:
+        render.require_standalone_heading(raw)
     syntax = Path(config.typst_lint_bin).resolve().parent
     entrypoint = _entrypoint(binding, project)
     dossier, cards = source.generate(raw, syntax, scope, spec)

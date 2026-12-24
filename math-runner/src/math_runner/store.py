@@ -462,16 +462,14 @@ def commit_step(
         new_base_sha = row["base_sha256"] if base_sha256 is _UNSET else base_sha256
         new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
         new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
-        new_pause_reason = (
-            (None if next_state not in PAUSED_STATES else row["pause_reason"])
-            if pause_reason is _UNSET
-            else pause_reason
-        )
-        new_resume_after = (
-            (None if next_state not in PAUSED_STATES else row["resume_after"])
-            if resume_after is _UNSET
-            else resume_after
-        )
+        # Only paused states own a pause reason and cooldown. Terminal states
+        # must not carry a stale Pause line in status output.
+        if next_state not in PAUSED_STATES:
+            new_pause_reason = None
+            new_resume_after = None
+        else:
+            new_pause_reason = row["pause_reason"] if pause_reason is _UNSET else pause_reason
+            new_resume_after = row["resume_after"] if resume_after is _UNSET else resume_after
         new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
 
         conn.execute(

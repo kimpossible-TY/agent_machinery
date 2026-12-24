@@ -23,11 +23,8 @@ def _run(cmd, data, message):
     return p.stdout
 
 
-def pdf_document(data):
-    """Use the same bytes for the digest, the page summary and optional anchor lookup."""
-    if not data.startswith(b"%PDF-"):
-        raise ValueError("Expected a PDF")
-    xml = _run(["pdftotext", "-bbox", "-", "-"], data, "Cannot extract PDF boxes with pdftotext")
+def parse_pdf_boxes(xml):
+    """Shared Poppler box validation for every PDF geometry and visual comparison."""
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as exc:
@@ -50,6 +47,15 @@ def pdf_document(data):
                       "outside_page": outside})
     if not pages:
         raise ValueError("PDF has no pages")
+    return pages, layout
+
+
+def pdf_document(data):
+    """Use the same bytes for the digest, the page summary and optional anchor lookup."""
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("Expected a PDF")
+    xml = _run(["pdftotext", "-bbox", "-", "-"], data, "Cannot extract PDF boxes with pdftotext")
+    pages, layout = parse_pdf_boxes(xml)
     return ({"sha256": digest(data), "page_count": len(pages), "pages": pages,
              "source_correspondence_verified": False}, layout)
 
@@ -59,7 +65,7 @@ def pdf_features(path):
 
 
 def measure(source, syntax_dir, lines=None, problem_anchor=None, *, writing=False, steps=None,
-            structure=False, relations=None):
+            structure=False, relations=None, findings_sink=None):
     raw = source.encode()
     if not raw or len(raw) > 1 << 20:
         raise ValueError("Expected nonempty Typst input of at most 1 MiB")
@@ -155,9 +161,12 @@ def measure(source, syntax_dir, lines=None, problem_anchor=None, *, writing=Fals
         result["structure"] = build(raw,events,starts,result["writing"],relations)
         result["sentence_roles"] = describe(raw,events,result["structure"],result["writing"]["bytes"])
         result["visual_cues"] = suggest(raw,events,result["structure"],result["sentence_roles"])
+        role_findings = findings(result["structure"],result["sentence_roles"])
+        if findings_sink is not None:
+            findings_sink["findings"] = role_findings
         result["reader_advice"] = scoped({"format":"math-reader-advice-v3","policy":POLICY,
                                           "advisory_only":True,"role_rows":result["sentence_roles"]["sentences"],
-                                          "findings":findings(result["structure"],result["sentence_roles"])},
+                                          "findings":role_findings},
                                          [(lo,hi)])
     elif "writing" in result:
         from .writing_feedback import advice

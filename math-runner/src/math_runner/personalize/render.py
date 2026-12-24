@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
-from xml.etree import ElementTree
 
+from ..study import measure
 from ..study.corpus.verify import require
 from ..study.files import digest, read
 from ..study.learning import _write
@@ -16,6 +17,24 @@ LIMIT = 40 << 20
 HEADER = b"""#set page(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#14212e")} else {white})
 #set text(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#f2f6ff")} else {rgb("#172535")})
 """
+HEADING_LINE = re.compile(r"^\s*(={1,2})\s+(.+?)\s*$")
+
+
+def _clean_heading(raw):
+    text = re.sub(r"//.*$", "", raw).strip()
+    text = re.sub(r"\s*<[A-Za-z0-9_.:-]+>\s*$", "", text).strip()
+    text = re.sub(r"\s*#\(s\.tag\)\([^)]*\)\s*$", "", text).strip()
+    text = text.replace("*", "").replace("_", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def require_standalone_heading(raw):
+    """Match the excerpt renderer's `=`/`==` heading condition before approval."""
+    for line in raw.decode().splitlines():
+        match = HEADING_LINE.match(line)
+        if match and _clean_heading(match.group(2)):
+            return
+    raise ValueError("Standalone material needs a `=` or `==` heading with a title")
 
 
 @contextmanager
@@ -49,29 +68,22 @@ def inspect_pdf(path):
         require(proc.returncode == 0 and proc.stdout, "PDF inspection failed")
         return proc.stdout
     try:
-        xml = ElementTree.fromstring(capture("pdftotext", "-bbox", str(path), "-"))
-        pages = xml.findall(".//{*}page")
-        require(pages, "No PDF pages")
-        text, edges = [], []
-        for page in pages:
-            words = page.findall(".//{*}word")
-            text.append("".join("".join(word.itertext()) for word in words))
-            width, height = float(page.attrib["width"]), float(page.attrib["height"])
-            edges.append(sum(not (-.5 <= float(w.attrib["xMin"]) <= float(w.attrib["xMax"]) <= width + .5
-                             and -.5 <= float(w.attrib["yMin"]) <= float(w.attrib["yMax"]) <= height + .5)
-                             for w in words))
+        pages, layout = measure.parse_pdf_boxes(capture("pdftotext", "-bbox", str(path), "-"))
+        text = ["".join(word for _, word in page) for page in layout]
         require(any(text), "No visible text to verify")
         # Stream short batches to bound the amount of raster data in memory.
+        # RGB pixels keep color-only changes visible in the comparison digest.
         hashes = []
         for first in range(1, len(pages) + 1, 12):
-            gray = capture("pdftoppm", "-gray", "-scale-to", "480", "-f", str(first),
-                           "-l", str(min(len(pages), first + 11)), str(path))
-            require(gray.startswith(b"P5"), "Unreadable raster")
-            hashes.append(digest(gray))
-        return {"pages": len(pages), "text_sha256": digest(text), "raster_sha256": digest(hashes),
+            raster = capture("pdftoppm", "-scale-to", "480", "-f", str(first),
+                             "-l", str(min(len(pages), first + 11)), str(path))
+            require(raster.startswith(b"P6"), "Unreadable raster")
+            hashes.append(digest(raster))
+        return {"pages": len(pages), "text_sha256": digest(text),
+                "raster_sha256": digest(hashes),
                 "extracted_characters": sum(len("".join(t.split())) for t in text),
-                "out_of_page_words": sum(edges)}
-    except (OSError, ValueError, ElementTree.ParseError, KeyError, subprocess.TimeoutExpired) as exc:
+                "out_of_page_words": sum(page["outside_page"] for page in pages)}
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         raise ValueError("Cannot inspect PDF pages with pdftotext and pdftoppm") from exc
 
 
@@ -103,6 +115,7 @@ def compile_pair(config, binding, raw, project, parent):
         else:
             # An isolated proof has no project dependencies or package imports.
             # The planner checks the parsed syntax for imports before rendering.
+            require_standalone_heading(raw)
             _write(source, HEADER + raw)
         for theme, dest in paths.items():
             if not project:

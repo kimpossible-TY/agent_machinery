@@ -120,8 +120,8 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 | `0` | `DONE`, passing `gate` (or `gate --dry-run`), or successful query / `approve` (without `--run-now`) / `cancel` |
 | `10` | `PAUSED_QUOTA` (`pause_reason="quota_exhausted"`, `resume_after` epoch seconds set) |
 | `11` | `PAUSED_APPROVAL` (`awaiting_authorization`, `dry_run_ready`, `needs_input`, or `resource_conflict`) |
-| `1` | `BLOCKED` / `FAILED` on `run`, or failed hard gate on `gate` |
-| `2` | Input / CLI usage / missing file / DB / environment error |
+| `1` | `BLOCKED` / `FAILED` on `run`, failed hard gate on `gate`, or `recovery_conflict` on `personalize recover` / `run` |
+| `2` | Input / CLI usage / missing file / DB / environment error, or `study` result with `status="incomplete"` |
 
 ---
 

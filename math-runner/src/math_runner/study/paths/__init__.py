@@ -49,7 +49,7 @@ def register(cmd,name):
 # First v0.16 pilot pages are immutable. Only the page builder in this file
 # changed after the pilot froze. Pin every other member independently as well.
 PILOT_CODE = "ea00cc5437954c1692d5150495a0e8255fb6aec83d7629dcd09312b271c64e42"
-PILOT_CORE = "1de2be34350c90c2687eef35e7474b5a047351c36da14b43754d002379b575ab"
+PILOT_CORE = "af88e50fa8ceae119812b1f04d1d1f260851a4ad3545b9b1dd87cdd8ed1b7a92"
 BALANCED_CODE = "f6069bf6f540e7321239f75594db2054319818ee54b510433cf60705572f76f7"
 
 

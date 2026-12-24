@@ -8,22 +8,52 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import stat
 import subprocess
 
+from ..config import MathRunnerConfig
 from .design import schedule
 from .metrics import validate
 from .files import decode, digest, read
 
 
-def review(packets):
-    root = Path(__file__).resolve().parents[4] / "linters" / "math-agent-linter"
-    python = root / ".venv" / "bin" / "python"
-    if not python.is_file():
-        raise ValueError("Study preview and live calls need the sibling math-agent-linter venv")
+def _linter_python(config):
+    """Use the interpreter of the configured math-agent-linter, never a fixed checkout path."""
+    executable = Path(config.math_agent_linter_bin)
+    if not executable.is_file():
+        raise ValueError("Study preview and live calls need the configured math-agent-linter environment")
+    for name in ("python", "python3"):
+        sibling = executable.resolve().parent / name
+        if sibling.is_file():
+            return str(sibling)
+    try:
+        with executable.open("rb") as stream:
+            first = stream.readline(512)
+    except OSError as exc:
+        raise ValueError("Cannot inspect the configured math-agent-linter environment") from exc
+    if first.startswith(b"#!"):
+        try:
+            parts = shlex.split(first[2:].decode("utf-8", "replace").strip())
+        except ValueError:
+            parts = []
+        if parts:
+            interpreter = parts[0]
+            if Path(interpreter).name == "env" and len(parts) > 1:
+                interpreter = shutil.which(parts[1]) or parts[1]
+            if Path(interpreter).is_file():
+                return interpreter
+    raise ValueError("Study preview and live calls need the configured math-agent-linter environment")
+
+
+def review(packets, *, config=None):
+    config = config or MathRunnerConfig.from_env()
+    python = _linter_python(config)
+    root = Path(config.math_agent_linter_bin).resolve().parent
     try:
         proc = subprocess.run(
-            [str(python), "-IB", str(Path(__file__).with_name("_review.py"))],
+            [python, "-IB", str(Path(__file__).with_name("_review.py"))],
             cwd=root, input=json.dumps(packets, ensure_ascii=False, allow_nan=False),
             capture_output=True, text=True, timeout=60, check=False,
         )
@@ -34,10 +64,10 @@ def review(packets):
         raise ValueError("Decision adapter timed out") from exc
 
 
-def prepare(passages, seed, repeats, *, show_input=False):
+def prepare(passages, seed, repeats, *, show_input=False, config=None):
     batches = schedule(passages, seed=seed, repeats=repeats)
     inputs = [{"data": d, "items": q} for d, q, _ in batches]
-    previews = review(inputs)
+    previews = review(inputs, config=config)
     records, bound, size = [], [], 0
     for (_, _, labels), packet in zip(batches, previews, strict=True):
         if packet["status"] != "preview" or packet["call_count"] or len(packet["keys"]) != len(labels):
@@ -113,7 +143,7 @@ def reserve(path, plan, cap, price=None, ceiling=None):
         return row
 
 
-def evaluate(args):
+def evaluate(args, config=None):
     if args.live and args.expect_request_sha256 is None:
         raise ValueError("Preview first, then supply --expect-request-sha256")
     if args.live and (args.ledger is None or args.max_calls is None or args.output is None):
@@ -127,7 +157,7 @@ def evaluate(args):
         texts = decode(read(args.bundle, 128 << 10))
         if not isinstance(texts, list) or len(texts) != 13:
             raise ValueError("Expected a JSON array of 13 passages in design order")
-    report, inputs = prepare(texts, args.seed, args.repeats, show_input=args.show_input)
+    report, inputs = prepare(texts, args.seed, args.repeats, show_input=args.show_input, config=config)
     if args.expect_request_sha256 is not None and args.expect_request_sha256 != report["request_sha256"]:
         raise ValueError("Request no longer matches the preview")
     if args.decision_file:
@@ -160,7 +190,7 @@ def evaluate(args):
         checkpoint()
         for packet, payload in zip(report["packets"], inputs, strict=True):
             try:
-                result, = review([{**payload, "expected": packet["request_sha256"]}])
+                result, = review([{**payload, "expected": packet["request_sha256"]}], config=config)
             except (OSError, ValueError) as exc:
                 report["error_type"] = type(exc).__name__
                 report["unconfirmed_packet"] = len(report["results"])

@@ -21,7 +21,7 @@
 
 ## 1. 한 곳을 지정해 비교한다
 
-저장소 루트에서 실행한다. Python, 기존 `typst-lint` 구문 어댑터, Typst와 Poppler의 `pdftotext` 및 `pdftoppm`을 사용한다. 책의 절을 렌더링하려면 `math-agent-linter render-excerpt`도 필요하다. 직접 확인할 수 있는 로컬 프로젝트에서 실행한다.
+`math-runner` 폴더에서 실행한다. Python, 기존 `typst-lint` 구문 어댑터, Typst와 Poppler의 `pdftotext` 및 `pdftoppm`을 사용한다. 책의 절을 렌더링하려면 `math-agent-linter render-excerpt`도 필요하다. 직접 확인할 수 있는 로컬 프로젝트에서 실행한다.
 
 아래 예시는 [새 주제 세 편](../validation/2026-12-24-study-v100/cases.py)을 별도 폴더에 만든다. 외부 모델을 호출하지 않는다. 먼저 `state`가 Git에서 제외되는 경로인지 확인한다.
 
@@ -50,7 +50,7 @@ pin=$(jq -r .plan_sha256 "$base-phase-pin.json")
 
 - `--premise`와 `--at`은 각각 앞 식과 결론의 1부터 시작하는 행이다. `--lines` 또는 `--subsection`으로 범위를 좁힐 수 있다. 두 표시가 모두 범위 안에 있어야 대응 표시를 제안한다. 앞 식을 읽는 것만으로 수정 범위가 늘어나지 않는다.
 - `--scalar`는 같은 문맥에서 스칼라의 교환 곱을 쓸 수 있다는 확인이다. $L=R$과 $C=qR$에서 인자의 개수와 부호가 맞을 때만 $C=qL=qR$을 만든다. `--symbol`은 두 식에 각각 한 번만 나오는 정확한 기호다.
-- 책에서는 `--project-render`로 임시 사본에 후보를 넣는다. 독립 원고는 옵션을 빼고 두 테마의 기본색을 적용한다. 새 파일은 전체 범위로 계획하며 대상 경로가 아직 존재하지 않아야 한다.
+- 책에서는 `--project-render`로 임시 사본에 후보를 넣는다. 독립 원고는 옵션을 빼고 두 테마의 기본색을 적용하며, 최종 발췌 검사와 같이 `=` 또는 `==` 제목이 있어야 한다. 새 파일은 전체 범위로 계획하며 대상 경로가 아직 존재하지 않아야 한다.
 - `--observation UPDATE.json PIN`은 선택 사항이다. PIN은 `study active-observe`가 반환한 `update_sha256`이다. 서로 겹치지 않는 실험 묶음별로 마지막 갱신 한 개만 지정한다. 같은 묶음의 중간 기록과 마지막 기록을 함께 넣으면 같은 글이 두 번 집계되므로 거절한다. 같은 주제의 변형에는 같은 `--family`를 쓴다.
 - `plan.json`에 근거가 된 행과 바이트 구간, 수정 전후 식, 변환 근거와 후보 누락 사유를 기록한다. `*.typ`과 `*.diff`, `*-light.pdf`와 `*-dark.pdf`는 원고별로 남긴다.
 

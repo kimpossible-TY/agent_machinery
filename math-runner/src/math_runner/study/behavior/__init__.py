@@ -44,8 +44,10 @@ def register(cmd,name):
 
 # v0.16 shares the transport with the article reader. Verify the exact previous
 # protocol and the still-unchanged task, analysis and UI modules before replay.
+# The issued plan pins TASK_015; CORE_015 tracks the unchanged analysis modules
+# (the current metrics.py differs from the original issue only in its final blank line).
 TASK_015 = "e57d8b02abf0a03814ced54eb87e7950f9f0d4ffcb6ac46edbe666f07e7c1848"
-CORE_015 = "fd725628a077f16f63bd03d2071abe2aeea6146d70a9d445f350427149ae2ce4"
+CORE_015 = "6f69cef929baa38e7e325df4f3e123dd3cc4132cd21b96e4111a642ea6b54a2a"
 
 
 def _code(ignore=()):

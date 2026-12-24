@@ -89,12 +89,12 @@ def inspect_text(text, config):
         if not text.strip():
             return {**base,"status":"empty"}
         syntax = Path(config.typst_lint_bin).resolve().parent
-        from .study.sentence_roles import findings
-        output = measure(text,syntax,structure=True)
+        sink = {}
+        output = measure(text,syntax,structure=True,findings_sink=sink)
         graph,roles = output["structure"],output["sentence_roles"]
         return {**base,"status":"inspected","source_sha256":graph["source_sha256"],
                 "graph_sha256":graph["graph_sha256"],"role_rows":roles["sentences"],
-                "findings":findings(graph,roles)+output["visual_cues"]["findings"]}
+                "findings":sink["findings"]+output["visual_cues"]["findings"]}
     except Exception:
         # Keep advisory failures separate from hard checks, without copying draft text.
         return {**base,"status":"unavailable"}

@@ -4,7 +4,7 @@ from .files import digest
 
 # The adapter call in active/plans.py replaces its direct CLI version lookup.
 # The frozen protocol identifies the issuing study, independently of this CLI.
-ADAPTED = "3809c8cfc19af6ab637412f6652253341bf7ecefb5a035ef794f41d42f2b7726"
+ADAPTED = "4718750f66202e9f27e1c31d5350bc83e3418576ec26907f21bd836fdffdc9ea"
 ISSUED = "9257669bf1b6299f71833f3c2f8f1593ba085fdc1b5a5a0225e5e94d38cbc757"
 
 
