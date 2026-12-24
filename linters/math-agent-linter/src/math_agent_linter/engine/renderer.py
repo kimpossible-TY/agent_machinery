@@ -10,10 +10,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
+from uuid import uuid4
+
+from math_agent_linter.parser.blocks import skip_block_comment, skip_raw_text, skip_string
 
 EXCERPT_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
     {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg"}
@@ -104,6 +108,28 @@ def _logical_path(path: Path) -> Path:
     return Path(os.path.normpath(str(path)))
 
 
+def _typst_layout_args(target, repo_root, font_paths, sys_inputs, creation_timestamp=None):
+    cmd: list[str] = []
+    if repo_root is not None:
+        cmd.extend(["--root", str(Path(repo_root).resolve())])
+
+    resolved_fonts = discover_font_paths(
+        target,
+        repo_root=repo_root,
+        extra_font_paths=font_paths,
+    )
+    for fp in resolved_fonts:
+        cmd.extend(["--font-path", str(fp)])
+
+    if sys_inputs:
+        for key, value in sys_inputs.items():
+            cmd.extend(["--input", f"{key}={value}"])
+
+    if creation_timestamp is not None:
+        cmd.extend(["--creation-timestamp", str(creation_timestamp)])
+    return cmd
+
+
 def compile_typst_to_pdf(
     target_path: str | Path,
     output_pdf: str | Path,
@@ -113,6 +139,7 @@ def compile_typst_to_pdf(
     sys_inputs: Mapping[str, str] | None = None,
     typst_bin: str = "typst",
     required_input: Path | None = None,
+    creation_timestamp: int | None = None,
 ) -> Path:
     """Compile a `.typ` file to a PDF using `typst compile`."""
     raw_target = Path(target_path)
@@ -129,22 +156,8 @@ def compile_typst_to_pdf(
     out_pdf = Path(output_pdf).resolve()
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd: list[str] = [typst_bin, "compile"]
-    if repo_root is not None:
-        cmd.extend(["--root", str(Path(repo_root).resolve())])
-
-    resolved_fonts = discover_font_paths(
-        target,
-        repo_root=repo_root,
-        extra_font_paths=font_paths,
-    )
-    for fp in resolved_fonts:
-        cmd.extend(["--font-path", str(fp)])
-
-    if sys_inputs:
-        for key, value in sys_inputs.items():
-            cmd.extend(["--input", f"{key}={value}"])
-
+    cmd = [typst_bin, "compile",
+           *_typst_layout_args(target, repo_root, font_paths, sys_inputs, creation_timestamp)]
     if required_input is not None:
         cmd.extend(["--deps", "-", "--deps-format", "json"])
     cmd.extend([str(target), str(out_pdf)])
@@ -1193,6 +1206,7 @@ def fork_typst_sources(
     *,
     target_path: str | Path | None = None,
     replace_relpath: str | Path | None = None,
+    copy_sources: bool = False,
 ) -> tuple[Path, Path | None]:
     """Create a lightweight symlinked source fork of `repo_root` inside `dest_dir`.
 
@@ -1200,6 +1214,8 @@ def fork_typst_sources(
     Unmodified repository files are symlinked (`os.symlink`, falling back to
     `shutil.copy2` on `OSError`), while the mounted `target_path` / `replace_relpath`
     is always materialized as an isolated real copy so `repo_root` is never mutated.
+    Copy the rest of the source tree when compilation and location queries must
+    use the same layout inputs.
     """
     src_root = Path(repo_root).resolve()
     if not src_root.is_dir():
@@ -1230,6 +1246,9 @@ def fork_typst_sources(
             dst_file.parent.mkdir(parents=True, exist_ok=True)
             if dst_file.is_symlink() or dst_file.exists():
                 dst_file.unlink()
+            if copy_sources:
+                shutil.copy2(src_file, dst_file)
+                continue
             try:
                 os.symlink(src_file, dst_file)
             except OSError:
@@ -2223,6 +2242,83 @@ def slice_pdf_pages(
     return out_pdf
 
 
+def _mark_target_includes(fork: Path, mounted: Path) -> str:
+    """Mark the candidate's literal markup include without changing its source bytes."""
+    marker = "math-excerpt-" + uuid4().hex
+    # Skip comments, code strings and raw examples, including ones that contain a
+    # literal-looking include line. Use the parser's delimiter and escape handling.
+    excluded = re.compile(r'/\*|//[^\n]*|`|"|\\[^\n]')
+    include_line = re.compile(r'^([ \t]*)#include[ \t]+"([^"\r\n]+)"([ \t]*(?://[^\r\n]*)?\r?)$', re.M)
+
+    for path in fork.rglob("*"):
+        if path == mounted or path.suffix.lower() != ".typ" or not path.is_file():
+            continue
+
+        source = path.read_bytes().decode("utf-8", errors="surrogateescape")
+        edits = []
+        cursor = 0
+        for match in include_line.finditer(source):
+            while cursor <= match.start():
+                skipped = excluded.search(source, cursor, match.start())
+                if skipped is None:
+                    break
+                token = skipped[0]
+                if token == "/*":
+                    cursor = skip_block_comment(source, skipped.start())
+                elif token == "`":
+                    cursor = skip_raw_text(source, skipped.start())
+                elif token == '"':
+                    cursor = skip_string(source, skipped.start())
+                else:
+                    cursor = skipped.end()
+            if cursor > match.start():
+                continue
+            cursor = match.end()
+            indent, name, suffix = match.groups()
+            included = fork / name.lstrip("/") if name.startswith("/") else path.parent / name
+            if _logical_path(included) != mounted:
+                continue
+
+            start = f'(context [#metadata(here().page()) <{marker}-start>])'
+            end = f'(context [#metadata(here().page()) <{marker}-end>])'
+            edits.append((match.start(), match.end(),
+                          f'{indent}#({start} + (include "{name}") + place.flush() + {end}){suffix}'))
+
+        marked = source
+        for start, end, replacement in reversed(edits):
+            marked = marked[:start] + replacement + marked[end:]
+        if marked != source:
+            # Replace only the fork copy. A copied source can retain read-only permissions.
+            path.unlink()
+            path.write_bytes(marked.encode("utf-8", errors="surrogateescape"))
+    return marker
+
+
+def _verified_page_range(
+    entry, fork, marker, full_pdf, *, sys_inputs, font_paths, typst_bin, qpdf_bin, timestamp,
+):
+    """Find both ends of the laid-out candidate in this theme, or fail closed."""
+    try:
+        count = subprocess.run([qpdf_bin, "--show-npages", str(full_pdf)],
+                               capture_output=True, text=True, check=True, timeout=60)
+        total = int(count.stdout)
+        if marker is None:
+            return 1, total, total  # The candidate is the book entry itself.
+        selector = f"selector(<{marker}-start>).or(<{marker}-end>)"
+        cmd = [typst_bin, "query", *_typst_layout_args(entry, fork, font_paths, sys_inputs, timestamp),
+               "--field", "value", str(entry), selector]
+        query = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+        pages = json.loads(query.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RenderError("Cannot verify the candidate's rendered page range.") from exc
+    if (not isinstance(pages, list) or len(pages) != 2
+            or any(type(page) is not int for page in pages)
+            or not 1 <= pages[0] <= pages[1] <= total):
+        raise RenderError("Compiled entry did not include the target exactly once "
+                          "as a rendered literal markup include.")
+    return pages[0], pages[1], total
+
+
 def render_section_excerpt(
     target_path: str | Path,
     repo_root: str | Path,
@@ -2265,6 +2361,8 @@ def render_section_excerpt(
         raise RenderError(f"Entry Typst file not found in repo_root: {repo / entry_file}")
 
     target_level, target_heading = extract_section_heading(target)
+    cover_file = verify_input and compile_mode == "book"
+    timestamp = int(time.time()) if cover_file else None
 
     need_artifact_temp = include_page_images or (
         output_pdf is None and (theme != "dark" or output_dark_pdf is None)
@@ -2283,34 +2381,36 @@ def render_section_excerpt(
                 work_root / "fork",
                 target_path=target,
                 replace_relpath=replace_relpath,
+                copy_sources=cover_file,
             )
             fork_entry = fork_root / entry_file
             assert mounted_target is not None
 
-            # Determine subsequent same/higher-level headings from the forked book tree.
-            book_headings = _collect_book_headings(fork_entry, fork_root)
-            norm_target = _normalize_heading_text(target_heading)
-            target_idx: int | None = None
-            mounted_logical = _logical_path(mounted_target)
-            for i, (lvl, title, src_p) in enumerate(book_headings):
-                if (
-                    _logical_path(src_p) == mounted_logical
-                    and lvl == target_level
-                    and _normalize_heading_text(title) == norm_target
-                ):
-                    target_idx = i
-                    break
-            if target_idx is None:
-                for i, (lvl, title, _) in enumerate(book_headings):
-                    if lvl == target_level and _normalize_heading_text(title) == norm_target:
+            next_headings: list[str] = []
+            if not cover_file:
+                # Determine subsequent same/higher-level headings from the forked book tree.
+                book_headings = _collect_book_headings(fork_entry, fork_root)
+                norm_target = _normalize_heading_text(target_heading)
+                target_idx: int | None = None
+                mounted_logical = _logical_path(mounted_target)
+                for i, (lvl, title, src_p) in enumerate(book_headings):
+                    if (
+                        _logical_path(src_p) == mounted_logical
+                        and lvl == target_level
+                        and _normalize_heading_text(title) == norm_target
+                    ):
                         target_idx = i
                         break
+                if target_idx is None:
+                    for i, (lvl, title, _) in enumerate(book_headings):
+                        if lvl == target_level and _normalize_heading_text(title) == norm_target:
+                            target_idx = i
+                            break
 
-            next_headings: list[str] = []
-            if target_idx is not None:
-                for lvl, title, _ in book_headings[target_idx + 1 :]:
-                    if lvl <= target_level:
-                        next_headings.append(title)
+                if target_idx is not None:
+                    for lvl, title, _ in book_headings[target_idx + 1 :]:
+                        if lvl <= target_level:
+                            next_headings.append(title)
 
             light_out: Path | None = None
             dark_out: Path | None = None
@@ -2358,6 +2458,9 @@ def render_section_excerpt(
                     compile_entry.unlink()
                     shutil.copy2(src_entry, compile_entry)
 
+                marker = None
+                if cover_file and mounted_target != compile_entry:
+                    marker = _mark_target_includes(fork_root, mounted_target)
                 prefix = "section" if is_section_mode else "book"
                 slice_next_headings: Sequence[str] = () if is_section_mode else next_headings
                 local_range: tuple[int, int] | None = None
@@ -2376,14 +2479,22 @@ def render_section_excerpt(
                         sys_inputs=sys_inputs,
                         typst_bin=typst_bin,
                         **({"required_input": mounted_target} if verify_input else {}),
+                        **({"creation_timestamp": timestamp} if cover_file else {}),
                     )
-                    sp, ep, tp = find_section_page_range(
-                        full_pdf,
-                        target_heading,
-                        target_level=target_level,
-                        next_headings=slice_next_headings,
-                        pdftotext_bin=pdftotext_bin,
-                    )
+                    if cover_file:
+                        sp, ep, tp = _verified_page_range(
+                            compile_entry, fork_root, marker, full_pdf, sys_inputs=sys_inputs,
+                            font_paths=font_paths, typst_bin=typst_bin, qpdf_bin=qpdf_bin,
+                            timestamp=timestamp,
+                        )
+                    else:
+                        sp, ep, tp = find_section_page_range(
+                            full_pdf,
+                            target_heading,
+                            target_level=target_level,
+                            next_headings=slice_next_headings,
+                            pdftotext_bin=pdftotext_bin,
+                        )
                     slice_pdf_pages(
                         full_pdf,
                         dest_pdf,

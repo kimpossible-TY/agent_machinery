@@ -14,7 +14,7 @@ from math_runner.cli import main
 from math_runner.study import corpus, paths
 from math_runner.study.active import benchmark, local, model, plans, proofs, trials
 from math_runner.study.files import decode, digest, read
-from math_runner.study.learning import _bytes, _write
+from math_runner._publish import json_bytes as _bytes, write as _write
 from math_runner.study.paths import article, events
 
 

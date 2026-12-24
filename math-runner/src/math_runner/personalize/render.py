@@ -1,55 +1,25 @@
 """Local previews. Only an authorized run may request the live document gate."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from pathlib import Path
-import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from ..study import measure
-from ..study.corpus.verify import require
-from ..study.files import digest, read
+from .._book_render import HEADER, STANDALONE_ENTRY
+from .._pdf import parse_pdf_boxes
+from .._storage import digest, read, require
 from . import storage
 
 THEMES = ("light", "dark")
 LIMIT = 40 << 20
-HEADER = b"""#set page(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#14212e")} else {white})
-#set text(fill: if sys.inputs.at("theme", default: "light") == "dark" {rgb("#f2f6ff")} else {rgb("#172535")})
-"""
-STANDALONE_ENTRY = HEADER + b'#include "chapter.typ"\n'
-HEADING_LINE = re.compile(r"^\s*(={1,2})\s+(.+?)\s*$")
-
-
-def _clean_heading(raw):
-    text = re.sub(r"//.*$", "", raw).strip()
-    text = re.sub(r"\s*<[A-Za-z0-9_.:-]+>\s*$", "", text).strip()
-    text = re.sub(r"\s*#\(s\.tag\)\([^)]*\)\s*$", "", text).strip()
-    text = text.replace("*", "").replace("_", "")
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _has_standalone_heading(raw):
-    for line in raw.decode().splitlines():
-        match = HEADING_LINE.match(line)
-        if match and _clean_heading(match.group(2)):
-            return True
-    return False
-
-
-def require_standalone_heading(raw):
-    """Match the excerpt renderer's `=`/`==` heading condition before approval."""
-    if not _has_standalone_heading(raw):
-        raise ValueError("Standalone material needs a `=` or `==` heading with a title")
-
-
-@contextmanager
-def standalone_book():
-    """Use the ordinary two-theme document renderer on the unmodified input."""
-    with TemporaryDirectory(prefix="math-personalized-book-") as tmp:
-        root = Path(tmp).resolve()
-        storage.write(root / "main.typ", STANDALONE_ENTRY)
-        yield root, "chapter.typ"
+def require_standalone_heading(config, raw):
+    """Check eligibility with the same linter that will produce the excerpt."""
+    with TemporaryDirectory(prefix="math-excerpt-heading-") as tmp:
+        path = Path(tmp) / "chapter.typ"
+        storage.write(path, raw)
+        status = _command([config.math_agent_linter_bin, "excerpt-heading", str(path)],
+                          path.parent, config.default_gate_timeout_sec)
+    require(status == "compiled", "Cannot verify a standalone `=` or `==` heading with the excerpt renderer")
 
 
 def _command(argv, cwd, timeout):
@@ -75,7 +45,7 @@ def inspect_pdf(pdf):
         return proc.stdout
     try:
         require(isinstance(pdf, bytes) and len(pdf) <= LIMIT and pdf.startswith(b"%PDF-"), "Invalid PDF input")
-        pages, layout = measure.parse_pdf_boxes(capture(32 << 20, "pdftotext", "-bbox", "-", "-"))
+        pages, layout = parse_pdf_boxes(capture(32 << 20, "pdftotext", "-bbox", "-", "-"))
         text = ["".join(word for _, word in page) for page in layout]
         require(any(text), "No visible text to verify")
         # RGB pixels keep color-only changes visible in the comparison digest.
@@ -101,39 +71,33 @@ def visible_pair(pair):
             and light["out_of_page_words"] == dark["out_of_page_words"] == 0)
 
 
-def compile_pair(config, binding, raw, project, parent):
+def compile_pair(config, binding, raw, project, parent, *, sheet=False):
     """A book uses the linter's source fork. A standalone manuscript uses the same excerpt path."""
     reports, outputs = {}, {}
     with TemporaryDirectory(dir=parent, prefix=".preview-") as d:
         folder = Path(d).resolve()
-        excerpt = project or _has_standalone_heading(raw)
-        source = folder / ("chapter.typ" if not project and excerpt else "preview.typ")
-        paths = {t: folder / (t + ".pdf") for t in THEMES}
-        if project:
-            root = Path(binding["repo"])
-            rel = Path(binding["target"]).relative_to(root)
-            require((root / "main.typ").is_file() and rel != Path("main.typ"),
-                    "--project-render needs a section in a Typst book with main.typ")
+        source = folder / ("preview.typ" if sheet or project else "chapter.typ")
+        paths = {theme: folder / (theme + ".pdf") for theme in THEMES}
+        if sheet:
+            storage.write(source, HEADER + raw)
+        else:
+            root, mount = folder, []
+            if project:
+                root = Path(binding["repo"])
+                relative = Path(binding["target"]).relative_to(root)
+                require((root / "main.typ").is_file() and relative != Path("main.typ"),
+                        "--project-render needs a section in a Typst book with main.typ")
+                mount = ["--replace-in-repo", str(relative)]
+            else:
+                storage.write(folder / "main.typ", STANDALONE_ENTRY)
             storage.write(source, raw)
             status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
-                               "--repo-root", str(root), "--replace-in-repo", str(rel),
-                               "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
-                               "--theme", "both", "--compile-mode", "book", "--verify-input", "--json"], root,
-                              config.default_gate_timeout_sec)
-        elif excerpt:
-            storage.write(folder / "main.typ", STANDALONE_ENTRY)
-            storage.write(source, raw)
-            status = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
-                               "--repo-root", str(folder),
+                               "--repo-root", str(root), *mount,
                                "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
                                "--theme", "both", "--compile-mode", "book", "--verify-input", "--json"],
-                              folder, config.default_gate_timeout_sec)
-        else:
-            # A headingless standalone document (such as the explanation sheet)
-            # has no project dependencies or package imports.
-            storage.write(source, HEADER + raw)
+                              root, config.default_gate_timeout_sec)
         for theme, dest in paths.items():
-            if not excerpt:
+            if sheet:
                 status = _command(["typst", "compile", "--creation-timestamp", "1735689600",
                                    "--root", str(folder), "--input", "theme=" + theme,
                                    "--diagnostic-format", "short", str(source), str(dest)], folder, 45)

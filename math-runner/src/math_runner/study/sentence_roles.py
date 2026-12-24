@@ -5,11 +5,10 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import re
 
-from ..reader_policy import ROLE_POLICY
+from .._reader_preferences import NAMES, ROLE_POLICY, counts
 from .files import digest
 from .writing_feedback import _OPERATIONS
 
-NAMES = ("purpose","justification","narration")
 _POLICY = {
     "purpose":"preserve_goal_if_useful",
     "justification":"keep_reason_at_transition",
@@ -165,13 +164,6 @@ def describe(raw,events,graph,scope):
          "passage_sha256":graph["passage_sha256"],"advisory_only":True,"gate_changed":False,
          "call_count":0,"sentences":rows,"counts":counts(rows)}
     return {**doc,"roles_sha256":digest(doc)}
-
-
-def counts(rows):
-    return {"sentences":len(rows),"by_basis":dict(Counter(r["basis"] for r in rows)),
-            "mixed":sum(len(r["roles"])>1 for r in rows),
-            **{k:dict(Counter(t for r in rows if r["basis"]==k for t in r["roles"]))
-               for k in ("declared","wording")}}
 
 
 def findings(graph,roles):

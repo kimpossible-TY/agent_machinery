@@ -8,7 +8,7 @@ import numpy as np
 
 from ... import __version__
 from .._compat import preserved_code
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest, read
 from ..learning import data, examples, network
 from . import assess, bottleneck, encoder

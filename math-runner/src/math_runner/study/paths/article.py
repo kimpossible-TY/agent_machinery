@@ -6,7 +6,7 @@ from math import cos, exp, pi, sin
 import re
 from unicodedata import category, normalize
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 
 FORMAT = "math-natural-article-v1"

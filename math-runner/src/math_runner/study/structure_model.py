@@ -7,7 +7,7 @@ from . import bayes, discrimination as de, event_scores, events
 from .files import digest
 from .numeric import spectrum, dot
 from .preference import _diff, _relative
-from ..reader_policy import POLICY
+from .._reader_preferences import POLICY
 from .structure import FORMAT as GRAPH, RULE, SIGNALS, signals_from_evidence
 from .writing import AXES, fraction
 

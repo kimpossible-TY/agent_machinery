@@ -5,9 +5,9 @@ from pathlib import Path
 
 from . import behavior, corpus
 from .behavior import relations
-from .corpus.verify import require
+from .._storage import require
 from .files import digest, read
-from .learning import _bytes, _write
+from .._publish import json_bytes, publish_bytes
 
 SINGLE = "math-reading-passage-v1"
 FORMAT = "math-reading-review-v1"
@@ -116,7 +116,7 @@ def command(args):
     except (TypeError,KeyError,RecursionError,OverflowError,UnicodeError) as e:
         raise ValueError("Malformed source review") from e
     target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(target,_bytes({**result,"fingerprint":signature}))
+    publish_bytes(target,json_bytes({**result,"fingerprint":signature}))
     return {"status":"reviewed","fingerprint":signature,"complete_review":result["complete_review"],
             "passages":len(result["passages"]),"questions_presented":0,"call_count":0,
             "advisory_only":True}

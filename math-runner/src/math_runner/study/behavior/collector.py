@@ -3,18 +3,15 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BufferedReader, RawIOBase
-from ipaddress import IPv4Network, ip_address
-import os
-from pathlib import Path
-from secrets import token_urlsafe
+from ipaddress import ip_address
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from time import monotonic
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, publish_bytes
+from ..receipt_transport import TAILNET_NETWORK, new_route
 from .observations import decode_session
 
 
@@ -28,9 +25,8 @@ def iphone_pair(status):
                 p.get("UserID")==me["UserID"] and p.get("OS")=="iOS" and
                 "iphone" in p.get("HostName","").lower()]
         require(len(phones)==1,"Need one online same-owner iPhone on the Tailnet")
-        network=IPv4Network("100.64.0.0/10")
         def endpoint(node):
-            values=[s for s in node["TailscaleIPs"] if isinstance(s,str) and ip_address(s) in network]
+            values=[s for s in node["TailscaleIPs"] if isinstance(s,str) and ip_address(s) in TAILNET_NETWORK]
             require(len(values)==1,"Need a unique Tailnet IPv4 address")
             return values[0]
         host,peer=endpoint(me),endpoint(phones[0])
@@ -61,7 +57,7 @@ class Collector(HTTPServer):
         self.origin="rehearsal" if rehearsal else "reader"
         self.saved=None
         self.deadline=None
-        self.route="/"+token_urlsafe(24)
+        self.route=new_route()
         host,peer=tailnet() if iphone else ("127.0.0.1","127.0.0.1")
         self.allowed_peer=host if rehearsal else peer
         super().__init__((host,0),_Receipt)
@@ -177,19 +173,19 @@ class _Receipt(BaseHTTPRequestHandler):
             return self.reply(408)
         except (ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
             return self.reply(422)
+
+        def check_deadline():
+            if self._expired():
+                raise TimeoutError
+
         try:
-            with TemporaryDirectory(dir=self.server.target.parent, prefix=".receipt-") as scratch:
-                staged = Path(scratch) / "receipt.json"
-                _write(staged, _bytes(session))
-                if self._expired():
-                    raise TimeoutError
-                os.link(staged, self.server.target)
+            publish_bytes(self.server.target, json_bytes(session), before_publish=check_deadline)
         except TimeoutError:
             return self.reply(408)
         except OSError:
             return self.reply(409)
         self.server.saved={"status":"saved","exposed":count,"id":digest(session)[:12]}
-        self.reply(200,_bytes(self.server.saved))
+        self.reply(200,json_bytes(self.server.saved))
 
 
 def collect(plan,reader,dest,seconds,rehearsal=False,iphone=False,*,check_session=None):

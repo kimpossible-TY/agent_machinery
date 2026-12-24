@@ -5,9 +5,9 @@ from collections import Counter
 from math import ceil
 
 from .. import corpus, paths
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
-from ..learning import _bytes
+from ..._publish import json_bytes
 from ..paths import events
 from . import model, plans, proofs
 
@@ -141,7 +141,7 @@ def replay(path,expected,kind,origin):
     cfg = obj["settings"]
     ctx = context(plans.sibling(path,cfg["run"]),cfg["plan"],plans.sibling(path,cfg["review"]))
     settings = _settings(ctx,origin,cfg["policy"],cfg["budget_seconds"],cfg["seed"],cfg["protect_controls"])
-    require(_bytes(settings)==_bytes(cfg),"Different policy, review or observation origin")
+    require(json_bytes(settings)==json_bytes(cfg),"Different policy, review or observation origin")
     log = obj["state"]["history"]
     require(type(log) is list and len(log)<=48 and (kind==STEP or log),"Bad decision history")
     state = _state()
@@ -154,10 +154,10 @@ def replay(path,expected,kind,origin):
             state = fresh["state"]
         else:
             state,_ = _next(ctx,action,events_path)
-        require(_bytes(record)==_bytes(state["history"][-1]),"Changed observation")
+        require(json_bytes(record)==json_bytes(state["history"][-1]),"Changed observation")
     if kind==STEP:
         fresh = decide(ctx,settings,state)
-    require(_bytes(fresh)==_bytes(obj),"Step does not replay")
+    require(json_bytes(fresh)==json_bytes(obj),"Step does not replay")
     return ctx,fresh
 
 

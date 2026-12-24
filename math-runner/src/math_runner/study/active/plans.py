@@ -10,13 +10,16 @@ import re
 
 from .._compat import active_protocol
 from .._publish import publish_new
+from ... import _storage as storage
 from .. import corpus, paths
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest, read
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, write
 from ..paths import article, events
 from . import local, model
+
+from ..receipt_transport import reader_transport
 
 HERE = Path(__file__).resolve().parent
 PLAN = "math-active-plan-v1"
@@ -27,7 +30,7 @@ STATUS = {"call_count":0,"advisory_only":True,"automatic_promotion":False,
 
 def protocol():
     files = sorted([*HERE.glob("*.py"),*paths.HERE.glob("*.py"),paths.HERE/"reader.html",
-                    HERE.parent/"behavior/collector.py",HERE.parent/"files.py"])
+                    HERE.parent/"behavior/collector.py",HERE.parent/"files.py",HERE.parent/"receipt_transport.py"])
     members = [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
     return {**active_protocol(members),
             "policy":model.POLICY,"unit":"one_presentation_per_family","behavior":"diagnostic_priority_only",
@@ -39,16 +42,12 @@ def seal(body):
     return dict(body,fingerprint=digest(body))
 
 
-def pin(root,path):
-    p = corpus._directory(path)
-    require(p.parent.resolve()==root.parent.resolve(),"Use sibling files in this study")
-    return p.name
+def pin(root, path):
+    return storage.pin(root, path, corpus.VALIDATION)
 
 
-def sibling(root,name):
-    require(type(name) is str and Path(name).name==name and name not in ("",".",".."),"Invalid local member")
-    return corpus._directory(root.parent/name)
-
+def sibling(root, name):
+    return storage.sibling(root, name, corpus.VALIDATION)
 
 def publish(dest,files):
     dest = corpus._directory(dest)
@@ -58,7 +57,7 @@ def publish(dest,files):
         stage = Path(tmp)
         for name,data in files.items():
             require(Path(name).name==name and name not in (".","..",""),"Invalid artifact")
-            _write(stage/name,data)
+            write(stage/name,data)
         require(not dest.exists() and not dest.is_symlink(),"Destination changed")
         publish_new(stage,dest,"Destination changed")
 
@@ -113,7 +112,7 @@ def page(entry,card,context):
     settings = {"fingerprint":plan["fingerprint"],"format":events.FORMAT,
                 "limits":plan["limits"],"dependencies":graph["dependencies"]}
     data = json.dumps(settings,ensure_ascii=True,separators=(",",":")).replace("<","\\u003c")
-    template = local_file(paths.HERE,"reader.html").decode()
+    template = reader_transport(local_file(paths.HERE,"reader.html").decode(), "payload")
     require(all(template.count(t)==1 for t in ("/*PLAN*/","<!--NOTE-->")),"Broken reader")
     # In already escaped display math only. Preserve every other element verbatim.
     markup = re.sub(r'<div class="math line (?:eq|tail)">.*?</div>',
@@ -197,7 +196,7 @@ def build(spec,batch=None,*,generator="evidence",limit=3,seed=17):
         require(sum(map(len,files.values()))<=64<<20,"Split this pool into smaller studies")
     require(used==set(reports),"Every supplied earlier reading must match its exact diagnostic article")
     plan = seal({**config,"context":context,"documents":docs})
-    files["plan.json"] = _bytes(plan)
+    files["plan.json"] = json_bytes(plan)
     require(len(files["plan.json"])<=12<<20,"Plan too large")
     return plan,files
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from math import fsum, log, log2
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..learning.graph import dice
 from ..search.masked import evaluate as rank

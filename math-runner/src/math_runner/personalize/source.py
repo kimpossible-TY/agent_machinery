@@ -8,9 +8,8 @@ import stat
 import string
 
 from ..study.active import local
-from ..study.corpus.syntax import Tree
-from ..study.corpus.verify import require
-from ..study.files import digest
+from .._typst_syntax import Tree
+from .._storage import digest, require
 from ..typst_scope import infer_repo_root, resolve_scope
 from .storage import read_regular
 

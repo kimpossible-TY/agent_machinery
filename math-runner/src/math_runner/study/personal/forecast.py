@@ -7,7 +7,7 @@ from math import fsum
 import numpy as np
 
 from .. import structure_model
-from ..corpus.verify import require
+from ..._storage import require
 from . import posterior
 from .records import ADOPTION, CONTEXTS, OUTCOMES, RELATIVE
 

@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from math_runner.study import corpus, visual_search
 from math_runner.study.corpus import render, splits
 from math_runner.study.corpus.bindings import resolve_references
 from math_runner.study.corpus.graph import Graph
-from math_runner.study.corpus.syntax import INDEXES, Tree, manifest
+from math_runner.study.corpus.syntax import INDEXES, Tree, local_file, manifest
 from math_runner.study.corpus.verify import verify
 from math_runner.study.files import decode, digest, read
 from math_runner.study.measure import measure,pdf_document
@@ -33,7 +34,43 @@ def graph(text):
     t=Tree(text.encode(),SYNTAX)
     if t.issues():
         raise AssertionError(t.issues())
-    return Graph({"project":"test","collection":"demo","topic":"example","id":"unit"},t).extract(SYNTAX)
+    return Graph({"project":"test","collection":"demo","topic":"example","id":"unit"},t).extract()
+
+
+class SharedSyntaxAndStorage(unittest.TestCase):
+    def test_graph_discourse_reuses_the_parsed_source(self):
+        src = "== Test\n\nSince $a = b$, we obtain $a + 1 = b + 1$.\n"
+        run = subprocess.run
+        with patch.object(subprocess, "run", wraps=run) as calls:
+            result = graph(src)
+        self.assertEqual(len([call for call in calls.call_args_list
+                              if call.kwargs.get("input") == src.encode()]), 1)
+        self.assertEqual(result.legacy["graph_sha256"],
+                         measure(src, SYNTAX, structure=True)["structure"]["graph_sha256"])
+
+    def test_local_file_stays_on_open_directory_when_an_ancestor_is_replaced(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "source").mkdir()
+            (root / "outside").mkdir()
+            (root / "source/chapter.typ").write_bytes(b"trusted")
+            (root / "outside/chapter.typ").write_bytes(b"outside")
+            open_file = os.open
+            swapped = False
+
+            def swap(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if Path(path).name == "chapter.typ" and not swapped:
+                    swapped = True
+                    (root / "source").rename(root / "old")
+                    (root / "source").symlink_to(root / "outside", target_is_directory=True)
+                return open_file(path, flags, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=swap):
+                self.assertEqual(local_file(root, "source/chapter.typ"), b"trusted")
+            self.assertTrue(swapped)
+            with self.assertRaises(OSError):
+                local_file(root, "source/chapter.typ")
 
 
 def literal(g,node):

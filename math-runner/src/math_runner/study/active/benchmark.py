@@ -6,7 +6,7 @@ from math import fsum, log
 from random import Random
 from statistics import fmean, stdev
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..paths import article
 from . import local, model, plans

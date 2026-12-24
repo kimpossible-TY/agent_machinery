@@ -1,7 +1,7 @@
 """Decode independently of the UI. Response time, correctness and preference stay separate."""
 from __future__ import annotations
 
-from ..corpus.verify import require
+from ..._storage import require
 from .design import LIMITS
 
 FORMAT="math-reading-session-v1"

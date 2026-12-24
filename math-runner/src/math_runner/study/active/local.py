@@ -7,7 +7,7 @@ import re
 from random import Random
 from unicodedata import normalize
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..paths import article
 

@@ -4,8 +4,7 @@ from __future__ import annotations
 import json
 
 from ..study.active import model, plans
-from ..study.corpus.verify import require
-from ..study.files import digest
+from .._storage import digest, require
 from . import bundle, geometry, render, source, storage
 
 LABEL = {"original": "원본", "bridge": "중간 등식", "recall": "앞 식 병기", "cue": "대응 표시"}
@@ -169,7 +168,7 @@ def publish(config, path, pin, output):
     position = geometry.report(plan, folder)
     content = sheet(plan, decision, position)
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    pair, pdfs = render.compile_pair(config, {}, content, False, dest.parent)
+    pair, pdfs = render.compile_pair(config, {}, content, False, dest.parent, sheet=True)
     require(render.distinct(pair), "Review the summary sheet width and local fonts")
     info = plans.seal({"format": "math-personalized-sheet-v1", "decision": pin,
                        "source": digest(content), "previews": pair, "geometry": position})

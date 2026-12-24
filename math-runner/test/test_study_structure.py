@@ -6,6 +6,8 @@ from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -171,6 +173,20 @@ class StructureTests(unittest.TestCase):
                 sm.point(corrupt)
 
 class ReaderPolicyTests(unittest.TestCase):
+    def test_scoping_reader_roles_does_not_load_study(self):
+        script = """
+import sys
+from math_runner import reader_policy
+sys.modules["math_runner.study"] = None
+rows = [{"evidence": {"line": 3, "end_line": 3}, "basis": "suggested",
+         "roles": ["purpose"]}]
+result = reader_policy.scoped({"role_rows": rows, "findings": []}, [(3, 4)])
+assert result["role_summary"]["examples"][0]["roles"] == ["purpose"]
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

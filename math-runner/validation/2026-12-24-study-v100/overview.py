@@ -9,7 +9,7 @@ from math_runner.personalize import bundle, explain, geometry, render, storage
 from math_runner.study.active import plans
 from math_runner.study.corpus.verify import require
 from math_runner.study.files import digest, read
-from math_runner.study.learning import _bytes, _write
+from math_runner._publish import json_bytes, publish_bytes
 
 
 def sheets(tag, scratch):
@@ -38,7 +38,7 @@ def sheets(tag, scratch):
         require(observed["original"][0] > observed["recall"][0] and observed["original"][1] < observed["recall"][1],
                 "This fixture changed its previously measured tradeoff")
         measurements[fam] = observed
-        rebuilt, _ = render.compile_pair(CONFIG, {}, raw, False, STATE)
+        rebuilt, _ = render.compile_pair(CONFIG, {}, raw, False, STATE, sheet=True)
         require(render.distinct(rebuilt), "Expected two valid proofs")
         for t in render.THEMES:
             path = report/(t+".pdf")
@@ -65,7 +65,7 @@ def collect(tag, replay):
             subprocess.run(["pdfunite", *pages[theme], temporary], check=True, timeout=60)
             rebuilt = read(temporary, render.LIMIT)
             if not replay:
-                _write(dest, rebuilt)
+                publish_bytes(dest, rebuilt)
             pdf = read(dest, render.LIMIT)
             hashes[theme] = digest(pdf)
             values[theme] = render.inspect_pdf(pdf)
@@ -77,7 +77,7 @@ def collect(tag, replay):
     if replay:
         require(load(summary) == check, "Changed comparison set")
     else:
-        _write(summary, _bytes(check))
+        publish_bytes(summary, json_bytes(check))
     print(check["fingerprint"], measurements)
 
 

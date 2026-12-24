@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from collections import Counter,defaultdict
-import json
-import os
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 
 from ... import __version__
+from ..._publish import json_bytes, write
+from ..._storage import VALIDATION, state_path
 from .._compat import preserved_code
 from .._publish import publish_new
 from ..files import decode, digest, read
@@ -23,7 +22,6 @@ META={"call_count":0,"advisory_only":True,"gate_changed":False,"preference_estim
       "search_cost_measured":False,"manuscript_compiled":False}
 DEFAULT_SEED=20261223
 HERE=Path(__file__).resolve().parent
-VALIDATION=HERE.parents[3]/"validation"
 
 
 def register(cmd,name):
@@ -38,16 +36,7 @@ def register(cmd,name):
 
 
 def _directory(path):
-    # Resolve the checkout itself (it may live behind a symlink), never a child in state.
-    path=Path(path).absolute()
-    if (path.parent.name!="state" or not re.fullmatch(r"[\w.-]+",path.name)
-            or not re.fullmatch(r"[\w.-]+",path.parent.parent.name)
-            or path.name in (".","..") or path.parent.parent.name in (".","..")
-            or path.parents[2].resolve()!=VALIDATION
-            or any(p.is_symlink() for p in (path,path.parent,path.parent.parent))):
-        raise ValueError("Keep datasets under this checkout's validation/<experiment>/state/<name>")
-    return path
-
+    return state_path(path, VALIDATION)
 
 def command(args,config):
     if args.output:
@@ -61,20 +50,20 @@ def command(args,config):
 
 
 def _write(directory,filename,obj,hashes):
-    data=(json.dumps(obj,ensure_ascii=False,sort_keys=True,separators=(",",":"),
-                     allow_nan=False,indent=2 if filename in ("quality.json","manifest.json","index.json") else None)
-          +"\n").encode()
-    file=directory/filename
-    file.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    with os.fdopen(os.open(file,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600),"wb") as stream:
-        stream.write(data)
+    indent = 2 if filename in ("quality.json", "manifest.json", "index.json") else None
+    data = json_bytes(obj, indent=indent)
+    file = directory / filename
+    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(file, data)
     hashes[filename]=digest(data)
 
 
 def _version():
     sources=[p for p in HERE.glob("*.py")]+[HERE.parent/k for k in
-             ("measure.py","_syntax.py","structure.py","sentence_roles.py","visual_search.py",
+             ("measure.py","structure.py","sentence_roles.py","visual_search.py",
               "visual_steps.py","files.py","writing.py","writing_feedback.py","relations.py")]
+    sources.extend(HERE.parents[1] / name for name in
+                   ("_typst_syntax.py", "_typst_syntax_worker.py", "_storage.py", "_pdf.py", "_reader_preferences.py"))
     return {"runner":__version__,"extractor":"corpus-v1",
             "code_sha256":preserved_code(digest([(p.name,digest(read(p))) for p in sorted(sources)]))}
 
@@ -109,7 +98,7 @@ def _file(root,entry,syntax,stamp):
     if tree.issues():
         entry.update(status="syntax_error",issues=tree.issues())
         return None
-    graph=Graph(entry,tree).extract(syntax)
+    graph=Graph(entry,tree).extract()
     entry.update(status="processed")
     return graph
 

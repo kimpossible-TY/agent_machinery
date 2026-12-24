@@ -8,7 +8,8 @@ from ... import __version__
 from .. import corpus
 from ..corpus.splits import SPLITS
 from ..corpus.syntax import local_file
-from ..corpus.verify import require, verify
+from ..._storage import require
+from ..corpus.verify import verify
 from ..files import decode, digest, read
 from . import masked, rendered, source
 from .metrics import distribution

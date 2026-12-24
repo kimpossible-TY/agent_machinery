@@ -5,7 +5,7 @@ from itertools import product
 from math import exp, fsum, log, log1p, sqrt
 from random import Random
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..paths.events import LEVELS
 

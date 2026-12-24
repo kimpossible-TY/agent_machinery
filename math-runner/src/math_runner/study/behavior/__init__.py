@@ -10,9 +10,11 @@ from .. import corpus
 from .._compat import preserved_code
 from .._publish import publish_new
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest, read
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, publish_bytes, write
+
+from ..receipt_transport import reader_transport
 
 COMMANDS={
     "relation-compare":"Compare reviewed, evidence-bound goal relations between two presentations.",
@@ -54,16 +56,17 @@ CORE_015 = "6f69cef929baa38e7e325df4f3e123dd3cc4132cd21b96e4111a642ea6b54a2a"
 
 def _code(ignore=()):
     files=sorted([*HERE.glob("*.py"),HERE/"reader.html",HERE.parent/"search/metrics.py",
-                  HERE.parent/"numeric.py",HERE.parent/"files.py"])
-    return digest([(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files if p.name not in ignore])
+                  HERE.parent/"numeric.py",HERE.parent/"files.py",HERE.parent/"receipt_transport.py"])
+    members = [(str(p.relative_to(HERE.parent)), digest(read(p))) for p in files if p.name not in ignore]
+    return preserved_code(digest(members))
 
 
 def protocol():
-    return {"runner":__version__,"code":preserved_code(_code()),
+    return {"runner":__version__,"code":_code(),
             "format":PLAN,"scope":"one_reader","theme":"one_per_session","network":"loopback_or_tailnet_iphone"}
 
 
-def reader_page(plan):
+def reader_page(plan, *, legacy=False):
     from .observations import FORMAT
     clean={"fingerprint":plan["fingerprint"],"response":FORMAT,
            "max_events":plan["limits"]["max_events"],
@@ -72,7 +75,7 @@ def reader_page(plan):
     js=json.dumps(clean,ensure_ascii=True,allow_nan=False,separators=(",",":")).replace("<","\\u003c")
     template=local_file(HERE,"reader.html").decode()
     require(template.count("/*READER*/")==1,"Reader template changed")
-    return template.replace("/*READER*/",js).encode()
+    return reader_transport(template, "receipt", legacy=legacy).replace("/*READER*/",js).encode()
 
 
 def materialize(seed,form,*,previous=False):
@@ -91,8 +94,10 @@ def restore(folder,expected):
     plan=decode(local_file(folder,"plan.json",8<<20))
     require(plan["fingerprint"]==expected,"Wrong plan or reader build")
     new,reader=materialize(plan["seed"],plan["form"],previous=plan["protocol"]["runner"]=="0.15.0")
-    require(new["fingerprint"]==expected and _bytes(new)==_bytes(plan)
-            and local_file(folder,"reader.html")==reader, "Modified tasks, order, scores or reader")
+    saved = local_file(folder, "reader.html")
+    require(new["fingerprint"]==expected and json_bytes(new)==json_bytes(plan)
+            and (saved == reader or saved == reader_page(plan, legacy=True)),
+            "Modified tasks, order, scores or reader")
     return plan,reader
 
 
@@ -112,12 +117,12 @@ def _command(args):
         plan,reader=materialize(args.seed,args.form)
         if args.replay:
             again,html=materialize(args.seed,args.form)
-            require(_bytes(again)==_bytes(plan) and html==reader,"Planning replay differs")
+            require(json_bytes(again)==json_bytes(plan) and html==reader,"Planning replay differs")
         dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         with TemporaryDirectory(dir=dest.parent,prefix=".reader-") as temp:
             scratch=Path(temp)
-            _write(scratch/"plan.json",_bytes(plan))
-            _write(scratch/"reader.html",reader)
+            write(scratch/"plan.json",json_bytes(plan))
+            write(scratch/"reader.html",reader)
             require(plan["protocol"]==protocol() and not dest.exists(),"Plan changed during publication")
             publish_new(scratch,dest,"Plan changed during publication")
         return {"status":"frozen","run_sha256":plan["fingerprint"],"reader_sha256":digest(reader),
@@ -139,7 +144,7 @@ def _command(args):
                  "time_excluded_rows":sum(not r["time_eligible"] for r in report["trace"])}
     sig=digest(report)
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(dest,_bytes({**report,"fingerprint":sig}))
+    publish_bytes(dest,json_bytes({**report,"fingerprint":sig}))
     return {**summary,"fingerprint":sig,**design.STATUS}
 
 

@@ -10,7 +10,7 @@ from math import fsum, log
 from statistics import fmean
 
 from . import STATUS
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 
 POLICY = {"min_families":8,"min_transitions":64,"min_train_families":7,"min_train_steps":48,

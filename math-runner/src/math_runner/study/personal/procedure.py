@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from ... import __version__
-from ..corpus.verify import require
+from .._compat import preserved_code
+from ..._storage import require
 from ..files import digest, read
 from . import forecast, posterior, records, scoring
 
@@ -24,7 +25,7 @@ def protocol():
         "writing","structure","structure_model","role_model","sentence_roles","discrimination",
         "preference","bayes","numeric","events","event_scores","files","direct"))]
     code = digest([(str(p.relative_to(here.parent)),digest(read(p))) for p in sorted(modules)])
-    return {"version":__version__, "code":code, "numpy":np.__version__, "contexts":list(records.CONTEXTS),
+    return {"version":__version__, "code":preserved_code(code), "numpy":np.__version__, "contexts":list(records.CONTEXTS),
             "terms":list(records.RELATIVE),"individual_terms":list(records.ADOPTION),
             "outcomes":list(records.OUTCOMES), "seed":posterior.SEED, "chains":posterior.CHAINS,
             "draws":posterior.DRAWS, "warmup":posterior.WARMUP, "global_sd":posterior.GLOBAL_SCALE,

@@ -7,7 +7,7 @@ HOME = Path(__file__).resolve().parent
 sys.path.insert(0,str(HOME.parents[1]/"src"))
 from math_runner.study.active import local
 from math_runner.study.paths import article
-from math_runner.study.learning import _write, _bytes
+from math_runner._publish import json_bytes, publish_bytes
 from math_runner.study.corpus import _directory
 
 
@@ -120,4 +120,4 @@ if __name__=="__main__":
     spec = pool()
     local.validate_pool(spec)
     dest.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
-    _write(dest,_bytes(spec))
+    publish_bytes(dest,json_bytes(spec))

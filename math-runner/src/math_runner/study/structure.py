@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections import Counter
 import re
 
-from ..reader_policy import POLICY
+from .._reader_preferences import POLICY
 from .files import digest
 from .relations import BOUND, ROLES, declarations
 from .writing_feedback import _AFTER, _BEFORE, _OBJECT, _OPERATIONS, _SCENARIO

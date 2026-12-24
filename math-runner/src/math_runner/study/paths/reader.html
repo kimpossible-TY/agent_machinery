@@ -134,8 +134,7 @@ const plan=/*PLAN*/, L=plan.limits;
 const $=id=>document.getElementById(id);
 const note=document.querySelector('article');
 const parts=[...note.querySelectorAll('section[data-block]')];
-const phone=location.protocol==='http:'&&/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(location.hostname);
-const local=(phone||location.hostname==='127.0.0.1')&&location.protocol==='http:'&&!!location.port&&/^\/[a-zA-Z0-9_-]{32}$/.test(location.pathname);
+/*RECEIPT_ROUTE*/
 const rehearsal=navigator.webdriver===true||location.hash==='#rehearsal';
 const now=()=>Math.round(performance.now());
 const inactive=new Set(['away','gap','suspended','scale','reflow','outside']);
@@ -352,11 +351,9 @@ $('save').onclick=async()=>{
   busy=true;
   for(const b of $('end').querySelectorAll('button'))b.disabled=true;
   $('message').textContent='저장 중…';
-  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),10000);
+  /*RECEIPT_TIMER*/
   try{
-    const reply=await fetch(location.pathname,{method:'POST',body:payload,credentials:'omit',
-      cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json'},
-      signal:controller.signal});
+    /*RECEIPT_POST*/
     if(!reply.ok||(await reply.json()).status!=='saved')throw new Error();
     mode='done';record=null;pending=null;encodedLayouts=[];
     clearBackup();

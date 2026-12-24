@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from math import fsum, isfinite, log
 
-from ..corpus.verify import require
+from ..._storage import require
 from .forecast import MODEL, conditional
 from .records import ANSWERS, OUTCOMES
 

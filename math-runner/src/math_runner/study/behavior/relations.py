@@ -5,7 +5,7 @@ from collections import Counter
 import re
 import unicodedata
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 
 FORMAT = "math-explicit-relations-v1"

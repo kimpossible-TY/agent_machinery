@@ -9,17 +9,13 @@ import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from ..._storage import require
 from ..files import decode,digest,read
 from . import FORMAT, META, build
 from .bindings import resolve_references
 from .render import THEMES, catalog, views
 from .splits import SPLITS
 from .syntax import Tree,local_file,manifest
-
-
-def require(ok,reason):
-    if not ok:
-        raise ValueError(reason)
 
 
 def _span(loc,data,starts):

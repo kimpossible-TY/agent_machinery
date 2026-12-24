@@ -85,8 +85,7 @@ summary{cursor:pointer;color:var(--accent);font-weight:600}
 const plan=/*READER*/;
 const $=id=>document.getElementById(id);
 const card=$('card'),count=$('counter'),foot=$('foot');
-const phone=location.protocol==='http:'&&/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(location.hostname);
-const local=(phone||location.hostname==='127.0.0.1')&&location.protocol==='http:'&&!!location.port&&/^\/[a-zA-Z0-9_-]{32}$/.test(location.pathname);
+/*RECEIPT_ROUTE*/
 const rehearsal=navigator.webdriver===true||location.hash==='#rehearsal';
 let session,active=null,token=0,step=0,frame,receipt=null;
 const dark=window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -267,9 +266,9 @@ function finish(closed){
   };
   if(local)$('save').onclick=async()=>{
     $('save').disabled=true;$('effort').disabled=true;$('wait').textContent='기록 확인 중…';
+    /*RECEIPT_TIMER*/
     try{
-      const reply=await fetch(location.pathname,{method:'POST',body:receipt,credentials:'omit',
-                       cache:'no-store',headers:{'Content-Type':'application/json'}});
+      /*RECEIPT_POST*/
       if(!reply.ok)throw Error();
       const ack=await reply.json();
       if(ack.status!=='saved'||ack.exposed!==session.rows.length)throw Error();
@@ -279,7 +278,7 @@ function finish(closed){
     }catch{
       $('wait').textContent='저장을 확인하지 못했어요. 아래에서 기록을 복사해 주세요.';
       $('export').open=true;$('save').disabled=false;$('effort').disabled=false;
-    }
+    }finally{clearTimeout(timeout)}
   };
 }
 start();

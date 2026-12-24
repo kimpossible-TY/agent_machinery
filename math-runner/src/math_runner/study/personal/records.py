@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import re
 
 from .. import role_model, structure_model
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..numeric import spectrum
 from ..writing import label, sha

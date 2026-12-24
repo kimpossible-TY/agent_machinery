@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from math_runner import reader_policy
+from math_runner import _pdf, reader_policy
 from math_runner.cli import main
 from math_runner.config import MathRunnerConfig
 from math_runner.study import measure, visual_search as vs, visual_trials as vt
@@ -173,7 +173,7 @@ class GeometryTests(unittest.TestCase):
     def test_pdf_parser_rejects_nonfinite_geometry(self):
         for xml in (b'<page width="nan" height="1"/>',
                     b'<page width="2" height="1"><word xMin="2" xMax="0" yMin="0" yMax="1"/></page>'):
-            with patch.object(measure,"_run",return_value=b"<root>"+xml+b"</root>"),self.assertRaises(ValueError):
+            with patch.object(_pdf,"run",return_value=b"<root>"+xml+b"</root>"),self.assertRaises(ValueError):
                 measure.pdf_document(b"%PDF-1.4")
 
 

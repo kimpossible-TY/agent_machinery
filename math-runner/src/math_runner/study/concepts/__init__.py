@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from .. import corpus
-from .._publish import publish_new
+from .._publish import publish_indexed
 from ..corpus.syntax import local_file
-from ..corpus.verify import require, verify
+from ..._storage import require
+from ..corpus.verify import verify
 from ..files import decode, digest
-from ..learning import _bytes, _write
+from ..._publish import json_bytes
 
 COMMANDS = {
     "concept-fit": "Fit and independently replay a source-backed concept bottleneck.",
@@ -48,19 +48,8 @@ def register(cmd, name):
 
 def _commit(path, reports, fp, plan):
     require(set(reports) == FILES, "Incomplete concept run")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent, prefix=".concepts-") as temp:
-        hashes = {}
-        for name, item in reports.items():
-            raw = _bytes(item)
-            _write(Path(temp)/name, raw)
-            hashes[name] = digest(raw)
-        base = {"format": FORMAT, "artifacts": hashes, "corpus": fp, "protocol": plan}
-        stamp = digest(base)
-        _write(Path(temp)/"index.json", _bytes({**base, "fingerprint": stamp}))
-        require(not path.exists() and not path.is_symlink(), "Choose a new run")
-        publish_new(Path(temp), path, "Choose a new run")
-    return stamp
+    return publish_indexed(path, reports, {"format": FORMAT, "corpus": fp, "protocol": plan},
+                           "Choose a new run")
 
 
 def restore(path, expected):
@@ -106,7 +95,7 @@ def _run(args, config):
     files = study.fit(dataset, fp)
     if args.replay:
         again = study.fit(dataset, fp)
-        require(all(_bytes(v) == _bytes(again[k]) for k, v in files.items()), "Concept replay differed")
+        require(all(json_bytes(v) == json_bytes(again[k]) for k, v in files.items()), "Concept replay differed")
     require(plan == files["checkpoint.json"]["protocol"] == study.protocol(), "Changed code during fitting")
     stamp = _commit(run, files, fp, plan)
     profile = files["training.json"]

@@ -14,6 +14,7 @@ from typing import Any
 
 from . import __version__
 from . import reader_policy
+from ._book_render import standalone_book
 from .config import MathRunnerConfig
 from .typst_scope import ResolvedScope, extract_structure, infer_repo_root, resolve_scope
 from .workspace_guard import sha256_file
@@ -2284,7 +2285,6 @@ def run_gate(
                 main = repo_root / "main.typ"
                 if replace_in_repo is not None or (main.exists() and logical_target != main):
                     raise GateInputError("Use the existing project's two-theme gate")
-                from .personalize.render import standalone_book
                 project = standalone_book()
             with project as (layout_root, mounted):
                 s4_summary, s4_defects, output_pdfs, s4_api = run_stage4_document_check(

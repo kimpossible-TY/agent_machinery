@@ -4,9 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import corpus, paths
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, publish_bytes
 from . import local, model, plans, proofs, trials
 
 COMMANDS = {
@@ -68,7 +68,7 @@ def _command(args):
         plan,files = plans.build(spec,args.evidence,**options)
         if args.replay:
             p,f = plans.build(spec,args.evidence,**options)
-            require(_bytes(p)==_bytes(plan) and f==files,"Generation replay differs")
+            require(json_bytes(p)==json_bytes(plan) and f==files,"Generation replay differs")
         plans.publish(dest,files)
         return {"status":"frozen","run_sha256":plan["fingerprint"],"replayed":args.replay,
                 "families":len(plan["documents"]),"cards":sum(1 for _ in plans.cards(plan)),
@@ -106,10 +106,10 @@ def _command(args):
         out = {"update_sha256":data["fingerprint"],"complete_topics":data["complete_topics"],
                "origin":data["settings"]["origin"],"remaining_seconds":data["remaining_seconds"],
                "axes_used":data["state"]["history"][-1]["axes_used"]}
-    raw = _bytes(data)
+    raw = json_bytes(data)
     require(len(raw)<=64<<20,"Study output too large")
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(dest,raw)
+    publish_bytes(dest,raw)
     return {"status":data["status"],"sha256":digest(raw),**out}
 
 

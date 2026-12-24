@@ -8,7 +8,7 @@ from math_runner.personalize import scores
 from math_runner.study.active import model, plans
 from math_runner.study.corpus.verify import require
 from math_runner.study.files import digest
-from math_runner.study.learning import _bytes, _write
+from math_runner._publish import json_bytes, publish_bytes
 
 
 def simulation(tag):
@@ -61,7 +61,7 @@ if __name__ == "__main__":
     report = simulation(args.tag)
     out = folder(args.tag + "-sensitivity.json")
     if args.replay:
-        require(_bytes(load(out)) == _bytes(report), "Changed synthetic result")
+        require(json_bytes(load(out)) == json_bytes(report), "Changed synthetic result")
     else:
-        _write(out, _bytes(report))
+        publish_bytes(out, json_bytes(report))
     print(report["totals"])

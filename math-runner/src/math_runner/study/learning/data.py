@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest
 from .examples import Hole, MASK, Origin, Pool, Record, View, word
 

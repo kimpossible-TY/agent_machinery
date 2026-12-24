@@ -11,7 +11,7 @@ from math_runner.study.active import local, model, plans, trials
 from math_runner.study.corpus import _directory
 from math_runner.study.corpus.verify import require
 from math_runner.study.files import decode, digest, read
-from math_runner.study.learning import _write, _bytes
+from math_runner._publish import json_bytes, publish_bytes
 
 
 def pool():
@@ -88,5 +88,5 @@ if __name__ == "__main__":
     if args.mode == "replay":
         require(result == decode(read(dest)), "Outcomes changed")
     else:
-        _write(dest, _bytes(result))
+        publish_bytes(dest, json_bytes(result))
     print(digest(result))

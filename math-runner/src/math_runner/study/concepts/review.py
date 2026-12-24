@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..learning.examples import View, word
 from . import assess, bottleneck, study

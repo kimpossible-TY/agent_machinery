@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import sys
@@ -84,10 +85,33 @@ def rename_exclusive(src, dest, *, src_dir_fd=None, dst_dir_fd=None):
 
 
 @contextmanager
-def publish_file(dest, *, encoding=None):
+def publish_file(dest, *, encoding=None, before_publish=None):
     """Stream into a private file and expose it only when complete."""
     with TemporaryDirectory(dir=dest.parent, prefix=".publish-") as tmp:
         stage = Path(tmp) / "artifact"
         with _new_file(stage, encoding=encoding) as fh:
             yield fh
+        if before_publish is not None:
+            before_publish()
         rename_exclusive(stage, dest)
+
+
+def json_bytes(value, *, indent=None):
+    """Serialize immutable JSON artifacts with the established canonical encoding."""
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                       separators=(",", ":"), indent=indent) + "\n").encode()
+
+
+def publish_bytes(dest, data, *, before_publish=None):
+    with publish_file(dest, before_publish=before_publish) as stream:
+        stream.write(data)
+
+
+def publish_directory(stage, dest):
+    """Publish a private staging tree whose files were written with write()."""
+    def fail(exc):
+        raise exc
+
+    for directory, _, _ in os.walk(stage, topdown=False, onerror=fail):
+        sync_directory(directory)
+    rename_exclusive(stage, dest)

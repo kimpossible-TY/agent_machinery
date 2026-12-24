@@ -25,6 +25,7 @@ from math_agent_linter.engine import (
     RenderedArtifact,
     evaluate_document,
     extract_chapter_flow,
+    extract_section_heading,
     render_section_excerpt,
     render_typst_document,
 )
@@ -60,7 +61,8 @@ def _infer_book_repo_root(
     target_path: Path, *, content_path: Path | None = None
 ) -> Path | None:
     """Infer enclosing Typst book root (`main.typ`) from the logical manuscript path."""
-    logical = target_path.parent.resolve() / target_path.name
+    logical = (target_path.resolve() if content_path is None else
+               target_path.parent.resolve() / target_path.name)
     source = Path(content_path) if content_path is not None else logical
     try:
         target_src = source.read_text(encoding="utf-8")
@@ -597,6 +599,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Emit structured JSON output.",
     )
 
+    heading = subparsers.add_parser(
+        "excerpt-heading", help="Check whether a Typst source has an excerpt heading."
+    )
+    heading.add_argument("file", help="Path to target .typ file.")
+
     # First-class fork-compile-slice PDF excerpt command
     exc = subparsers.add_parser(
         "render-excerpt",
@@ -875,6 +882,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: target file not found: {target_path}", file=sys.stderr)
         return 2
 
+    if args.command == "excerpt-heading":
+        try:
+            extract_section_heading(target_path)
+        except (RenderError, OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
     repo_root = Path(args.repo_root) if args.repo_root else None
     mode = args.command  # "section-check", "document-check", or "render-excerpt"
 
@@ -1044,16 +1059,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_multimodal = False
         rendered = None
     else:
-        if args.replace_in_repo is not None and repo_root is None:
+        if args.replace_in_repo is not None and repo_root is None and args.render_root is None:
             print(
-                "Error: --replace-in-repo requires --repo-root to be specified.",
+                "Error: --replace-in-repo requires --render-root or --repo-root.",
                 file=sys.stderr,
             )
             return 2
 
-        logical_path = logical_target if logical_target is not None else target_path
+        logical_path = logical_target if logical_target is not None else target_path.resolve()
         if repo_root is None:
-            repo_root = _infer_book_repo_root(logical_path, content_path=target_path)
+            repo_root = _infer_book_repo_root(
+                logical_path, content_path=target_path if logical_target is not None else None,
+            )
 
         try:
             parse_kw = {

@@ -6,9 +6,7 @@ from pathlib import Path
 
 from .. import __version__
 from ..study.active import model, plans
-from ..study.corpus.syntax import local_file
-from ..study.corpus.verify import require
-from ..study.files import digest, read
+from .._storage import digest, local_file, read, require
 from . import render, scores, source, storage
 
 PLAN = "math-personalize-plan-v1"
@@ -45,7 +43,7 @@ def _derive(config, binding, spec, observations, project):
     require(storage.json_bytes(fresh) == storage.json_bytes(binding), "Manuscript, mode, draft or scope changed")
     require(type(project) is bool, "Invalid preview type")
     if not project:
-        render.require_standalone_heading(raw)
+        render.require_standalone_heading(config, raw)
     syntax = Path(config.typst_lint_bin).resolve().parent
     entrypoint = _entrypoint(binding, project)
     dossier, cards = source.generate(raw, syntax, scope, spec)

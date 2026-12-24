@@ -18,8 +18,7 @@ import time
 
 from .. import gate, store
 from .._publish import open_directory
-from ..study.corpus.verify import require
-from ..study.files import decode, digest, read
+from .._storage import decode, digest, read, require
 from ..typst_scope import infer_repo_root, resolve_scope
 from . import bundle, render, scope_args, source, storage
 from .storage import rename_exclusive as _rename_exclusive
@@ -521,7 +520,7 @@ def _final(config, run, info, paths, lease):
                            compile_mode="book" if mounted is not None else ctx["compile_mode"],
                            check_compile=True, dry_run=False,
                            reports_dir=reports, standalone_themes=not info["project_render"],
-                           no_cache=True, verify_book_input=mounted is not None)
+                           no_cache=True, verify_book_input=True)
     info["gate_stage"] = result.get("failed_stage") or "verification"
     info["final_pdfs"] = _check_gate(result, info, pdfs, snapshot)
     bundle.recheck_inputs(info["path"], info["decision_sha256"])

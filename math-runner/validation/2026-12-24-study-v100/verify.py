@@ -15,7 +15,7 @@ from math_runner.study.active import plans
 from math_runner.study.corpus import _directory
 from math_runner.study.corpus.verify import require
 from math_runner.study.files import decode, digest, read
-from math_runner.study.learning import _write, _bytes
+from math_runner._publish import json_bytes, publish_bytes
 
 STATE = HERE / "state"
 PRIOR = HERE.parent / "2026-12-24-study-v017" / "state"
@@ -57,10 +57,10 @@ def prepare(tag, phase):
         sample, spec = manuscript(family)
         project = family == "optical-phase"
         if project:
-            _write(work/"main.typ", BOOK)
+            publish_bytes(work/"main.typ", BOOK)
         target = work/"chapter.typ"
         draft = work/"draft.typ" if case["draft"] else None
-        _write(draft or target, sample)
+        publish_bytes(draft or target, sample)
         section = case["scope"] == "section"
         scope = scope_args(None, None if section else "S01", section)
         dest = folder(name)
@@ -68,7 +68,7 @@ def prepare(tag, phase):
         require(set(result["compiled_both"]) == {"original", *source.OPS}, "Inspect the previews for " + family)
         results[family] = result["plan_sha256"]
         require(read(draft or target) == sample and target.exists() != bool(draft), "Source mutation")
-    _write(folder(tag + "-pins.json"), _bytes({"phase": phase, "pins": results}))
+    publish_bytes(folder(tag + "-pins.json"), json_bytes({"phase": phase, "pins": results}))
     return results
 
 
@@ -163,17 +163,17 @@ if __name__ == "__main__":
         print(prepare(tag, opt.phase))
     elif opt.mode == "inspect":
         result = inspect(tag, opt.rerender, True)
-        _write(folder(tag + "-offline.json"), _bytes(result))
+        publish_bytes(folder(tag + "-offline.json"), json_bytes(result))
         print(result["fingerprint"])
     elif opt.mode == "decide":
         result = decisions(tag, True)
-        _write(folder(tag + "-choices.json"), _bytes(result))
+        publish_bytes(folder(tag + "-choices.json"), json_bytes(result))
         print(result["fingerprint"])
     else:
         actual = inspect(tag, opt.rerender, True)
         require(load(folder(tag + "-offline.json")) == actual, "Changed comparison")
         summary = decisions(tag, False)
         require(load(folder(tag + "-choices.json")) == summary, "Changed decision")
-        print(_bytes(dict(topics=summary["kept"], previews=actual["themes"],
+        print(json_bytes(dict(topics=summary["kept"], previews=actual["themes"],
                           gates=actual["gate_runs"], semantic_calls=0, replayed=True,
                           choices=summary["fingerprint"])).decode())

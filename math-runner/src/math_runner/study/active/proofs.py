@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 
 from .. import corpus, paths
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest, read
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, write
 from . import local, plans
 
 THEMES = ("light","dark")
@@ -79,7 +79,7 @@ def _compile(source,theme,folder):
     temp = folder/"snippet.typ"
     dest = folder/(theme+".pdf")
     if not temp.exists():
-        _write(temp,source)
+        write(temp,source)
     try:
         proc = run(["typst","compile","--root",str(folder),"--creation-timestamp","1735689600",
                     "--input","theme="+theme,"--diagnostic-format","short",str(temp),str(dest)],
@@ -112,8 +112,8 @@ def compile_all(run_dir,plan,dest):
         rows[k] = {"reader":card["html_sha256"],"source":card["typ_sha256"],"themes":outputs}
     data = plans.seal({"format":"math-local-proof-v1","run":plans.pin(dest,run_dir),
                        "plan":plan["fingerprint"],"cards":rows})
-    files["proof.json"] = _bytes(data)
-    files["review-template.json"] = _bytes({"format":"math-local-review-v1","proofs":dest.name,
+    files["proof.json"] = json_bytes(data)
+    files["review-template.json"] = json_bytes({"format":"math-local-review-v1","proofs":dest.name,
           "proof_sha256":data["fingerprint"],"checks":{
               k:{"proof":digest(v),"note":"","results":dict.fromkeys(CHECKS)} for k,v in rows.items()}})
     plans.publish(dest,files)

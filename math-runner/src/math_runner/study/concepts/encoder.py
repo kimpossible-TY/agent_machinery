@@ -6,7 +6,7 @@ from math import log1p
 
 import numpy as np
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..learning import network
 from ..learning.examples import View
 from ..learning.graph import Graph, dice

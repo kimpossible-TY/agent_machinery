@@ -1,15 +1,14 @@
 """Optional local learning commands, loaded separately from ordinary writing and gates."""
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
+from ..._publish import json_bytes, publish_bytes
 from .. import corpus
-from .._publish import publish_new
+from .._publish import publish_indexed
 from ..corpus.syntax import local_file
-from ..corpus.verify import require, verify
+from ..._storage import require
+from ..corpus.verify import verify
 from ..files import decode, digest
 
 COMMANDS = {
@@ -32,30 +31,11 @@ def register(cmd, name):
         cmd.add_argument("--expect-run-sha256", required=True, help="Require this frozen training fingerprint.")
 
 
-def _bytes(value):
-    return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))+"\n").encode()
-
-
-def _write(path, data):
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as file:
-        file.write(data)
-
-
 def _commit(dest, reports, fingerprint, protocol):
     require(set(reports) == FILES, "Missing study file")
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=dest.parent, prefix=".learning-") as scratch:
-        files = {}
-        for name, item in reports.items():
-            raw = _bytes(item)
-            _write(Path(scratch)/name, raw)
-            files[name] = digest(raw)
-        index = {"format": FORMAT, "artifacts": files, "corpus": fingerprint, "protocol": protocol}
-        stamp = digest(index)
-        _write(Path(scratch)/"index.json", _bytes({**index, "fingerprint": stamp}))
-        require(not dest.exists() and not dest.is_symlink(), "Choose a fresh graph run")
-        publish_new(Path(scratch), dest, "Choose a fresh graph run")
-    return stamp
+    return publish_indexed(dest, reports,
+                           {"format": FORMAT, "corpus": fingerprint, "protocol": protocol},
+                           "Choose a fresh graph run")
 
 
 def _restore(folder, fingerprint, protocol, expected):
@@ -96,7 +76,7 @@ def command(args, config):
             reports = study.fit(dataset, fp)
             if args.replay:
                 again = study.fit(dataset, fp)
-                require(all(_bytes(v) == _bytes(again[k]) for k, v in reports.items()),
+                require(all(json_bytes(v) == json_bytes(again[k]) for k, v in reports.items()),
                         "Independent training runs differ")
             require(plan == study.protocol() == reports["checkpoint.json"]["protocol"],
                     "Study code changed while fitting")
@@ -110,7 +90,7 @@ def command(args, config):
         report = {"format": "math-graph-test-v1", "run_sha256": stamp, "corpus": fp,
                   "training_updates": 0, **study.META, **result}
         fp_out = digest(report)
-        _write(output, _bytes({**report, "fingerprint": fp_out}))
+        publish_bytes(output, json_bytes({**report, "fingerprint": fp_out}))
         return {"status": "evaluated", "fingerprint": fp_out, "run_sha256": stamp, **study.META,
                 "training_updates": 0, "test": study.compact(result)}
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:

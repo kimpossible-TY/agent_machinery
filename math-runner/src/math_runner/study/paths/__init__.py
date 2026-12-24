@@ -8,15 +8,18 @@ from tempfile import TemporaryDirectory
 
 from ... import __version__
 from .. import corpus
+from .._compat import preserved_code
 from .._publish import publish_new
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest, read
-from ..learning import _bytes, _write
+from ..receipt_transport import reader_transport
+from ..._publish import json_bytes, publish_bytes, write
 
 HERE = Path(__file__).resolve().parent
 PLAN = "math-natural-plan-v1"
 MANIFEST = "math-natural-batch-v1"
+
 COMMANDS = {
     "path-plan": "Freeze an uninterrupted, task-free reading page and its document graph.",
     "path-collect": "Accept one consented viewport record locally or from your own Tailnet iPhone.",
@@ -57,12 +60,14 @@ BALANCED_CODE = "f6069bf6f540e7321239f75594db2054319818ee54b510433cf60705572f76f
 
 def protocol(*,pilot=False):
     files = sorted([*HERE.glob("*.py"),HERE/"reader.html",HERE.parent/"behavior/collector.py",
-                    HERE.parent/"files.py"])
+                    HERE.parent/"files.py",HERE.parent/"receipt_transport.py"])
     members = [(str(p.relative_to(HERE.parent)),digest(read(p))) for p in files]
     scope = {"mode":"natural_reading", "network":"one_explicit_receipt","identification":"no_personal_id"}
     # The deadline fix only changes transport. These two known builds produce
     # the same sealed v0.16 pages and use the same evidence and scoring rules.
-    legacy_core = digest([r for r in members if r[0]!="paths/__init__.py"]) in (PILOT_CORE, DEADLINE_CORE)
+    legacy_core = preserved_code(digest([r for r in members if r[0]!="paths/__init__.py"])) in (
+        PILOT_CORE, DEADLINE_CORE,
+    )
     if pilot:
         require(legacy_core,"Pilot scoring, display template or collection code changed")
         return {"runner":"0.16.0","code":PILOT_CODE,**scope}
@@ -92,7 +97,7 @@ def materialize(source=None,*,pilot=False):
     settings = {"fingerprint":plan["fingerprint"],"format":events.FORMAT,
                 "limits":plan["limits"], "dependencies":graph["dependencies"]}
     data = json.dumps(settings,ensure_ascii=True,separators=(",",":")).replace("<","\\u003c")
-    template = local_file(HERE,"reader.html").decode()
+    template = reader_transport(local_file(HERE,"reader.html").decode(), "payload")
     require(all(template.count(t)==1 for t in ("/*PLAN*/","<!--NOTE-->")), "Broken template")
     markup = article.render(book)
     if not pilot:
@@ -109,7 +114,7 @@ def restore(run,pin):
     require(plan["format"]==PLAN and plan["fingerprint"]==pin and plan["protocol"]==protocol(pilot=pilot),
             "Incorrect or stale reader pin")
     expected,html = materialize(plan["article"],pilot=pilot)
-    require(_bytes(plan)==_bytes(expected) and local_file(run,"reader.html",2<<20)==html,
+    require(json_bytes(plan)==json_bytes(expected) and local_file(run,"reader.html",2<<20)==html,
             "Changed article, graph, policy or display")
     return plan,html
 
@@ -123,8 +128,8 @@ def _publish(plan,html,target):
     target.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
     with TemporaryDirectory(dir=target.parent,prefix=".article-") as tmp:
         stage = Path(tmp)
-        _write(stage/"plan.json",_bytes(plan))
-        _write(stage/"reader.html",html)
+        write(stage/"plan.json",json_bytes(plan))
+        write(stage/"reader.html",html)
         pilot = plan["protocol"]["code"]==PILOT_CODE
         require(not target.exists() and not target.is_symlink() and plan["protocol"]==protocol(pilot=pilot),
                 "Destination or code changed")
@@ -170,7 +175,7 @@ def _command(args):
         plan,html = materialize(source)
         if args.replay:
             p,h = materialize(source)
-            require(_bytes(p)==_bytes(plan) and h==html,"Reader reproduction differs")
+            require(json_bytes(p)==json_bytes(plan) and h==html,"Reader reproduction differs")
         _publish(plan,html,dest)
         return {"status":"frozen","run_sha256":plan["fingerprint"],"reader_sha256":digest(html),
                 "blocks":len(plan["article"]["blocks"]),"replayed":args.replay,**STATUS}
@@ -190,7 +195,7 @@ def _command(args):
                    "transitions":len(report["transitions"]),"model":"descriptive_only"}
     sig = digest(report)
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(dest,_bytes({**report,"fingerprint":sig}))
+    publish_bytes(dest,json_bytes({**report,"fingerprint":sig}))
     return {**summary,"origin":report["origin"],"fingerprint":sig,**STATUS}
 
 

@@ -6,7 +6,7 @@ from math import ceil, hypot
 import re
 
 from .files import digest
-from .measure import _run
+from .._subprocess import run
 from .visual_search import FORMAT, META, _center, _overlap
 
 KINDS=("cancel_factors","opposite_terms","zero_term","transpose","distribute","collect","correspond")
@@ -18,7 +18,7 @@ ID=re.compile(r"[\w.-]{1,64}")
 
 
 def _page(data,number):
-    ppm=_run(["pdftoppm","-f",str(number),"-l",str(number),"-singlefile",
+    ppm=run(["pdftoppm","-f",str(number),"-l",str(number),"-singlefile",
               "-scale-to",str(RESOLUTION),"-"],data,"Cannot rasterize this PDF page")
     header=re.match(rb"P6\s+(\d{1,5})\s+(\d{1,5})\s+255\n",ppm)
     if not header:

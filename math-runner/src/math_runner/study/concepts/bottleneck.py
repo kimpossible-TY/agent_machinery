@@ -6,7 +6,7 @@ from math import fsum, isfinite, sqrt
 
 import numpy as np
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..numeric import spectrum
 from .evidence import AXES
 

@@ -5,9 +5,10 @@ from pathlib import Path
 
 from . import concepts, corpus
 from .corpus.syntax import local_file
-from .corpus.verify import require, verify
+from .._storage import require
+from .corpus.verify import verify
 from .files import decode, digest
-from .learning import _bytes, _write
+from .._publish import json_bytes, publish_bytes
 
 PROBE = "math-resolved-probe-v1"
 TEST = "math-resolved-test-v1"
@@ -160,7 +161,7 @@ def _run(args,config):
             basis=report.get("primary","original_blind_report")
         else:
             report=files["validation.json"]
-            source=digest(_bytes(report))
+            source=digest(json_bytes(report))
             basis="source"
             report={"trace":[{**r,**resolve(r["observed"],r["ranker"])} for r in report["trace"]]}
         change=review.edit(report,model,args.case,args.concept,args.values,
@@ -174,7 +175,7 @@ def _run(args,config):
             **result,**study.META,"training_updates":0}
     fingerprint=digest(record)
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(dest,_bytes({**record,"fingerprint":fingerprint}))
+    publish_bytes(dest,json_bytes({**record,"fingerprint":fingerprint}))
     return {**summary, "run_sha256":args.expect_run_sha256,"fingerprint":fingerprint,
             **study.META,"training_updates":0}
 

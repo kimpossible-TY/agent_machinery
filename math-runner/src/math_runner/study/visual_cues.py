@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections import Counter
 import re
 
-from ..reader_policy import GUIDANCE
+from .._reader_preferences import GUIDANCE
 
 # Only unambiguous short syntactic shapes. No interpretation of a user's macros.
 _PRODUCT = re.compile(r"([A-Za-z])\(([A-Za-z])([+-])([A-Za-z])\)=\1\2\3\1\4")

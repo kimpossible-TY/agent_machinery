@@ -20,8 +20,7 @@ from math_runner.personalize import bundle, render, scope_args, scores, source, 
 from math_runner.study import _compat, corpus
 from math_runner.study.active import model, plans
 from math_runner.study.files import decode, digest, read
-from math_runner.study import learning
-from math_runner.study.learning import _bytes
+from math_runner._publish import json_bytes as _bytes
 from math_runner.typst_scope import resolve_scope
 
 TEXT = "= Title\n\n== First\n\n$ A = a_n b $ <premise>\n\n=== Second\n\nBy @premise we obtain\n\n$ C = v a_n b $ <answer>\n"
@@ -44,7 +43,7 @@ def synthetic_visual(pdf):
             "extracted_characters": 360, "out_of_page_words": 0}
 
 
-def synthetic_preview(config, binding, raw, project, parent):
+def synthetic_preview(config, binding, raw, project, parent, *, sheet=False):
     files = {t: b"%PDF-fixture-" + t.encode() + digest(raw).encode() for t in render.THEMES}
     return {t: dict(sha256=digest(data), status="compiled", visual=synthetic_visual(data))
             for t, data in files.items()}, files
@@ -1054,8 +1053,8 @@ class Execution(Example):
         with self.assertRaisesRegex(ValueError, "heading"):
             self.plan()
         self.assertFalse(self.path.exists())
-        render.require_standalone_heading(b"= Title\n\nText\n")
-        render.require_standalone_heading(b"== Title\n\nText\n")
+        render.require_standalone_heading(self.config, b"= Title\n\nText\n")
+        render.require_standalone_heading(self.config, b"== Title\n\nText\n")
 
     def test_preflight_failure_has_no_visible_effect(self):
         self.plan()
@@ -1146,7 +1145,7 @@ class OfflineIntegration(unittest.TestCase):
     def test_private_draft_with_real_compile(self):
         self._integration(False, True, None)
 
-    def test_mounted_section_with_real_compile(self):
+    def test_mounted_second_section_with_real_compile(self):
         self._integration(True, False, "S01")
 
     def test_book_preview_rejects_a_candidate_the_real_entry_never_reads(self):
@@ -1176,6 +1175,12 @@ $ A = w h $ <area>
 The density $r$ is constant. By @area the mass is
 $ M = r w h $
 """
+        if book:
+            content = (b"#let paragraph_tab = h(1em)\n"
+                       b"= Chapter introduction\n\n#paragraph_tab\nLead-in material.\n#pagebreak()\n"
+                       b"== Earlier section\n\n#paragraph_tab\nEarlier material.\n#pagebreak()\n"
+                       + content)
+        offset = 11 if book else 0
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo = root / "manuscript"
@@ -1189,7 +1194,7 @@ $ M = r w h $
                 (repo/"main.typ").write_bytes(render.HEADER + b'#include "chapter.typ"\n')
             scope = scope_args(None, subsection, False)
             cfg = replace(MathRunnerConfig.from_env(state_dir=private, db_path=private/"db"), max_gate_workers=2)
-            spec = dict(family="rectangle", premise=7, at=11, scalar=True, symbol="w")
+            spec = dict(family="rectangle", premise=7 + offset, at=11 + offset, scalar=True, symbol="w")
             dest, review, pick = private/"plan", private/"review.json", private/"choice.json"
             original_command = gate._run_json_command
             calls = []
@@ -1222,13 +1227,13 @@ $ M = r w h $
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], target.name)
                         self.assertEqual(argv[argv.index("--compile-mode")+1], "book")
-                        self.assertIn("--verify-input", argv)
                     else:
                         self.assertEqual(argv[argv.index("--repo-root")+1], str(repo))
                         self.assertEqual(argv[argv.index("--replace-in-repo")+1], "chapter.typ")
                         self.assertIn("--render-root", argv)
                     self.assertEqual(argv[argv.index("--theme")+1], "both")
                     self.assertIn("--no-cache", argv)
+                    self.assertIn("--verify-input", argv)
                     # Use the linter's real book fork and two-theme render. No model here.
                     raw, i = [argv[0], "render-excerpt"], 2
                     while i < len(argv):
@@ -1244,8 +1249,6 @@ $ M = r w h $
                             continue
                         raw.append(argv[i])
                         i += 1
-                    if not book:
-                        raw.append("--verify-input")
                     rc, _, _, err = original_command(raw, **kwargs)
                     self.assertEqual(rc, 0, err)
                 response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
@@ -1274,15 +1277,21 @@ $ M = r w h $
                 self.assertEqual(read(target), selected)
                 self.assertEqual(set(calls), {"check-authoring", "render-excerpt" if book else "compile",
                                               "section-check", "reader-check", "document-check"})
+                if book:
+                    for theme in render.THEMES:
+                        pdf = read(dest / f"bridge-{theme}.pdf")
+                        visible = subprocess.check_output(["pdftotext", "-", "-"], input=pdf).decode()
+                        self.assertIn("Lead-in material.", visible)
+                        self.assertIn("Earlier material.", visible)
+                        self.assertIn("the mass is", visible)
+
                 self.assertEqual(done["verified_gate_sha256"], digest(read(target)))
                 self.assertEqual(len(done["personalization"]["final_pdfs"]), 2)
 
 
 class Proofing(Example):
     def test_artifacts_use_personalization_storage_and_private_modes(self):
-        with (patch.object(corpus, "_directory", side_effect=AssertionError("Corpus path policy")),
-              patch.object(learning, "_write", side_effect=AssertionError("Study write policy")),
-              patch.object(learning, "_bytes", side_effect=AssertionError("Study JSON policy"))):
+        with patch.object(corpus, "_directory", side_effect=AssertionError("Corpus path policy")):
             self.plan()
             self.select()
             self.assertEqual(self.replay()[0]["choice"], "bridge")
@@ -1295,7 +1304,7 @@ class Proofing(Example):
         alias = self.state / "alias.json"
         alias.symlink_to(self.decision)
         for invalid in (self.target, alias):
-            with self.subTest(path=invalid), self.assertRaisesRegex(ValueError, "personalization inputs and outputs"):
+            with self.subTest(path=invalid), self.assertRaisesRegex(ValueError, "inputs and outputs"):
                 bundle.replay(self.config, invalid, self.pin)
         self.decision.write_bytes(b" " * (storage.MAX_JSON + 1))
         with self.assertRaisesRegex(ValueError, "size limit"):
@@ -1371,7 +1380,7 @@ class Proofing(Example):
         self.assertEqual(explained["status"], "explained")
         content = read(dest / "comparison.typ")
         with self.assertRaisesRegex(ValueError, "heading"):
-            render.require_standalone_heading(content)
+            render.require_standalone_heading(self.config, content)
         self.assertTrue(render.distinct(decode(read(dest / "manifest.json"))["previews"]))
         for theme in render.THEMES:
             self.assertTrue(read(dest / (theme + ".pdf")).startswith(b"%PDF-"))
@@ -1488,15 +1497,15 @@ class PDFGeometry(unittest.TestCase):
             with self.subTest(box=bad):
                 self.assertIsNone(self.measure(xml.replace(good, bad)))
 
-    def test_standalone_cover_preview_uses_the_final_excerpt_pages(self):
-        raw = b"#pagebreak()\n\n= Title\n\n$ A = a_n b $\n"
+    def test_standalone_preview_keeps_content_before_the_first_heading(self):
+        raw = b"Introductory formula $ P = 4 $.\n#pagebreak()\n\n= Title\n\n$ A = a_n b $\n"
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cfg = MathRunnerConfig.from_env(state_dir=root, db_path=root/"db")
             reports, outputs = render.compile_pair(cfg, {}, raw, False, root)
         self.assertEqual(set(outputs), set(render.THEMES))
         self.assertTrue(render.distinct(reports))
-        self.assertEqual({r["visual"]["pages"] for r in reports.values()}, {1})
+        self.assertEqual({r["visual"]["pages"] for r in reports.values()}, {2})
 
     def test_color_only_pdf_change_changes_visual_digest(self):
         typst = shutil.which("typst") or "typst"

@@ -7,7 +7,7 @@ import re
 from statistics import median
 from unicodedata import normalize
 
-from ..reader_policy import VISUAL_POLICY
+from .._reader_preferences import VISUAL_POLICY
 from .files import digest
 from .sentence_roles import NAMES
 

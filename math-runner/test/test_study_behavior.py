@@ -8,6 +8,8 @@ from http.client import HTTPConnection
 from io import StringIO
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from socket import create_connection
 from tempfile import TemporaryDirectory
@@ -16,8 +18,9 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
+from math_runner import _publish
 from math_runner.cli import main
-from math_runner.study import behavior, corpus
+from math_runner.study import behavior, corpus, paths
 from math_runner.study.behavior import analysis, bank, collector, design, observations, relations
 from math_runner.study.files import decode, digest, read
 
@@ -148,11 +151,73 @@ class Assignment(unittest.TestCase):
             folder = root / "experiment" / "state" / "issued"
             folder.mkdir(parents=True)
             (folder / "plan.json").write_text(json.dumps(plan, ensure_ascii=True, allow_nan=False))
-            (folder / "reader.html").write_bytes(page)
+            (folder / "reader.html").write_bytes(behavior.reader_page(plan, legacy=True))
             with patch.object(corpus, "VALIDATION", root):
                 restored, html = behavior.restore(folder, plan["fingerprint"])
             self.assertEqual(restored, plan)
             self.assertEqual(html, page)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required to exercise both reader click handlers")
+    def test_receipt_timeout_restores_controls_with_same_request_policy(self):
+        script = """
+const assert = require('node:assert/strict');
+const body = require('node:fs').readFileSync(0, 'utf8');
+const elements = new Map();
+const controls = [{disabled: false}, {disabled: false}];
+const $ = (id) => {
+  if (!elements.has(id)) elements.set(id, {disabled: false});
+  return elements.get(id);
+};
+$('end').querySelectorAll = () => controls;
+const location = {pathname: '/' + 'a'.repeat(32)};
+const local = true, receipt = '{"rows":[]}', record = {rows: []};
+let busy = false, mode = 'end', expire, cleared, sent, fellBack;
+const fallback = () => { fellBack = true; };
+const setTimeout = (callback, ms) => {
+  assert.equal(ms, 10000);
+  expire = callback;
+  return 1;
+};
+const clearTimeout = (timer) => { assert.equal(timer, 1); cleared = true; };
+const fetch = (path, request) => {
+  assert.equal(path, location.pathname);
+  assert.equal(request.method, 'POST');
+  assert.equal(request.body, receipt);
+  assert.equal(request.credentials, 'omit');
+  assert.equal(request.cache, 'no-store');
+  assert.equal(request.redirect, 'error');
+  assert.equal(request.referrerPolicy, 'no-referrer');
+  assert.equal(request.headers['Content-Type'], 'application/json');
+  sent = true;
+  return new Promise((resolve, reject) => {
+    request.signal.addEventListener('abort', () => reject(Error('timed out')));
+    expire();
+  });
+};
+eval(body);
+$('save').onclick().then(() => {
+  assert(sent);
+  assert(cleared);
+  if (process.argv[1] === 'behavior') {
+    assert($('export').open);
+    assert(!$('effort').disabled);
+    assert(!$('save').disabled);
+  } else {
+    assert(fellBack);
+    assert(controls.every(button => !button.disabled));
+  }
+}).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        for name, built in (("behavior", behavior.materialize(1, 2)),
+                            ("paths", paths.materialize())):
+            with self.subTest(reader=name):
+                page = built[1].decode()
+                click = page.rsplit("$('save').onclick=async()=>{", 1)[1]
+                tail = "\n  };" if name == "behavior" else "\n};"
+                code = "$('save').onclick=async()=>{" + click.split(tail, 1)[0] + "\n};"
+                result = subprocess.run(["node", "-e", script, name], input=code,
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_different_seeds_and_bounds(self):
         a,b = design.make(1),design.make(2)
@@ -550,7 +615,7 @@ class LocalCommands(unittest.TestCase):
             def __call__(self):
                 return self.now
 
-        original_write = collector._write
+        original_fsync = _publish.os.fsync
         for stage in ("check", "write"):
             with self.subTest(stage=stage):
                 clock = Clock()
@@ -558,8 +623,8 @@ class LocalCommands(unittest.TestCase):
                 def slow_check(_plan, _session):
                     clock.now = 101.5
                     return 21
-                def slow_write(target, data):
-                    original_write(target, data)
+                def slow_fsync(fd):
+                    original_fsync(fd)
                     clock.now = 101.5
 
                 server = collector.Collector(
@@ -569,7 +634,7 @@ class LocalCommands(unittest.TestCase):
                 server.deadline = 101.0
                 patches = [patch.object(collector, "monotonic", clock)]
                 if stage == "write":
-                    patches.append(patch.object(collector, "_write", slow_write))
+                    patches.append(patch.object(_publish.os, "fsync", slow_fsync))
                 for item in patches:
                     item.start()
                 thread = Thread(target=server.serve_forever, args=(.02,), daemon=True)

@@ -209,9 +209,9 @@ class Graph:
                 return key
         return None
 
-    def discourse(self,syntax):
+    def discourse(self):
         """Keep the stable v0.6/0.8 measurements intact, including their shallower coverage."""
-        old=measure(self.t.raw.decode(),syntax,structure=True)
+        old=measure(self.t.raw.decode(), None, structure=True, tree=self.t)
         graph,roles=old["structure"],old["sentence_roles"]
         self.legacy={"graph_sha256":graph["graph_sha256"],"roles_sha256":roles["roles_sha256"]}
         eq_at={n["span"]["start"]:key for key,n in self.nodes.items() if n["kind"]=="equation"}
@@ -259,11 +259,11 @@ class Graph:
                     self.edge(legacy_sentences[link["from"]],"contains",eq_at[n["evidence"]["start"]])
         self.counts["sentences"]=len(roles["sentences"])
 
-    def extract(self,syntax):
+    def extract(self):
         from .bindings import annotate
         from .operations import detect
         self.build_math()
-        self.discourse(syntax)
+        self.discourse()
         annotate(self)
         detect(self)
         self.connect_spans()

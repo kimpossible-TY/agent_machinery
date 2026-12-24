@@ -5,9 +5,9 @@ from pathlib import Path
 
 from .. import corpus
 from ..corpus.syntax import local_file
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import decode, digest
-from ..learning import _bytes, _write
+from ..._publish import json_bytes, publish_bytes
 
 COMMANDS = {
     "preference-fit":"Fit hierarchical and pooled preference models on independent training/calibration topics.",
@@ -54,7 +54,7 @@ def _command(args):
         bundle=load(args.input)
         result=procedure.train(bundle)
         if args.replay:
-            require(_bytes(result)==_bytes(procedure.train(bundle)),"Independent model replay differed")
+            require(json_bytes(result)==json_bytes(procedure.train(bundle)),"Independent model replay differed")
         summary={"status":"frozen","counts":result["counts"], "calibration":result["calibration_counts"],
                  "independent_replay":args.replay,"test_scored":False,
                  "diagnostics":{k:{n:v[n] for n in ("adequate","ess_min","split_rhat_max","energy_errors_over_100")}
@@ -78,7 +78,7 @@ def _command(args):
     require(version==procedure.protocol(), "Study code changed while running")
     sig=digest(result)
     dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-    _write(dest,_bytes({**result,"fingerprint":sig}))
+    publish_bytes(dest,json_bytes({**result,"fingerprint":sig}))
     if fitting:
         summary["run_sha256"]=sig
     return {**summary,"fingerprint":sig,**procedure.POLICY}

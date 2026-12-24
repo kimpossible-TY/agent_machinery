@@ -6,8 +6,7 @@ from pathlib import Path
 import re
 
 from ..study.active import local, model, trials
-from ..study.corpus.verify import require
-from ..study.files import digest
+from .._storage import digest, require
 from . import storage
 
 

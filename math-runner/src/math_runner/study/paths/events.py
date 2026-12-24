@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from . import STATUS
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 
 FORMAT = "math-natural-intervals-v1"

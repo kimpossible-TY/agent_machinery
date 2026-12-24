@@ -5,7 +5,7 @@ from math import ceil, log
 
 import numpy as np
 
-from ..corpus.verify import require
+from ..._storage import require
 from .records import ADOPTION, CONTEXTS, OUTCOMES, RELATIVE
 
 P = len(RELATIVE)

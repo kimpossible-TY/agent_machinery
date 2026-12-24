@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from random import Random
 
-from ..corpus.verify import require
+from ..._storage import require
 from ..files import digest
 from ..search.metrics import cue_metrics, design
 from . import bank, relations

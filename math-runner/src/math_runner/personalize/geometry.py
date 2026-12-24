@@ -6,10 +6,8 @@ import re
 import subprocess
 from unicodedata import normalize
 
-from ..study.measure import pdf_pages, pdf_word_box
-from ..study.corpus.syntax import local_file
-from ..study.corpus.verify import require
-from ..study.files import digest
+from .._pdf import pdf_pages, pdf_word_box
+from .._storage import digest, local_file, require
 from . import render
 
 MM = 25.4 / 72

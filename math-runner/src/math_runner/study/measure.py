@@ -2,82 +2,16 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from math import isfinite
-from pathlib import Path
 import re
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
 
 from ..typst_scope import parse_line_range
-from .files import decode, digest, read
-
-
-def _run(cmd, data, message):
-    try:
-        p = subprocess.run(cmd, input=data, capture_output=True, timeout=25, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(message) from exc
-    if p.returncode:
-        raise ValueError(message)
-    return p.stdout
-
-
-def pdf_word_box(word):
-    box = tuple(float(word.get(key, "nan")) for key in ("xMin", "yMin", "xMax", "yMax"))
-    x_min, y_min, x_max, y_max = box
-    if not all(isfinite(value) for value in box) or x_min > x_max or y_min > y_max:
-        raise ValueError("Invalid PDF word geometry")
-    return box
-
-
-def pdf_pages(xml):
-    try:
-        root = ET.fromstring(xml)
-    except ET.ParseError as exc:
-        raise ValueError("Invalid PDF box data") from exc
-    pages = root.findall(".//{*}page")
-    if not pages:
-        raise ValueError("PDF has no pages")
-    for page in pages:
-        width, height = float(page.get("width","nan")), float(page.get("height","nan"))
-        if not all(isfinite(d) and d>0 for d in (width,height)):
-            raise ValueError("Invalid PDF page geometry")
-        yield page, width, height
-
-
-def parse_pdf_boxes(xml):
-    """Shared Poppler box validation for every PDF geometry and visual comparison."""
-    pages, layout = [], []
-    for page, width, height in pdf_pages(xml):
-        words = page.findall(".//{*}word")
-        line, outside = [], 0
-        for w in words:
-            a,b,c,d = pdf_word_box(w)
-            outside += int(a < -.5 or b < -.5 or c > width+.5 or d > height+.5)
-            line.append(((a,b,c,d),w.text or ""))
-        layout.append(line)
-        pages.append({"width_pt": width, "height_pt": height, "word_boxes": len(words),
-                      "outside_page": outside})
-    return pages, layout
-
-
-def pdf_document(data):
-    """Use the same bytes for the digest, the page summary and optional anchor lookup."""
-    if not data.startswith(b"%PDF-"):
-        raise ValueError("Expected a PDF")
-    xml = _run(["pdftotext", "-bbox", "-", "-"], data, "Cannot extract PDF boxes with pdftotext")
-    pages, layout = parse_pdf_boxes(xml)
-    return ({"sha256": digest(data), "page_count": len(pages), "pages": pages,
-             "source_correspondence_verified": False}, layout)
-
-
-def pdf_features(path):
-    return pdf_document(read(path,64 << 20))[0]
+from .._pdf import pdf_document, pdf_features, pdf_pages, pdf_word_box, parse_pdf_boxes
+from .._storage import digest
+from .._typst_syntax import Tree, events_for
 
 
 def measure(source, syntax_dir, lines=None, problem_anchor=None, *, writing=False, steps=None,
-            structure=False, relations=None, findings_sink=None):
+            structure=False, relations=None, findings_sink=None, tree=None):
     raw = source.encode()
     if not raw or len(raw) > 1 << 20:
         raise ValueError("Expected nonempty Typst input of at most 1 MiB")
@@ -94,8 +28,11 @@ def measure(source, syntax_dir, lines=None, problem_anchor=None, *, writing=Fals
         anchor = raw.find(needle, begin, stop)
         if not needle.strip() or anchor < 0 or raw.find(needle, anchor+1, stop) >= 0:
             raise ValueError("Use a unique literal problem anchor in the selected source")
-    events = decode(_run([sys.executable, "-IB", str(Path(__file__).with_name("_syntax.py")),
-                          str(syntax_dir)], raw, "Check Typst syntax and the typst-lint syntax adapter"))
+    if tree is None:
+        tree = Tree(raw, syntax_dir)
+    elif tree.raw != raw:
+        raise ValueError("Syntax tree does not match the Typst source")
+    events = events_for(tree)
     spans = []
     marker = first_subsection = None
     problem = None
@@ -166,7 +103,7 @@ def measure(source, syntax_dir, lines=None, problem_anchor=None, *, writing=Fals
         from .writing import annotate
         result["writing"] = annotate(raw, events, starts, result, steps)
     if structure or relations is not None:
-        from ..reader_policy import POLICY, scoped
+        from .._reader_preferences import POLICY, scoped
         from .structure import build
         from .sentence_roles import describe, findings
         from .visual_cues import suggest
