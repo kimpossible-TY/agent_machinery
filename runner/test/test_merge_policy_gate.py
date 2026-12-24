@@ -1056,6 +1056,210 @@ class MergePolicyGateTest(unittest.TestCase):
             res3["verification_results"]["code-reviewer"]["evidence"],
         )
 
+    def test_nested_tagged_severity_inside_nit_is_blocked_and_preserved(self):
+        base = self.commit("src/mod.py", "x = 0\n")
+        head = self.commit("src/mod.py", "x = 1\n")
+        report = dict(verdict="pass", checked_sha=head, findings=[],
+                      evidence=["src/mod.py: checked callers and tests"], unverified_items=[])
+        for blocked in (
+            "NIT: wording SHOULD_FIX [contract]: missing guard",
+            "NIT: wording BLOCKER [auth]: bypass",
+            "NIT: wording SHOULD_FIX (contract): missing guard",
+            "NIT: wording SHOULD_FIX - missing guard",
+        ):
+            for role in ("finder1", "finder2", "synth"):
+                with self.subTest(role=role, item=blocked):
+                    reports = {k: dict(report) for k in ("finder1", "finder2", "synth")}
+                    reports[role]["findings"] = [blocked]
+                    enforce_merge_findings(self.repo, base, head, reports, reports["synth"])
+                    self.assertEqual(reports["synth"]["verdict"], "fail")
+                    self.assertTrue(
+                        any(blocked in entry for entry in reports["synth"]["findings"]),
+                        reports["synth"]["findings"],
+                    )
+        allowed = dict(report, findings=["NIT: align critical-path wording in comments"])
+        synth = dict(report)
+        enforce_merge_findings(self.repo, base, head, {"finder1": allowed, "finder2": dict(report)}, synth)
+        self.assertEqual(synth["verdict"], "pass", synth)
+
+    def test_unicode_suffix_path_does_not_satisfy_changed_file_evidence(self):
+        base = self.commit("src/guide.md", "v1\n")
+        head = self.commit("src/guide.md", "v2\n")
+        good_ev = ["src/guide.md:1 — checked callers and docs"]
+        for bad_ev in (
+            ["src/guide.md개정: checked callers and docs"],
+            ["신규src/guide.md: checked callers and docs"],
+        ):
+            with self.subTest(evidence=bad_ev):
+                f1 = dict(verdict="pass", checked_sha=head, evidence=bad_ev, unverified_items=[], findings=[])
+                f2 = dict(verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[])
+                synth = dict(verdict="pass", checked_sha=head, evidence=good_ev, unverified_items=[], findings=[])
+                enforce_merge_findings(self.repo, base, head, {"finder1": f1, "finder2": f2}, synth)
+                self.assertEqual(synth["verdict"], "fail", synth)
+                self.assertIn("finder1: missing grounded evidence for src/guide.md", synth.get("unverified_items", []))
+        for ok_ev in (
+            ["`src/guide.md`에서 호출자와 문서를 대조했습니다"],
+            ["src/guide.md:1 — 호출자와 문서를 대조했습니다"],
+        ):
+            with self.subTest(ok_evidence=ok_ev):
+                reports = {
+                    k: dict(verdict="pass", checked_sha=head, evidence=ok_ev, unverified_items=[], findings=[])
+                    for k in ("finder1", "finder2", "synth")
+                }
+                enforce_merge_findings(self.repo, base, head, reports, reports["synth"])
+                self.assertEqual(reports["synth"]["verdict"], "pass", reports["synth"])
+
+    def test_missing_file_evidence_reports_exact_missing_paths_in_unverified_items(self):
+        self.commit("src/first.py", "a = 1\n")
+        base = self.commit("src/second.py", "b = 1\n")
+        self.base_sha = base
+        self.commit("src/first.py", "a = 2\n")
+        head = self.commit("src/second.py", "b = 2\n")
+        partial_ev = ["src/first.py: verified callers and unit tests"]
+        code, result = self.run_deep_review(head, lambda _step: {"evidence": list(partial_ev)}, check_reuse=False)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        review = result["verification_results"]["code-reviewer"]
+        gate_failure = result["gate_summary"]["failures"][0]
+        for role in ("finder1", "finder2", "synth"):
+            expected = f"{role}: missing grounded evidence for src/second.py"
+            self.assertIn(expected, review["unverified_items"])
+            self.assertIn(expected, gate_failure["unverified_items"])
+            self.assertIn(f"BLOCKER: {expected}", review["findings"])
+
+    def test_synth_auth_exhaustion_preserves_finder_findings_in_serial_and_parallel_paths(self):
+        catalog = self.state.parent / "catalog-exhaust.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol",
+            "executor": "codex",
+            "model": "test-premium-model",
+            "effort": "high",
+            "environment": "local",
+            "quota_group": "test-premium",
+            "availability": "available",
+        }]}), encoding="utf-8")
+
+        for mode in ("serial", "parallel"):
+            with self.subTest(mode=mode):
+                cand = self.commit("src/changed.py", f"mode = {mode!r}\n")
+                ev = ["src/changed.py: verified callers and tests"]
+
+                def fake_cli(request, config, _cand=cand):
+                    step = request.step_name.rsplit(":", 1)[-1]
+                    if step == "finder1":
+                        return CliResult(
+                            status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                            stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                            structured_output={
+                                "role": "code-reviewer", "verdict": "fail", "checked_sha": _cand,
+                                "findings": ["BLOCKER: auth bypass", "SHOULD_FIX [race]: shared artifact", "NIT: typo"],
+                                "evidence": ev, "unverified_items": ["caller audit"], "next_action": None,
+                            },
+                        )
+                    if step == "finder2":
+                        return CliResult(
+                            status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                            stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                            structured_output={
+                                "role": "code-reviewer", "verdict": "fail", "checked_sha": _cand,
+                                "findings": ["SHOULD_FIX [race]: shared artifact", "BLOCKER: second bug"],
+                                "evidence": ev, "unverified_items": [], "next_action": None,
+                            },
+                        )
+                    return CliResult(
+                        status="auth_error", exit_code=1, session_id=None, stdout_log_path=None,
+                        stderr_log_path=None, error_detail="unauthorized", retry_after_sec=None,
+                        structured_output=None,
+                    )
+
+                def fake_spec_verifier(conn, config, run, ctx, spec, **kw):
+                    if spec["role"] == "code-tester":
+                        results = dict(ctx.get("verification_results") or {})
+                        results["code-tester"] = {
+                            "role": "code-tester", "verdict": "pass", "findings": [],
+                            "checked_sha": run["current_sha"], "evidence": ["ok"],
+                            "unverified_items": [], "next_action": None,
+                        }
+                        ctx["verification_results"] = results
+                        return [], "done", None
+                    return verifiers._run_code_review_deep(conn, config, run, ctx, spec, **kw)
+
+                original_verifying = state_machine.HANDLERS["VERIFYING"]
+
+                def inject_parallel(conn, config, run, now_fn):
+                    specs = list(run["context"].get("verification_specs") or [])
+                    if not any(s["role"] == "code-tester" for s in specs):
+                        specs.append({
+                            "role": "code-tester", "strategy": "code-test-isolated",
+                            "read_only": True, "resources": [], "profile": None, "required": True,
+                        })
+                        run["context"]["verification_specs"] = specs
+                    return original_verifying(conn, config, run, now_fn)
+
+                patches = [
+                    patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / f"readiness-{mode}.json")}),
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli),
+                ]
+                if mode == "parallel":
+                    patches.append(patch.dict(state_machine.HANDLERS, VERIFYING=inject_parallel))
+                    patches.append(patch.object(verifiers, "run_specialized_verifier", side_effect=fake_spec_verifier))
+                with patches[0], patches[1], (patches[2] if mode == "parallel" else patch.dict(os.environ, {})), (
+                    patches[3] if mode == "parallel" else patch.dict(os.environ, {})
+                ):
+                    code, res = self.merge_review(cand, "--catalog", str(catalog))
+                self.assertEqual(code, 1, res)
+                self.assertEqual(res["state"], "BLOCKED")
+                vr = res["verification_results"]["code-reviewer"]
+                self.assertEqual(vr["verdict"], "unverified")
+                self.assertEqual(
+                    vr["findings"],
+                    [
+                        "review_status=incomplete: synthesizer exhausted candidates",
+                        "BLOCKER: auth bypass",
+                        "SHOULD_FIX [race]: shared artifact",
+                        "BLOCKER: second bug",
+                    ],
+                )
+                self.assertEqual(vr["unverified_items"], ["code-reviewer:synth", "caller audit"])
+                rep = Path(vr["evidence"][-1]).read_text(encoding="utf-8")
+                self.assertIn("BLOCKER: auth bypass", rep)
+                self.assertIn("SHOULD_FIX [race]: shared artifact", rep)
+                self.assertIn("BLOCKER: second bug", rep)
+                self.assertNotIn("NIT: typo", rep)
+
+    def test_resume_rejects_stale_done_merge_run(self):
+        for stale in ("identity", "result", "skipped"):
+            with self.subTest(stale=stale):
+                cand = self.commit("src/changed.py", f"stale-done-{stale}\n")
+                code, done = self.run_deep_review(cand, check_reuse=False)
+                self.assertEqual(code, 0, done)
+                self.assertEqual(done["state"], "DONE")
+                run_id = done["run_id"]
+                config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+                with closing(store.connect(config.db_path)) as conn:
+                    row = store.load_run(conn, run_id)
+                    ctx = dict(row["context"])
+                    if stale == "identity":
+                        ctx["merge_candidate"].pop("merge_findings_version", None)
+                    elif stale == "result":
+                        ctx["verification_results"]["code-reviewer"]["merge_findings_version"] = 1
+                    else:
+                        ctx["verification_results"]["code-reviewer"]["synthesizer_skipped"] = True
+                    with store.transaction(conn):
+                        conn.execute(
+                            "UPDATE runs SET context_json=? WHERE run_id=?",
+                            (json.dumps(ctx, ensure_ascii=False), run_id),
+                        )
+                    with self.assertRaisesRegex(state_machine.RunnerError, "stale_merge_review"):
+                        state_machine.resume_run(conn, config, run_id)
+                    with self.assertRaisesRegex(state_machine.RunnerError, "stale_merge_review"):
+                        state_machine.drive(conn, config, run_id)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    resume_code = cli.main(["--state-dir", str(self.state), "resume", "--run-id", run_id])
+                self.assertEqual(resume_code, 2, out.getvalue())
+                self.assertIn("stale_merge_review", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

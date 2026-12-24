@@ -9,7 +9,7 @@ from .common import collect_changed_paths
 MERGE_FINDINGS_VERSION = 2
 
 MERGE_RULES = """병합 검수: 전체 diff와 기존 호출자·의존성·공유 정책·테스트의 상호작용을 모두 확인하라.
-checked_sha는 후보 전체 SHA, evidence에는 changed_files의 모든 변경 파일 경로(상대경로) 각각에 대해 실제 확인한 호출·검증 근거를 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
+checked_sha는 후보 전체 SHA, evidence에는 changed_files의 모든 변경 파일 경로(상대경로) 각각을 공백·문장부호·백틱으로 구분해 적고 실제 확인한 호출·검증 근거를 기록한다(경로 제외 설명 10자 이상, 서로 다른 문자 5개 이상).
 읽기 전용 샌드박스 제약이나 선택 도구 부재 등 참고 사항은 evidence에만 적는다.
 필수 검증 누락만 unverified_items에 기록하며, 하나라도 있으면 통과할 수 없다.
 신규·회귀·악화·노출·상호작용 결함, 보안·권한·비용·데이터 무결성·필수 계약 위반, 관련성 불명은
@@ -28,7 +28,8 @@ SYNTH_RULES = """두 Finder의 FOLLOW_UP을 하나씩 원본과 독립적으로 
 _LINE_NUMBER = re.compile(r"[1-9]\d{0,7}", re.ASCII)
 _LEVEL = r"(?:BLOCKER|CRITICAL|MUST[_ -]?FIX|SHOULD[_ -]?FIX)"
 _NESTED_LEVEL = re.compile(
-    rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*[:：]|^\s*{_LEVEL}\s+[-—\[]|^\s*(?-i:{_LEVEL})(?=\s|$)", re.I
+    rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*(?:[:：]|\[|\([^)\n]{{1,64}}\)\s*[:：])|\b{_LEVEL}\s+[-—]|^\s*(?-i:{_LEVEL})(?=\s|$)",
+    re.I,
 )
 _BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
@@ -81,14 +82,16 @@ def _explanation(value):
 
 def _compile_path_matchers(changed_paths: list[str]) -> list[tuple[str, re.Pattern[str]]]:
     return [
-        (path, re.compile(rf"(?<![\w./-]){re.escape(path)}(?![A-Za-z0-9_./-])"))
+        (path, re.compile(rf"(?<![\w./-]){re.escape(path)}(?![\w./-])"))
         for path in sorted(set(changed_paths), key=len, reverse=True)
     ]
 
 
-def _has_grounded_evidence(evidence_items, matchers: list[tuple[str, re.Pattern[str]]]) -> bool:
-    if not isinstance(evidence_items, list) or not matchers:
-        return False
+def _missing_evidence_paths(evidence_items, matchers: list[tuple[str, re.Pattern[str]]]) -> list[str]:
+    if not matchers:
+        return ["<changed_files>"]
+    if not isinstance(evidence_items, list):
+        return sorted(path for path, _ in matchers)
     covered: set[str] = set()
     for ev in evidence_items:
         if not isinstance(ev, str) or not ev.strip():
@@ -101,7 +104,7 @@ def _has_grounded_evidence(evidence_items, matchers: list[tuple[str, re.Pattern[
                 remainder = pattern.sub(" ", remainder)
         if matched_paths and _explanation(remainder):
             covered.update(matched_paths)
-    return len(covered) == len(matchers)
+    return sorted(path for path, _ in matchers if path not in covered)
 
 
 def collect_blocking_findings(finders: dict) -> list[str]:
@@ -164,6 +167,7 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
     confirmed = {}
     errors = []
     preserved = []
+    missing_evidence_items: list[str] = []
     synth_findings = [item for item in (synth.get("findings") or []) if isinstance(item, str)]
     existing_keys = {item.strip() for item in synth_findings}
     added_keys = set()
@@ -220,12 +224,17 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
                 _preserve(f"BLOCKER: {msg}")
             else:
                 pending[key] = {"base_sha": base, "candidate_sha": head, "finding": item}
-        incomplete = (
-            bool(result.get("unverified_items"))
-            or not _has_grounded_evidence(result.get("evidence"), path_matchers)
-        )
+        missing_paths = _missing_evidence_paths(result.get("evidence"), path_matchers)
+        incomplete = bool(result.get("unverified_items")) or bool(missing_paths)
+        for path in missing_paths:
+            item = f"{role}: missing grounded evidence for {path}"
+            if item not in missing_evidence_items:
+                missing_evidence_items.append(item)
         if result.get("verdict") != "pass" or incomplete:
-            msg = f"{role}: incomplete or unsuccessful review"
+            if missing_paths:
+                msg = f"{role}: missing grounded evidence for {', '.join(missing_paths)}"
+            else:
+                msg = f"{role}: incomplete or unsuccessful review"
             errors.append(msg)
             if role != "synth":
                 if incomplete or not role_had_blocking_finding:
@@ -241,6 +250,9 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
         ("finder1", finders.get("finder1")),
         ("finder2", finders.get("finder2")),
     ))
+    for item in missing_evidence_items:
+        if item not in propagated_unverified:
+            propagated_unverified.append(item)
     if propagated_unverified:
         synth["unverified_items"] = propagated_unverified
     if confirmed:

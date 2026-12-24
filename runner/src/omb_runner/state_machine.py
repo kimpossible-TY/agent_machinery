@@ -46,8 +46,32 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .verifiers.code_review import preserve_exhausted_deep_reviews
 from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import MERGE_FINDINGS_VERSION
+
+
+def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
+    merge = ctx.get("merge_candidate")
+    if not merge:
+        return False
+    if merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        return True
+    v_results = ctx.get("verification_results") or {}
+    for spec in ctx.get("verification_specs") or []:
+        if not spec.get("required", True) or spec.get("strategy") != "code-review-deep":
+            continue
+        vr = v_results.get(spec["role"])
+        if vr is None:
+            if completed:
+                return True
+            continue
+        if vr.get("verdict") == "pass" and (
+            vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+            or vr.get("synthesizer_skipped")
+        ):
+            return True
+    return False
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
@@ -734,6 +758,8 @@ def start_review_run(
         existing = store.load_run(conn, run_id)
         if existing["context"].get("merge_candidate") != merge_candidate:
             raise
+        if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
+            raise RunnerError("stale_merge_review")
         spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
         if work_item_id is not None:
             with store.transaction(conn):
@@ -2291,8 +2317,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
-    merge = ctx.get("merge_candidate")
-    if merge and merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+    if _is_stale_merge_run(ctx):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
@@ -2354,6 +2379,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if "selection" in spec:
             rc, response, _ = integrations.verifier_candidates(config, ctx, spec)
             if rc or not response or not isinstance(response.get("candidates"), list):
+                preserve_exhausted_deep_reviews(config, run, ctx, pending)
+                bind_work_item_evidence()
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
@@ -2561,6 +2588,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         attempt_records=attempt_records,
                         now=end_now,
                     )
+                preserve_exhausted_deep_reviews(config, run, ctx, [*retry_specs, *no_cand_specs])
+                bind_work_item_evidence()
                 return store.commit_step(
                     conn,
                     run_id,
@@ -2674,6 +2703,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
+            preserve_exhausted_deep_reviews(config, run, ctx, [spec])
+            bind_work_item_evidence()
             return store.commit_step(
                 conn,
                 run_id,
@@ -3353,6 +3384,8 @@ def _acquire_run_slot_lock(config: RunnerConfig):
 
 def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     run = store.load_run(conn, run_id)
+    if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
+        raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()

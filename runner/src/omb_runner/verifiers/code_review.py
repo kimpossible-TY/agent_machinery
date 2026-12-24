@@ -27,6 +27,103 @@ _SANDBOX_NOTE = (
 def _pkg():
     return sys.modules[__package__]
 
+
+def _record_incomplete_deep_review(
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    role: str,
+    finders_done: dict,
+    *,
+    failure_reasons: list[str],
+    failed_unverified: list[str],
+    status_lines: list[str],
+    next_action: str,
+) -> None:
+    run_dir = config.state_dir / "runs" / run["run_id"]
+    reports_dir = run_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    report_path = reports_dir / "code-review-deep.md"
+    preserved = collect_blocking_findings(finders_done)
+    combined_findings = [*failure_reasons, *preserved]
+    unverified_items = list(failed_unverified)
+    for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
+        if item not in unverified_items:
+            unverified_items.append(item)
+    findings_md = "\n".join(f"- {item}" for item in combined_findings)
+    unverified_md = "\n".join(f"- {item}" for item in unverified_items)
+    header = "\n".join([
+        "review_status=incomplete",
+        f"task_id={run['task_id']}",
+        f"revision={run['base_sha']}..{run['current_sha']}",
+        *status_lines,
+    ])
+    report_path.write_text(
+        f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
+        encoding="utf-8",
+    )
+    results = dict(ctx.get("verification_results") or {})
+    results[role] = {
+        "role": role,
+        "verdict": "unverified",
+        "findings": combined_findings,
+        "checked_sha": run["current_sha"],
+        "evidence": [str(report_path)],
+        "unverified_items": unverified_items,
+        "next_action": next_action,
+    }
+    ctx["verification_results"] = results
+
+
+def preserve_exhausted_deep_reviews(
+    config: RunnerConfig,
+    run: dict,
+    ctx: dict,
+    specs: list[dict],
+) -> None:
+    """Persist completed Finder blocking findings before terminal candidate exhaustion."""
+    substeps = ctx.get("verifier_substeps") or {}
+    results = ctx.get("verification_results") or {}
+    for spec in specs:
+        if spec.get("strategy") != "code-review-deep":
+            continue
+        role = spec["role"]
+        if role in results:
+            continue
+        sub = substeps.get(role) or {}
+        finders_done = sub.get("finders") or {}
+        if not finders_done:
+            continue
+        missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
+        if missing_finders:
+            failure_reasons = [
+                f"review_status=incomplete: {fkey} exhausted candidates" for fkey in missing_finders
+            ]
+            failed_unverified = [f"{role}:{fkey}" for fkey in missing_finders]
+            status_lines = [
+                f"finder1={'completed' if 'finder1' in finders_done else 'exhausted'}",
+                f"finder2={'completed' if 'finder2' in finders_done else 'exhausted'}",
+            ]
+        else:
+            failure_reasons = ["review_status=incomplete: synthesizer exhausted candidates"]
+            failed_unverified = [f"{role}:synth"]
+            status_lines = [
+                "finder1=completed",
+                "finder2=completed",
+                "synthesizer=exhausted",
+            ]
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=failure_reasons,
+            failed_unverified=failed_unverified,
+            status_lines=status_lines,
+            next_action="restore verifier candidates and re-run deep code review",
+        )
+
 def _run_code_review_deep(
     conn,
     config: RunnerConfig,
@@ -241,36 +338,24 @@ def _run_code_review_deep(
         if needs_retry:
             return attempt_records, "retry", None
         if failed_finders:
-            preserved = collect_blocking_findings(finders_done)
             failure_reasons = [f"review_status=incomplete: {fkey} failed ({err})" for fkey, err in failed_finders]
-            combined_findings = [*failure_reasons, *preserved]
-            unverified_items = [f"{role}:{fkey}" for fkey, _ in failed_finders]
-            for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
-                if item not in unverified_items:
-                    unverified_items.append(item)
             failed_summary = "\n".join(f"Failed finder: {fkey} ({err})" for fkey, err in failed_finders)
-            findings_md = "\n".join(f"- {item}" for item in combined_findings)
-            unverified_md = "\n".join(f"- {item}" for item in unverified_items)
-            report_path.write_text(
-                f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
-                f"finder1={'completed' if 'finder1' in finders_done else 'failed'}\n"
-                f"finder2={'completed' if 'finder2' in finders_done else 'failed'}\n\n"
-                f"{failed_summary}\n\n"
-                f"## Findings\n{findings_md}\n\n"
-                f"## Unverified Items\n{unverified_md}\n",
-                encoding="utf-8",
+            _record_incomplete_deep_review(
+                config,
+                run,
+                ctx,
+                role,
+                finders_done,
+                failure_reasons=failure_reasons,
+                failed_unverified=[f"{role}:{fkey}" for fkey, _ in failed_finders],
+                status_lines=[
+                    f"finder1={'completed' if 'finder1' in finders_done else 'failed'}",
+                    f"finder2={'completed' if 'finder2' in finders_done else 'failed'}",
+                    "",
+                    failed_summary,
+                ],
+                next_action="inspect finder logs and re-run deep code review",
             )
-            results = dict(ctx.get("verification_results") or {})
-            results[role] = {
-                "role": role,
-                "verdict": "unverified",
-                "findings": combined_findings,
-                "checked_sha": run["current_sha"],
-                "evidence": [str(report_path)],
-                "unverified_items": unverified_items,
-                "next_action": "inspect finder logs and re-run deep code review",
-            }
-            ctx["verification_results"] = results
             return attempt_records, "done", None
 
     # Both Finders completed -> skip Parent Synthesizer on unanimous clean pass when inline diff was not truncated.
@@ -381,35 +466,26 @@ def _run_code_review_deep(
         _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
         return attempt_records, "retry", None
 
-    results = dict(ctx.get("verification_results") or {})
     if res.status != "ok":
         err = res.error_detail or res.status
-        preserved = collect_blocking_findings(finders_done)
-        combined_findings = [f"review_status=incomplete: synthesizer failed ({err})", *preserved]
-        unverified_items = [f"{role}:synth"]
-        for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
-            if item not in unverified_items:
-                unverified_items.append(item)
-        findings_md = "\n".join(f"- {item}" for item in combined_findings)
-        unverified_md = "\n".join(f"- {item}" for item in unverified_items)
-        report_path.write_text(
-            f"review_status=incomplete\ntask_id={run['task_id']}\nrevision={run['base_sha']}..{run['current_sha']}\n"
-            f"finder1=completed\nfinder2=completed\nsynthesizer=failed ({err})\n\n"
-            f"## Findings\n{findings_md}\n\n"
-            f"## Unverified Items\n{unverified_md}\n",
-            encoding="utf-8",
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            finders_done,
+            failure_reasons=[f"review_status=incomplete: synthesizer failed ({err})"],
+            failed_unverified=[f"{role}:synth"],
+            status_lines=[
+                "finder1=completed",
+                "finder2=completed",
+                f"synthesizer=failed ({err})",
+            ],
+            next_action="inspect synthesizer logs",
         )
-        results[role] = {
-            "role": role,
-            "verdict": "unverified",
-            "findings": combined_findings,
-            "checked_sha": run["current_sha"],
-            "evidence": [str(report_path)],
-            "unverified_items": unverified_items,
-            "next_action": "inspect synthesizer logs",
-        }
-        ctx["verification_results"] = results
         return attempt_records, "done", None
+
+    results = dict(ctx.get("verification_results") or {})
 
     synth_out = dict(res.structured_output)
     if merge:
