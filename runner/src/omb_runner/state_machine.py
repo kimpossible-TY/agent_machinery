@@ -2274,12 +2274,18 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         )
     snapshot = status["result"]
     if snapshot["head"] != run["current_sha"]:
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
     merge = ctx.get("merge_candidate")
     if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="merge_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
             context=ctx, now=now,
@@ -2382,6 +2388,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     run_id = run["run_id"]
     ctx = dict(run["context"])
     if _is_stale_merge_run(ctx):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
+        )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
@@ -2390,6 +2399,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             return transition
     preflight = ctx.get("verification_preflight")
     if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
@@ -2435,6 +2447,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
             and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
+        preserve_exhausted_deep_reviews(config, run, ctx, pending, reason="pr_review_budget_exhausted")
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
@@ -2477,6 +2490,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         resume_after=min(resets),
                         now=now,
                     )
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+                )
                 return store.commit_step(
                     conn,
                     run_id,

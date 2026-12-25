@@ -1706,9 +1706,6 @@ class MergePolicyGateTest(unittest.TestCase):
 
     def test_opencode_verdict_order_prefers_later_split_fail_over_earlier_single_pass(self):
         """Regression for verdict-order: 16 MiB stdout parsing must not pick an earlier single-event pass over a later split fail."""
-        from omb_runner import cli_runner
-        from omb_runner.adapters import CliRequest, get_adapter
-
         cand = self.commit("src/verdict_order.py", "value = 1\n")
         early_pass = {
             "role": "code-reviewer",
@@ -1973,9 +1970,6 @@ class MergePolicyGateTest(unittest.TestCase):
 
     def test_opencode_rejects_stale_pre_tool_pass_when_final_step_has_no_verdict(self):
         """Regression for stale-verdict: OpenCode must not adopt an earlier pre-tool pass over an incomplete final step."""
-        from omb_runner import cli_runner
-        from omb_runner.adapters import CliRequest, get_adapter
-
         cand = self.commit("src/stale_verdict.py", "value = 1\n")
         early_pass = {
             "role": "code-reviewer",
@@ -2280,6 +2274,227 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(code_ok, 0, retried)
         self.assertEqual(retried["state"], "DONE")
         self.assertNotEqual(retried["run_id"], res4["run_id"])
+
+    def test_opencode_step_protocol_requires_explicit_stop_session_message_and_rejects_bare_objects(self):
+        """Regression for opencode-terminal: step protocol requires same sessionID, messageID, and explicit reason=stop."""
+        cand = self.commit("src/terminal_guard.py", "x = 1\n")
+        pass_obj = {
+            "role": "code-reviewer",
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": cand,
+            "evidence": ["src/terminal_guard.py: checked behavior and callers"],
+            "unverified_items": [],
+            "next_action": None,
+        }
+        pass_raw = json.dumps(pass_obj, ensure_ascii=False)
+        req = CliRequest(
+            run_id="run-opencode-terminal",
+            step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo),
+            executor="opencode",
+            model="provider/model",
+            effort="high",
+            prompt="verify terminal step",
+            read_only=True,
+            result_kind="verifier",
+            timeout_sec=30,
+        )
+        oc = get_adapter("opencode")
+        invalid_cases = {
+            "step_finish_missing_reason": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1"}},
+            ],
+            "step_finish_bare_no_part": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1"},
+            ],
+            "step_finish_missing_session_id": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "part": {"messageID": "m1", "reason": "stop"}},
+            ],
+            "step_start_missing_session_id": [
+                {"type": "step_start"},
+                {"type": "text", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "part": {"messageID": "m1", "reason": "stop"}},
+            ],
+            "step_finish_missing_message_id": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"reason": "stop"}},
+            ],
+            "text_missing_message_id": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+            ],
+            "bare_result_after_open_step_no_session": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": "still checking"}},
+                pass_obj,
+            ],
+            "bare_result_after_open_step_same_session": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": "still checking"}},
+                {**pass_obj, "sessionID": "s1"},
+            ],
+            "bare_result_before_sessionless_step_start": [
+                pass_obj,
+                {"type": "step_start"},
+            ],
+            "unscoped_error_after_valid_stop": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+                {"type": "error", "message": "stream aborted"},
+            ],
+        }
+        for name, events in invalid_cases.items():
+            with self.subTest(case=name):
+                raw = "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events)
+                _, parsed = oc.parse_output(req, raw, None)
+                self.assertIsNone(parsed, f"{name} must not produce terminal verdict: {parsed}")
+
+        # Real run_cli subprocess check: missing reason on step_finish fails schema/output validation.
+        stream_file = self.state.parent / "opencode-missing-reason.jsonl"
+        stream_file.write_text(
+            "\n".join(json.dumps(ev, ensure_ascii=False) for ev in invalid_cases["step_finish_missing_reason"]) + "\n",
+            encoding="utf-8",
+        )
+        fake_oc = self.state.parent / "fake-opencode-missing-reason"
+        fake_oc.write_text(f"#!/bin/sh\ncat {str(stream_file)!r}\n", encoding="utf-8")
+        fake_oc.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state,
+            db_path=self.state / "runner.sqlite3",
+            opencode_bin=str(fake_oc),
+            block_on_critical_memory_pressure=False,
+        )
+        res = cli_runner.run_cli(req, cfg)
+        self.assertEqual(res.status, "invalid_output")
+        self.assertIsNone(res.structured_output)
+
+    def test_resume_policy_candidate_changed_preserves_completed_finder_findings(self):
+        """Regression for finder-audit: policy_candidate_changed on resume must preserve completed Finder findings."""
+        cand = self.commit("src/drift.py", "value = 1\n")
+        catalog = self.state.parent / "catalog-drift.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "test-premium-model",
+            "effort": "high", "environment": "local", "quota_group": "test-g1", "availability": "available",
+        }]}), encoding="utf-8")
+        readiness = str(self.state / "readiness-drift.json")
+        f1_out = {
+            "role": "code-reviewer",
+            "verdict": "fail",
+            "checked_sha": cand,
+            "findings": ["SHOULD_FIX [audit]: src/drift.py missing boundary validation"],
+            "evidence": ["src/drift.py: verified boundary input handling"],
+            "unverified_items": ["boundary-fuzz"],
+            "next_action": "Add validation.",
+        }
+
+        def fake_cli(request, config):
+            step = request.step_name.rsplit(":", 1)[-1]
+            if step == "finder1":
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                    stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                    structured_output=dict(f1_out),
+                )
+            return CliResult(
+                status="quota_429", exit_code=1, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail="rate limited", retry_after_sec=5,
+                structured_output=None,
+            )
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": readiness}), \
+             patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            code1, paused = self.merge_review(cand, "--catalog", str(catalog))
+        self.assertEqual(code1, 10, paused)
+        self.assertEqual(paused["state"], "PAUSED_QUOTA")
+        run_id = paused["run_id"]
+
+        # Mutate candidate checkout before resuming so _policy_snapshot detects drift.
+        (self.repo / "src/drift.py").write_text("value = 999\n", encoding="utf-8")
+
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        future_now = int(paused["resume_after"]) + 10
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": readiness}), \
+             patch.object(verifiers, "run_cli", side_effect=AssertionError("drifted checkout must block before CLI")), \
+             closing(store.connect(config.db_path)) as conn:
+            resumed = state_machine.resume_run(conn, config, run_id, now_fn=lambda: future_now)
+            transitions = store.list_transition_events(conn, run_id)
+
+        self.assertEqual(resumed["state"], "BLOCKED", resumed)
+        self.assertEqual(transitions[-1]["reason"], "policy_candidate_changed")
+        vr = resumed["verification_results"].get("code-reviewer")
+        self.assertIsNotNone(vr, resumed)
+        self.assertEqual(vr["verdict"], "unverified")
+        self.assertIn("SHOULD_FIX [audit]: src/drift.py missing boundary validation", vr["findings"])
+        self.assertIn("review_status=incomplete: policy_candidate_changed", vr["findings"])
+        self.assertIn("policy_candidate_changed", vr["unverified_items"])
+        self.assertIn("boundary-fuzz", vr["unverified_items"])
+        report_text = Path(vr["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("SHOULD_FIX [audit]: src/drift.py missing boundary validation", report_text)
+        self.assertIn("blocked_reason=policy_candidate_changed", report_text)
+
+    def test_delimited_non_matching_span_does_not_credit_nested_changed_path(self):
+        """Regression for evidence-path: `other src/app.py` must not credit src/app.py via token re-scan."""
+        self.commit("src/app.py", "a = 1\n")
+        base = self.commit("docs/my guide.md", "v1\n")
+        self.base_sha = base
+        self.commit("src/app.py", "a = 2\n")
+        cand = self.commit("docs/my guide.md", "v2\n")
+
+        rejected = [
+            ["`other src/app.py`: verified behavior and callers in detail", "docs/my guide.md: verified wording changes"],
+            ['"other src/app.py": verified behavior and callers in detail', "docs/my guide.md: verified wording changes"],
+            ["'other src/app.py': verified behavior and callers in detail", "docs/my guide.md: verified wording changes"],
+            ["Checked `git diff src/app.py` and saw no obvious regression", "docs/my guide.md: verified wording changes"],
+            ["src/app.py: verified callers and tests", "`other docs/my guide.md`: verified documentation wording"],
+        ]
+        for ev_list in rejected:
+            with self.subTest(evidence=ev_list):
+                f = {
+                    "verdict": "pass",
+                    "checked_sha": cand,
+                    "findings": [],
+                    "evidence": ev_list,
+                    "unverified_items": [],
+                }
+                synth = dict(f)
+                enforce_merge_findings(
+                    str(self.repo), base, cand,
+                    {"finder1": f, "finder2": f}, synth,
+                    changed_files=["src/app.py", "docs/my guide.md"],
+                )
+                self.assertEqual(synth["verdict"], "fail", synth)
+
+        # Positive controls: exact backticked path + unrelated backticked symbol, and exact path + backticked non-matching span.
+        accepted = [
+            ["`src/app.py`: verified `other_helper()` handles edge cases", "`docs/my guide.md`: checked section headers"],
+            ["src/app.py: verified callers don't fail on `other src/app.py` input", "docs/my guide.md: verified updated examples"],
+        ]
+        for ev_list in accepted:
+            with self.subTest(accepted=ev_list):
+                f = {
+                    "verdict": "pass",
+                    "checked_sha": cand,
+                    "findings": [],
+                    "evidence": ev_list,
+                    "unverified_items": [],
+                }
+                synth = dict(f)
+                enforce_merge_findings(
+                    str(self.repo), base, cand,
+                    {"finder1": f, "finder2": f}, synth,
+                    changed_files=["src/app.py", "docs/my guide.md"],
+                )
+                self.assertEqual(synth["verdict"], "pass", synth)
 
 
 if __name__ == "__main__":

@@ -150,28 +150,31 @@ def _extract_cited_paths(
     spaced_matchers: list[tuple[str, re.Pattern[str]]],
 ) -> tuple[list[tuple[int, int, str]], str]:
     spans: list[tuple[int, int, str]] = []
-    buf = list(ev)
+    scan_buf = list(ev)
+    rem_buf = list(ev)
 
-    def _blank(start: int, end: int) -> None:
+    def _blank(buf: list[str], start: int, end: int) -> None:
         for idx in range(start, end):
             buf[idx] = " "
 
     for match in _DELIMITED_SPAN.finditer(ev):
         inner = match.group(1) or match.group(2) or match.group(3) or ""
         hit = _match_target_path(inner, target_paths)
+        _blank(scan_buf, match.start(), match.end())
         if hit is not None:
             spans.append((match.start(), match.end(), hit))
-            _blank(match.start(), match.end())
+            _blank(rem_buf, match.start(), match.end())
 
     if spaced_matchers:
-        cur = "".join(buf)
+        cur = "".join(scan_buf)
         for path, pattern in spaced_matchers:
             for match in pattern.finditer(cur):
                 spans.append((match.start(), match.end(), path))
-                _blank(match.start(), match.end())
-            cur = "".join(buf)
+                _blank(scan_buf, match.start(), match.end())
+                _blank(rem_buf, match.start(), match.end())
+            cur = "".join(scan_buf)
 
-    cur = "".join(buf)
+    cur = "".join(scan_buf)
     for match in re.finditer(r"\S+", cur):
         hit = _match_token_path_span(match.group(0), target_paths)
         if hit is not None:
@@ -179,10 +182,11 @@ def _extract_cited_paths(
             abs_start = match.start() + rel_start
             abs_end = match.start() + rel_end
             spans.append((abs_start, abs_end, path))
-            _blank(abs_start, abs_end)
+            _blank(scan_buf, abs_start, abs_end)
+            _blank(rem_buf, abs_start, abs_end)
 
     spans.sort(key=lambda item: item[0])
-    return spans, "".join(buf)
+    return spans, "".join(rem_buf)
 
 
 def _covered_path_for_entry(

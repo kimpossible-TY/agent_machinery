@@ -235,15 +235,14 @@ def _build_mcp_disable_env(repo_root: str) -> tuple[tuple[str, str], ...]:
     return _build_runtime_env(repo_root)
 
 
-def _extract_last_expected_result_with_end(value, result_kind: str) -> tuple[dict | None, int]:
-    """Return the last valid expected JSON dict in value along with its end offset."""
+def _extract_last_expected_result(value, result_kind: str) -> dict | None:
+    """Return the last valid expected JSON dict in value."""
     if isinstance(value, dict):
-        return (value, 0) if looks_like_expected_result(value, result_kind) else (None, -1)
+        return value if looks_like_expected_result(value, result_kind) else None
     if not isinstance(value, str) or not value:
-        return None, -1
+        return None
     decoder = json.JSONDecoder()
     last_match: dict | None = None
-    last_end = -1
     pos = 0
     length = len(value)
     while pos < length:
@@ -257,9 +256,8 @@ def _extract_last_expected_result_with_end(value, result_kind: str) -> tuple[dic
             continue
         if isinstance(obj, dict) and looks_like_expected_result(obj, result_kind):
             last_match = obj
-            last_end = end
         pos = end
-    return last_match, last_end
+    return last_match
 
 
 class OpencodeAdapter:
@@ -326,9 +324,24 @@ class OpencodeAdapter:
             kind = obj.get("type") if isinstance(obj.get("type"), str) else None
             raw_ev_sid = obj.get("sessionID")
             ev_sid = raw_ev_sid if isinstance(raw_ev_sid, str) and raw_ev_sid else None
+            if not saw_step_protocol and (kind in ("step_start", "step_finish") or kind in _RESET_EVENT_TYPES):
+                saw_step_protocol = True
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = False
             if not parent_session_id and kind == "step_start" and ev_sid:
                 parent_session_id = ev_sid
-            if parent_session_id and ev_sid and ev_sid != parent_session_id:
+            if saw_step_protocol:
+                if kind in ("error", "retry") and ev_sid is None:
+                    step_msgs.clear()
+                    step_order.clear()
+                    final_result = None
+                    step_open = False
+                    continue
+                if not parent_session_id or ev_sid != parent_session_id:
+                    continue
+            elif parent_session_id and ev_sid and ev_sid != parent_session_id:
                 continue
 
             sid = extract_session_id_from_obj(obj)
@@ -339,8 +352,6 @@ class OpencodeAdapter:
                 continue
 
             if kind in _RESET_EVENT_TYPES:
-                if kind == "step_start":
-                    saw_step_protocol = True
                 step_msgs.clear()
                 step_order.clear()
                 final_result = None
@@ -348,33 +359,20 @@ class OpencodeAdapter:
                 continue
 
             if kind == "step_finish":
-                saw_step_protocol = True
                 part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
-                has_reason = ("reason" in part) or ("reason" in obj)
                 raw_reason = part.get("reason") if "reason" in part else obj.get("reason")
-                is_terminal = (raw_reason == "stop") if has_reason else True
                 raw_mid = part.get("messageID") if "messageID" in part else obj.get("messageID")
-                finish_mid = str(raw_mid) if raw_mid is not None and str(raw_mid) else None
-                if not is_terminal:
-                    final_result = None
+                finish_mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+                if step_open and raw_reason == "stop" and finish_mid is not None and finish_mid in step_msgs:
+                    final_result = _extract_last_expected_result("".join(step_msgs[finish_mid]), req.result_kind)
                 else:
-                    if finish_mid is not None:
-                        chunks = step_msgs.get(finish_mid)
-                    elif step_order:
-                        chunks = step_msgs.get(step_order[-1])
-                    else:
-                        chunks = None
-                    if chunks:
-                        candidate, _ = _extract_last_expected_result_with_end("".join(chunks), req.result_kind)
-                        final_result = candidate
-                    else:
-                        final_result = None
+                    final_result = None
                 step_msgs.clear()
                 step_order.clear()
                 step_open = False
                 continue
 
-            if looks_like_expected_result(obj, req.result_kind):
+            if not saw_step_protocol and looks_like_expected_result(obj, req.result_kind):
                 step_msgs.clear()
                 step_order.clear()
                 step_open = False
@@ -386,16 +384,24 @@ class OpencodeAdapter:
                 final_result = None
                 step_open = True
                 raw_mid = part.get("messageID") if "messageID" in part else obj.get("messageID")
-                mid = str(raw_mid) if raw_mid is not None and str(raw_mid) else "_default"
-                if mid not in step_msgs:
-                    step_msgs[mid] = []
-                    step_order.append(mid)
-                step_msgs[mid].append(part["text"])
+                mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+                if saw_step_protocol:
+                    if mid is not None:
+                        if mid not in step_msgs:
+                            step_msgs[mid] = []
+                            step_order.append(mid)
+                        step_msgs[mid].append(part["text"])
+                else:
+                    key = mid or "_default"
+                    if key not in step_msgs:
+                        step_msgs[key] = []
+                        step_order.append(key)
+                    step_msgs[key].append(part["text"])
                 continue
 
-            if kind is None:
+            if not saw_step_protocol and kind is None:
                 for key in ("structured_output", "text", "content", "message", "result"):
-                    candidate, _ = _extract_last_expected_result_with_end(obj.get(key), req.result_kind)
+                    candidate = _extract_last_expected_result(obj.get(key), req.result_kind)
                     if candidate is not None:
                         step_msgs.clear()
                         step_order.clear()
@@ -407,7 +413,6 @@ class OpencodeAdapter:
                 return session_id, None
             if step_order:
                 joined = "".join(step_msgs[step_order[-1]])
-                candidate, _ = _extract_last_expected_result_with_end(joined, req.result_kind)
-                return session_id, candidate
+                return session_id, _extract_last_expected_result(joined, req.result_kind)
             return session_id, None
         return session_id, final_result

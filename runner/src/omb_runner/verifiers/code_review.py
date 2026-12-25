@@ -293,8 +293,10 @@ def preserve_exhausted_deep_reviews(
     run: dict,
     ctx: dict,
     specs: list[dict],
+    *,
+    reason: str | None = None,
 ) -> None:
-    """Persist completed Finder blocking findings before terminal candidate exhaustion."""
+    """Persist completed Finder blocking findings before terminal BLOCKED exits."""
     substeps = ctx.get("verifier_substeps") or {}
     results = ctx.get("verification_results") or {}
     for spec in specs:
@@ -308,7 +310,20 @@ def preserve_exhausted_deep_reviews(
         if not finders_done:
             continue
         missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
-        if missing_finders:
+        if reason:
+            failure_reasons = [f"review_status=incomplete: {reason}"]
+            failed_unverified = [reason]
+            if missing_finders:
+                failed_unverified.extend(f"{role}:{fkey}" for fkey in missing_finders)
+            else:
+                failed_unverified.append(f"{role}:synth")
+            status_lines = [
+                f"finder1={'completed' if 'finder1' in finders_done else 'not_run'}",
+                f"finder2={'completed' if 'finder2' in finders_done else 'not_run'}",
+                f"blocked_reason={reason}",
+            ]
+            next_action = f"resolve {reason} and re-run deep code review"
+        elif missing_finders:
             failure_reasons = [
                 f"review_status=incomplete: {fkey} exhausted candidates" for fkey in missing_finders
             ]
@@ -317,6 +332,7 @@ def preserve_exhausted_deep_reviews(
                 f"finder1={'completed' if 'finder1' in finders_done else 'exhausted'}",
                 f"finder2={'completed' if 'finder2' in finders_done else 'exhausted'}",
             ]
+            next_action = "restore verifier candidates and re-run deep code review"
         else:
             failure_reasons = ["review_status=incomplete: synthesizer exhausted candidates"]
             failed_unverified = [f"{role}:synth"]
@@ -325,6 +341,7 @@ def preserve_exhausted_deep_reviews(
                 "finder2=completed",
                 "synthesizer=exhausted",
             ]
+            next_action = "restore verifier candidates and re-run deep code review"
         _record_incomplete_deep_review(
             config,
             run,
@@ -334,7 +351,7 @@ def preserve_exhausted_deep_reviews(
             failure_reasons=failure_reasons,
             failed_unverified=failed_unverified,
             status_lines=status_lines,
-            next_action="restore verifier candidates and re-run deep code review",
+            next_action=next_action,
         )
 
 def _run_code_review_deep(
