@@ -16,7 +16,8 @@ import tempfile
 import threading
 import time
 
-from . import __version__, merge_gui
+from . import __version__, merge_gui, selection_policy
+from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
@@ -981,19 +982,6 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     )
 
 
-def _review_preference_key(profile: dict, preference: str) -> tuple:
-    cap = int(profile.get("capability_tier", 0))
-    prio = int(profile.get("priority", 0))
-    lat = int(profile.get("latency_rank", 0))
-    usage = int(profile.get("usage_rank", 0))
-    pid = str(profile.get("id", ""))
-    if preference == "quality":
-        return (-cap, prio, lat, pid)
-    if preference == "economy":
-        return (usage, prio, lat, pid)
-    return (usage + lat, prio, pid)
-
-
 def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dict], str | None]:
     """Select and deterministically sort eligible local verifier profiles for review_only runs."""
     catalog_path = ctx.get("resolved_catalog_path") or ctx.get("catalog_path")
@@ -1006,63 +994,12 @@ def _select_review_only_candidates(ctx: dict, sel_input: dict) -> tuple[list[dic
     if not isinstance(catalog, dict) or not isinstance(catalog.get("profiles"), list):
         return [], "review_catalog_invalid"
 
-    required_tools = set(sel_input.get("required_tools") or [])
     blocked_groups = set(ctx.get("blocked_quota_groups") or []) | set(sel_input.get("blocked_quota_groups") or [])
     disabled_profiles = set(ctx.get("disabled_profiles") or [])
-
-    eligible: list[dict] = []
-    for p in catalog["profiles"]:
-        if not isinstance(p, dict):
-            continue
-        if p.get("availability") != "available":
-            continue
-        if p.get("environment") != "local":
-            continue
-        tools = p.get("tools")
-        if not isinstance(tools, list) or not required_tools.issubset(tools):
-            continue
-        if p.get("quota_group") in blocked_groups:
-            continue
-        if p.get("id") in disabled_profiles:
-            continue
-        if not all(
-            isinstance(p.get(k), str) and p.get(k)
-            for k in ("id", "executor", "model", "effort", "environment", "quota_group")
-        ):
-            continue
-        eligible.append(p)
-
-    if not eligible:
-        return [], None
-
-    preference = sel_input.get("preference", "balanced")
-    intent = sel_input.get("routing_intent") or "review"
-    routing_prefs = catalog.get("routing_preferences")
-    preferred_order = (
-        routing_prefs.get(intent, [])
-        if isinstance(routing_prefs, dict) and isinstance(routing_prefs.get(intent), list)
-        else []
-    )
-    rank: dict[str, int] = {}
-    for idx, pid in enumerate(preferred_order):
-        if isinstance(pid, str):
-            rank.setdefault(pid, idx)
-    default_rank = len(preferred_order)
-
-    eligible.sort(
-        key=lambda p: (
-            bool(p.get("fallback_only", False)),
-            rank.get(p["id"], default_rank),
-            int(p.get("capability_tier", 0)) < 2,
-            _review_preference_key(p, preference),
-        )
-    )
-
-    candidates = [
-        {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
-        for p in eligible
-    ]
-    return candidates, None
+    try:
+        return selection_policy.review_candidates(catalog, sel_input, blocked_groups, disabled_profiles), None
+    except (TypeError, ValueError, AttributeError):
+        return [], "review_catalog_invalid"
 
 
 def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -1467,21 +1404,17 @@ def _downgrade_exec_candidates(ctx: dict) -> dict | None:
         if not isinstance(p, dict) or not isinstance(p.get("id"), str):
             continue
         pid = p["id"]
-        if p.get("availability") != "available" or p.get("environment") != "local":
+        if not selection_policy.eligible_profile(p, environment="local", tools=req_tools, blocked=blocked_groups,
+                                                 disabled=disabled_profiles):
             continue
         if p.get("fallback_only"):
-            continue
-        if p.get("quota_group") in blocked_groups or pid in disabled_profiles:
             continue
         if pid not in strength:
             continue
         cap, _ = strength[pid]
         if cap != LIGHT_FIX_TARGET_TIER or strength[pid] >= base:
             continue
-        ptools = set(p.get("tools") or [])
-        if not req_tools.issubset(ptools):
-            continue
-        if requires_gui and "gui" not in ptools:
+        if requires_gui and "gui" not in p.get("tools", []):
             continue
         eligible.append(p)
 
@@ -1547,23 +1480,6 @@ def _is_zero_output_timeout(res) -> bool:
         and _is_log_empty(res.stdout_log_path)
         and _is_log_empty(res.stderr_log_path)
     )
-
-
-def _pick_next_candidate(ctx: dict, eligible_ids: set | None = None) -> tuple[int | None, dict | None]:
-    candidates = ctx.get("candidates", [])
-    start = ctx.get("active_candidate_idx", 0)
-    blocked_groups = set(ctx.get("blocked_quota_groups", []))
-    disabled_profiles = set(ctx.get("disabled_profiles", []))
-    for idx in range(start, len(candidates)):
-        cand = candidates[idx]
-        if eligible_ids is not None and cand["id"] not in eligible_ids:
-            continue
-        if cand["quota_group"] in blocked_groups:
-            continue
-        if cand["id"] in disabled_profiles:
-            continue
-        return idx, cand
-    return None, None
 
 
 def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
@@ -1896,18 +1812,10 @@ def _lookup_catalog_profile(ctx: dict, profile_id: str, blocked_groups: set, dis
         return None
     for p in cat.get("profiles", []) if isinstance(cat, dict) else []:
         if isinstance(p, dict) and p.get("id") == profile_id:
-            if p.get("availability") != "available":
+            if not selection_policy.eligible_profile(p, environment="local", blocked=blocked_groups,
+                                                     disabled=disabled_profiles):
                 return None
-            if p.get("environment") != "local":
-                return None
-            if p.get("quota_group") in blocked_groups or p.get("id") in disabled_profiles:
-                return None
-            if not all(
-                isinstance(p.get(k), str) and p.get(k)
-                for k in ("id", "executor", "model", "effort", "environment", "quota_group")
-            ):
-                return None
-            return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+            return selection_policy.candidate(p)
     return None
 
 
@@ -1932,37 +1840,14 @@ def _pick_routing_preference_candidate(
     if not isinstance(pref_order, list) or not pref_order:
         return None
 
-    cand_by_id = {
-        c["id"]: c
-        for c in ctx.get("candidates", [])
-        if isinstance(c, dict) and isinstance(c.get("id"), str)
-    }
-    profile_by_id = {
-        p["id"]: p
-        for p in cat.get("profiles", [])
-        if isinstance(p, dict) and isinstance(p.get("id"), str)
-    }
-
+    try:
+        profiles = selection_policy.local_pool(cat, tools=(), blocked=blocked_groups, disabled=disabled_profiles)
+    except ValueError:
+        return None
+    profile_by_id = {p["id"]: p for p in profiles}
     for pid in pref_order:
-        if not isinstance(pid, str) or pid in disabled_profiles:
-            continue
-        cand = cand_by_id.get(pid)
-        if cand is not None:
-            if cand.get("quota_group") not in blocked_groups:
-                return cand
-            continue
-        p = profile_by_id.get(pid)
-        if p is None:
-            continue
-        if p.get("availability") != "available" or p.get("environment") != "local":
-            continue
-        if p.get("quota_group") in blocked_groups:
-            continue
-        if all(
-            isinstance(p.get(k), str) and p.get(k)
-            for k in ("id", "executor", "model", "effort", "environment", "quota_group")
-        ):
-            return {k: p[k] for k in ("id", "executor", "model", "effort", "environment", "quota_group")}
+        if isinstance(pid, str) and pid in profile_by_id:
+            return selection_policy.candidate(profile_by_id[pid])
     return None
 
 

@@ -31,6 +31,7 @@ from .gate import (
 )
 from . import reducer
 from . import selector
+from .selection_policy import next_candidate as _pick_next_candidate
 from . import store
 from .typst_scope import (
     extract_enclosing_context_snippet,
@@ -69,21 +70,6 @@ def _skill_paths(config: MathRunnerConfig) -> dict[str, str]:
         "math_writing_and_logic": str(mw),
         "my_typst_style": str(mt),
     }
-
-
-def _pick_next_candidate(ctx: dict[str, Any]) -> tuple[int | None, dict[str, Any] | None]:
-    candidates = ctx.get("candidates") or []
-    start = int(ctx.get("active_candidate_idx") or 0)
-    blocked_groups = set(ctx.get("blocked_quota_groups") or [])
-    disabled_profiles = set(ctx.get("disabled_profiles") or [])
-    for idx in range(start, len(candidates)):
-        cand = candidates[idx]
-        if cand["quota_group"] in blocked_groups:
-            continue
-        if cand["id"] in disabled_profiles:
-            continue
-        return idx, cand
-    return None, None
 
 
 def _load_lexicon_guidance(
