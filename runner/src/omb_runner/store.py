@@ -9,6 +9,15 @@ import time
 
 from . import work_items
 from .repo_profile import resolve_canonical_repo_root
+from .utf8_safe import sanitize_utf8_text, sanitize_utf8_value
+
+
+def _safe_str(value: str | None) -> str | None:
+    return sanitize_utf8_text(value) if isinstance(value, str) else value
+
+
+def _safe_json(value) -> str:
+    return json.dumps(sanitize_utf8_value(value), ensure_ascii=False)
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
@@ -173,6 +182,26 @@ class AttemptRecord:
     evidence_sha256: str | None = None
 
 
+def _sanitize_attempt_record(rec: AttemptRecord) -> AttemptRecord:
+    return AttemptRecord(
+        step_name=sanitize_utf8_text(rec.step_name),
+        attempt=rec.attempt,
+        status=sanitize_utf8_text(rec.status),
+        started_at=rec.started_at,
+        finished_at=rec.finished_at,
+        executor=_safe_str(rec.executor),
+        profile_id=_safe_str(rec.profile_id),
+        model=_safe_str(rec.model),
+        quota_group=_safe_str(rec.quota_group),
+        cli_session_id=_safe_str(rec.cli_session_id),
+        exit_code=rec.exit_code,
+        stdout_log_path=_safe_str(rec.stdout_log_path),
+        stderr_log_path=_safe_str(rec.stderr_log_path),
+        result_json=sanitize_utf8_value(rec.result_json) if rec.result_json is not None else None,
+        evidence_sha256=_safe_str(rec.evidence_sha256),
+    )
+
+
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("canonical_repo_root", "TEXT"),
     ("owner_pid", "INTEGER"),
@@ -287,35 +316,40 @@ def register_work_item(
         isinstance(item, str) and item.strip() for item in acceptance
     ):
         raise StoreError("work item requires non-empty acceptance criteria")
-    metadata = (project_id, title, json.dumps(acceptance, ensure_ascii=False))
+    safe_item = sanitize_utf8_text(work_item_id)
+    safe_project = sanitize_utf8_text(project_id)
+    safe_title = sanitize_utf8_text(title)
+    metadata = (safe_project, safe_title, _safe_json(acceptance))
     with nullcontext() if conn.in_transaction else transaction(conn):
         existing = conn.execute(
             "SELECT project_id, title, acceptance_json FROM work_items WHERE work_item_id = ?",
-            (work_item_id,),
+            (safe_item,),
         ).fetchone()
         if existing is not None:
             if tuple(existing) != metadata:
-                raise StoreError(f"conflicting registration for work_item_id: {work_item_id}")
+                raise StoreError(f"conflicting registration for work_item_id: {safe_item}")
             return
         conn.execute(
             "INSERT INTO work_items (work_item_id, project_id, title, acceptance_json, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (work_item_id, *metadata, int(time.time()) if now is None else now),
+            (safe_item, *metadata, int(time.time()) if now is None else now),
         )
 
 
 def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str) -> None:
     """Attach an explicitly identified run, including shared verification runs."""
+    safe_item = sanitize_utf8_text(work_item_id)
+    safe_run_id = sanitize_utf8_text(run_id)
     if not conn.in_transaction:
         with transaction(conn):
-            link_work_item(conn, work_item_id, run_id)
+            link_work_item(conn, safe_item, safe_run_id)
         return
     conn.execute(
         "INSERT INTO work_item_runs (work_item_id, run_id) VALUES (?, ?) "
         "ON CONFLICT(work_item_id, run_id) DO NOTHING",
-        (work_item_id, run_id),
+        (safe_item, safe_run_id),
     )
-    work_items.bind(conn, work_item_id, run_id)
+    work_items.bind(conn, safe_item, safe_run_id)
 
 
 def create_run(
@@ -333,12 +367,19 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    canonical_repo_root = _resolve_run_canonical_repo_root(repo_root, context)
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_plan_id = sanitize_utf8_text(plan_id)
+    safe_task_id = sanitize_utf8_text(task_id)
+    safe_repo_root = sanitize_utf8_text(repo_root)
+    safe_base_sha = sanitize_utf8_text(base_sha)
+    safe_work_item_id = _safe_str(work_item_id)
+    safe_context = sanitize_utf8_value(context)
+    canonical_repo_root = sanitize_utf8_text(_resolve_run_canonical_repo_root(repo_root, safe_context))
     with transaction(conn):
-        if work_item_id is not None:
-            display = work_items.bind_display(conn, work_item_id, work_items.planner_display(context))
-            context = {**context, **display}
-        encoded = json.dumps(context, ensure_ascii=False)
+        if safe_work_item_id is not None:
+            display = work_items.bind_display(conn, safe_work_item_id, work_items.planner_display(safe_context))
+            safe_context = sanitize_utf8_value({**safe_context, **display})
+        encoded = json.dumps(safe_context, ensure_ascii=False)
         conn.execute(
             """
             INSERT INTO runs (
@@ -349,13 +390,13 @@ def create_run(
             ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, 'INIT', 0, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)
             """,
             (
-                run_id,
-                plan_id,
-                task_id,
-                repo_root,
+                safe_run_id,
+                safe_plan_id,
+                safe_task_id,
+                safe_repo_root,
                 canonical_repo_root,
-                base_sha,
-                base_sha,
+                safe_base_sha,
+                safe_base_sha,
                 max_retries,
                 int(authorized),
                 encoded,
@@ -363,21 +404,25 @@ def create_run(
                 ts,
             ),
         )
-        if work_item_id is not None:
-            link_work_item(conn, work_item_id, run_id)
-    return load_run(conn, run_id)
+        if safe_work_item_id is not None:
+            link_work_item(conn, safe_work_item_id, safe_run_id)
+    return load_run(conn, safe_run_id)
 
 
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
-    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    safe_run_id = sanitize_utf8_text(run_id)
+    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
     if row is None:
-        raise RunNotFoundError(f"unknown run_id: {run_id}")
+        raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
     return _row_to_run(row)
 
 
 def list_runs(conn: sqlite3.Connection, *, state: str | None = None) -> list[dict]:
     if state is not None:
-        rows = conn.execute("SELECT * FROM runs WHERE state = ? ORDER BY updated_at DESC", (state,)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM runs WHERE state = ? ORDER BY updated_at DESC",
+            (sanitize_utf8_text(state),),
+        ).fetchall()
     else:
         rows = conn.execute("SELECT * FROM runs ORDER BY updated_at DESC").fetchall()
     return [_row_to_run(r) for r in rows]
@@ -388,10 +433,12 @@ def list_runs_for_canonical_repo(
     canonical_repo_root: str,
     repo_root: str,
 ) -> list[dict]:
-    canon_norm = str(Path(canonical_repo_root).resolve())
-    repo_norm = str(Path(repo_root).resolve())
-    canon_matches = sorted({v for v in (canonical_repo_root, canon_norm) if v})
-    repo_matches = sorted({v for v in (canonical_repo_root, repo_root, canon_norm, repo_norm) if v})
+    safe_canon_input = sanitize_utf8_text(canonical_repo_root)
+    safe_repo_input = sanitize_utf8_text(repo_root)
+    canon_norm = sanitize_utf8_text(str(Path(canonical_repo_root).resolve()))
+    repo_norm = sanitize_utf8_text(str(Path(repo_root).resolve()))
+    canon_matches = sorted({v for v in (safe_canon_input, canon_norm) if v})
+    repo_matches = sorted({v for v in (safe_canon_input, safe_repo_input, canon_norm, repo_norm) if v})
     direct_matches = set(repo_matches)
 
     seen_ids: set[str] = set()
@@ -458,7 +505,7 @@ def list_due_quota_runs(conn: sqlite3.Connection, *, now: int) -> list[dict]:
 def list_step_attempts(conn: sqlite3.Connection, run_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM step_attempts WHERE run_id = ? ORDER BY id ASC",
-        (run_id,),
+        (sanitize_utf8_text(run_id),),
     ).fetchall()
     out = []
     for r in rows:
@@ -471,7 +518,7 @@ def list_step_attempts(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def next_attempt_number(conn: sqlite3.Connection, run_id: str, step_name: str) -> int:
     row = conn.execute(
         "SELECT COALESCE(MAX(attempt), 0) AS m FROM step_attempts WHERE run_id = ? AND step_name = ?",
-        (run_id, step_name),
+        (sanitize_utf8_text(run_id), sanitize_utf8_text(step_name)),
     ).fetchone()
     return int(row["m"]) + 1
 
@@ -479,7 +526,7 @@ def next_attempt_number(conn: sqlite3.Connection, run_id: str, step_name: str) -
 def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM transition_events WHERE run_id = ? ORDER BY seq ASC",
-        (run_id,),
+        (sanitize_utf8_text(run_id),),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -487,9 +534,10 @@ def list_transition_events(conn: sqlite3.Connection, run_id: str) -> list[dict]:
 def _serialize_result_json(result: dict | None) -> str | None:
     if result is None:
         return None
-    raw = json.dumps(result, ensure_ascii=False)
+    safe_result = sanitize_utf8_value(result)
+    raw = json.dumps(safe_result, ensure_ascii=False)
     if len(raw.encode("utf-8")) > 65536:
-        raw = json.dumps({"truncated": True, "keys": sorted(result.keys())}, ensure_ascii=False)
+        raw = json.dumps({"truncated": True, "keys": sorted(safe_result.keys())}, ensure_ascii=False)
     return raw
 
 
@@ -518,21 +566,25 @@ def commit_step(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
-    encoded_ctx = json.dumps(context, ensure_ascii=False)
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_next_state = sanitize_utf8_text(next_state)
+    safe_reason = sanitize_utf8_text(reason)
+    safe_context = sanitize_utf8_value(context)
+    encoded_ctx = json.dumps(safe_context, ensure_ascii=False)
     with transaction(conn):
-        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
         if row is None:
-            raise RunNotFoundError(f"unknown run_id: {run_id}")
+            raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
         from_state = row["state"]
         allowed = ALLOWED_TRANSITIONS.get(from_state, set())
-        if next_state not in allowed:
-            raise InvalidTransitionError(f"transition {from_state} -> {next_state} is not allowed")
+        if safe_next_state not in allowed:
+            raise InvalidTransitionError(f"transition {from_state} -> {safe_next_state} is not allowed")
 
         records: list[AttemptRecord] = []
         if attempt_record is not None:
-            records.append(attempt_record)
+            records.append(_sanitize_attempt_record(attempt_record))
         if attempt_records:
-            records.extend(attempt_records)
+            records.extend(_sanitize_attempt_record(r) for r in attempt_records)
 
         attempt_id = None
         for rec in records:
@@ -545,7 +597,7 @@ def commit_step(
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    run_id,
+                    safe_run_id,
                     rec.step_name,
                     rec.attempt,
                     rec.executor,
@@ -570,22 +622,28 @@ def commit_step(
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, ts, from_state, next_state, reason, attempt_id),
+            (safe_run_id, ts, from_state, safe_next_state, safe_reason, attempt_id),
         )
 
         if spec_grant is not None:
-            conn.execute("INSERT INTO spec_successor_grants(event_seq,payload) VALUES (?,?)",
-                         (event.lastrowid, json.dumps(spec_grant)))
-        new_selector_task_id = row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id
-        new_bead_id = row["bead_id"] if bead_id is _UNSET else bead_id
-        new_base_sha = row["base_sha"] if base_sha is _UNSET else base_sha
-        new_current_sha = row["current_sha"] if current_sha is _UNSET else current_sha
-        new_resolved_sha = row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha
+            conn.execute(
+                "INSERT INTO spec_successor_grants(event_seq,payload) VALUES (?,?)",
+                (event.lastrowid, _safe_json(spec_grant)),
+            )
+        new_selector_task_id = _safe_str(row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id)
+        new_bead_id = _safe_str(row["bead_id"] if bead_id is _UNSET else bead_id)
+        new_base_sha = _safe_str(row["base_sha"] if base_sha is _UNSET else base_sha)
+        new_current_sha = _safe_str(row["current_sha"] if current_sha is _UNSET else current_sha)
+        new_resolved_sha = _safe_str(row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
         new_retry_count = row["retry_count"] if retry_count is _UNSET else retry_count
-        new_pause_reason = (None if next_state not in PAUSED_STATES else row["pause_reason"]) if pause_reason is _UNSET else pause_reason
-        new_resume_after = (None if next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
+        new_pause_reason = _safe_str(
+            (None if safe_next_state not in PAUSED_STATES else row["pause_reason"])
+            if pause_reason is _UNSET
+            else pause_reason
+        )
+        new_resume_after = (None if safe_next_state not in PAUSED_STATES else row["resume_after"]) if resume_after is _UNSET else resume_after
         new_authorized = row["authorized"] if authorized is _UNSET else int(bool(authorized))
-        clear_owner = next_state in TERMINAL_OR_PAUSED
+        clear_owner = safe_next_state in TERMINAL_OR_PAUSED
         new_owner_pid = None if clear_owner else row["owner_pid"]
         new_heartbeat_at = None if clear_owner else row["heartbeat_at"]
 
@@ -614,7 +672,7 @@ def commit_step(
                 new_base_sha,
                 new_current_sha,
                 new_resolved_sha,
-                next_state,
+                safe_next_state,
                 new_retry_count,
                 new_authorized,
                 new_pause_reason,
@@ -623,19 +681,19 @@ def commit_step(
                 new_heartbeat_at,
                 encoded_ctx,
                 ts,
-                run_id,
+                safe_run_id,
             ),
         )
 
-        if from_state == "VERIFYING" and context.get("verification_results"):
-            results = work_items.eligible_results(context, new_current_sha)
+        if from_state == "VERIFYING" and safe_context.get("verification_results"):
+            results = work_items.eligible_results(safe_context, new_current_sha)
             if results:
                 previous = json.loads(row["context_json"]).get("verification_results", {})
-                work_items.record_results(conn, run_id, new_current_sha, records, results, previous, ts)
-        if next_state in TERMINAL_OR_PAUSED:
-            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+                work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
+        if safe_next_state in TERMINAL_OR_PAUSED:
+            conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
 
-    return load_run(conn, run_id)
+    return load_run(conn, safe_run_id)
 
 
 def claim_run_owner(
@@ -649,7 +707,7 @@ def claim_run_owner(
     with transaction(conn):
         conn.execute(
             "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, run_id),
+            (int(pid), ts, sanitize_utf8_text(run_id)),
         )
 
 
@@ -664,7 +722,7 @@ def touch_run_heartbeat(
     with transaction(conn):
         conn.execute(
             "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, run_id),
+            (int(pid), ts, sanitize_utf8_text(run_id)),
         )
 
 
@@ -672,7 +730,7 @@ def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
     with transaction(conn):
         conn.execute(
             "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ?",
-            (run_id,),
+            (sanitize_utf8_text(run_id),),
         )
 
 
@@ -733,13 +791,15 @@ def acquire_leases(
         return True, []
     ts = int(time.time()) if now is None else now
     expires_at = ts + ttl_sec
-    ordered_keys = sorted(set(resource_keys))
+    safe_run_id = sanitize_utf8_text(run_id)
+    safe_owner_step = sanitize_utf8_text(owner_step)
+    ordered_keys = sorted({sanitize_utf8_text(k) for k in resource_keys})
     placeholders = ",".join("?" for _ in ordered_keys)
     with transaction(conn):
         conn.execute("DELETE FROM resource_leases WHERE expires_at <= ?", (ts,))
         conflicts = conn.execute(
             f"SELECT resource_key, run_id, owner_step, expires_at FROM resource_leases WHERE resource_key IN ({placeholders}) AND run_id != ?",
-            (*ordered_keys, run_id),
+            (*ordered_keys, safe_run_id),
         ).fetchall()
         if conflicts:
             return False, [dict(c) for c in conflicts]
@@ -749,26 +809,26 @@ def acquire_leases(
                 INSERT OR REPLACE INTO resource_leases (resource_key, run_id, owner_step, acquired_at, expires_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (key, run_id, owner_step, ts, expires_at),
+                (key, safe_run_id, safe_owner_step, ts, expires_at),
             )
     return True, []
 
 
 def release_run_leases(conn: sqlite3.Connection, run_id: str) -> int:
     with transaction(conn):
-        cur = conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (run_id,))
+        cur = conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (sanitize_utf8_text(run_id),))
         return cur.rowcount
 
 
 def release_resource_keys(conn: sqlite3.Connection, run_id: str, resource_keys: list[str]) -> int:
     if not resource_keys:
         return 0
-    ordered = sorted(set(resource_keys))
+    ordered = sorted({sanitize_utf8_text(k) for k in resource_keys})
     placeholders = ",".join("?" for _ in ordered)
     with transaction(conn):
         cur = conn.execute(
             f"DELETE FROM resource_leases WHERE run_id = ? AND resource_key IN ({placeholders})",
-            (run_id, *ordered),
+            (sanitize_utf8_text(run_id), *ordered),
         )
         return cur.rowcount
 

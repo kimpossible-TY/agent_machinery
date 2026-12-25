@@ -3481,6 +3481,399 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn("blocked_reason=verifying_no_unblocked_candidates", rep_3)
         self.assertIn("stale finder1 blocking defect", rep_3)
 
+    def test_store_centralizes_surrogate_sanitization_across_sqlite_writes(self):
+        """Regression for surrogate-policy-owner: store.py sanitizes lone UTF-16 surrogates across all SQLite writes."""
+        lone = "bad\ud800path\udfff"
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-store-surrogate.sqlite3")
+        conn = store.connect(cfg.db_path)
+        try:
+            store.register_work_item(
+                conn,
+                work_item_id="wi-surr-\ud800",
+                project_id="proj-\ud800",
+                title="제목-\ud800",
+                acceptance=["기준-\ud800"],
+                now=100,
+            )
+            created = store.create_run(
+                conn,
+                run_id="run-surr-\ud800",
+                plan_id="plan-\ud800",
+                task_id="task-\ud800",
+                repo_root=str(self.repo),
+                base_sha=self.base_sha,
+                context={
+                    "task_snapshot": {"task_id": "task-\ud800", "goal": lone, "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": [lone], "verification_specs": []},
+                    "verification_plan_error": f"validate_policy failed: {lone}",
+                },
+                work_item_id="wi-surr-\ud800",
+                authorized=True,
+                now=100,
+            )
+            self.assertNotIn("\ud800", created["run_id"])
+            self.assertEqual(created["context"]["verification_plan_error"], "validate_policy failed: bad?path?")
+            self.assertEqual(created["context"]["verification_plan"]["changed_paths"][0], "bad?path?")
+
+            # _serialize_result_json must not raise UnicodeEncodeError on lone surrogates (normal + >64 KiB truncated).
+            small_json = store._serialize_result_json({"note": lone, "k\ud800": "v\udfff"})
+            self.assertIsNotNone(small_json)
+            small_json.encode("utf-8")
+            huge_json = store._serialize_result_json({"big\ud800": lone * 20000})
+            self.assertIsNotNone(huge_json)
+            huge_json.encode("utf-8")
+            self.assertTrue(json.loads(huge_json)["truncated"])
+
+            rec = store.AttemptRecord(
+                step_name="verify:code-reviewer:finder1",
+                attempt=1,
+                status="ok",
+                started_at=100,
+                finished_at=101,
+                executor="opencode",
+                profile_id="prof-\ud800",
+                model="model-\ud800",
+                quota_group="qg-\ud800",
+                cli_session_id=f"ses-{lone}",
+                exit_code=0,
+                stdout_log_path=f"/tmp/{lone}.out",
+                stderr_log_path=f"/tmp/{lone}.err",
+                result_json={"verdict": "fail", "findings": [f"SHOULD_FIX: {lone}"]},
+                evidence_sha256="abc-\ud800",
+            )
+            blocked = store.commit_step(
+                conn,
+                created["run_id"],
+                next_state="BLOCKED",
+                reason=f"policy_failed:{lone}",
+                context={
+                    **created["context"],
+                    "verification_plan_error": f"validate_policy: {lone}",
+                    "gating_error": f"gating_failed: {lone}",
+                },
+                spec_grant={"note": lone},
+                attempt_record=rec,
+                pause_reason=f"pause:{lone}",
+                now=101,
+            )
+            self.assertEqual(blocked["state"], "BLOCKED")
+            attempts = store.list_step_attempts(conn, created["run_id"])
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["cli_session_id"], "ses-bad?path?")
+            self.assertEqual(attempts[0]["result"]["findings"][0], "SHOULD_FIX: bad?path?")
+            events = store.list_transition_events(conn, created["run_id"])
+            self.assertEqual(events[-1]["reason"], "policy_failed:bad?path?")
+
+            ok, conflicts = store.acquire_leases(
+                conn,
+                run_id=created["run_id"],
+                owner_step=f"step:{lone}",
+                resource_keys=[f"write:{lone}"],
+                now=102,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(conflicts, [])
+            self.assertEqual(store.release_resource_keys(conn, created["run_id"], [f"write:{lone}"]), 1)
+        finally:
+            conn.close()
+
+    def test_opencode_read_review_progress_matches_parse_output_reset_error_and_surrogate_policy(self):
+        """Regression for opencode-parser-divergence: read_review_progress shares reset, error-envelope, and surrogate rules."""
+        from omb_runner.adapters.opencode import read_review_progress
+
+        sha = "a" * 40
+        valid_report = {
+            "role": "docs-auditor",
+            "verdict": "fail",
+            "findings": ["[Major] stale doc \ud800"],
+            "checked_sha": sha,
+            "evidence": ["checked guide.md \udfff"],
+            "unverified_items": [],
+            "next_action": None,
+        }
+
+        def _write_events(name: str, lines: list[dict | str]) -> Path:
+            self.state.mkdir(parents=True, exist_ok=True)
+            p = self.state / name
+            raw = "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines) + "\n"
+            p.write_text(raw, encoding="utf-8")
+            return p
+
+        # Positive control: valid stop + trailing background_wait stays current and sanitizes lone surrogates.
+        good_events = [
+            {"type": "step_start", "sessionID": "ses-parent-\ud800"},
+            {
+                "type": "tool_use",
+                "sessionID": "ses-parent-\ud800",
+                "part": {
+                    "tool": "subagent",
+                    "state": {
+                        "status": "completed",
+                        "input": {"description": "audit \ud800"},
+                        "metadata": {"metadata": {"sessionID": "child-\ud800"}},
+                    },
+                },
+            },
+            {"type": "text", "sessionID": "ses-parent-\ud800", "part": {"messageID": "m1", "text": json.dumps(valid_report)}},
+            {"type": "step_finish", "sessionID": "ses-parent-\ud800", "timestamp": 1234, "part": {"messageID": "m1", "reason": "stop"}},
+            {
+                "type": "background_wait",
+                "sessionID": "ses-parent-\ud800",
+                "jobs": [{"id": "child-\ud800", "title": "audit \ud800", "kind": "subagent"}],
+            },
+        ]
+        good = read_review_progress(_write_events("oc-progress-good.jsonl", good_events))
+        self.assertTrue(good.report_is_current)
+        self.assertEqual(good.report_timestamp, 1234)
+        self.assertIsNotNone(good.session_id)
+        good.session_id.encode("utf-8")
+        json.dumps(good.report, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(good.session_id, "ses-parent-?")
+        self.assertEqual(good.report["findings"][0], "[Major] stale doc ?")
+        self.assertTrue(all(k.encode("utf-8") and v.encode("utf-8") for k, v in good.waiting_jobs.items()))
+        self.assertTrue(all(k.encode("utf-8") and v.encode("utf-8") for k, v in good.launched_jobs.items()))
+
+        # All reset/error/post-stop/sessionless events after a stop must invalidate report_is_current.
+        base_stop = [
+            {"type": "step_start", "sessionID": "ses-p"},
+            {"type": "text", "sessionID": "ses-p", "part": {"messageID": "m1", "text": json.dumps({**valid_report, "findings": ["[Major] doc"]})}},
+            {"type": "step_finish", "sessionID": "ses-p", "timestamp": 555, "part": {"messageID": "m1", "reason": "stop"}},
+        ]
+        invalidators = [
+            ("tool_call", {"type": "tool_call", "sessionID": "ses-p"}),
+            ("tool_result", {"type": "tool_result", "sessionID": "ses-p"}),
+            ("tool", {"type": "tool", "sessionID": "ses-p"}),
+            ("turn.failed", {"type": "turn.failed", "sessionID": "ses-p"}),
+            ("is_error_envelope", {"type": "custom", "sessionID": "ses-p", "is_error": True}),
+            ("status_error", {"type": "custom", "sessionID": "ses-p", "status": "error"}),
+            ("sessionless_error", {"type": "error", "message": "boom"}),
+            ("sessionless_retry", {"type": "retry", "message": "429"}),
+            ("sessionless_error_envelope", {"is_error": True, "message": "fatal"}),
+            ("trailing_unknown_event", {"type": "post_stop_meta", "sessionID": "ses-p"}),
+            ("trailing_non_json", "not-json-garbage"),
+        ]
+        for label, tail_event in invalidators:
+            with self.subTest(case=label):
+                prog = read_review_progress(_write_events(f"oc-progress-{label}.jsonl", [*base_stop, tail_event]))
+                self.assertFalse(prog.report_is_current, f"{label} should clear report_is_current")
+
+        # Error envelope inside text chunks must not become a current report.
+        err_report = read_review_progress(_write_events("oc-progress-err-body.jsonl", [
+            {"type": "step_start", "sessionID": "ses-p"},
+            {"type": "text", "sessionID": "ses-p", "part": {"messageID": "m1", "text": json.dumps({"is_error": True, "message": "fail"})}},
+            {"type": "step_finish", "sessionID": "ses-p", "part": {"messageID": "m1", "reason": "stop"}},
+        ]))
+        self.assertFalse(err_report.report_is_current)
+        self.assertIsNone(err_report.report)
+
+    def test_push_gate_uses_canonical_git_diff_flags_for_rename_and_submodule(self):
+        """Regression for git-path-policy: verify_push and _git_modified_or_deleted_paths use canonical Git diff flags."""
+        from omb_runner import push_gate
+
+        def _run_git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub_repo = root / "submod"
+            sub_repo.mkdir()
+            _run_git(sub_repo, "init", "-b", "main")
+            _run_git(sub_repo, "config", "user.email", "test@example.com")
+            _run_git(sub_repo, "config", "user.name", "Test")
+            (sub_repo / "s.txt").write_text("v1\n", encoding="utf-8")
+            _run_git(sub_repo, "add", "s.txt")
+            _run_git(sub_repo, "commit", "-m", "sub v1")
+
+            main_repo = root / "repo"
+            main_repo.mkdir()
+            _run_git(main_repo, "init", "-b", "main")
+            _run_git(main_repo, "config", "user.email", "test@example.com")
+            _run_git(main_repo, "config", "user.name", "Test")
+            (main_repo / "specs").mkdir()
+            (main_repo / "specs" / "old.md").write_text("identical content for 100% rename detection\n" * 5, encoding="utf-8")
+            (main_repo / ".omb-runner.json").write_text(
+                json.dumps({
+                    "branch_base_ref": "main",
+                    "invariant_rules": [
+                        {
+                            "name": "old-spec-guard",
+                            "scope": "push",
+                            "severity": "block",
+                            "when_paths": ["specs/old.md"],
+                            "commands": ["exit 1"],
+                        },
+                        {
+                            "name": "submod-guard",
+                            "scope": "push",
+                            "severity": "block",
+                            "when_paths": ["vendor/sub"],
+                            "commands": ["exit 1"],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            _run_git(main_repo, "add", "specs/old.md", ".omb-runner.json")
+            _run_git(main_repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_repo), "vendor/sub")
+            _run_git(main_repo, "config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+            _run_git(main_repo, "add", ".gitmodules")
+            _run_git(main_repo, "commit", "-m", "base")
+            base_sha = _run_git(main_repo, "rev-parse", "HEAD")
+
+            # Commit 1: pure git mv rename of specs/old.md -> specs/new.md
+            _run_git(main_repo, "mv", "specs/old.md", "specs/new.md")
+            _run_git(main_repo, "commit", "-m", "rename spec")
+
+            # Commit 2: advance ignored submodule pointer (ignore=all)
+            (sub_repo / "s.txt").write_text("v2\n", encoding="utf-8")
+            _run_git(sub_repo, "add", "s.txt")
+            _run_git(sub_repo, "commit", "-m", "sub v2")
+            _run_git(main_repo / "vendor" / "sub", "fetch", "origin")
+            _run_git(main_repo / "vendor" / "sub", "checkout", "-q", _run_git(sub_repo, "rev-parse", "HEAD"))
+            _run_git(main_repo, "add", "-f", "vendor/sub")
+            _run_git(main_repo, "commit", "-m", "bump submod")
+            head_sha = _run_git(main_repo, "rev-parse", "HEAD")
+
+            # _git_modified_or_deleted_paths must retain both renamed-away specs/old.md and ignored submodule vendor/sub.
+            mod_del = push_gate._git_modified_or_deleted_paths(main_repo, base_sha, head_sha)
+            self.assertIn("specs/old.md", mod_del)
+            self.assertIn("vendor/sub", mod_del)
+
+            # verify_push must see both specs/old.md and vendor/sub and trigger both push-scope invariants.
+            cfg = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3")
+            conn = store.connect(cfg.db_path)
+            try:
+                created = store.create_run(
+                    conn,
+                    run_id="run-push-canonical",
+                    plan_id="p",
+                    task_id="T",
+                    repo_root=str(main_repo),
+                    base_sha=base_sha,
+                    context={"task_snapshot": {"task_id": "T", "verification": []}, "gate_summary": {"checks": {"repo_status": {"dirty": False}}}},
+                    authorized=True,
+                    now=100,
+                )
+                ctx = created["context"]
+                store.commit_step(conn, "run-push-canonical", next_state="PLAN_VALIDATED", reason="ok", context=ctx, now=101)
+                store.commit_step(conn, "run-push-canonical", next_state="MODEL_SELECTED", reason="ok", context=ctx, now=102)
+                store.commit_step(conn, "run-push-canonical", next_state="VERIFYING", reason="ok", context=ctx, current_sha=head_sha, now=103)
+                store.commit_step(conn, "run-push-canonical", next_state="GATING", reason="ok", context=ctx, current_sha=head_sha, now=104)
+                store.commit_step(conn, "run-push-canonical", next_state="DONE", reason="ok", context=ctx, current_sha=head_sha, now=105)
+
+                res = push_gate.verify_push(conn, cfg, repo_root=str(main_repo), sha=head_sha, base_ref=base_sha)
+            finally:
+                conn.close()
+            self.assertFalse(res["passed"])
+            triggered_names = {item.get("rule") or item.get("name") for item in res.get("invariant_results", [])}
+            self.assertIn("old-spec-guard", triggered_names)
+            self.assertIn("submod-guard", triggered_names)
+
+    def test_code_test_isolated_bounds_prompt_under_max_cli_prompt_bytes_on_1200_files(self):
+        """Regression for cli-prompt-bounds: code-test-isolated shares common prompt-bounding and stays <= 96 KiB on 1,200-file diffs."""
+        from types import SimpleNamespace
+        from omb_runner.verifiers.common import MAX_CLI_PROMPT_BYTES as COMMON_MAX_CLI_PROMPT_BYTES
+
+        self.assertEqual(MAX_CLI_PROMPT_BYTES, COMMON_MAX_CLI_PROMPT_BYTES)
+        many_files = [f"pkg/module_{i:04d}/very_long_component_filename_for_stress_test_{i:04d}.py" for i in range(1200)]
+        huge_diff_stat = "\n".join(f" {p} | 10 ++++++++++" for p in many_files)
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-code-test-bound.sqlite3")
+        run_id = "run-code-test-1200"
+        run_dir = cfg.state_dir / "runs" / run_id
+        logs_dir = run_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        cf_path = logs_dir / "code-review-changed-files.json"
+        ds_path = logs_dir / "code-review-diff-stat.txt"
+        diff_path = logs_dir / "code-review-diff.patch"
+        cf_path.write_text(json.dumps(many_files), encoding="utf-8")
+        ds_path.write_text(huge_diff_stat + "\n", encoding="utf-8")
+        diff_path.write_text("diff --git a/a.py b/a.py\n+x\n", encoding="utf-8")
+
+        fake_bundle = {
+            "diff_path": str(diff_path),
+            "inline_excerpt": "+x\n" * 5000,
+            "changed_files": many_files,
+            "diff_stat": huge_diff_stat,
+            "changed_files_path": str(cf_path),
+            "diff_stat_path": str(ds_path),
+            "truncation_banner": f"[WARNING: INLINE DIFF TRUNCATED — changed_files file: {cf_path}; diff_stat file: {ds_path}]",
+            "total_chars": 200000,
+            "file_truncated": False,
+            "inline_truncated": True,
+            "jscpd_summary": None,
+            "jscpd_note": None,
+        }
+        run = {
+            "run_id": run_id,
+            "task_id": "T-1200",
+            "repo_root": str(self.repo),
+            "base_sha": self.base_sha,
+            "current_sha": self.base_sha,
+        }
+        ctx = {
+            "task_snapshot": {
+                "task_id": "T-1200",
+                "goal": "목표 " + ("대용량 테스트 목표 설명 " * 600),
+                "acceptance": [f"기준 {i}: " + ("상세 수용 기준 " * 50) for i in range(40)],
+                "write_paths": many_files,
+                "verification": ["python3 -m unittest discover -s runner/test -p test_merge_policy_gate.py"],
+            },
+            "verification_results": {},
+        }
+        spec = {"role": "code-tester", "strategy": "code-test-isolated", "test_paths": ["runner/test/**"]}
+        cand = {"id": "agy-neon-high", "executor": "agy", "model": "gemini-4-neon-high", "quota_group": "google-primary"}
+        captured_prompts: list[str] = []
+
+        def fake_tester_cli(_cfg, _run, _wt, _step, _cand, prompt, _att, _now_fn):
+            captured_prompts.append(prompt)
+            return 100, 101, CliResult(
+                status="ok",
+                exit_code=0,
+                session_id="ses-ct",
+                structured_output={
+                    "role": "code-tester",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": self.base_sha,
+                    "evidence": ["ok"],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=str(logs_dir / "ct.out"),
+                stderr_log_path=str(logs_dir / "ct.err"),
+                error_detail=None,
+                retry_after_sec=None,
+            )
+
+        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
+            wt_dir.mkdir(parents=True, exist_ok=True)
+
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+             patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
+             patch.object(verifiers, "_cleanup_isolated_worktree"), \
+             patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+             patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
+             patch.object(verifiers.code_test.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.01s\n\nOK\n", stderr="")):
+            _, outcome, _ = verifiers._run_code_test_isolated(
+                None,
+                cfg,
+                run,
+                ctx,
+                spec,
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1,
+                now_fn=lambda: 100,
+            )
+
+        self.assertEqual(outcome, "done")
+        self.assertEqual(len(captured_prompts), 1)
+        prompt = captured_prompts[0]
+        self.assertLessEqual(len(prompt.encode("utf-8")), COMMON_MAX_CLI_PROMPT_BYTES)
+        self.assertIn(str(cf_path), prompt)
+        self.assertIn(str(ds_path), prompt)
+        self.assertTrue((logs_dir / "code-test-attempt-1-write-paths.json").is_file())
+        self.assertTrue((logs_dir / "code-test-attempt-1-goal.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

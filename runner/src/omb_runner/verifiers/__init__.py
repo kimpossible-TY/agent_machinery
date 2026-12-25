@@ -24,8 +24,15 @@ from .specs import (
 )
 from .common import (
     IMPLEMENTER_REVIEW_CRITERIA,
+    MAX_CLI_PROMPT_BYTES,
     MAX_FULL_DIFF_BYTES,
+    MAX_INLINE_CHANGED_FILES_BYTES,
+    MAX_INLINE_CONTEXT_BYTES,
     MAX_INLINE_DIFF_BYTES,
+    MAX_INLINE_DIFF_STAT_BYTES,
+    MAX_INLINE_FINDER_BYTES,
+    MAX_INLINE_PREFLIGHT_BYTES,
+    MAX_INLINE_TASK_BYTES,
     MAX_UNTRACKED_FILE_BYTES,
     WORKTREE_IGNORED_COPY_PATTERNS,
     WORKTREE_IGNORED_DIR_NAMES,
@@ -35,6 +42,10 @@ from .common import (
     _cleanup_isolated_worktree,
     _collect_untracked_files,
     _create_isolated_worktree,
+    _finalize_bounded_prompt,
+    _format_inline_diff_stat,
+    _format_inline_path_list,
+    _format_inline_text_block,
     _is_ignored_worktree_file,
     _make_attempt_record,
     _mirror_dirty_working_tree,
@@ -43,6 +54,8 @@ from .common import (
     _resolve_effective_review_base,
     _run_fresh_verifier_cli,
     _snapshot_worktree_files,
+    _truncate_utf8,
+    _utf8_bytes,
     _verifier_schema_hint,
 )
 from .code_review import _run_code_review_deep

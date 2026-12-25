@@ -12,9 +12,9 @@ import tempfile
 import time
 
 from ..adapters import CliRequest
-from ..adapters.base import sanitize_utf8_value
 from ..config import RunnerConfig
 from .. import store
+from ..utf8_safe import sanitize_utf8_value, truncate_utf8, utf8_bytes
 
 def _pkg():
     return sys.modules[__package__]
@@ -24,6 +24,14 @@ MAX_FULL_DIFF_BYTES = 2 * 1024 * 1024
 MAX_INLINE_DIFF_BYTES = 24 * 1024
 
 MAX_UNTRACKED_FILE_BYTES = 64 * 1024
+
+MAX_CLI_PROMPT_BYTES = 96 * 1024  # Strictly under Linux MAX_ARG_STRLEN (128 KiB) with headroom for CLI flags + NUL
+MAX_INLINE_CHANGED_FILES_BYTES = 6 * 1024
+MAX_INLINE_DIFF_STAT_BYTES = 6 * 1024
+MAX_INLINE_FINDER_BYTES = 16 * 1024
+MAX_INLINE_CONTEXT_BYTES = 12 * 1024
+MAX_INLINE_PREFLIGHT_BYTES = 4 * 1024
+MAX_INLINE_TASK_BYTES = 4 * 1024
 
 WORKTREE_IGNORED_DIR_NAMES = frozenset({
     ".git",
@@ -133,6 +141,7 @@ def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
@@ -145,6 +154,162 @@ def _write_text_atomic(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+_utf8_bytes = utf8_bytes
+_truncate_utf8 = truncate_utf8
+
+
+def _format_inline_path_list(
+    paths: list[str],
+    max_bytes: int,
+    full_file_path: Path | None = None,
+    *,
+    max_items: int | None = None,
+) -> str:
+    preview: list[str] = []
+    used = 2
+    limit = len(paths) if max_items is None else min(len(paths), max_items)
+    for item in paths[:limit]:
+        safe_item = sanitize_utf8_value(item)
+        piece = json.dumps(safe_item, ensure_ascii=False)
+        extra = len(utf8_bytes(piece)) + (2 if preview else 0)
+        if preview and used + extra > max_bytes:
+            break
+        if not preview and used + extra > max_bytes:
+            clipped, _ = truncate_utf8(safe_item, max(64, max_bytes - 16))
+            preview.append(clipped + "...")
+            break
+        preview.append(safe_item)
+        used += extra
+    rendered = json.dumps(preview, ensure_ascii=False)
+    omitted = len(paths) - len(preview)
+    if omitted > 0:
+        ref = f" — 전체 목록은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+        return f"{rendered} ... ({omitted}개 생략{ref})"
+    return rendered
+
+
+def _format_inline_diff_stat(diff_stat: str, max_bytes: int, full_file_path: Path | None = None) -> str:
+    clipped, truncated = truncate_utf8(diff_stat, max_bytes)
+    if not truncated:
+        return clipped
+    ref = f" — 전체 요약은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+    return f"{clipped}\n... [DIFF STAT TRUNCATED at {max_bytes} UTF-8 bytes{ref}]"
+
+
+def _format_inline_text_block(
+    header: str,
+    body: str,
+    snapshot_path: Path,
+    max_bytes: int,
+    *,
+    tag: str,
+    snapshot_content: str | None = None,
+) -> tuple[str, bool]:
+    """Format a text context section within max_bytes UTF-8, offloading full text to snapshot_path if needed."""
+    full_block = sanitize_utf8_value(f"{header}\n{body}" if header else body)
+    if len(utf8_bytes(full_block)) <= max_bytes:
+        return full_block, False
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    to_write = body if snapshot_content is None else snapshot_content
+    _write_text_atomic(snapshot_path, to_write if to_write.endswith("\n") else to_write + "\n")
+    notice = f"\n... [{tag} TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 내용을 확인하라]"
+    prefix = sanitize_utf8_value(f"{header}\n") if header else ""
+    budget = max(256, max_bytes - len(utf8_bytes(prefix)) - len(utf8_bytes(notice)))
+    clipped, _ = truncate_utf8(body, budget)
+    return f"{prefix}{clipped}{notice}", True
+
+
+def _finalize_bounded_prompt(
+    entries: list[tuple[str, bool, Path | None, str | None]],
+    *,
+    max_bytes: int,
+    overflow_path: Path,
+) -> str:
+    """Assemble prompt sections strictly within max_bytes UTF-8 bytes.
+
+    Each entry is (text, shrinkable, offload_path, full_text). When the assembled
+    prompt exceeds max_bytes, shrinkable sections are trimmed proportionally after
+    persisting their full text to offload_path. If fixed sections alone exceed
+    max_bytes, the complete prompt is saved to overflow_path and a compact pointer
+    prompt <= max_bytes is returned.
+    """
+    safe_entries = [
+        (sanitize_utf8_value(text), shrinkable, offload_path, full_text)
+        for text, shrinkable, offload_path, full_text in entries
+    ]
+    full_prompt = "\n".join(text for text, *_ in safe_entries)
+    if len(utf8_bytes(full_prompt)) <= max_bytes:
+        return full_prompt
+
+    shrink_indices: list[int] = []
+    notices: dict[int, str] = {}
+    for idx, (_text, shrinkable, offload_path, full_text) in enumerate(safe_entries):
+        if not shrinkable:
+            continue
+        if offload_path is not None and full_text is not None:
+            offload_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _write_text_atomic(offload_path, full_text if full_text.endswith("\n") else full_text + "\n")
+        ref = f" — 전체 내용은 {offload_path}에서 직접 확인하라" if offload_path else ""
+        notices[idx] = f"\n... [PROMPT SECTION TRUNCATED{ref}]"
+        shrink_indices.append(idx)
+
+    if shrink_indices:
+        fixed_bytes = max(0, len(safe_entries) - 1)
+        shrink_sizes: dict[int, int] = {}
+        for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
+            b = len(utf8_bytes(text))
+            if shrinkable:
+                shrink_sizes[idx] = b
+                fixed_bytes += len(utf8_bytes(notices[idx]))
+            else:
+                fixed_bytes += b
+
+        available = max_bytes - fixed_bytes
+        if available >= 0:
+            total_shrink = sum(shrink_sizes.values())
+            rendered: list[str] = []
+            remaining_avail = available
+            remaining_total = total_shrink
+            for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
+                if not shrinkable:
+                    rendered.append(text)
+                    continue
+                cur_size = shrink_sizes[idx]
+                if remaining_total <= 0 or remaining_avail <= 0:
+                    alloc = 0
+                else:
+                    alloc = min(cur_size, (remaining_avail * cur_size) // remaining_total)
+                remaining_total -= cur_size
+                if alloc >= cur_size:
+                    rendered.append(text)
+                    remaining_avail -= cur_size
+                else:
+                    clipped, _ = truncate_utf8(text, alloc)
+                    piece = f"{clipped}{notices[idx]}" if clipped else notices[idx].lstrip("\n")
+                    rendered.append(piece)
+                    remaining_avail -= len(utf8_bytes(clipped))
+            candidate = "\n".join(rendered)
+            if len(utf8_bytes(candidate)) <= max_bytes:
+                return candidate
+
+    overflow_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_text_atomic(overflow_path, full_prompt + "\n")
+    role_header = safe_entries[0][0] if safe_entries else "역할: Verifier"
+    schema_line = safe_entries[-1][0] if len(safe_entries) > 1 else ""
+    pointer = (
+        f"[PROMPT OFFLOADED DUE TO CLI ARG SIZE LIMIT] "
+        f"반드시 전체 검수 지시 파일({overflow_path})을 직접 열어 처음부터 끝까지 읽은 뒤 모든 규칙과 출력 계약을 준수해 판정하라."
+    )
+    compact_parts = [role_header, pointer]
+    if schema_line and schema_line != role_header:
+        compact_parts.append(schema_line)
+    compact = "\n".join(compact_parts)
+    if len(utf8_bytes(compact)) <= max_bytes:
+        return compact
+    clipped, _ = truncate_utf8(compact, max_bytes)
+    return clipped
 
 
 _CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (

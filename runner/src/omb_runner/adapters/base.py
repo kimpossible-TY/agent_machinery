@@ -4,6 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
+from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value
 
 
 @dataclass(frozen=True)
@@ -84,20 +85,6 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
 def is_error_envelope(obj) -> bool:
     """Return True when a parsed JSON object explicitly signals an adapter/CLI error."""
     return isinstance(obj, dict) and (obj.get("is_error") is True or obj.get("status") == "error")
-
-
-def sanitize_utf8_value(value):
-    """Recursively replace lone UTF-16 surrogates in strings so UTF-8 and SQLite writes never crash."""
-    if isinstance(value, str):
-        return value.encode("utf-8", errors="replace").decode("utf-8")
-    if isinstance(value, list):
-        return [sanitize_utf8_value(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            (k.encode("utf-8", errors="replace").decode("utf-8") if isinstance(k, str) else k): sanitize_utf8_value(v)
-            for k, v in value.items()
-        }
-    return value
 
 
 def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
