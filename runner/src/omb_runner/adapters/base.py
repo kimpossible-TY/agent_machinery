@@ -215,7 +215,7 @@ def extract_session_id_from_obj(obj) -> str | None:
     for key in ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return sanitize_utf8_value(val.strip())
     for nested_key in ("thread", "session", "conversation", "metadata"):
         nested = obj.get(nested_key)
         if isinstance(nested, dict):

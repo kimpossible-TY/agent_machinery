@@ -2261,6 +2261,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
         ctx["verification_plan_error"] = str(exc)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="invalid_repo_profile",
+        )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_repo_profile",
                                  context=ctx, now=now)
     if policy is None and not commands and not (profile or {}).get("invariant_rules"):
@@ -2268,6 +2271,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     base_sha = _policy_base_sha(run, ctx)
     rc, status, _ = integrations.repo_status(config, run["repo_root"])
     if rc or not status or status.get("status") != "ok":
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_preflight_repo_status_failed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_preflight_repo_status_failed",
             context=ctx, now=now,
@@ -2292,6 +2298,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         )
     fingerprint = _policy_snapshot(run["repo_root"], snapshot["head"])
     if fingerprint is None:
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_unreadable",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
             context=ctx, now=now,
@@ -2312,6 +2321,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             )
         except (ValueError, RunnerError) as exc:
             ctx["verification_plan_error"] = str(exc)
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="invalid_verification_plan",
+            )
             return store.commit_step(
                 conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
                 context=ctx, now=now,
@@ -2456,7 +2468,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if "selection" in spec:
             rc, response, _ = integrations.verifier_candidates(config, ctx, spec)
             if rc or not response or not isinstance(response.get("candidates"), list):
-                preserve_exhausted_deep_reviews(config, run, ctx, pending)
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifier_selector_failed",
+                )
                 bind_work_item_evidence()
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
@@ -2493,6 +2507,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 preserve_exhausted_deep_reviews(
                     config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
                 )
+                bind_work_item_evidence()
                 return store.commit_step(
                     conn,
                     run_id,
@@ -2542,6 +2557,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+            )
+            bind_work_item_evidence()
             return store.commit_step(
                 conn,
                 run_id,
@@ -2824,6 +2843,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 resume_after=min(resets),
                 now=now,
             )
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+        )
+        bind_work_item_evidence()
         return store.commit_step(
             conn,
             run_id,
@@ -2893,6 +2916,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_records=attempt_records,
                 now=end_now,
             )
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+        )
+        bind_work_item_evidence()
         return store.commit_step(
             conn,
             run_id,

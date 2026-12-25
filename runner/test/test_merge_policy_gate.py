@@ -3054,6 +3054,270 @@ class MergePolicyGateTest(unittest.TestCase):
         ]
         self.assertTrue(companion_failures, res["gate_summary"]["failures"])
 
+    def test_non_merge_capture_diff_bundle_uses_canonical_git_options_for_rename(self):
+        """Regression for git-path-policy: non-merge _capture_diff_bundle shares collect_changed_paths and canonical diff flags."""
+        old_file = self.repo / "src" / "rename_src.py"
+        old_file.parent.mkdir(parents=True, exist_ok=True)
+        old_file.write_text("\n".join(f"val_{i} = {i}" for i in range(40)) + "\n", encoding="utf-8")
+        self.git("add", "src/rename_src.py")
+        self.git("commit", "-m", "add rename_src")
+        base_sha = self.git("rev-parse", "HEAD")
+
+        self.git("mv", "src/rename_src.py", "src/rename_dst.py")
+        self.git("commit", "-m", "pure rename")
+        head_sha = self.git("rev-parse", "HEAD")
+
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        run = {
+            "run_id": "run-non-merge-rename",
+            "repo_root": str(self.repo),
+            "base_sha": base_sha,
+            "current_sha": head_sha,
+            "context": {"task_snapshot": {"write_paths": []}},
+        }
+        run_dir = self.state / "runs" / run["run_id"]
+        bundle = verifiers._capture_diff_bundle(cfg, run, {"use_jscpd": False}, run_dir, merge=False)
+        self.assertIn("src/rename_src.py", bundle["changed_files"])
+        self.assertIn("src/rename_dst.py", bundle["changed_files"])
+        diff_body = Path(bundle["diff_path"]).read_text(encoding="utf-8")
+        self.assertIn("diff --git a/src/rename_src.py b/src/rename_src.py", diff_body)
+        self.assertIn("diff --git a/src/rename_dst.py b/src/rename_dst.py", diff_body)
+        self.assertNotIn("rename from ", diff_body)
+
+        # Preserve non-merge fallback to [] when git diff fails on an invalid base revision.
+        bad_run = dict(run, base_sha="0" * 40)
+        bad_bundle = verifiers._capture_diff_bundle(cfg, bad_run, {"use_jscpd": False}, run_dir, merge=False)
+        self.assertEqual(bad_bundle["changed_files"], [])
+
+    def test_surrogate_session_ids_and_incomplete_review_results_persist_to_sqlite(self):
+        """Regression for surrogate-safety: lone UTF-16 surrogates in session IDs and incomplete reviews persist cleanly."""
+        from omb_runner.adapters import AgyAdapter, CliRequest, CliResult, CodexAdapter, CursorAdapter, OpencodeAdapter
+        from omb_runner.verifiers.code_review import _record_incomplete_deep_review
+        from omb_runner.verifiers.common import _make_attempt_record
+
+        req = CliRequest(
+            run_id="run-surr", step_name="verify:code-reviewer:finder1", repo_root=str(self.repo),
+            executor="agy", model="gemini-4-neon-xhigh", effort="xhigh", prompt="p", result_kind="verifier",
+        )
+        verdict_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": self.base_sha, "evidence": ["ok"], "unverified_items": [], "next_action": None,
+        }
+        verdict_raw = json.dumps(verdict_obj)
+        cases = [
+            ("agy", AgyAdapter(), json.dumps({"conversation_id": "conv-\\ud800-1", "response": verdict_raw}).replace("\\\\ud800", "\\ud800")),
+            ("codex", CodexAdapter(), "\n".join([
+                '{"type":"thread.started","thread_id":"thr-\\ud800-2"}',
+                json.dumps({"type": "turn.started"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict_raw}}),
+                json.dumps({"type": "turn.completed"}),
+            ])),
+            ("cursor", CursorAdapter(), json.dumps({"session_id": "cur-\\ud800-3", "result": verdict_raw}).replace("\\\\ud800", "\\ud800")),
+            ("opencode", OpencodeAdapter(), "\n".join([
+                '{"type":"step_start","sessionID":"ses-\\ud800-4","part":{"messageID":"m1"}}',
+                '{"type":"text","sessionID":"ses-\\ud800-4","part":{"messageID":"m1","text":' + json.dumps(verdict_raw) + '}}',
+                '{"type":"step_finish","sessionID":"ses-\\ud800-4","part":{"messageID":"m1","reason":"stop"}}',
+            ])),
+        ]
+        for name, adapter, raw_stdout in cases:
+            with self.subTest(adapter=name):
+                sid, parsed = adapter.parse_output(req, raw_stdout, None)
+                self.assertIsNotNone(sid)
+                self.assertEqual(sid.encode("utf-8").decode("utf-8"), sid)
+                self.assertNotIn("\ud800", sid)
+                self.assertIsNotNone(parsed)
+
+        # Direct _make_attempt_record + _record_incomplete_deep_review with raw surrogates must commit to SQLite cleanly.
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        cand_meta = {"executor": "agy", "id": "agy-neon-xhigh", "model": "gemini-4-neon-xhigh", "quota_group": "google-primary"}
+        raw_res = CliResult(
+            status="ok", exit_code=0, session_id="raw-\ud800-sid",
+            structured_output={"role": "code-reviewer", "verdict": "fail", "findings": ["SHOULD_FIX: raw\ud800finding"]},
+            stdout_log_path="/tmp/out", stderr_log_path="/tmp/err", error_detail=None, retry_after_sec=None,
+        )
+        rec = _make_attempt_record("verify:code-reviewer:finder1", 1, cand_meta, 100, 101, raw_res)
+        self.assertEqual(rec.cli_session_id, "raw-?-sid")
+
+        def _advance_to_verifying(conn_obj, rid: str, init_ctx: dict, sha_val: str, ts_val: int) -> dict:
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                store.commit_step(conn_obj, rid, next_state=st, reason="test_setup", context=init_ctx, now=ts_val)
+            return store.commit_step(
+                conn_obj, rid, next_state="VERIFYING", reason="test_setup",
+                context=init_ctx, current_sha=sha_val, now=ts_val,
+            )
+
+        run_id = "run-surrogate-sqlite"
+        conn = store.connect(cfg.db_path)
+        try:
+            init_run = store.create_run(
+                conn,
+                run_id=run_id,
+                plan_id="plan-surr",
+                task_id="T-SURR",
+                repo_root=str(self.repo),
+                base_sha=self.base_sha,
+                authorized=True,
+                context={"task_snapshot": {}, "verification_results": {}},
+                now=100,
+            )
+            saved = _advance_to_verifying(conn, run_id, init_run["context"], self.base_sha, 101)
+            ctx = dict(saved["context"])
+            _record_incomplete_deep_review(
+                cfg,
+                saved,
+                ctx,
+                "code-reviewer",
+                {"finder1": {"verdict": "fail", "checked_sha": self.base_sha, "findings": ["SHOULD_FIX: bad\ud800item"], "evidence": ["ok"]}},
+                failure_reasons=["review_status=incomplete: bad\ud800reason"],
+                failed_unverified=["bad\ud800unverified"],
+                status_lines=["finder1=completed"],
+                next_action="fix\ud800next",
+            )
+            committed = store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="surrogate_test",
+                context=ctx, attempt_records=[rec], now=102,
+            )
+        finally:
+            conn.close()
+        stored_entry = committed["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("bad?reason", stored_entry["findings"][0])
+        self.assertIn("bad?item", " ".join(stored_entry["findings"]))
+        self.assertEqual(stored_entry["unverified_items"], ["bad?unverified"])
+        self.assertEqual(stored_entry["next_action"], "fix?next")
+
+    def test_verifier_selector_failed_and_parallel_retry_exhaustion_preserve_finder_findings(self):
+        """Regression for incomplete-review-audit: verifier_selector_failed passes reason and parallel_specs exhaustion preserves findings."""
+        cand = self.commit("src/audit_preserve.py", "z = 1\n")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        deep_spec = {
+            "role": "code-reviewer",
+            "strategy": "code-review-deep",
+            "read_only": True,
+            "resources": [],
+            "profile": None,
+            "required": True,
+            "selection": {"required_tools": ["repository", "shell"], "allowed_tiers": [3]},
+            "review_base": self.base_sha,
+        }
+        finder1_done = {
+            "role": "code-reviewer",
+            "verdict": "fail",
+            "checked_sha": cand,
+            "findings": ["BLOCKER [auth]: missing permission check on audit_preserve.py:1"],
+            "evidence": ["src/audit_preserve.py: inspected permission guard directly"],
+            "unverified_items": [],
+            "next_action": "add guard",
+        }
+
+        def _advance_to_verifying(conn_obj, rid: str, init_ctx: dict, sha_val: str, ts_val: int) -> dict:
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                store.commit_step(conn_obj, rid, next_state=st, reason="test_setup", context=init_ctx, now=ts_val)
+            return store.commit_step(
+                conn_obj, rid, next_state="VERIFYING", reason="test_setup",
+                context=init_ctx, current_sha=sha_val, now=ts_val,
+            )
+
+        # Case A: resumed selection-based merge review hits verifier_selector_failed -> exact reason recorded, not exhausted candidates.
+        run_a = "run-selector-failed-preserve"
+        conn = store.connect(cfg.db_path)
+        try:
+            init_a = store.create_run(
+                conn,
+                run_id=run_a,
+                plan_id="plan-sel",
+                task_id="T-SEL",
+                repo_root=str(self.repo),
+                base_sha=self.base_sha,
+                authorized=True,
+                context={
+                    "task_snapshot": {"task_id": "T-SEL", "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/audit_preserve.py"], "verification_specs": [deep_spec], "test_commands": []},
+                    "verification_specs": [deep_spec],
+                    "verification_roles": ["code-reviewer"],
+                    "verification_results": {},
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_done}}},
+                    "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
+                    "policy_preflight": {"head": cand, "fingerprint": "fp", "passed": True},
+                },
+                now=200,
+            )
+            saved_a = _advance_to_verifying(conn, run_a, init_a["context"], cand, 200)
+            with patch.object(state_machine, "_verification_preflight", return_value=None), \
+                 patch.object(state_machine.integrations, "verifier_candidates", return_value=(1, None, "selector_down")):
+                out_a = state_machine._handle_verifying(conn, cfg, saved_a, now_fn=lambda: 201)
+            out_a_reason = store.list_transition_events(conn, run_a)[-1]["reason"]
+        finally:
+            conn.close()
+        self.assertEqual(out_a["state"], "BLOCKED")
+        self.assertEqual(out_a_reason, "verifier_selector_failed")
+        entry_a = out_a["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("review_status=incomplete: verifier_selector_failed", entry_a["findings"])
+        self.assertFalse(any("exhausted candidates" in f for f in entry_a["findings"]), entry_a["findings"])
+        self.assertIn("verifier_selector_failed", entry_a["unverified_items"])
+        self.assertTrue(any("missing permission check" in f for f in entry_a["findings"]), entry_a["findings"])
+        rep_a = (self.state / "runs" / run_a / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+        self.assertIn("blocked_reason=verifier_selector_failed", rep_a)
+        self.assertIn("missing permission check", rep_a)
+
+        # Case B: parallel_specs retry exhaustion (line 2548) preserves completed deep-review Finder findings.
+        run_b = "run-parallel-retry-preserve"
+        std_spec = {
+            "role": "docs-auditor",
+            "strategy": "standard",
+            "read_only": True,
+            "resources": [],
+            "profile": "codex-sol-62",
+            "required": True,
+        }
+        cand_std = {"id": "codex-sol-62", "executor": "codex", "model": "gpt-6.2-sol", "quota_group": "chatgpt-primary"}
+        conn = store.connect(cfg.db_path)
+        try:
+            init_b = store.create_run(
+                conn,
+                run_id=run_b,
+                plan_id="plan-par",
+                task_id="T-PAR",
+                repo_root=str(self.repo),
+                base_sha=self.base_sha,
+                authorized=True,
+                context={
+                    "task_snapshot": {"task_id": "T-PAR", "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/audit_preserve.py"], "verification_specs": [std_spec, deep_spec], "test_commands": []},
+                    "verification_specs": [std_spec, deep_spec],
+                    "verification_roles": ["docs-auditor", "code-reviewer"],
+                    "verification_results": {},
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_done}}},
+                    "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
+                    "policy_preflight": {"head": cand, "fingerprint": "fp", "passed": True},
+                },
+                now=300,
+            )
+            saved_b = _advance_to_verifying(conn, run_b, init_b["context"], cand, 300)
+            pick_calls = {"n": 0}
+
+            def fake_pick(_ctx, spec_arg):
+                pick_calls["n"] += 1
+                return cand_std if (spec_arg["role"] == "docs-auditor" and pick_calls["n"] == 1) else None
+
+            with patch.object(state_machine, "_verification_preflight", return_value=None), \
+                 patch.object(state_machine.integrations, "verifier_candidates", return_value=(0, {"candidates": [cand_std]}, "")), \
+                 patch.object(state_machine, "_pick_verifier_candidate", side_effect=fake_pick), \
+                 patch.object(state_machine, "_run_verifier_once", return_value={"role": "docs-auditor"}), \
+                 patch.object(state_machine, "_apply_verifier_outcomes", return_value=([], True)):
+                out_b = state_machine._handle_verifying(conn, cfg, saved_b, now_fn=lambda: 301)
+            out_b_reason = store.list_transition_events(conn, run_b)[-1]["reason"]
+        finally:
+            conn.close()
+        self.assertEqual(out_b["state"], "BLOCKED")
+        self.assertEqual(out_b_reason, "verifying_no_unblocked_candidates")
+        entry_b = out_b["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("review_status=incomplete: verifying_no_unblocked_candidates", entry_b["findings"])
+        self.assertIn("verifying_no_unblocked_candidates", entry_b["unverified_items"])
+        self.assertTrue(any("missing permission check" in f for f in entry_b["findings"]), entry_b["findings"])
+        rep_b = (self.state / "runs" / run_b / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+        self.assertIn("blocked_reason=verifying_no_unblocked_candidates", rep_b)
+        self.assertIn("missing permission check", rep_b)
+
 
 if __name__ == "__main__":
     unittest.main()

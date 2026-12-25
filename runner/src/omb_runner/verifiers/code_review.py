@@ -44,10 +44,6 @@ def _utf8_bytes(text: str) -> bytes:
     return text.encode("utf-8", errors="replace")
 
 
-def _sanitize_utf8(text: str) -> str:
-    return _utf8_bytes(text).decode("utf-8")
-
-
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     encoded = _utf8_bytes(text)
     if len(encoded) <= max_bytes:
@@ -66,7 +62,7 @@ def _format_inline_path_list(
     used = 2
     limit = len(paths) if max_items is None else min(len(paths), max_items)
     for item in paths[:limit]:
-        safe_item = _sanitize_utf8(item)
+        safe_item = sanitize_utf8_value(item)
         piece = json.dumps(safe_item, ensure_ascii=False)
         extra = len(_utf8_bytes(piece)) + (2 if preview else 0)
         if preview and used + extra > max_bytes:
@@ -99,7 +95,7 @@ def _format_inline_finder_output(
     snapshot_path: Path,
     max_bytes: int,
 ) -> str:
-    raw = _sanitize_utf8(json.dumps(payload, ensure_ascii=False))
+    raw = sanitize_utf8_value(json.dumps(payload, ensure_ascii=False))
     if len(_utf8_bytes(raw)) <= max_bytes:
         return f"{label}: {raw}"
     snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -114,7 +110,7 @@ def _format_inline_finder_output(
     }
     clipped, _ = _truncate_utf8(raw, max(1024, max_bytes - 512))
     return (
-        f"{label} (전체 JSON 파일: {snapshot_path}, 요약: {_sanitize_utf8(json.dumps(summary, ensure_ascii=False))}):\n"
+        f"{label} (전체 JSON 파일: {snapshot_path}, 요약: {sanitize_utf8_value(json.dumps(summary, ensure_ascii=False))}):\n"
         f"{clipped}\n... [FINDER OUTPUT TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 findings/evidence를 확인하라]"
     )
 
@@ -129,14 +125,14 @@ def _format_inline_text_block(
     snapshot_content: str | None = None,
 ) -> tuple[str, bool]:
     """Format a text context section within max_bytes UTF-8, offloading full text to snapshot_path if needed."""
-    full_block = _sanitize_utf8(f"{header}\n{body}" if header else body)
+    full_block = sanitize_utf8_value(f"{header}\n{body}" if header else body)
     if len(_utf8_bytes(full_block)) <= max_bytes:
         return full_block, False
     snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     to_write = body if snapshot_content is None else snapshot_content
     _write_text_atomic(snapshot_path, to_write if to_write.endswith("\n") else to_write + "\n")
     notice = f"\n... [{tag} TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 내용을 확인하라]"
-    prefix = _sanitize_utf8(f"{header}\n") if header else ""
+    prefix = sanitize_utf8_value(f"{header}\n") if header else ""
     budget = max(256, max_bytes - len(_utf8_bytes(prefix)) - len(_utf8_bytes(notice)))
     clipped, _ = _truncate_utf8(body, budget)
     return f"{prefix}{clipped}{notice}", True
@@ -156,7 +152,7 @@ def _finalize_bounded_prompt(
     max_bytes, the complete prompt is saved to overflow_path and a compact pointer
     prompt <= max_bytes is returned.
     """
-    safe_entries = [(_sanitize_utf8(text), shrinkable, offload_path, full_text) for text, shrinkable, offload_path, full_text in entries]
+    safe_entries = [(sanitize_utf8_value(text), shrinkable, offload_path, full_text) for text, shrinkable, offload_path, full_text in entries]
     full_prompt = "\n".join(text for text, *_ in safe_entries)
     if len(_utf8_bytes(full_prompt)) <= max_bytes:
         return full_prompt
@@ -295,7 +291,7 @@ def _record_incomplete_deep_review(
     }
     if incomplete_reason:
         entry["incomplete_reason"] = incomplete_reason
-    results[role] = entry
+    results[role] = sanitize_utf8_value(entry)
     ctx["verification_results"] = results
 
 
@@ -733,7 +729,7 @@ def _run_code_review_deep(
             f"## Findings\n- (none)\n",
         )
         results = dict(ctx.get("verification_results") or {})
-        results[role] = {
+        results[role] = sanitize_utf8_value({
             "role": role,
             "verdict": "pass",
             "findings": [],
@@ -744,7 +740,7 @@ def _run_code_review_deep(
             "review_base_sha": effective_base_sha,
             "changed_files_count": len(changed_files),
             "synthesizer_skipped": True,
-        }
+        })
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
@@ -886,6 +882,6 @@ def _run_code_review_deep(
     synth_out["role"] = role
     synth_out["review_base_sha"] = effective_base_sha
     synth_out["changed_files_count"] = len(changed_files)
-    results[role] = synth_out
+    results[role] = sanitize_utf8_value(synth_out)
     ctx["verification_results"] = results
     return attempt_records, "done", None

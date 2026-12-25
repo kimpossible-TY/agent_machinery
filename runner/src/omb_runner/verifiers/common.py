@@ -266,41 +266,50 @@ def _capture_diff_bundle(
     )
     git_env = _pkg().repo_profile.clean_git_env()
 
-    def merge_diff_cmd(*options: str) -> list[str]:
+    def diff_cmd(*options: str) -> list[str]:
+        if merge:
+            return _canonical_git_diff_cmd(
+                repo,
+                "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+                *options, effective_base, run["current_sha"], "--",
+            )
         return _canonical_git_diff_cmd(
             repo,
-            "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
-            *options, effective_base, run["current_sha"], "--",
+            "--no-color", "--submodule=short",
+            *options, effective_base, "--",
         )
 
-    def diff(*options):
+    def diff(*options: str) -> str:
         # Merge evidence must come from the two immutable revisions. Ordinary
         # worker reviews also include local changes and untracked files.
-        if merge:
-            cmd = merge_diff_cmd(*options)
-        else:
-            cmd = ["git", "--no-optional-locks"]
-            if options:
-                cmd.extend(["-c", "core.quotePath=false"])
-            cmd.extend(["-C", str(repo), "diff", *options, effective_base])
-        proc = subprocess.run(cmd, capture_output=True, text=not merge, env=git_env, timeout=30, check=False)
+        proc = subprocess.run(
+            diff_cmd(*options),
+            capture_output=True,
+            text=not merge,
+            encoding=None if merge else "utf-8",
+            errors=None if merge else "replace",
+            env=git_env,
+            timeout=30,
+            check=False,
+        )
         if merge:
             proc.check_returncode()
             return proc.stdout.decode("utf-8")
-        if "--name-only" in options and proc.returncode:
-            return ""
         return proc.stdout or ""
 
     limit = _pkg().MAX_FULL_DIFF_BYTES
     diff_stat = diff("--stat").strip()
-    changed_files = (
-        collect_changed_paths(repo, effective_base, run["current_sha"], merge=True)
-        if merge else [p for p in diff("--name-only", "-z").split("\0") if p]
-    )
+    if merge:
+        changed_files = collect_changed_paths(repo, effective_base, run["current_sha"], merge=True)
+    else:
+        try:
+            changed_files = collect_changed_paths(repo, effective_base, merge=False)
+        except (OSError, subprocess.SubprocessError):
+            changed_files = []
     file_truncated = False
     if merge:
         raw_diff, file_truncated, raw_prefix = _stream_merge_diff(
-            merge_diff_cmd("--binary", "--full-index"), git_env, limit,
+            diff_cmd("--binary", "--full-index"), git_env, limit,
         )
         if file_truncated:
             expected_prefix = b"diff --git "[:min(11, len(raw_prefix))]
@@ -478,7 +487,7 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         profile_id=cand["id"],
         model=cand["model"],
         quota_group=cand["quota_group"],
-        cli_session_id=res.session_id,
+        cli_session_id=sanitize_utf8_value(res.session_id),
         exit_code=res.exit_code,
         status=res.status,
         stdout_log_path=res.stdout_log_path,
