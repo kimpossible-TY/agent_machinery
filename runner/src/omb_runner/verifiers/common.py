@@ -14,7 +14,7 @@ import time
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import store
-from ..utf8_safe import sanitize_utf8_value, truncate_utf8, utf8_bytes
+from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 
 def _pkg():
     return sys.modules[__package__]
@@ -132,7 +132,7 @@ def _collect_untracked_files(repo: Path) -> list[str]:
 def _merge_artifact_filename(prefix: str, base_sha: str, head_sha: str, ext: str) -> str:
     safe_base = re.sub(r"[^0-9A-Za-z._-]", "_", base_sha)[:40] or "base"
     safe_head = re.sub(r"[^0-9A-Za-z._-]", "_", head_sha)[:40] or "head"
-    digest = hashlib.sha256(f"{base_sha}\0{head_sha}".encode("utf-8", errors="replace")).hexdigest()[:12]
+    digest = hashlib.sha256(utf8_bytes(f"{base_sha}\0{head_sha}")).hexdigest()[:12]
     return f"{prefix}-{safe_base}-{safe_head}-{digest}.{ext}"
 
 
@@ -166,9 +166,11 @@ def _format_inline_path_list(
     full_file_path: Path | None = None,
     *,
     max_items: int | None = None,
+    write_snapshot: bool = False,
 ) -> str:
     preview: list[str] = []
     used = 2
+    single_clipped = False
     limit = len(paths) if max_items is None else min(len(paths), max_items)
     for item in paths[:limit]:
         safe_item = sanitize_utf8_value(item)
@@ -179,14 +181,26 @@ def _format_inline_path_list(
         if not preview and used + extra > max_bytes:
             clipped, _ = truncate_utf8(safe_item, max(64, max_bytes - 16))
             preview.append(clipped + "...")
+            single_clipped = True
             break
         preview.append(safe_item)
         used += extra
     rendered = json.dumps(preview, ensure_ascii=False)
     omitted = len(paths) - len(preview)
-    if omitted > 0:
+    if single_clipped or omitted > 0:
+        if write_snapshot and full_file_path is not None:
+            _write_text_atomic(
+                full_file_path,
+                json.dumps(sanitize_utf8_value(paths), ensure_ascii=False, indent=2) + "\n",
+            )
         ref = f" — 전체 목록은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
-        return f"{rendered} ... ({omitted}개 생략{ref})"
+        if single_clipped and omitted > 0:
+            detail = f"항목 일부 잘림, {omitted}개 생략"
+        elif omitted > 0:
+            detail = f"{omitted}개 생략"
+        else:
+            detail = "항목 일부 잘림"
+        return f"{rendered} ... ({detail}{ref})"
     return rendered
 
 
@@ -312,19 +326,20 @@ def _finalize_bounded_prompt(
     return clipped
 
 
-_CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
+CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
     "--no-ext-diff",
     "--no-textconv",
     "--no-renames",
     "--ignore-submodules=none",
 )
+_CANONICAL_GIT_DIFF_FLAGS = CANONICAL_GIT_DIFF_FLAGS
 
 
 def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str) -> list[str]:
     return [
         "git", "--no-optional-locks", "--no-replace-objects",
         "-c", "core.quotePath=false", "-C", str(repo), "diff",
-        *_CANONICAL_GIT_DIFF_FLAGS, *diff_args,
+        *CANONICAL_GIT_DIFF_FLAGS, *diff_args,
     ]
 
 
@@ -541,12 +556,7 @@ def _capture_diff_bundle(
             written_text += f"\n\n... [DIFF FILE TRUNCATED AT {len(written_text)} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
     _write_text_atomic(diff_path, written_text)
 
-    diff_bytes = diff_text.encode("utf-8", errors="replace")
-    inline_truncated = len(diff_bytes) > _pkg().MAX_INLINE_DIFF_BYTES
-    inline_excerpt = (
-        diff_bytes[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", errors="ignore")
-        if inline_truncated else diff_text
-    )
+    inline_excerpt, inline_truncated = truncate_utf8(diff_text, _pkg().MAX_INLINE_DIFF_BYTES)
     changed_files = sorted(set(changed_files))
     effective_diff_stat = diff_stat or "(no git diff --stat)"
     changed_files_path = (
@@ -576,7 +586,7 @@ def _capture_diff_bundle(
     jscpd_summary = None
     jscpd_note = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
-        jscpd_digest = hashlib.sha256((effective_base + "\0" + run["current_sha"]).encode("utf-8", errors="replace")).hexdigest()[:12]
+        jscpd_digest = hashlib.sha256(utf8_bytes(effective_base + "\0" + run["current_sha"])).hexdigest()[:12]
         jscpd_dir_name = f"jscpd-merge-{jscpd_digest}" if merge else "jscpd"
         jscpd_out = log_dir / jscpd_dir_name
         try:
@@ -618,7 +628,7 @@ def _capture_diff_bundle(
                 jscpd_summary = json.dumps({"status": "skipped", "returncode": proc.returncode}, ensure_ascii=False)
         except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             jscpd_note = f"optional jscpd skipped ({type(exc).__name__})"
-            detail = str(exc)[:200].encode("utf-8", errors="replace").decode("utf-8")
+            detail = sanitize_utf8_text(str(exc)[:200])
             jscpd_summary = json.dumps(
                 {"status": "skipped", "reason": type(exc).__name__, "detail": detail},
                 ensure_ascii=False,

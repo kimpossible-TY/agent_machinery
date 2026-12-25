@@ -86,6 +86,8 @@ def read_review_progress(path: Path) -> OpenCodeReviewProgress:
             if not line.endswith(b"\n"):
                 break
             remaining -= len(line)
+            if not line.strip():
+                continue
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError):
