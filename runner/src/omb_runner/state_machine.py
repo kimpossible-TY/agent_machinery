@@ -2460,6 +2460,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
             and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
         preserve_exhausted_deep_reviews(config, run, ctx, pending, reason="pr_review_budget_exhausted")
+        bind_work_item_evidence()
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
@@ -2688,6 +2689,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         now=end_now,
                     )
                 preserve_exhausted_deep_reviews(config, run, ctx, [*retry_specs, *no_cand_specs])
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+                )
                 bind_work_item_evidence()
                 return store.commit_step(
                     conn,
@@ -2803,6 +2807,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=end_now,
                 )
             preserve_exhausted_deep_reviews(config, run, ctx, [spec])
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+            )
             bind_work_item_evidence()
             return store.commit_step(
                 conn,

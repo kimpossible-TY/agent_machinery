@@ -3318,6 +3318,169 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn("blocked_reason=verifying_no_unblocked_candidates", rep_b)
         self.assertIn("missing permission check", rep_b)
 
+    def test_specialized_verifier_exhaustion_preserves_pending_deep_review_finder_findings(self):
+        """Regression for incomplete-review-audit: serial & parallel specialized exhaustion preserve pending deep-review Finder findings."""
+        cand = self.commit("src/spec_sibling_preserve.py", "k = 1\n")
+        wrong_sha = "2" * 40
+        cfg_serial = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3", max_parallel_verifiers=1)
+        cfg_parallel = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3", max_parallel_verifiers=3)
+        deep_spec = {
+            "role": "code-reviewer",
+            "strategy": "code-review-deep",
+            "read_only": True,
+            "resources": [],
+            "profile": None,
+            "required": True,
+            "review_base": self.base_sha,
+        }
+        finder1_stale = {
+            "role": "code-reviewer",
+            "verdict": "fail",
+            "checked_sha": wrong_sha,
+            "findings": ["BLOCKER [auth]: stale finder1 blocking defect on spec_sibling_preserve.py:1"],
+            "evidence": ["unrelated_only.py: checked unrelated file only"],
+            "unverified_items": ["src/spec_sibling_preserve.py: skipped check"],
+            "next_action": "fix defect",
+        }
+
+        def _advance_to_verifying(conn_obj, rid: str, init_ctx: dict, sha_val: str, ts_val: int) -> dict:
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                store.commit_step(conn_obj, rid, next_state=st, reason="test_setup", context=init_ctx, now=ts_val)
+            return store.commit_step(
+                conn_obj, rid, next_state="VERIFYING", reason="test_setup",
+                context=init_ctx, current_sha=sha_val, now=ts_val,
+            )
+
+        # Case 1: Serial specialized sibling (gui-background before code-reviewer) exhausts candidates -> preserves pending code-reviewer.
+        gui_spec = {
+            "role": "gui-tester",
+            "strategy": "gui-background",
+            "read_only": True,
+            "resources": [],
+            "profile": "codex-sol-62",
+            "required": True,
+        }
+        run_1 = "run-serial-spec-sibling-preserve"
+        conn = store.connect(cfg_serial.db_path)
+        try:
+            init_1 = store.create_run(
+                conn, run_id=run_1, plan_id="plan-s1", task_id="T-S1",
+                repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
+                context={
+                    "task_snapshot": {"task_id": "T-S1", "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [gui_spec, deep_spec], "test_commands": []},
+                    "verification_specs": [gui_spec, deep_spec],
+                    "verification_roles": ["gui-tester", "code-reviewer"],
+                    "verification_results": {},
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_stale}}},
+                    "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
+                    "policy_preflight": {"head": cand, "fingerprint": "fp", "passed": True},
+                },
+                now=400,
+            )
+            saved_1 = _advance_to_verifying(conn, run_1, init_1["context"], cand, 400)
+            with patch.object(state_machine, "_verification_preflight", return_value=None), \
+                 patch.object(state_machine.verifiers, "run_specialized_verifier", return_value=([], "no_candidate", None)):
+                out_1 = state_machine._handle_verifying(conn, cfg_serial, saved_1, now_fn=lambda: 401)
+            out_1_reason = store.list_transition_events(conn, run_1)[-1]["reason"]
+        finally:
+            conn.close()
+        self.assertEqual(out_1["state"], "BLOCKED")
+        self.assertEqual(out_1_reason, "verifying_no_unblocked_candidates")
+        entry_1 = out_1["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("review_status=incomplete: verifying_no_unblocked_candidates", entry_1["findings"])
+        self.assertIn("verifying_no_unblocked_candidates", entry_1["unverified_items"])
+        self.assertTrue(any("stale finder1 blocking defect" in f and f"checked_sha={wrong_sha}" in f for f in entry_1["findings"]), entry_1["findings"])
+        self.assertTrue(any("missing or stale review" in f and f"checked_sha={wrong_sha}" in f for f in entry_1["findings"]), entry_1["findings"])
+        self.assertIn("src/spec_sibling_preserve.py: skipped check", entry_1["unverified_items"])
+        rep_1 = (self.state / "runs" / run_1 / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+        self.assertIn("blocked_reason=verifying_no_unblocked_candidates", rep_1)
+        self.assertIn("stale finder1 blocking defect", rep_1)
+
+        # Case 2: Serial code-reviewer itself exhausting candidates keeps specific finder2 exhausted-candidates message.
+        run_2 = "run-serial-self-deep-preserve"
+        conn = store.connect(cfg_serial.db_path)
+        try:
+            init_2 = store.create_run(
+                conn, run_id=run_2, plan_id="plan-s2", task_id="T-S2",
+                repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
+                context={
+                    "task_snapshot": {"task_id": "T-S2", "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [deep_spec], "test_commands": []},
+                    "verification_specs": [deep_spec],
+                    "verification_roles": ["code-reviewer"],
+                    "verification_results": {},
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_stale}}},
+                    "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
+                    "policy_preflight": {"head": cand, "fingerprint": "fp", "passed": True},
+                },
+                now=410,
+            )
+            saved_2 = _advance_to_verifying(conn, run_2, init_2["context"], cand, 410)
+            with patch.object(state_machine, "_verification_preflight", return_value=None), \
+                 patch.object(state_machine.verifiers, "run_specialized_verifier", return_value=([], "no_candidate", None)):
+                out_2 = state_machine._handle_verifying(conn, cfg_serial, saved_2, now_fn=lambda: 411)
+        finally:
+            conn.close()
+        self.assertEqual(out_2["state"], "BLOCKED")
+        entry_2 = out_2["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("review_status=incomplete: finder2 exhausted candidates", entry_2["findings"])
+        self.assertNotIn("verifying_no_unblocked_candidates", entry_2["unverified_items"])
+
+        # Case 3: Parallel specialized siblings exhausting candidates preserve a non-parallel pending code-review-deep sibling.
+        test_spec = {
+            "role": "code-tester",
+            "strategy": "code-test-isolated",
+            "read_only": True,
+            "resources": [],
+            "profile": "codex-sol-62",
+            "required": True,
+        }
+        docs_spec = {
+            "role": "egm-docs-auditor",
+            "strategy": "egm-docs",
+            "read_only": True,
+            "resources": [],
+            "profile": "codex-sol-62",
+            "required": True,
+        }
+        res_deep_spec = dict(deep_spec, resources=["repo:deep-review"])
+        finder1_missing_ev = dict(finder1_stale, checked_sha=cand)
+        run_3 = "run-parallel-spec-sibling-preserve"
+        conn = store.connect(cfg_parallel.db_path)
+        try:
+            init_3 = store.create_run(
+                conn, run_id=run_3, plan_id="plan-s3", task_id="T-S3",
+                repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
+                context={
+                    "task_snapshot": {"task_id": "T-S3", "verification": []},
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [test_spec, docs_spec, res_deep_spec], "test_commands": []},
+                    "verification_specs": [test_spec, docs_spec, res_deep_spec],
+                    "verification_roles": ["code-tester", "egm-docs-auditor", "code-reviewer"],
+                    "verification_results": {},
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_missing_ev}}},
+                    "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
+                    "policy_preflight": {"head": cand, "fingerprint": "fp", "passed": True},
+                },
+                now=420,
+            )
+            saved_3 = _advance_to_verifying(conn, run_3, init_3["context"], cand, 420)
+            with patch.object(state_machine, "_verification_preflight", return_value=None), \
+                 patch.object(state_machine.verifiers, "run_specialized_verifier", return_value=([], "no_candidate", None)):
+                out_3 = state_machine._handle_verifying(conn, cfg_parallel, saved_3, now_fn=lambda: 421)
+            out_3_reason = store.list_transition_events(conn, run_3)[-1]["reason"]
+        finally:
+            conn.close()
+        self.assertEqual(out_3["state"], "BLOCKED")
+        self.assertEqual(out_3_reason, "verifying_no_unblocked_candidates")
+        entry_3 = out_3["context"]["verification_results"]["code-reviewer"]
+        self.assertIn("review_status=incomplete: verifying_no_unblocked_candidates", entry_3["findings"])
+        self.assertTrue(any("stale finder1 blocking defect" in f for f in entry_3["findings"]), entry_3["findings"])
+        self.assertTrue(any("missing grounded evidence for src/spec_sibling_preserve.py" in f for f in entry_3["findings"]), entry_3["findings"])
+        rep_3 = (self.state / "runs" / run_3 / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+        self.assertIn("blocked_reason=verifying_no_unblocked_candidates", rep_3)
+        self.assertIn("stale finder1 blocking defect", rep_3)
+
 
 if __name__ == "__main__":
     unittest.main()
