@@ -20,6 +20,7 @@ from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
 
 TAIL_BYTES = 65536
+MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -495,7 +496,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
@@ -560,10 +561,15 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 if review_deadline_detail:
                     _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
 
-    stdout_tail = _read_tail(stdout_path)
+    stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
+    stdout_tail = (
+        _read_tail(stdout_path)
+        if stdout_path.is_file() and stdout_path.stat().st_size > TAIL_BYTES
+        else stdout_for_parse
+    )
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
-    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(
