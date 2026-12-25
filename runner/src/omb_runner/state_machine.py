@@ -46,6 +46,92 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .verifiers.code_review import preserve_exhausted_deep_reviews
+from .verifiers.common import collect_changed_paths
+from .verifiers.merge_findings import (
+    MERGE_FINDINGS_VERSION,
+    collect_blocking_findings,
+    collect_merge_finder_defects,
+)
+
+
+def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
+    """Return True only when a BLOCKED merge run failed solely due to transient diff capture failure
+    with no completed Finder findings, SHA/evidence defects, or non-pass verdicts that would be lost on retry."""
+    if previous.get("state") != "BLOCKED":
+        return False
+    prior_ctx = previous.get("context") or {}
+    failures = (prior_ctx.get("gate_summary") or {}).get("failures") or []
+    if not failures:
+        return False
+    v_results = prior_ctx.get("verification_results") or {}
+    substeps = prior_ctx.get("verifier_substeps") or {}
+    merge = prior_ctx.get("merge_candidate") or {}
+    expected_sha = merge.get("candidate_sha") or previous.get("current_sha")
+    changed_paths = (prior_ctx.get("verification_plan") or {}).get("changed_paths")
+    failed_roles: set[str] = set()
+    for failure in failures:
+        if failure.get("gate") != "verifying":
+            return False
+        role = failure.get("role")
+        vr = v_results.get(role) if isinstance(role, str) else None
+        if not isinstance(vr, dict):
+            return False
+        if vr.get("verdict") != "unverified" or vr.get("incomplete_reason") != "merge_review_diff_incomplete":
+            return False
+        if vr.get("findings") != ["merge_review_diff_incomplete"]:
+            return False
+        if vr.get("unverified_items") != ["merge_review_diff_incomplete"]:
+            return False
+        role_sub = substeps.get(role)
+        finders_done = role_sub.get("finders") if isinstance(role_sub, dict) else None
+        if isinstance(finders_done, dict) and finders_done:
+            if not isinstance(expected_sha, str) or not expected_sha:
+                return False
+            if not isinstance(changed_paths, list) or not changed_paths:
+                return False
+            if collect_blocking_findings(finders_done, expected_sha=expected_sha):
+                return False
+            defect_findings, defect_unverified = collect_merge_finder_defects(
+                finders_done,
+                expected_sha=expected_sha,
+                changed_files=changed_paths,
+            )
+            if defect_findings or defect_unverified:
+                return False
+            for finder_res in finders_done.values():
+                if not isinstance(finder_res, dict) or finder_res.get("verdict") != "pass":
+                    return False
+                if finder_res.get("findings") or finder_res.get("unverified_items"):
+                    return False
+        failed_roles.add(role)
+    for role, vr in v_results.items():
+        if role not in failed_roles and (not isinstance(vr, dict) or vr.get("verdict") != "pass"):
+            return False
+    return True
+
+
+def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
+    merge = ctx.get("merge_candidate")
+    if not merge:
+        return False
+    if merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        return True
+    v_results = ctx.get("verification_results") or {}
+    for spec in ctx.get("verification_specs") or []:
+        if not spec.get("required", True) or spec.get("strategy") != "code-review-deep":
+            continue
+        vr = v_results.get(spec["role"])
+        if vr is None:
+            if completed:
+                return True
+            continue
+        if vr.get("verdict") == "pass" and (
+            vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+            or vr.get("synthesizer_skipped")
+        ):
+            return True
+    return False
 
 
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
@@ -186,16 +272,12 @@ def _build_initial_context(
     }
 
 
-def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None) -> list[str] | None:
-    # Disabling rename detection retains both sides of a moved path for policy matching.
-    result = subprocess.run(
-        ["git", "-C", repo, "diff", "--no-renames", "--name-only", "-z",
-         base_sha, *([head_sha] if head_sha else []), "--"],
-        capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
-    )
-    if result.returncode:
+def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merge: bool = False) -> list[str] | None:
+    # Share canonical Git diff path collection with merge review evidence.
+    try:
+        return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
 def _verification_plan(policy, stage, changed_paths, explicit_specs, base_sha):
@@ -442,6 +524,7 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
         "candidate_sha": candidate_sha,
         "policy_sha256": hashlib.sha256(profile_bytes).hexdigest(),
         "policy_version": profile["verification_policy"]["version"],
+        "merge_findings_version": MERGE_FINDINGS_VERSION,
     }
     if policy_commit != base_sha:
         identity["policy_commit"] = policy_commit
@@ -577,13 +660,17 @@ def start_review_run(
             for spec in verification_specs
         ]
     verification_plan = None
+    paths = None
     if policy is not None:
-        paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
-        if paths is not None:
-            paths.extend(
-                path for change in status_out["result"].get("changes", [])
-                for key in ("path", "original_path") if (path := change.get(key))
-            )
+        if merge_candidate:
+            paths = _policy_paths(target_repo, review_base_sha, merge_candidate["candidate_sha"], merge=True)
+        else:
+            paths = _policy_paths(target_repo, review_base_sha, candidate_sha)
+            if paths is not None:
+                paths.extend(
+                    path for change in status_out["result"].get("changes", [])
+                    for key in ("path", "original_path") if (path := change.get(key))
+                )
         verification_plan = _verification_plan(
             policy, stage or "pr", paths, verification_specs, review_base_sha,
         )
@@ -600,7 +687,11 @@ def start_review_run(
         selector_state_path=selector_state_path,
     )
 
-    branch_changed = _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+    branch_changed = (
+        list(paths or [])
+        if merge_candidate and policy is not None
+        else (_policy_paths(target_repo, review_base_sha) or [])
+    )
     changed_summary = (
         ", ".join(branch_changed[:15]) + (f" (+{len(branch_changed) - 15} more)" if len(branch_changed) > 15 else "")
         if branch_changed
@@ -700,6 +791,10 @@ def start_review_run(
                 context["retry_of_spec_run"] = run_id
                 run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
                 continue
+            if _is_retryable_diff_incomplete_merge(previous):
+                context["retry_of_diff_incomplete_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
             if (previous["state"] != "BLOCKED" or not checks
                     or not all(check.get("verdict") == "pass" for check in checks.values())
                     or (prior_ctx.get("gate_summary") or {}).get("failures") != [
@@ -727,6 +822,8 @@ def start_review_run(
         existing = store.load_run(conn, run_id)
         if existing["context"].get("merge_candidate") != merge_candidate:
             raise
+        if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
+            raise RunnerError("stale_merge_review")
         spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
         if work_item_id is not None:
             with store.transaction(conn):
@@ -771,6 +868,11 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     base_sha = status_out["result"]["head"]
 
     merge_candidate = ctx.get("merge_candidate")
+    if merge_candidate and merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
+            context=ctx, now=now,
+        )
     if merge_candidate and not _check_merge_checkout(run["repo_root"], merge_candidate["candidate_sha"]):
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
@@ -2159,6 +2261,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
         ctx["verification_plan_error"] = str(exc)
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="invalid_repo_profile",
+        )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_repo_profile",
                                  context=ctx, now=now)
     if policy is None and not commands and not (profile or {}).get("invariant_rules"):
@@ -2166,34 +2271,49 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     base_sha = _policy_base_sha(run, ctx)
     rc, status, _ = integrations.repo_status(config, run["repo_root"])
     if rc or not status or status.get("status") != "ok":
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_preflight_repo_status_failed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_preflight_repo_status_failed",
             context=ctx, now=now,
         )
     snapshot = status["result"]
     if snapshot["head"] != run["current_sha"]:
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
         )
     merge = ctx.get("merge_candidate")
     if merge and not _check_merge_checkout(run["repo_root"], merge["candidate_sha"]):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="merge_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="merge_candidate_changed",
             context=ctx, now=now,
         )
     fingerprint = _policy_snapshot(run["repo_root"], snapshot["head"])
     if fingerprint is None:
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_unreadable",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
             context=ctx, now=now,
         )
-    paths = _policy_paths(run["repo_root"], base_sha)
-    if paths is not None:
-        paths.extend(
-            path for change in snapshot.get("changes", [])
-            for key in ("path", "original_path") if (path := change.get(key))
-        )
+    if merge:
+        paths = _policy_paths(run["repo_root"], base_sha, merge["candidate_sha"], merge=True)
+    else:
+        paths = _policy_paths(run["repo_root"], base_sha)
+        if paths is not None:
+            paths.extend(
+                path for change in snapshot.get("changes", [])
+                for key in ("path", "original_path") if (path := change.get(key))
+            )
     if policy is not None:
         try:
             plan = _verification_plan(
@@ -2201,6 +2321,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
             )
         except (ValueError, RunnerError) as exc:
             ctx["verification_plan_error"] = str(exc)
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="invalid_verification_plan",
+            )
             return store.commit_step(
                 conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
                 context=ctx, now=now,
@@ -2213,7 +2336,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     if invariant_paths is not None:
         invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
         if base_sha != run["base_sha"]:
-            slice_paths = _policy_paths(run["repo_root"], run["base_sha"])
+            slice_paths = (
+                _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
+                if merge else _policy_paths(run["repo_root"], run["base_sha"])
+            )
             invariant_paths = invariant_paths + slice_paths if slice_paths is not None else None
     invariant_rules = (
         [rule for rule in (profile or {}).get("invariant_rules", []) if rule.get("scope", "both") != "push"]
@@ -2273,12 +2399,21 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    if _is_stale_merge_run(ctx):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
+        )
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
+                                 context=ctx, now=now)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
             return transition
     preflight = ctx.get("verification_preflight")
     if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+        )
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
             context=ctx, now=now,
@@ -2324,6 +2459,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     if (config.pr_review_budget_sec and ctx.get("pr_review_elapsed_sec", 0) >= config.pr_review_budget_sec
             and any(_is_standard_pr_review(ctx, spec) for spec in pending)):
+        preserve_exhausted_deep_reviews(config, run, ctx, pending, reason="pr_review_budget_exhausted")
+        bind_work_item_evidence()
         return store.commit_step(
             conn, run_id, next_state="BLOCKED", reason="pr_review_budget_exhausted", context=ctx, now=now,
         )
@@ -2332,6 +2469,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if "selection" in spec:
             rc, response, _ = integrations.verifier_candidates(config, ctx, spec)
             if rc or not response or not isinstance(response.get("candidates"), list):
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifier_selector_failed",
+                )
+                bind_work_item_evidence()
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
@@ -2364,6 +2505,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         resume_after=min(resets),
                         now=now,
                     )
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+                )
+                bind_work_item_evidence()
                 return store.commit_step(
                     conn,
                     run_id,
@@ -2413,6 +2558,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+            )
+            bind_work_item_evidence()
             return store.commit_step(
                 conn,
                 run_id,
@@ -2539,6 +2688,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                         attempt_records=attempt_records,
                         now=end_now,
                     )
+                preserve_exhausted_deep_reviews(config, run, ctx, [*retry_specs, *no_cand_specs])
+                preserve_exhausted_deep_reviews(
+                    config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+                )
+                bind_work_item_evidence()
                 return store.commit_step(
                     conn,
                     run_id,
@@ -2652,6 +2806,11 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     attempt_records=attempt_records,
                     now=end_now,
                 )
+            preserve_exhausted_deep_reviews(config, run, ctx, [spec])
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+            )
+            bind_work_item_evidence()
             return store.commit_step(
                 conn,
                 run_id,
@@ -2691,6 +2850,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 resume_after=min(resets),
                 now=now,
             )
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+        )
+        bind_work_item_evidence()
         return store.commit_step(
             conn,
             run_id,
@@ -2760,6 +2923,10 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 attempt_records=attempt_records,
                 now=end_now,
             )
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, pending, reason="verifying_no_unblocked_candidates",
+        )
+        bind_work_item_evidence()
         return store.commit_step(
             conn,
             run_id,
@@ -2796,7 +2963,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     warnings = []
     advisory_unverified = {}
 
-    # 0. Check independent verifier results when verification specs are configured
+    # 0. Check merge review version & independent verifier results when configured
+    merge = ctx.get("merge_candidate")
+    if merge and merge.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
+        failures.append({"gate": "verifying", "reason": "stale_merge_review"})
     specs = ctx.get("verification_specs") or []
     if specs:
         v_results = ctx.get("verification_results") or {}
@@ -2809,10 +2979,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 advisory_unverified[role] = list(vr["unverified_items"])
             if not spec.get("required", True):
                 continue
-            merge = ctx.get("merge_candidate")
             if merge and vr and vr.get("verdict") == "pass":
                 if vr.get("checked_sha") != merge["candidate_sha"] or vr.get("unverified_items"):
                     failures.append({"gate": "verifying", "role": role, "reason": "incomplete_merge_evidence"})
+                if spec.get("strategy") == "code-review-deep" and (
+                    vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
+                    or vr.get("synthesizer_skipped")
+                ):
+                    failures.append({"gate": "verifying", "role": role, "reason": "stale_merge_review"})
             if vr is None or vr.get("verdict") != "pass":
                 failures.append({
                     "gate": "verifying",
@@ -2823,8 +2997,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     "unverified_items": vr.get("unverified_items", []) if vr else [role],
                 })
         gate_checks["verifying"] = v_summary
-    if ctx.get("merge_candidate"):
-        checks = merge_gui.check(conn, config, run["repo_root"], ctx["merge_candidate"],
+    if merge:
+        checks = merge_gui.check(conn, config, run["repo_root"], merge,
                                  ctx["verification_repo_profile"], specs)
         if checks or ctx.get("merge_gui"):
             gate_checks["merge_gui"] = checks
@@ -2962,19 +3136,44 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 6. Run repository invariant rules & companion path rules matched in gating scope
     touched_base_sha = ctx.get("review_base_sha") or run["base_sha"]
-    touched_paths_set: set[str] = set(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
-    if touched_base_sha != run["base_sha"]:
-        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
-    for entry in status_changes:
-        p = entry.get("path")
-        if isinstance(p, str) and p.strip():
-            touched_paths_set.add(p.strip())
-        orig = entry.get("original_path")
-        if isinstance(orig, str) and orig.strip():
-            touched_paths_set.add(orig.strip())
-    for wp in task.get("write_paths", []):
-        if isinstance(wp, str) and wp.strip():
-            touched_paths_set.add(wp.strip())
+    touched_paths_set: set[str] = set()
+    non_merge_paths_unknown = False
+    if merge:
+        merge_bases = list(dict.fromkeys([merge["base_sha"], touched_base_sha, run["base_sha"]]))
+        try:
+            for base_rev in merge_bases:
+                touched_paths_set.update(
+                    collect_changed_paths(run["repo_root"], base_rev, merge["candidate_sha"], merge=True)
+                )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            gate_checks["merge_changed_paths"] = {"error": str(exc)[:300]}
+            failures.append({
+                "gate": "companion_paths",
+                "reason": "merge_path_collection_failed",
+                "error": str(exc)[:300],
+            })
+    else:
+        base_touched = _policy_paths(run["repo_root"], touched_base_sha)
+        if base_touched is None:
+            non_merge_paths_unknown = True
+        else:
+            touched_paths_set.update(base_touched)
+        if touched_base_sha != run["base_sha"]:
+            run_base_touched = _policy_paths(run["repo_root"], run["base_sha"])
+            if run_base_touched is None:
+                non_merge_paths_unknown = True
+            else:
+                touched_paths_set.update(run_base_touched)
+        for entry in status_changes:
+            p = entry.get("path")
+            if isinstance(p, str) and p.strip():
+                touched_paths_set.add(p.strip())
+            orig = entry.get("original_path")
+            if isinstance(orig, str) and orig.strip():
+                touched_paths_set.add(orig.strip())
+        for wp in task.get("write_paths", []):
+            if isinstance(wp, str) and wp.strip():
+                touched_paths_set.add(wp.strip())
 
     invariant_results = []
     companion_results = []
@@ -2991,7 +3190,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     else:
         sorted_touched = sorted(touched_paths_set)
-        matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+        if not merge and non_merge_paths_unknown:
+            matched_invariants = [
+                rule for rule in (profile or {}).get("invariant_rules", [])
+                if rule.get("scope", "both") != "push"
+            ]
+        else:
+            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
         if preflight and (
             "verification_policy" in ctx or (
                 preflight["base_sha"] == touched_base_sha
@@ -3308,6 +3513,8 @@ def _acquire_run_slot_lock(config: RunnerConfig):
 
 def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     run = store.load_run(conn, run_id)
+    if run["state"] == "DONE" and _is_stale_merge_run(run["context"], completed=True):
+        raise RunnerError("stale_merge_review")
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
