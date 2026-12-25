@@ -2496,6 +2496,270 @@ class MergePolicyGateTest(unittest.TestCase):
                 )
                 self.assertEqual(synth["verdict"], "pass", synth)
 
+    def test_codex_adapter_authoritative_last_message_and_terminal_stdout_fallback(self):
+        """Regression for stale-verdict & json-extraction-policy in CodexAdapter across 16 MiB stdout."""
+        codex = get_adapter("codex")
+        sha = "c" * 40
+        pass_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": sha, "evidence": ["a.py: checked"], "unverified_items": [], "next_action": None,
+        }
+        fail_obj = {
+            "role": "code-reviewer", "verdict": "fail", "findings": ["SHOULD_FIX [bug]: a.py:1 broken"],
+            "checked_sha": sha, "evidence": ["a.py: checked"], "unverified_items": [], "next_action": "Fix",
+        }
+        pass_raw = json.dumps(pass_obj)
+        fail_raw = json.dumps(fail_obj)
+        req = CliRequest(
+            run_id="r-codex-term", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="codex", model="gpt-6.2-sol",
+            effort="high", prompt="review", read_only=True, result_kind="verifier",
+        )
+        pad = "x" * 70000
+
+        # 1. Non-empty incomplete last_message_path is authoritative even with >64 KiB earlier stdout pass.
+        last_msg = self.state.parent / "codex-last-incomplete.txt"
+        last_msg.write_text("Still analyzing remaining files...", encoding="utf-8")
+        stream_with_old_pass = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "thr-auth-1"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": pass_raw}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "output": pad}}),
+            json.dumps({"type": "turn.completed"}),
+        ])
+        sid, parsed = codex.parse_output(req, stream_with_old_pass, str(last_msg))
+        self.assertEqual(sid, "thr-auth-1")
+        self.assertIsNone(parsed)
+
+        # 2. Non-empty last_message_path with earlier unrelated JSON / quoted pass adopts the last valid fail.
+        last_msg_multi = self.state.parent / "codex-last-multi.txt"
+        last_msg_multi.write_text(
+            f'Meta: {{"unrelated": true}}\nDraft: {pass_raw}\nFinal:\n```json\n{fail_raw}\n```\n',
+            encoding="utf-8",
+        )
+        sid_m, parsed_m = codex.parse_output(req, stream_with_old_pass, str(last_msg_multi))
+        self.assertEqual(sid_m, "thr-auth-1")
+        self.assertEqual(parsed_m["verdict"], "fail")
+
+        # 3. Empty/absent last_message_path uses terminal-only stdout fallback: rejects non-terminal/reasoning/unclosed cases.
+        empty_msg = self.state.parent / "codex-last-empty.txt"
+        empty_msg.write_text("   \n", encoding="utf-8")
+        rejected_streams = {
+            "reasoning_only": [
+                {"type": "thread.started", "thread_id": "thr-1"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "reasoning", "text": pass_raw}},
+                {"type": "turn.completed"},
+            ],
+            "tool_after_agent_message": [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}},
+                {"type": "item.started", "item": {"type": "command_execution", "command": "ls"}},
+                {"type": "item.completed", "item": {"type": "command_execution", "output": pad}},
+                {"type": "turn.completed"},
+            ],
+            "incomplete_trailing_agent_message": [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "truncated response"}},
+                {"type": "turn.completed"},
+            ],
+            "unclosed_turn_missing_turn_completed": [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}},
+            ],
+            "turn_failed_after_agent_message": [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}},
+                {"type": "turn.failed", "error": {"message": "aborted"}},
+            ],
+            "error_after_turn_completed": [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}},
+                {"type": "turn.completed"},
+                {"type": "error", "message": "transport error"},
+            ],
+        }
+        for name, events in rejected_streams.items():
+            with self.subTest(case=name):
+                raw = "\n".join(json.dumps(ev) for ev in events)
+                _, out = codex.parse_output(req, raw, str(empty_msg))
+                self.assertIsNone(out, f"{name} must not adopt stale verdict: {out}")
+
+        # 4. Positive controls: completed turn with terminal agent_message (including >16 MiB head-trimmed tail).
+        valid_stream = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "thr-ok"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": pass_raw}}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "output": pad}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f'{{"x":1}}\n{pass_raw}\n{fail_raw}'}}),
+            json.dumps({"type": "turn.completed", "usage": {"output_tokens": 10}}),
+        ])
+        sid_ok, out_ok = codex.parse_output(req, valid_stream, str(empty_msg))
+        self.assertEqual(sid_ok, "thr-ok")
+        self.assertEqual(out_ok["verdict"], "fail")
+
+        trimmed_tail_stream = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "output": "ok"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": fail_raw}}),
+            json.dumps({"type": "turn.completed"}),
+        ])
+        _, out_trimmed = codex.parse_output(req, trimmed_tail_stream, None)
+        self.assertEqual(out_trimmed["verdict"], "fail")
+
+        # 5. Real run_cli subprocess: >64 KiB stdout with earlier reasoning pass + non-JSON -o fails cleanly.
+        fake_codex = self.state.parent / "fake-codex-stale"
+        stream_file = self.state.parent / "codex-stale.jsonl"
+        stream_file.write_text(stream_with_old_pass + "\n", encoding="utf-8")
+        fake_codex.write_text(
+            f"#!{sys.executable} -B\n"
+            "import sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "_ = sys.stdin.read()\n"
+            "out = Path(args[args.index('-o') + 1])\n"
+            "out.write_text('incomplete prose without json', encoding='utf-8')\n"
+            f"sys.stdout.write(Path({str(stream_file)!r}).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state, db_path=self.state / "runner.sqlite3",
+            codex_bin=str(fake_codex), block_on_critical_memory_pressure=False,
+        )
+        res = cli_runner.run_cli(req, cfg)
+        self.assertEqual(res.status, "invalid_output")
+        self.assertEqual(res.session_id, "thr-auth-1")
+        self.assertIsNone(res.structured_output)
+
+    def test_agy_cursor_and_opencode_shared_last_json_extraction_and_terminal_verdicts(self):
+        """Regression for stale-verdict & json-extraction-policy across AgyAdapter, CursorAdapter, and OpencodeAdapter."""
+        sha = "d" * 40
+        pass_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": sha, "evidence": ["b.py: checked"], "unverified_items": [], "next_action": None,
+        }
+        fail_obj = {
+            "role": "code-reviewer", "verdict": "fail", "findings": ["SHOULD_FIX [bug]: b.py:9 regression"],
+            "checked_sha": sha, "evidence": ["b.py: checked"], "unverified_items": [], "next_action": "Fix",
+        }
+        pass_raw = json.dumps(pass_obj)
+        fail_raw = json.dumps(fail_obj)
+        pad = "y" * 70000
+
+        for executor, payload_key in (("agy", "response"), ("cursor", "result")):
+            adapter = get_adapter(executor)
+            req = CliRequest(
+                run_id=f"r-{executor}-term", step_name="verify:code-reviewer:finder2",
+                repo_root=str(self.repo), executor=executor, model="test-model",
+                effort="high", prompt="review", read_only=True, result_kind="verifier",
+            )
+            # Single-object: earlier unrelated JSON + preliminary pass before final fail -> selects final fail.
+            single_envelope = json.dumps({
+                "conversation_id": f"conv-{executor}",
+                payload_key: f'{{"unrelated": 1}}\nPreliminary: {pass_raw}\nFinal:\n```json\n{fail_raw}\n```',
+            })
+            sid, out = adapter.parse_output(req, single_envelope, None)
+            self.assertEqual(sid, f"conv-{executor}")
+            self.assertEqual(out["verdict"], "fail", executor)
+
+            # Single-object: structured_output takes precedence over prose payload_key.
+            both_envelope = json.dumps({
+                "conversation_id": f"conv-{executor}-so",
+                "structured_output": fail_obj,
+                payload_key: pass_raw,
+            })
+            _, out_so = adapter.parse_output(req, both_envelope, None)
+            self.assertEqual(out_so["verdict"], "fail", executor)
+
+            # Single-object with is_error=True or type=error rejected.
+            err_envelope = json.dumps({"type": "error", "is_error": True, payload_key: pass_raw})
+            _, out_err = adapter.parse_output(req, err_envelope, None)
+            self.assertIsNone(out_err, executor)
+
+            # Multi-line JSONL: >64 KiB padding + trailing incomplete/tool/error/malformed clears earlier pass.
+            jsonl_rejections = {
+                "trailing_incomplete": "\n".join([
+                    json.dumps({"session_id": f"s-{executor}", "type": "assistant", payload_key: pass_raw}),
+                    json.dumps({"type": "assistant", "note": pad, payload_key: "still checking..."}),
+                ]),
+                "trailing_tool": "\n".join([
+                    json.dumps({"type": "assistant", payload_key: pass_raw}),
+                    json.dumps({"type": "tool_use", "name": "shell", "output": pad}),
+                ]),
+                "trailing_error": "\n".join([
+                    json.dumps({"type": "assistant", payload_key: pass_raw}),
+                    json.dumps({"type": "error", "message": "aborted"}),
+                ]),
+                "trailing_truncated_json": "\n".join([
+                    json.dumps({"type": "assistant", payload_key: pass_raw}),
+                    '{"type": "assistant", "text": "cut off',
+                ]),
+            }
+            for case_name, raw in jsonl_rejections.items():
+                with self.subTest(executor=executor, case=case_name):
+                    _, parsed = adapter.parse_output(req, raw, None)
+                    self.assertIsNone(parsed, f"{executor}/{case_name} resurrected stale verdict: {parsed}")
+
+            # Positive control: multi-line JSONL ending in valid terminal event after tool events.
+            valid_jsonl = "\n".join([
+                json.dumps({"session_id": f"s-{executor}-ok", "type": "tool_use", "output": pad}),
+                json.dumps({"type": "result", payload_key: f'{{"info": 1}} {fail_raw}'}),
+            ])
+            sid_ok, out_ok = adapter.parse_output(req, valid_jsonl, None)
+            self.assertEqual(sid_ok, f"s-{executor}-ok")
+            self.assertEqual(out_ok["verdict"], "fail", executor)
+
+        # Real run_cli subprocess for cursor: >64 KiB JSONL with earlier pass + trailing incomplete fails cleanly.
+        cursor_stream = self.state.parent / "cursor-stale.jsonl"
+        cursor_stream.write_text(
+            "\n".join([
+                json.dumps({"session_id": "cur-1", "type": "assistant", "text": pass_raw}),
+                json.dumps({"type": "assistant", "note": pad, "text": "incomplete final answer"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_cursor = self.state.parent / "fake-cursor-stale"
+        fake_cursor.write_text(f"#!/bin/sh\ncat {str(cursor_stream)!r}\n", encoding="utf-8")
+        fake_cursor.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state, db_path=self.state / "runner.sqlite3",
+            cursor_bin=str(fake_cursor), block_on_critical_memory_pressure=False,
+        )
+        cur_req = CliRequest(
+            run_id="r-cur-sub", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="cursor", model="cursor-test",
+            effort=None, prompt="review", read_only=True, result_kind="verifier",
+        )
+        cur_res = cli_runner.run_cli(cur_req, cfg)
+        self.assertEqual(cur_res.status, "invalid_output")
+        self.assertEqual(cur_res.session_id, "cur-1")
+        self.assertIsNone(cur_res.structured_output)
+
+        # OpencodeAdapter: trailing malformed JSON line after valid stop clears terminal verdict.
+        oc = get_adapter("opencode")
+        oc_req = CliRequest(
+            run_id="r-oc-malformed", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="opencode", model="opencode/test",
+            effort=None, prompt="review", read_only=True, result_kind="verifier",
+        )
+        oc_truncated = "\n".join([
+            json.dumps({"type": "step_start", "sessionID": "s1"}),
+            json.dumps({"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}}),
+            json.dumps({"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}),
+            '{"type": "step_start", "sessionID": "s1"',
+        ])
+        _, oc_out = oc.parse_output(oc_req, oc_truncated, None)
+        self.assertIsNone(oc_out)
+
+        # Non-step-protocol Opencode stream: trailing non-matching object clears earlier pass.
+        oc_plain_stale = "\n".join([
+            json.dumps({"text": pass_raw}),
+            json.dumps({"text": "incomplete trailing text"}),
+        ])
+        _, oc_plain_out = oc.parse_output(oc_req, oc_plain_stale, None)
+        self.assertIsNone(oc_plain_out)
+
 
 if __name__ == "__main__":
     unittest.main()

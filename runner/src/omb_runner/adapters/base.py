@@ -81,6 +81,108 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
     return looks_like_worker_result(obj)
 
 
+def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
+    """Return the last valid expected JSON dict in value."""
+    if isinstance(value, dict):
+        return value if looks_like_expected_result(value, result_kind) else None
+    if not isinstance(value, str) or not value:
+        return None
+    decoder = json.JSONDecoder()
+    last_match: dict | None = None
+    pos = 0
+    length = len(value)
+    while pos < length:
+        brace = value.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(value, brace)
+        except ValueError:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict) and looks_like_expected_result(obj, result_kind):
+            last_match = obj
+        pos = end
+    return last_match
+
+
+def extract_expected_from_envelope(
+    obj: dict,
+    keys: tuple[str, ...],
+    result_kind: str = "worker",
+) -> dict | None:
+    """Extract the expected result dict directly from obj or its ordered payload keys."""
+    if looks_like_expected_result(obj, result_kind):
+        return obj
+    for key in keys:
+        candidate = extract_last_expected_result(obj.get(key), result_kind)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+_TERMINAL_JSON_RESET_TYPES = frozenset(
+    {
+        "error",
+        "tool_call",
+        "tool_use",
+        "tool_result",
+        "tool",
+        "thinking",
+        "reasoning",
+        "retry",
+        "step_start",
+        "turn.started",
+        "turn.failed",
+    }
+)
+
+
+def parse_terminal_json_output(
+    stdout_tail: str,
+    result_keys: tuple[str, ...],
+    result_kind: str = "worker",
+) -> tuple[str | None, dict | None]:
+    """Parse single-JSON or JSONL CLI stdout keeping only a terminal valid result."""
+    session_id = None
+    structured = None
+    try:
+        whole = json.loads(stdout_tail.strip())
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        session_id = extract_session_id_from_obj(whole)
+        kind = whole.get("type") if isinstance(whole.get("type"), str) else None
+        if whole.get("is_error") is True or whole.get("status") == "error" or kind in _TERMINAL_JSON_RESET_TYPES:
+            return session_id, None
+        return session_id, extract_expected_from_envelope(whole, result_keys, result_kind)
+
+    for raw_line in stdout_tail.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            structured = None
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            structured = None
+            continue
+        if not isinstance(obj, dict):
+            structured = None
+            continue
+        sid = extract_session_id_from_obj(obj)
+        if sid:
+            session_id = sid
+        kind = obj.get("type") if isinstance(obj.get("type"), str) else None
+        if obj.get("is_error") is True or obj.get("status") == "error" or kind in _TERMINAL_JSON_RESET_TYPES:
+            structured = None
+            continue
+        structured = extract_expected_from_envelope(obj, result_keys, result_kind)
+    return session_id, structured
+
+
 def try_decode_json_dict(value) -> dict | None:
     if isinstance(value, dict):
         return value

@@ -6,10 +6,15 @@ from ..config import RunnerConfig
 from .base import (
     AdapterCommand,
     CliRequest,
+    extract_expected_from_envelope,
+    extract_last_expected_result,
     extract_session_id_from_obj,
-    looks_like_expected_result,
-    try_decode_json_dict,
 )
+
+_CODEX_PROTOCOL_TYPES = frozenset(
+    {"turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed"}
+)
+_CODEX_ENVELOPE_KEYS = ("last_message", "result", "message", "text")
 
 
 class CodexAdapter:
@@ -42,39 +47,80 @@ class CodexAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
+        has_last_message = False
+        last_message_struct = None
+        if last_message_path and Path(last_message_path).is_file():
+            raw = Path(last_message_path).read_text(encoding="utf-8", errors="replace")
+            if raw.strip():
+                has_last_message = True
+                last_message_struct = extract_last_expected_result(raw, req.result_kind)
+
         session_id = None
-        fallback_struct = None
+        fallback_struct: dict | None = None
+        saw_turn_protocol = False
+        turn_open = False
         for raw_line in stdout_tail.splitlines():
             line = raw_line.strip()
+            if not line:
+                continue
             if not line.startswith("{"):
+                fallback_struct = None
                 continue
             try:
                 event = json.loads(line)
             except ValueError:
+                fallback_struct = None
                 continue
             if not isinstance(event, dict):
+                fallback_struct = None
                 continue
             sid = extract_session_id_from_obj(event)
             if sid:
                 session_id = sid
-            if looks_like_expected_result(event, req.result_kind):
-                fallback_struct = event
-            item = event.get("item")
-            if isinstance(item, dict):
-                candidate = try_decode_json_dict(item.get("text")) or try_decode_json_dict(item.get("message"))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    fallback_struct = candidate
-            for key in ("last_message", "result", "message", "text"):
-                candidate = try_decode_json_dict(event.get(key))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    fallback_struct = candidate
+            if has_last_message:
+                continue
 
-        structured = None
-        if last_message_path and Path(last_message_path).is_file():
-            raw = Path(last_message_path).read_text(encoding="utf-8", errors="replace")
-            candidate = try_decode_json_dict(raw)
-            if candidate is not None:
-                structured = candidate
-        if structured is None:
-            structured = fallback_struct
-        return session_id, structured
+            ev_type = event.get("type") if isinstance(event.get("type"), str) else None
+            if ev_type is not None:
+                if ev_type in _CODEX_PROTOCOL_TYPES:
+                    saw_turn_protocol = True
+                if ev_type == "thread.started":
+                    fallback_struct = None
+                    turn_open = False
+                elif ev_type == "turn.started":
+                    fallback_struct = None
+                    turn_open = True
+                elif ev_type == "turn.completed":
+                    turn_open = False
+                elif ev_type in ("turn.failed", "error"):
+                    fallback_struct = None
+                    turn_open = False
+                elif ev_type in ("item.started", "item.updated"):
+                    fallback_struct = None
+                    turn_open = True
+                elif ev_type == "item.completed":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") == "agent_message":
+                        candidate = extract_last_expected_result(item.get("text"), req.result_kind)
+                        if candidate is None:
+                            candidate = extract_last_expected_result(item.get("message"), req.result_kind)
+                        fallback_struct = candidate
+                    else:
+                        fallback_struct = None
+                else:
+                    fallback_struct = None
+            else:
+                if saw_turn_protocol:
+                    fallback_struct = None
+                else:
+                    fallback_struct = extract_expected_from_envelope(
+                        event,
+                        _CODEX_ENVELOPE_KEYS,
+                        req.result_kind,
+                    )
+
+        if has_last_message:
+            return session_id, last_message_struct
+        if saw_turn_protocol and turn_open:
+            return session_id, None
+        return session_id, fallback_struct
