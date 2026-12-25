@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from ..adapters import CliRequest
+from ..adapters.base import sanitize_utf8_value
 from ..config import RunnerConfig
 from .. import store
 
@@ -123,7 +124,7 @@ def _collect_untracked_files(repo: Path) -> list[str]:
 def _merge_artifact_filename(prefix: str, base_sha: str, head_sha: str, ext: str) -> str:
     safe_base = re.sub(r"[^0-9A-Za-z._-]", "_", base_sha)[:40] or "base"
     safe_head = re.sub(r"[^0-9A-Za-z._-]", "_", head_sha)[:40] or "head"
-    digest = hashlib.sha256(f"{base_sha}\0{head_sha}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{base_sha}\0{head_sha}".encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"{prefix}-{safe_base}-{safe_head}-{digest}.{ext}"
 
 
@@ -134,7 +135,7 @@ def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
 def _write_text_atomic(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(text)
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
@@ -366,7 +367,7 @@ def _capture_diff_bundle(
             written_text += f"\n\n... [DIFF FILE TRUNCATED AT {len(written_text)} / {total_chars} CHARS — run git diff {effective_base} on individual changed_files]"
     _write_text_atomic(diff_path, written_text)
 
-    diff_bytes = diff_text.encode("utf-8")
+    diff_bytes = diff_text.encode("utf-8", errors="replace")
     inline_truncated = len(diff_bytes) > _pkg().MAX_INLINE_DIFF_BYTES
     inline_excerpt = (
         diff_bytes[:_pkg().MAX_INLINE_DIFF_BYTES].decode("utf-8", errors="ignore")
@@ -401,7 +402,7 @@ def _capture_diff_bundle(
     jscpd_summary = None
     jscpd_note = None
     if spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
-        jscpd_digest = hashlib.sha256((effective_base + "\0" + run["current_sha"]).encode("utf-8")).hexdigest()[:12]
+        jscpd_digest = hashlib.sha256((effective_base + "\0" + run["current_sha"]).encode("utf-8", errors="replace")).hexdigest()[:12]
         jscpd_dir_name = f"jscpd-merge-{jscpd_digest}" if merge else "jscpd"
         jscpd_out = log_dir / jscpd_dir_name
         try:
@@ -482,7 +483,7 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         status=res.status,
         stdout_log_path=res.stdout_log_path,
         stderr_log_path=res.stderr_log_path,
-        result_json=res.structured_output or ({"error": res.error_detail} if res.error_detail else None),
+        result_json=sanitize_utf8_value(res.structured_output) or ({"error": sanitize_utf8_value(res.error_detail)} if res.error_detail else None),
         started_at=started_at,
         finished_at=finished_at,
     )

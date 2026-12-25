@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from ..adapters.base import sanitize_utf8_value
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from .. import store
@@ -39,8 +40,16 @@ def _pkg():
     return sys.modules[__package__]
 
 
+def _utf8_bytes(text: str) -> bytes:
+    return text.encode("utf-8", errors="replace")
+
+
+def _sanitize_utf8(text: str) -> str:
+    return _utf8_bytes(text).decode("utf-8")
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
-    encoded = text.encode("utf-8", errors="replace")
+    encoded = _utf8_bytes(text)
     if len(encoded) <= max_bytes:
         return encoded.decode("utf-8"), False
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
@@ -57,15 +66,16 @@ def _format_inline_path_list(
     used = 2
     limit = len(paths) if max_items is None else min(len(paths), max_items)
     for item in paths[:limit]:
-        piece = json.dumps(item, ensure_ascii=False)
-        extra = len(piece.encode("utf-8")) + (2 if preview else 0)
+        safe_item = _sanitize_utf8(item)
+        piece = json.dumps(safe_item, ensure_ascii=False)
+        extra = len(_utf8_bytes(piece)) + (2 if preview else 0)
         if preview and used + extra > max_bytes:
             break
         if not preview and used + extra > max_bytes:
-            clipped, _ = _truncate_utf8(item, max(64, max_bytes - 16))
+            clipped, _ = _truncate_utf8(safe_item, max(64, max_bytes - 16))
             preview.append(clipped + "...")
             break
-        preview.append(item)
+        preview.append(safe_item)
         used += extra
     rendered = json.dumps(preview, ensure_ascii=False)
     omitted = len(paths) - len(preview)
@@ -89,8 +99,8 @@ def _format_inline_finder_output(
     snapshot_path: Path,
     max_bytes: int,
 ) -> str:
-    raw = json.dumps(payload, ensure_ascii=False)
-    if len(raw.encode("utf-8")) <= max_bytes:
+    raw = _sanitize_utf8(json.dumps(payload, ensure_ascii=False))
+    if len(_utf8_bytes(raw)) <= max_bytes:
         return f"{label}: {raw}"
     snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _write_text_atomic(snapshot_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -104,7 +114,7 @@ def _format_inline_finder_output(
     }
     clipped, _ = _truncate_utf8(raw, max(1024, max_bytes - 512))
     return (
-        f"{label} (전체 JSON 파일: {snapshot_path}, 요약: {json.dumps(summary, ensure_ascii=False)}):\n"
+        f"{label} (전체 JSON 파일: {snapshot_path}, 요약: {_sanitize_utf8(json.dumps(summary, ensure_ascii=False))}):\n"
         f"{clipped}\n... [FINDER OUTPUT TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 findings/evidence를 확인하라]"
     )
 
@@ -119,15 +129,15 @@ def _format_inline_text_block(
     snapshot_content: str | None = None,
 ) -> tuple[str, bool]:
     """Format a text context section within max_bytes UTF-8, offloading full text to snapshot_path if needed."""
-    full_block = f"{header}\n{body}" if header else body
-    if len(full_block.encode("utf-8")) <= max_bytes:
+    full_block = _sanitize_utf8(f"{header}\n{body}" if header else body)
+    if len(_utf8_bytes(full_block)) <= max_bytes:
         return full_block, False
     snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     to_write = body if snapshot_content is None else snapshot_content
     _write_text_atomic(snapshot_path, to_write if to_write.endswith("\n") else to_write + "\n")
     notice = f"\n... [{tag} TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 내용을 확인하라]"
-    prefix = f"{header}\n" if header else ""
-    budget = max(256, max_bytes - len(prefix.encode("utf-8")) - len(notice.encode("utf-8")))
+    prefix = _sanitize_utf8(f"{header}\n") if header else ""
+    budget = max(256, max_bytes - len(_utf8_bytes(prefix)) - len(_utf8_bytes(notice)))
     clipped, _ = _truncate_utf8(body, budget)
     return f"{prefix}{clipped}{notice}", True
 
@@ -146,13 +156,14 @@ def _finalize_bounded_prompt(
     max_bytes, the complete prompt is saved to overflow_path and a compact pointer
     prompt <= max_bytes is returned.
     """
-    full_prompt = "\n".join(text for text, *_ in entries)
-    if len(full_prompt.encode("utf-8")) <= max_bytes:
+    safe_entries = [(_sanitize_utf8(text), shrinkable, offload_path, full_text) for text, shrinkable, offload_path, full_text in entries]
+    full_prompt = "\n".join(text for text, *_ in safe_entries)
+    if len(_utf8_bytes(full_prompt)) <= max_bytes:
         return full_prompt
 
     shrink_indices: list[int] = []
     notices: dict[int, str] = {}
-    for idx, (_text, shrinkable, offload_path, full_text) in enumerate(entries):
+    for idx, (_text, shrinkable, offload_path, full_text) in enumerate(safe_entries):
         if not shrinkable:
             continue
         if offload_path is not None and full_text is not None:
@@ -163,13 +174,13 @@ def _finalize_bounded_prompt(
         shrink_indices.append(idx)
 
     if shrink_indices:
-        fixed_bytes = max(0, len(entries) - 1)
+        fixed_bytes = max(0, len(safe_entries) - 1)
         shrink_sizes: dict[int, int] = {}
-        for idx, (text, shrinkable, *_rest) in enumerate(entries):
-            b = len(text.encode("utf-8"))
+        for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
+            b = len(_utf8_bytes(text))
             if shrinkable:
                 shrink_sizes[idx] = b
-                fixed_bytes += len(notices[idx].encode("utf-8"))
+                fixed_bytes += len(_utf8_bytes(notices[idx]))
             else:
                 fixed_bytes += b
 
@@ -179,7 +190,7 @@ def _finalize_bounded_prompt(
             rendered: list[str] = []
             remaining_avail = available
             remaining_total = total_shrink
-            for idx, (text, shrinkable, *_rest) in enumerate(entries):
+            for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
                 if not shrinkable:
                     rendered.append(text)
                     continue
@@ -196,15 +207,15 @@ def _finalize_bounded_prompt(
                     clipped, _ = _truncate_utf8(text, alloc)
                     piece = f"{clipped}{notices[idx]}" if clipped else notices[idx].lstrip("\n")
                     rendered.append(piece)
-                    remaining_avail -= len(clipped.encode("utf-8"))
+                    remaining_avail -= len(_utf8_bytes(clipped))
             candidate = "\n".join(rendered)
-            if len(candidate.encode("utf-8")) <= max_bytes:
+            if len(_utf8_bytes(candidate)) <= max_bytes:
                 return candidate
 
     overflow_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _write_text_atomic(overflow_path, full_prompt + "\n")
-    role_header = entries[0][0] if entries else "역할: Code Reviewer"
-    schema_line = entries[-1][0] if len(entries) > 1 else ""
+    role_header = safe_entries[0][0] if safe_entries else "역할: Code Reviewer"
+    schema_line = safe_entries[-1][0] if len(safe_entries) > 1 else ""
     pointer = (
         f"[PROMPT OFFLOADED DUE TO CLI ARG SIZE LIMIT] "
         f"반드시 전체 검수 지시 파일({overflow_path})을 직접 열어 처음부터 끝까지 읽은 뒤 모든 규칙과 출력 계약을 준수해 판정하라."
@@ -213,7 +224,7 @@ def _finalize_bounded_prompt(
     if schema_line and schema_line != role_header:
         compact_parts.append(schema_line)
     compact = "\n".join(compact_parts)
-    if len(compact.encode("utf-8")) <= max_bytes:
+    if len(_utf8_bytes(compact)) <= max_bytes:
         return compact
     clipped, _ = _truncate_utf8(compact, max_bytes)
     return clipped
@@ -268,9 +279,9 @@ def _record_incomplete_deep_review(
         f"revision={run['base_sha']}..{run['current_sha']}",
         *status_lines,
     ])
-    report_path.write_text(
+    _write_text_atomic(
+        report_path,
         f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
-        encoding="utf-8",
     )
     results = dict(ctx.get("verification_results") or {})
     entry = {
@@ -649,7 +660,7 @@ def _run_code_review_deep(
         for fkey, att, (st, fn, res) in raw_outcomes:
             attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
             if res.status == "ok":
-                finders_done[fkey] = res.structured_output
+                finders_done[fkey] = sanitize_utf8_value(res.structured_output)
             elif res.status in ("quota_429", "auth_error"):
                 _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
                 needs_retry = True
@@ -707,7 +718,8 @@ def _run_code_review_deep(
         for item in [*(f1.get("unverified_items") or []), *(f2.get("unverified_items") or [])]:
             if isinstance(item, str) and item and item not in merged_unverified:
                 merged_unverified.append(item)
-        report_path.write_text(
+        _write_text_atomic(
+            report_path,
             f"review_status=complete\n"
             f"task_id={run['task_id']}\n"
             f"revision={run['base_sha']}..{run['current_sha']}\n"
@@ -719,7 +731,6 @@ def _run_code_review_deep(
             f"synthesizer=skipped_unanimous_clean_pass\n"
             f"verdict=pass\n\n"
             f"## Findings\n- (none)\n",
-            encoding="utf-8",
         )
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
@@ -831,7 +842,7 @@ def _run_code_review_deep(
 
     results = dict(ctx.get("verification_results") or {})
 
-    synth_out = dict(res.structured_output)
+    synth_out = dict(sanitize_utf8_value(res.structured_output))
     synth_out.pop("incomplete_reason", None)
     if merge:
         enforce_merge_findings(
@@ -852,7 +863,8 @@ def _run_code_review_deep(
         jscpd_line = f"jscpd_note={diff_bundle['jscpd_note']}\n"
     else:
         jscpd_line = ""
-    report_path.write_text(
+    _write_text_atomic(
+        report_path,
         f"review_status=complete\n"
         f"task_id={run['task_id']}\n"
         f"revision={run['base_sha']}..{run['current_sha']}\n"
@@ -864,7 +876,6 @@ def _run_code_review_deep(
         f"{jscpd_line}"
         f"verdict={synth_out['verdict']}\n\n"
         f"## Findings\n{findings_md}\n",
-        encoding="utf-8",
     )
     ev = list(synth_out.get("evidence") or [])
     if diff_bundle.get("jscpd_note") and diff_bundle["jscpd_note"] not in ev:

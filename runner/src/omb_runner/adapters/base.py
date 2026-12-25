@@ -81,10 +81,31 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
     return looks_like_worker_result(obj)
 
 
-def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
-    """Return the last valid expected JSON dict in value."""
+def is_error_envelope(obj) -> bool:
+    """Return True when a parsed JSON object explicitly signals an adapter/CLI error."""
+    return isinstance(obj, dict) and (obj.get("is_error") is True or obj.get("status") == "error")
+
+
+def sanitize_utf8_value(value):
+    """Recursively replace lone UTF-16 surrogates in strings so UTF-8 and SQLite writes never crash."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, list):
+        return [sanitize_utf8_value(item) for item in value]
     if isinstance(value, dict):
-        return value if looks_like_expected_result(value, result_kind) else None
+        return {
+            (k.encode("utf-8", errors="replace").decode("utf-8") if isinstance(k, str) else k): sanitize_utf8_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
+    """Return the last valid expected JSON dict in value, rejecting error envelopes."""
+    if isinstance(value, dict):
+        if is_error_envelope(value):
+            return None
+        return sanitize_utf8_value(value) if looks_like_expected_result(value, result_kind) else None
     if not isinstance(value, str) or not value:
         return None
     decoder = json.JSONDecoder()
@@ -100,10 +121,13 @@ def extract_last_expected_result(value, result_kind: str = "worker") -> dict | N
         except ValueError:
             pos = brace + 1
             continue
-        if isinstance(obj, dict) and looks_like_expected_result(obj, result_kind):
-            last_match = obj
+        if isinstance(obj, dict):
+            if is_error_envelope(obj):
+                last_match = None
+            elif looks_like_expected_result(obj, result_kind):
+                last_match = obj
         pos = end
-    return last_match
+    return sanitize_utf8_value(last_match) if last_match is not None else None
 
 
 def extract_expected_from_envelope(
@@ -112,8 +136,10 @@ def extract_expected_from_envelope(
     result_kind: str = "worker",
 ) -> dict | None:
     """Extract the expected result dict directly from obj or its ordered payload keys."""
+    if is_error_envelope(obj):
+        return None
     if looks_like_expected_result(obj, result_kind):
-        return obj
+        return sanitize_utf8_value(obj)
     for key in keys:
         candidate = extract_last_expected_result(obj.get(key), result_kind)
         if candidate is not None:
@@ -153,7 +179,7 @@ def parse_terminal_json_output(
     if isinstance(whole, dict):
         session_id = extract_session_id_from_obj(whole)
         kind = whole.get("type") if isinstance(whole.get("type"), str) else None
-        if whole.get("is_error") is True or whole.get("status") == "error" or kind in _TERMINAL_JSON_RESET_TYPES:
+        if is_error_envelope(whole) or kind in _TERMINAL_JSON_RESET_TYPES:
             return session_id, None
         return session_id, extract_expected_from_envelope(whole, result_keys, result_kind)
 
@@ -176,42 +202,11 @@ def parse_terminal_json_output(
         if sid:
             session_id = sid
         kind = obj.get("type") if isinstance(obj.get("type"), str) else None
-        if obj.get("is_error") is True or obj.get("status") == "error" or kind in _TERMINAL_JSON_RESET_TYPES:
+        if is_error_envelope(obj) or kind in _TERMINAL_JSON_RESET_TYPES:
             structured = None
             continue
         structured = extract_expected_from_envelope(obj, result_keys, result_kind)
     return session_id, structured
-
-
-def try_decode_json_dict(value) -> dict | None:
-    if isinstance(value, dict):
-        return value
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
-            text = "\n".join(lines[1:-1]).strip()
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except ValueError:
-        pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch != "{":
-            continue
-        try:
-            obj, _ = decoder.raw_decode(text, idx)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    return None
 
 
 def extract_session_id_from_obj(obj) -> str | None:

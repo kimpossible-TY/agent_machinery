@@ -11,13 +11,17 @@ from .base import (
     extract_expected_from_envelope,
     extract_last_expected_result,
     extract_session_id_from_obj,
+    is_error_envelope,
     looks_like_expected_result,
+    sanitize_utf8_value,
 )
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
 _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
-_RESET_EVENT_TYPES = frozenset({"step_start", "tool_use", "tool", "retry", "error"})
+_RESET_EVENT_TYPES = frozenset(
+    {"step_start", "tool_use", "tool_call", "tool_result", "tool", "retry", "error", "turn.failed"}
+)
 
 
 @dataclass
@@ -320,7 +324,7 @@ class OpencodeAdapter:
             if not parent_session_id and kind == "step_start" and ev_sid:
                 parent_session_id = ev_sid
             if saw_step_protocol:
-                if kind in ("error", "retry") and ev_sid is None:
+                if (kind in ("error", "retry") or is_error_envelope(obj)) and ev_sid is None:
                     step_msgs.clear()
                     step_order.clear()
                     final_result = None
@@ -334,6 +338,13 @@ class OpencodeAdapter:
                 session_id = sid
 
             if kind == "background_wait":
+                continue
+
+            if is_error_envelope(obj):
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = False
                 continue
 
             if kind in _RESET_EVENT_TYPES:
@@ -361,7 +372,7 @@ class OpencodeAdapter:
                 step_msgs.clear()
                 step_order.clear()
                 step_open = False
-                final_result = obj
+                final_result = sanitize_utf8_value(obj)
                 continue
 
             part = obj.get("part")
@@ -393,6 +404,13 @@ class OpencodeAdapter:
                     ("structured_output", "text", "content", "message", "result"),
                     req.result_kind,
                 )
+                continue
+
+            final_result = None
+            if not (saw_step_protocol and step_open and kind in ("reasoning", "thinking")):
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
 
         if step_open:
             if saw_step_protocol:

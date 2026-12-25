@@ -496,7 +496,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass

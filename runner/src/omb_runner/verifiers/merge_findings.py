@@ -38,7 +38,11 @@ def _parse_location(location: str) -> tuple[str, int] | None:
     path, sep, line_str = location.rpartition(":")
     if not sep or not _LINE_NUMBER.fullmatch(line_str) or not path:
         return None
-    if len(path.encode("utf-8")) > 1024:
+    try:
+        encoded = path.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > 1024:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
         return None
@@ -240,20 +244,45 @@ def _missing_evidence_paths(
     return sorted(path for path in target_paths if path not in covered)
 
 
+def _classify_finding(item, *, role: str) -> tuple[str, list[str] | None]:
+    """Classify a finding item identically across stale, incomplete, and synth-enforced paths.
+
+    Returns one of:
+    - ("malformed", None): non-string, empty, or multiline item (always BLOCKER)
+    - ("nit", None): single-line advisory NIT without nested blocking severity
+    - ("follow_up", fields): syntactically valid FOLLOW_UP meeting role's field contract
+    - ("unproven_follow_up", fields): FOLLOW_UP failing Finder's 5-field/distinct/location contract
+    - ("blocking", None): explicit blocking or unsupported finding
+    """
+    if not isinstance(item, str) or not item or item.splitlines() != [item]:
+        return "malformed", None
+    if item.startswith("NIT:") and item[4:].strip() and not _NESTED_LEVEL.search(item[4:]):
+        return "nit", None
+    if item.startswith("FOLLOW_UP: "):
+        fields = [s.strip() for s in item.removeprefix("FOLLOW_UP: ").split("|")]
+        if any(not _explanation(field) or _NESTED_LEVEL.search(field) for field in fields[1:]):
+            return "blocking", None
+        if role == "synth":
+            return "follow_up", fields
+        if len(fields) == 5 and len(set(fields[1:])) == 4 and _parse_location(fields[0]) is not None:
+            return "follow_up", fields
+        return "unproven_follow_up", fields
+    return "blocking", None
+
+
+def _format_finder_blocking_entry(role: str, index: int, item, *, sha_label: str | None = None) -> str | None:
+    kind, _ = _classify_finding(item, role=role)
+    if kind in ("nit", "follow_up"):
+        return None
+    suffix = f" (from {role}, checked_sha={sha_label})" if sha_label is not None else ""
+    if kind == "blocking" and isinstance(item, str) and _BLOCKING_PREFIX.match(item):
+        return f"{item.strip()}{suffix}"
+    sha_tag = f" (checked_sha={sha_label})" if sha_label is not None else ""
+    return f"BLOCKER: {role}.{index}{sha_tag}: {item}"
+
+
 def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | None:
-    if isinstance(item, str):
-        text = item.strip()
-        if not text:
-            return None
-        single_line = text.splitlines() == [text]
-        if single_line and text.startswith("NIT:") and text[4:].strip() and not _NESTED_LEVEL.search(text[4:]):
-            return None
-        if single_line and text.startswith("FOLLOW_UP: ") and not _NESTED_LEVEL.search(text.removeprefix("FOLLOW_UP: ")):
-            return None
-        if single_line and _BLOCKING_PREFIX.match(text):
-            return f"{text} (from {role}, checked_sha={sha_label})"
-        return f"BLOCKER: {role}.{index} (checked_sha={sha_label}): {text}"
-    return f"BLOCKER: {role}.{index} (checked_sha={sha_label}): {item}"
+    return _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
 
 
 def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None) -> list[str]:
@@ -266,27 +295,16 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
             continue
         stale = expected_sha is not None and result.get("checked_sha") != expected_sha
         raw_sha = result.get("checked_sha")
-        sha_label = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing"
+        sha_label = (
+            (raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing")
+            if stale else None
+        )
         for index, item in enumerate(result.get("findings") or [], 1):
-            if stale:
-                entry = _format_stale_finding(role, index, item, sha_label)
-                if not entry or entry in seen:
-                    continue
-                seen.add(entry)
-                preserved.append(entry)
+            entry = _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
+            if not entry or entry in seen:
                 continue
-            if not isinstance(item, str):
-                continue
-            text = item.strip()
-            if not text or text in seen:
-                continue
-            single_line = text.splitlines() == [text]
-            if single_line and text.startswith("NIT:") and text[4:].strip() and not _NESTED_LEVEL.search(text[4:]):
-                continue
-            if single_line and text.startswith("FOLLOW_UP: ") and not _NESTED_LEVEL.search(text.removeprefix("FOLLOW_UP: ")):
-                continue
-            seen.add(text)
-            preserved.append(text)
+            seen.add(entry)
+            preserved.append(entry)
     return preserved
 
 
@@ -404,19 +422,17 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
         role_had_blocking_finding = False
         for index, item in enumerate(result.get("findings") or [], 1):
             key = f"{role}.{index}"
-            if not isinstance(item, str) or item.splitlines() != [item]:
+            kind, fields = _classify_finding(item, role=role)
+            if kind == "malformed":
                 msg = f"{key}: {item}"
                 errors.append(msg)
                 if role != "synth":
                     role_had_blocking_finding = True
                 _preserve(f"BLOCKER: {msg}")
                 continue
-            if item.startswith("NIT:") and item[4:].strip() and not _NESTED_LEVEL.search(item[4:]):
+            if kind == "nit":
                 continue
-            fields = [s.strip() for s in item.removeprefix("FOLLOW_UP: ").split("|")]
-            if not item.startswith("FOLLOW_UP: ") or any(
-                not _explanation(field) or _NESTED_LEVEL.search(field) for field in fields[1:]
-            ):
+            if kind == "blocking":
                 msg = f"{key}: unsupported or insufficient finding: {item}"
                 errors.append(msg)
                 if role != "synth":
@@ -425,15 +441,15 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
                 elif not _BLOCKING_PREFIX.match(item):
                     _preserve(f"BLOCKER: {msg}")
             elif role == "synth":
-                ref = fields[0]
-                if (len(fields) != 2 or ref not in pending or ref in confirmed
+                ref = fields[0] if fields else ""
+                if (not fields or len(fields) != 2 or ref not in pending or ref in confirmed
                         or fields[1] in pending[ref]["finding"]):
                     msg = f"{key}: invalid follow-up confirmation"
                     errors.append(msg)
                     _preserve(f"BLOCKER: {msg}")
                 else:
                     confirmed[ref] = {**pending[ref], "confirmation": fields[1]}
-            elif (len(fields) != 5 or len(set(fields[1:])) != 4 or len(pending) >= 32
+            elif (kind != "follow_up" or not fields or len(pending) >= 32
                   or not _unchanged_line(repo, base, head, fields[0])):
                 msg = f"{key}: unproven follow-up: {item}"
                 errors.append(msg)

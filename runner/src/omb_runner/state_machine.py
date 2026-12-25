@@ -690,7 +690,7 @@ def start_review_run(
     branch_changed = (
         list(paths or [])
         if merge_candidate and policy is not None
-        else _git_name_only_paths(target_repo, ["diff", "--name-only", "-z", review_base_sha])
+        else (_policy_paths(target_repo, review_base_sha) or [])
     )
     changed_summary = (
         ", ".join(branch_changed[:15]) + (f" (+{len(branch_changed) - 15} more)" if len(branch_changed) > 15 else "")
@@ -3103,6 +3103,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     # 6. Run repository invariant rules & companion path rules matched in gating scope
     touched_base_sha = ctx.get("review_base_sha") or run["base_sha"]
     touched_paths_set: set[str] = set()
+    non_merge_paths_unknown = False
     if merge:
         merge_bases = list(dict.fromkeys([merge["base_sha"], touched_base_sha, run["base_sha"]]))
         try:
@@ -3118,9 +3119,17 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 "error": str(exc)[:300],
             })
     else:
-        touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", touched_base_sha]))
+        base_touched = _policy_paths(run["repo_root"], touched_base_sha)
+        if base_touched is None:
+            non_merge_paths_unknown = True
+        else:
+            touched_paths_set.update(base_touched)
         if touched_base_sha != run["base_sha"]:
-            touched_paths_set.update(_git_name_only_paths(run["repo_root"], ["diff", "--name-only", "-z", run["base_sha"]]))
+            run_base_touched = _policy_paths(run["repo_root"], run["base_sha"])
+            if run_base_touched is None:
+                non_merge_paths_unknown = True
+            else:
+                touched_paths_set.update(run_base_touched)
         for entry in status_changes:
             p = entry.get("path")
             if isinstance(p, str) and p.strip():
@@ -3147,7 +3156,13 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         })
     else:
         sorted_touched = sorted(touched_paths_set)
-        matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
+        if not merge and non_merge_paths_unknown:
+            matched_invariants = [
+                rule for rule in (profile or {}).get("invariant_rules", [])
+                if rule.get("scope", "both") != "push"
+            ]
+        else:
+            matched_invariants = repo_profile.match_invariant_rules(profile, sorted_touched, scope="gating")
         if preflight and (
             "verification_policy" in ctx or (
                 preflight["base_sha"] == touched_base_sha

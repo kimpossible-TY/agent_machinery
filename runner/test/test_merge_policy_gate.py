@@ -2760,6 +2760,300 @@ class MergePolicyGateTest(unittest.TestCase):
         _, oc_plain_out = oc.parse_output(oc_req, oc_plain_stale, None)
         self.assertIsNone(oc_plain_out)
 
+    def test_codex_unclosed_item_completed_without_turn_completed_rejected(self):
+        """Regression for codex-terminal-turn: item.completed always requires a closing turn.completed."""
+        cand = self.commit("src/codex_unclosed.py", "x = 1\n")
+        pass_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": cand, "evidence": ["src/codex_unclosed.py: verified callers and tests"],
+            "unverified_items": [], "next_action": None,
+        }
+        pass_raw = json.dumps(pass_obj)
+        adapter = get_adapter("codex")
+        req = CliRequest(
+            run_id="r-codex-unclosed", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="codex", model="gpt-test",
+            effort=None, prompt="review", read_only=True, result_kind="verifier",
+        )
+        # Trimmed >16 MiB tail starting directly at item.completed with no turn.started or turn.completed.
+        trimmed_unclosed = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}})
+        _, out1 = adapter.parse_output(req, trimmed_unclosed, None)
+        self.assertIsNone(out1)
+
+        # item.completed arriving after an earlier turn.completed without a second turn.completed.
+        after_close_unclosed = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t-unclosed"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "turn.completed"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}}),
+        ])
+        sid, out2 = adapter.parse_output(req, after_close_unclosed, None)
+        self.assertEqual(sid, "t-unclosed")
+        self.assertIsNone(out2)
+
+        # Valid trimmed tail that closes with turn.completed succeeds.
+        trimmed_closed = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": pass_raw}}),
+            json.dumps({"type": "turn.completed"}),
+        ])
+        _, out3 = adapter.parse_output(req, trimmed_closed, None)
+        self.assertEqual(out3, pass_obj)
+
+    def test_opencode_terminal_reset_on_tool_call_result_and_unhandled_events(self):
+        """Regression for opencode-terminal-reset: unhandled/tool_call/tool_result/trailing reasoning clear stale pass."""
+        cand = self.commit("src/oc_reset.py", "y = 1\n")
+        pass_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": cand, "evidence": ["src/oc_reset.py: verified callers and tests"],
+            "unverified_items": [], "next_action": None,
+        }
+        pass_raw = json.dumps(pass_obj)
+        oc = get_adapter("opencode")
+        req = CliRequest(
+            run_id="r-oc-reset", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="opencode", model="opencode/test",
+            effort=None, prompt="review", read_only=True, result_kind="verifier",
+        )
+        base_stop = [
+            json.dumps({"type": "step_start", "sessionID": "s1"}),
+            json.dumps({"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}}),
+            json.dumps({"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}),
+        ]
+        trailing_breakers = {
+            "tool_call": {"type": "tool_call", "sessionID": "s1", "part": {"tool": "bash"}},
+            "tool_result": {"type": "tool_result", "sessionID": "s1", "part": {"output": "ok"}},
+            "turn_failed": {"type": "turn.failed", "sessionID": "s1"},
+            "post_stop_reasoning": {"type": "reasoning", "sessionID": "s1", "part": {"text": "reconsidering"}},
+            "malformed_text": {"type": "text", "sessionID": "s1", "part": {"messageID": "m2"}},
+            "unknown_type": {"type": "assistant", "sessionID": "s1", "text": "Review incomplete"},
+            "sessionless_is_error": {"is_error": True, "result": pass_raw},
+        }
+        for name, trailing in trailing_breakers.items():
+            with self.subTest(step_trailing=name):
+                _, parsed = oc.parse_output(req, "\n".join([*base_stop, json.dumps(trailing)]), None)
+                self.assertIsNone(parsed, f"{name} resurrected stale pass: {parsed}")
+
+        # In-step reasoning BEFORE text and step_finish(stop) must still succeed.
+        in_step_reasoning = "\n".join([
+            json.dumps({"type": "step_start", "sessionID": "s1"}),
+            json.dumps({"type": "reasoning", "sessionID": "s1", "part": {"text": "checking callers"}}),
+            json.dumps({"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}}),
+            json.dumps({"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}),
+        ])
+        _, ok_out = oc.parse_output(req, in_step_reasoning, None)
+        self.assertEqual(ok_out, pass_obj)
+
+        # Non-step-protocol trailing typed events must clear earlier pass.
+        for name, trailing in (
+            ("assistant", {"type": "assistant", "text": "Review incomplete"}),
+            ("reasoning", {"type": "reasoning", "text": "not finished"}),
+            ("malformed_text", {"type": "text", "part": {}}),
+        ):
+            with self.subTest(non_step_trailing=name):
+                stream = "\n".join([json.dumps(pass_obj), json.dumps(trailing)])
+                _, parsed = oc.parse_output(req, stream, None)
+                self.assertIsNone(parsed, f"non-step {name} resurrected stale pass: {parsed}")
+
+    def test_cross_adapter_error_envelope_rejected_and_legacy_helper_removed(self):
+        """Regression for adapter-error-envelope: all four adapters reject is_error/status=error envelopes."""
+        import omb_runner.adapters.base as adapter_base
+
+        self.assertFalse(hasattr(adapter_base, "try_decode_json_dict"))
+        cand = self.commit("src/err_env.py", "z = 1\n")
+        pass_obj = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": cand, "evidence": ["src/err_env.py: verified callers and tests"],
+            "unverified_items": [], "next_action": None,
+        }
+        pass_raw = json.dumps(pass_obj)
+        envelopes = (
+            ("is_error_dict", {"is_error": True, "result": pass_obj}),
+            ("is_error_str", {"is_error": True, "result": pass_raw}),
+            ("status_error_dict", {"status": "error", "result": pass_obj}),
+            ("status_error_str", {"status": "error", "result": pass_raw}),
+        )
+        for executor in ("codex", "agy", "cursor", "opencode"):
+            adapter = get_adapter(executor)
+            req = CliRequest(
+                run_id=f"r-err-{executor}", step_name="verify:code-reviewer:finder1",
+                repo_root=str(self.repo), executor=executor,
+                model="opencode/test" if executor == "opencode" else "test-model",
+                effort=None, prompt="review", read_only=True, result_kind="verifier",
+            )
+            for name, env_obj in envelopes:
+                with self.subTest(executor=executor, case=name):
+                    _, parsed = adapter.parse_output(req, json.dumps(env_obj), None)
+                    self.assertIsNone(parsed, f"{executor}/{name} accepted error envelope: {parsed}")
+
+        # Codex -o last_message_path with error envelope must also return None.
+        codex_last = self.state.parent / "codex-err-last.json"
+        codex_last.write_text(json.dumps({"is_error": True, "result": pass_raw}), encoding="utf-8")
+        codex_req = CliRequest(
+            run_id="r-codex-err-file", step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo), executor="codex", model="gpt-test",
+            effort=None, prompt="review", read_only=True, result_kind="verifier",
+        )
+        _, codex_out = get_adapter("codex").parse_output(codex_req, "", str(codex_last))
+        self.assertIsNone(codex_out)
+
+    def test_lone_utf16_surrogate_does_not_crash_merge_review_or_prompts(self):
+        """Regression for surrogate-crash: JSON-escaped lone UTF-16 surrogates never raise UnicodeEncodeError."""
+        from omb_runner.verifiers.code_review import (
+            _finalize_bounded_prompt,
+            _format_inline_finder_output,
+            _format_inline_path_list,
+            _format_inline_text_block,
+        )
+        from omb_runner.verifiers.common import _write_text_atomic
+        from omb_runner.verifiers.merge_findings import _parse_location
+
+        lone = "bad\ud800value"
+        self.assertIsNone(_parse_location(f"{lone}:1"))
+
+        snap_dir = self.state / "surrogate-snaps"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        _write_text_atomic(snap_dir / "atomic.txt", lone)
+        self.assertEqual((snap_dir / "atomic.txt").read_text(encoding="utf-8"), "bad?value")
+
+        path_line = _format_inline_path_list([lone], 4096)
+        self.assertEqual(path_line.encode("utf-8").decode("utf-8"), path_line)
+        finder_line = _format_inline_finder_output(
+            "Finder 1", {"verdict": "fail", "findings": [f"SHOULD_FIX: {lone}"], "evidence": [lone]},
+            snap_dir / "finder.json", 4096,
+        )
+        self.assertEqual(finder_line.encode("utf-8").decode("utf-8"), finder_line)
+        block_text, _ = _format_inline_text_block("Header", lone * 40, snap_dir / "block.txt", 128, tag="TEST")
+        self.assertEqual(block_text.encode("utf-8").decode("utf-8"), block_text)
+        prompt = _finalize_bounded_prompt(
+            [(f"role {lone}", False, None, None), (f"body {lone}" * 50, True, snap_dir / "sec.txt", lone * 50)],
+            max_bytes=256, overflow_path=snap_dir / "overflow.txt",
+        )
+        self.assertEqual(prompt.encode("utf-8").decode("utf-8"), prompt)
+
+        # End-to-end merge review with lone surrogate in FOLLOW_UP location and Finder finding blocks cleanly.
+        cand = self.commit("src/surrogate_merge.py", "a = 1\n")
+        good_ev = ["src/surrogate_merge.py: verified callers and tests completely"]
+        bad_follow = (
+            f"FOLLOW_UP: {lone}:1 | existing problem description | "
+            "confirmed in base revision | no interaction with changed path | follow-up cleanup task"
+        )
+
+        def resp(step):
+            if step == "finder1":
+                return {
+                    "verdict": "pass",
+                    "findings": [bad_follow],
+                    "evidence": [f"src/surrogate_merge.py: checked {lone} and callers"],
+                }
+            if step == "finder2":
+                return {"verdict": "fail", "findings": [f"SHOULD_FIX [surrogate]: {lone}"], "evidence": good_ev}
+            return {"verdict": "fail", "findings": [f"SHOULD_FIX [surrogate]: {lone}"], "evidence": good_ev}
+
+        code, result = self.run_deep_review(cand, resp, check_reuse=False)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        report_path = self.state / "runs" / result["run_id"] / "reports" / "code-review-deep.md"
+        self.assertTrue(report_path.is_file())
+        self.assertIn("bad?value", report_path.read_text(encoding="utf-8"))
+
+    def test_unified_finding_classification_across_stale_incomplete_and_enforced_paths(self):
+        """Regression for finding-classification-policy: stale, incomplete, and synth-enforced paths classify identically."""
+        from omb_runner.verifiers.merge_findings import collect_blocking_findings
+
+        cand = self.commit("src/classify.py", "v = 1\n")
+        wrong_sha = "1" * 40
+        good_ev = ["src/classify.py: verified callers and tests completely"]
+        valid_follow = (
+            "FOLLOW_UP: .omb-runner.json:1 | duplicated legacy configuration field | "
+            "verified unchanged in base revision | no callers touch this legacy field | remove deprecated field later"
+        )
+        problematic_items = [
+            "FOLLOW_UP: no proof",
+            "FOLLOW_UP: .omb-runner.json:1 | repeated text value | repeated text value | repeated text value | repeated text value",
+            "NIT: trailing newline\n",
+            "  NIT: leading whitespace",
+            "",
+            "   ",
+            123,
+        ]
+        # Non-stale collect_blocking_findings must preserve every malformed/unproven item and drop valid NIT/FOLLOW_UP.
+        fresh_finder = {
+            "verdict": "pass",
+            "checked_sha": cand,
+            "findings": [*problematic_items, "NIT: clean single-line nit", valid_follow],
+            "evidence": good_ev,
+        }
+        fresh_preserved = collect_blocking_findings({"finder1": fresh_finder}, expected_sha=cand)
+        self.assertEqual(len(fresh_preserved), len(problematic_items), fresh_preserved)
+        self.assertTrue(all(item.startswith("BLOCKER: finder1.") for item in fresh_preserved), fresh_preserved)
+        self.assertFalse(any("clean single-line nit" in item for item in fresh_preserved))
+        self.assertFalse(any("duplicated legacy configuration field" in item for item in fresh_preserved))
+
+        # Stale collect_blocking_findings & enforce_merge_findings must match the same rule set.
+        stale_finder = dict(fresh_finder, checked_sha=wrong_sha)
+        stale_preserved = collect_blocking_findings({"finder1": stale_finder}, expected_sha=cand)
+        self.assertEqual(len(stale_preserved), len(problematic_items), stale_preserved)
+        self.assertTrue(all(f"(checked_sha={wrong_sha})" in item for item in stale_preserved), stale_preserved)
+
+        synth = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": good_ev, "unverified_items": []}
+        good_f2 = {"verdict": "pass", "checked_sha": cand, "findings": [], "evidence": good_ev, "unverified_items": []}
+        enforce_merge_findings(self.repo, self.base_sha, cand, {"finder1": stale_finder, "finder2": good_f2}, synth)
+        self.assertEqual(synth["verdict"], "fail")
+        for expected in stale_preserved:
+            self.assertIn(expected, synth["findings"])
+
+    def test_non_merge_gating_and_branch_review_use_canonical_git_paths_for_renames(self):
+        """Regression for git-path-policy: non-merge gating and branch review share --no-renames path collection."""
+        from omb_runner import push_gate
+
+        self.assertIs(state_machine._git_name_only_paths, push_gate._git_name_only_paths)
+        # Commit an initial tracked file plus a repo profile with a companion rule on its old path.
+        old_file = self.repo / "src" / "legacy_mod.py"
+        old_file.parent.mkdir(parents=True, exist_ok=True)
+        old_file.write_text("\n".join(f"line_{i} = {i}" for i in range(40)) + "\n", encoding="utf-8")
+        profile_path = self.repo / ".omb-runner.json"
+        profile_data = json.loads(profile_path.read_text(encoding="utf-8"))
+        profile_data["companion_path_rules"] = [
+            {
+                "name": "legacy-companion",
+                "when_paths": ["src/legacy_mod.py"],
+                "require_any_paths": ["docs/legacy_migration.md"],
+                "scope": "gating",
+                "enforcement": "block",
+                "message": "touching legacy_mod.py requires updating docs/legacy_migration.md",
+            }
+        ]
+        profile_path.write_text(json.dumps(profile_data, indent=2) + "\n", encoding="utf-8")
+        self.git("add", "src/legacy_mod.py", ".omb-runner.json")
+        self.git("commit", "-m", "add legacy_mod and companion rule")
+        base_before_rename = self.git("rev-parse", "HEAD")
+
+        # Pure git mv rename: without --no-renames, git diff --name-only only emits src/renamed_mod.py
+        # and drops src/legacy_mod.py; canonical _policy_paths emits BOTH old and new paths.
+        self.git("mv", "src/legacy_mod.py", "src/renamed_mod.py")
+        self.git("commit", "-m", "rename legacy_mod to renamed_mod")
+
+        canonical = state_machine._policy_paths(str(self.repo), base_before_rename)
+        self.assertIn("src/legacy_mod.py", canonical)
+        self.assertIn("src/renamed_mod.py", canonical)
+
+        # Non-merge review run must see src/legacy_mod.py in branch_changed AND fail companion_paths in GATING.
+        rc, res = self.runner(
+            "review", "--repo", str(self.repo), "--base", base_before_rename,
+            "--stage", "pr",
+        )
+        self.assertEqual(rc, 1, res)
+        self.assertEqual(res["state"], "BLOCKED")
+        self.assertIn("src/legacy_mod.py", res["verification_plan"]["changed_paths"])
+        with store.connect(self.state / "runner.sqlite3") as conn:
+            saved_run = store.load_run(conn, res["run_id"])
+        self.assertIn("src/legacy_mod.py", saved_run["context"]["task_snapshot"]["read_paths"])
+        companion_failures = [
+            f for f in res["gate_summary"]["failures"]
+            if f.get("gate") == "companion_paths" and f.get("rule") == "legacy-companion"
+        ]
+        self.assertTrue(companion_failures, res["gate_summary"]["failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

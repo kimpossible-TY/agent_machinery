@@ -9,6 +9,7 @@ from .base import (
     extract_expected_from_envelope,
     extract_last_expected_result,
     extract_session_id_from_obj,
+    is_error_envelope,
 )
 
 _CODEX_PROTOCOL_TYPES = frozenset(
@@ -79,6 +80,10 @@ class CodexAdapter:
                 session_id = sid
             if has_last_message:
                 continue
+            if is_error_envelope(event):
+                fallback_struct = None
+                turn_open = False
+                continue
 
             ev_type = event.get("type") if isinstance(event.get("type"), str) else None
             if ev_type is not None:
@@ -99,6 +104,7 @@ class CodexAdapter:
                     fallback_struct = None
                     turn_open = True
                 elif ev_type == "item.completed":
+                    turn_open = True
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
                         candidate = extract_last_expected_result(item.get("text"), req.result_kind)
