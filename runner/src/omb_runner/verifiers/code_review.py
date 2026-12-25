@@ -15,6 +15,7 @@ from .merge_findings import (
     MERGE_RULES,
     SYNTH_RULES,
     collect_blocking_findings,
+    collect_merge_finder_defects,
     collect_unverified_items,
     enforce_merge_findings,
 )
@@ -235,12 +236,30 @@ def _record_incomplete_deep_review(
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
-    preserved = collect_blocking_findings(finders_done, expected_sha=run["current_sha"])
-    combined_findings = [*failure_reasons, *preserved]
+    merge = ctx.get("merge_candidate")
+    expected_sha = (merge.get("candidate_sha") if isinstance(merge, dict) else None) or run["current_sha"]
+    preserved = collect_blocking_findings(finders_done, expected_sha=expected_sha)
+    combined_findings = list(failure_reasons)
+    for item in preserved:
+        if item not in combined_findings:
+            combined_findings.append(item)
     unverified_items = list(failed_unverified)
     for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
         if item not in unverified_items:
             unverified_items.append(item)
+    if merge:
+        changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
+        defect_findings, defect_unverified = collect_merge_finder_defects(
+            finders_done,
+            expected_sha=expected_sha,
+            changed_files=changed_paths if isinstance(changed_paths, list) else [],
+        )
+        for item in defect_findings:
+            if item not in combined_findings:
+                combined_findings.append(item)
+        for item in defect_unverified:
+            if item not in unverified_items:
+                unverified_items.append(item)
     findings_md = "\n".join(f"- {item}" for item in combined_findings)
     unverified_md = "\n".join(f"- {item}" for item in unverified_items)
     header = "\n".join([

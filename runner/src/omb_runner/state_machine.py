@@ -48,12 +48,16 @@ from . import verification_policy
 from . import verifiers
 from .verifiers.code_review import preserve_exhausted_deep_reviews
 from .verifiers.common import collect_changed_paths
-from .verifiers.merge_findings import MERGE_FINDINGS_VERSION, collect_blocking_findings
+from .verifiers.merge_findings import (
+    MERGE_FINDINGS_VERSION,
+    collect_blocking_findings,
+    collect_merge_finder_defects,
+)
 
 
 def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
     """Return True only when a BLOCKED merge run failed solely due to transient diff capture failure
-    with no completed Finder findings or non-pass verdicts that would be lost on retry."""
+    with no completed Finder findings, SHA/evidence defects, or non-pass verdicts that would be lost on retry."""
     if previous.get("state") != "BLOCKED":
         return False
     prior_ctx = previous.get("context") or {}
@@ -62,6 +66,9 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
         return False
     v_results = prior_ctx.get("verification_results") or {}
     substeps = prior_ctx.get("verifier_substeps") or {}
+    merge = prior_ctx.get("merge_candidate") or {}
+    expected_sha = merge.get("candidate_sha") or previous.get("current_sha")
+    changed_paths = (prior_ctx.get("verification_plan") or {}).get("changed_paths")
     failed_roles: set[str] = set()
     for failure in failures:
         if failure.get("gate") != "verifying":
@@ -79,7 +86,18 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
         role_sub = substeps.get(role)
         finders_done = role_sub.get("finders") if isinstance(role_sub, dict) else None
         if isinstance(finders_done, dict) and finders_done:
-            if collect_blocking_findings(finders_done):
+            if not isinstance(expected_sha, str) or not expected_sha:
+                return False
+            if not isinstance(changed_paths, list) or not changed_paths:
+                return False
+            if collect_blocking_findings(finders_done, expected_sha=expected_sha):
+                return False
+            defect_findings, defect_unverified = collect_merge_finder_defects(
+                finders_done,
+                expected_sha=expected_sha,
+                changed_files=changed_paths,
+            )
+            if defect_findings or defect_unverified:
                 return False
             for finder_res in finders_done.values():
                 if not isinstance(finder_res, dict) or finder_res.get("verdict") != "pass":

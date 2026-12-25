@@ -1971,6 +1971,316 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["state"], "DONE")
 
+    def test_opencode_rejects_stale_pre_tool_pass_when_final_step_has_no_verdict(self):
+        """Regression for stale-verdict: OpenCode must not adopt an earlier pre-tool pass over an incomplete final step."""
+        from omb_runner import cli_runner
+        from omb_runner.adapters import CliRequest, get_adapter
+
+        cand = self.commit("src/stale_verdict.py", "value = 1\n")
+        early_pass = {
+            "role": "code-reviewer",
+            "verdict": "pass",
+            "findings": [],
+            "checked_sha": cand,
+            "evidence": ["src/stale_verdict.py: preliminary scan"],
+            "unverified_items": [],
+            "next_action": None,
+        }
+        late_fail = {
+            "role": "code-reviewer",
+            "verdict": "fail",
+            "findings": ["BLOCKER [auth]: final verification failed"],
+            "checked_sha": cand,
+            "evidence": ["src/stale_verdict.py: verified callers and tests"],
+            "unverified_items": [],
+            "next_action": "Fix auth check.",
+        }
+        pass_raw = json.dumps(early_pass, ensure_ascii=False)
+        fail_raw = json.dumps(late_fail, ensure_ascii=False)
+
+        # (a) Real 16 MiB run_cli subprocess: >80 KiB stream with pre-tool pass + tool_use + incomplete final message.
+        stream_file = self.state.parent / "opencode-stale-verdict.jsonl"
+        lines = [
+            json.dumps({"type": "step_start", "sessionID": "oc-stale-1"}),
+            json.dumps({"type": "text", "sessionID": "oc-stale-1", "part": {"messageID": "m1", "text": pass_raw}}),
+            json.dumps({"type": "step_finish", "sessionID": "oc-stale-1", "part": {"messageID": "m1", "reason": "tool-calls"}}),
+        ]
+        tool_line = json.dumps({"type": "tool_use", "sessionID": "oc-stale-1", "part": {"tool": "bash", "detail": "x" * 2048}})
+        for _ in range(40):
+            lines.append(tool_line)
+        lines.extend([
+            json.dumps({"type": "step_start", "sessionID": "oc-stale-1"}),
+            json.dumps({"type": "text", "sessionID": "oc-stale-1", "part": {"messageID": "m2", "text": "Review incomplete: could not verify all callers."}}),
+            json.dumps({"type": "step_finish", "sessionID": "oc-stale-1", "part": {"messageID": "m2", "reason": "stop"}}),
+        ])
+        stream_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        fake_opencode = self.state.parent / "fake-opencode-stale"
+        fake_opencode.write_text(f"#!/bin/sh\ncat {str(stream_file)!r}\n", encoding="utf-8")
+        fake_opencode.chmod(0o755)
+        cfg = RunnerConfig(
+            state_dir=self.state,
+            db_path=self.state / "runner.sqlite3",
+            opencode_bin=str(fake_opencode),
+            block_on_critical_memory_pressure=False,
+        )
+        req = CliRequest(
+            run_id="run-stale-verdict",
+            step_name="verify:code-reviewer:finder1",
+            repo_root=str(self.repo),
+            executor="opencode",
+            model="provider/model",
+            effort="high",
+            prompt="verify stale verdict handling",
+            read_only=True,
+            result_kind="verifier",
+            timeout_sec=30,
+        )
+        res = cli_runner.run_cli(req, cfg)
+        self.assertEqual(res.status, "invalid_output", res)
+        self.assertIsNone(res.structured_output)
+        self.assertGreater(Path(res.stdout_log_path).stat().st_size, cli_runner.TAIL_BYTES)
+
+        oc = get_adapter("opencode")
+        invalid_streams = {
+            "non_stop_tool_calls_eof": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "tool-calls"}},
+            ],
+            "non_stop_length_or_empty": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "length"}},
+            ],
+            "empty_reason": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": ""}},
+            ],
+            "earlier_stop_superseded_by_incomplete_step": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m2", "text": "Review incomplete"}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m2", "reason": "stop"}},
+            ],
+            "earlier_stop_superseded_by_tool_use": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+                {"type": "tool_use", "sessionID": "s1", "part": {"tool": "bash"}},
+            ],
+            "unclosed_step_protocol_stream": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+            ],
+            "reasoning_event_not_final_text": [
+                {"type": "step_start", "sessionID": "s1"},
+                {"type": "reasoning", "sessionID": "s1", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": "Could not finish review"}},
+                {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+            ],
+            "text_only_newer_incomplete_message": [
+                {"type": "text", "part": {"messageID": "m1", "text": pass_raw}},
+                {"type": "text", "part": {"messageID": "m2", "text": "Review incomplete"}},
+            ],
+            "foreign_subagent_session_pass_ignored": [
+                {"type": "step_start", "sessionID": "parent-1"},
+                {"type": "text", "sessionID": "parent-1", "part": {"messageID": "m1", "text": "Review incomplete"}},
+                {"type": "step_finish", "sessionID": "parent-1", "part": {"messageID": "m1", "reason": "stop"}},
+                {"type": "text", "sessionID": "child-subagent", "part": {"messageID": "c1", "text": pass_raw}},
+                {"type": "step_finish", "sessionID": "child-subagent", "part": {"messageID": "c1", "reason": "stop"}},
+            ],
+        }
+        for name, events in invalid_streams.items():
+            with self.subTest(case=name):
+                raw = "\n".join(json.dumps(ev) for ev in events)
+                _, parsed = oc.parse_output(req, raw, None)
+                self.assertIsNone(parsed, f"{name} must not adopt stale verdict: {parsed}")
+
+        # Positive control: pre-tool pass followed by terminal split fail + trailing background_wait adopts fail.
+        mid = len(fail_raw) // 2
+        valid_stream = "\n".join(json.dumps(ev) for ev in [
+            {"type": "step_start", "sessionID": "s-ok"},
+            {"type": "text", "sessionID": "s-ok", "part": {"messageID": "m1", "text": pass_raw}},
+            {"type": "step_finish", "sessionID": "s-ok", "part": {"messageID": "m1", "reason": "tool-calls"}},
+            {"type": "tool_use", "sessionID": "s-ok", "part": {"tool": "bash"}},
+            {"type": "step_start", "sessionID": "s-ok"},
+            {"type": "text", "sessionID": "s-ok", "part": {"messageID": "m2", "text": fail_raw[:mid]}},
+            {"type": "text", "sessionID": "s-ok", "part": {"messageID": "m2", "text": fail_raw[mid:]}},
+            {"type": "step_finish", "sessionID": "s-ok", "part": {"messageID": "m2", "reason": "stop"}},
+            {"type": "background_wait", "sessionID": "s-ok", "jobs": []},
+        ])
+        sid, parsed_ok = oc.parse_output(req, valid_stream, None)
+        self.assertEqual(sid, "s-ok")
+        self.assertIsNotNone(parsed_ok)
+        self.assertEqual(parsed_ok["verdict"], "fail")
+
+    def test_merge_diff_incomplete_preserves_finder_sha_and_evidence_defects_and_blocks_retry(self):
+        """Regression for merge-retry-evidence: stale SHA or missing per-file evidence on completed Finder blocks retry."""
+        self.commit("src/alpha.py", "alpha = 1\n")
+        base = self.commit("src/beta.py", "beta = 1\n")
+        self.base_sha = base
+        self.commit("src/alpha.py", "alpha = 2\n")
+        cand_sha_mismatch = self.commit("src/beta.py", "beta = 2\n")
+        wrong_sha = "a" * 40
+
+        catalog = self.state.parent / "catalog-retry-evidence.json"
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "test-premium-model",
+            "effort": "high", "environment": "local", "quota_group": "test-g1", "availability": "available",
+        }]}), encoding="utf-8")
+
+        def run_incomplete_case(cand: str, finder1_payload: dict, readiness_name: str):
+            def fake_cli(request, config):
+                step = request.step_name.rsplit(":", 1)[-1]
+                if step == "finder1":
+                    return CliResult(
+                        status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                        stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                        structured_output=dict(finder1_payload),
+                    )
+                return CliResult(
+                    status="quota_429", exit_code=1, session_id=None, stdout_log_path=None,
+                    stderr_log_path=None, error_detail="rate limited", retry_after_sec=5,
+                    structured_output=None,
+                )
+
+            real_capture = verifiers._capture_diff_bundle
+            calls = 0
+
+            def flaky_capture(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise subprocess.TimeoutExpired(["git", "diff"], 30)
+                return real_capture(*args, **kwargs)
+
+            readiness = str(self.state / readiness_name)
+            with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": readiness}), \
+                 patch.object(verifiers, "run_cli", side_effect=fake_cli), \
+                 patch.object(verifiers, "_capture_diff_bundle", side_effect=flaky_capture):
+                code1, paused = self.merge_review(cand, "--catalog", str(catalog))
+                self.assertEqual(code1, 10, paused)
+                config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+                with closing(store.connect(config.db_path)) as conn:
+                    res = state_machine.resume_run(
+                        conn, config, paused["run_id"], now_fn=lambda: int(paused["resume_after"]) + 10,
+                    )
+                with closing(store.connect(config.db_path)) as conn:
+                    row = store.load_run(conn, res["run_id"])
+            return res, row, readiness
+
+        # Case 1: Completed Finder1 submitted pass with wrong checked_sha before diff re-capture failed.
+        res1, row1, read1 = run_incomplete_case(
+            cand_sha_mismatch,
+            {
+                "role": "code-reviewer", "verdict": "pass", "checked_sha": wrong_sha,
+                "findings": [],
+                "evidence": [
+                    "src/alpha.py: verified callers and behavior",
+                    "src/beta.py: verified callers and behavior",
+                ],
+                "unverified_items": [], "next_action": None,
+            },
+            "readiness-stale-sha.json",
+        )
+        self.assertEqual(res1["state"], "BLOCKED")
+        vr1 = res1["verification_results"]["code-reviewer"]
+        expected_sha_msg = f"finder1: missing or stale review (checked_sha={wrong_sha}, expected={cand_sha_mismatch})"
+        self.assertIn(f"BLOCKER: {expected_sha_msg}", vr1["findings"])
+        self.assertIn(expected_sha_msg, vr1["unverified_items"])
+        rep1 = Path(vr1["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn(f"BLOCKER: {expected_sha_msg}", rep1)
+        self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(row1))
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": read1}), \
+             patch.object(verifiers, "run_cli", side_effect=AssertionError("stale-sha Finder must block retry")):
+            code_c1, cached1 = self.merge_review(cand_sha_mismatch, "--catalog", str(catalog))
+        self.assertEqual(code_c1, 1, cached1)
+        self.assertEqual(cached1["run_id"], res1["run_id"])
+
+        # Case 2: Completed Finder1 submitted pass with matching checked_sha but missing grounded evidence for src/beta.py.
+        self.commit("src/alpha.py", "alpha = 3\n")
+        cand_missing_ev = self.commit("src/beta.py", "beta = 3\n")
+        res2, row2, read2 = run_incomplete_case(
+            cand_missing_ev,
+            {
+                "role": "code-reviewer", "verdict": "pass", "checked_sha": cand_missing_ev,
+                "findings": [],
+                "evidence": ["src/alpha.py: verified callers and behavior"],
+                "unverified_items": [], "next_action": None,
+            },
+            "readiness-missing-ev.json",
+        )
+        self.assertEqual(res2["state"], "BLOCKED")
+        vr2 = res2["verification_results"]["code-reviewer"]
+        self.assertIn("BLOCKER: finder1: missing grounded evidence for src/beta.py", vr2["findings"])
+        self.assertIn("finder1: missing grounded evidence for src/beta.py", vr2["unverified_items"])
+        rep2 = Path(vr2["evidence"][-1]).read_text(encoding="utf-8")
+        self.assertIn("BLOCKER: finder1: missing grounded evidence for src/beta.py", rep2)
+        self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(row2))
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": read2}), \
+             patch.object(verifiers, "run_cli", side_effect=AssertionError("missing-evidence Finder must block retry")):
+            code_c2, cached2 = self.merge_review(cand_missing_ev, "--catalog", str(catalog))
+        self.assertEqual(code_c2, 1, cached2)
+        self.assertEqual(cached2["run_id"], res2["run_id"])
+
+        # Case 3: Direct unit check on _is_retryable_diff_incomplete_merge even if vr.findings was only ["merge_review_diff_incomplete"].
+        for bad_finder in (
+            {
+                "verdict": "pass", "checked_sha": wrong_sha, "findings": [], "unverified_items": [],
+                "evidence": ["src/alpha.py: verified callers", "src/beta.py: verified callers"],
+            },
+            {
+                "verdict": "pass", "checked_sha": cand_missing_ev, "findings": [], "unverified_items": [],
+                "evidence": ["src/alpha.py: verified callers"],
+            },
+        ):
+            synthetic_prev = {
+                "state": "BLOCKED",
+                "current_sha": cand_missing_ev,
+                "context": {
+                    "merge_candidate": {"base_sha": self.base_sha, "candidate_sha": cand_missing_ev},
+                    "verification_plan": {"changed_paths": ["src/alpha.py", "src/beta.py"]},
+                    "gate_summary": {"failures": [{"gate": "verifying", "role": "code-reviewer"}]},
+                    "verification_results": {
+                        "code-reviewer": {
+                            "verdict": "unverified",
+                            "incomplete_reason": "merge_review_diff_incomplete",
+                            "findings": ["merge_review_diff_incomplete"],
+                            "unverified_items": ["merge_review_diff_incomplete"],
+                        }
+                    },
+                    "verifier_substeps": {"code-reviewer": {"finders": {"finder1": bad_finder}}},
+                },
+            }
+            self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(synthetic_prev))
+
+        # Case 4: Positive control — clean pass Finder with matching SHA & complete per-file evidence allows retry after diff recovers.
+        self.commit("src/alpha.py", "alpha = 4\n")
+        cand_clean = self.commit("src/beta.py", "beta = 4\n")
+        res4, row4, _ = run_incomplete_case(
+            cand_clean,
+            {
+                "role": "code-reviewer", "verdict": "pass", "checked_sha": cand_clean,
+                "findings": [],
+                "evidence": [
+                    "src/alpha.py: verified callers and behavior",
+                    "src/beta.py: verified callers and behavior",
+                ],
+                "unverified_items": [], "next_action": None,
+            },
+            "readiness-clean-retry.json",
+        )
+        self.assertEqual(res4["state"], "BLOCKED")
+        self.assertEqual(res4["verification_results"]["code-reviewer"]["findings"], ["merge_review_diff_incomplete"])
+        self.assertTrue(state_machine._is_retryable_diff_incomplete_merge(row4))
+        code_ok, retried = self.run_deep_review(cand_clean, check_reuse=False)
+        self.assertEqual(code_ok, 0, retried)
+        self.assertEqual(retried["state"], "DONE")
+        self.assertNotEqual(retried["run_id"], res4["run_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

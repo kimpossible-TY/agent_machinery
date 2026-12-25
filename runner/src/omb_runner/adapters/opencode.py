@@ -15,6 +15,7 @@ from .base import (
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
 _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
+_RESET_EVENT_TYPES = frozenset({"step_start", "tool_use", "tool", "retry", "error"})
 
 
 @dataclass
@@ -297,7 +298,7 @@ class OpencodeAdapter:
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
         session_id = None
-        structured = None
+        parent_session_id = None
 
         try:
             whole = json.loads(stdout_tail.strip())
@@ -315,48 +316,98 @@ class OpencodeAdapter:
                     if isinstance(obj, dict):
                         objs.append(obj)
 
-        structured = None
-        structured_pos = -1
-        text_by_msg: dict[str, list[tuple[int, str]]] = {}
-        for idx, obj in enumerate(objs):
+        saw_step_protocol = False
+        step_open = False
+        step_msgs: dict[str, list[str]] = {}
+        step_order: list[str] = []
+        final_result: dict | None = None
+
+        for obj in objs:
+            kind = obj.get("type") if isinstance(obj.get("type"), str) else None
+            raw_ev_sid = obj.get("sessionID")
+            ev_sid = raw_ev_sid if isinstance(raw_ev_sid, str) and raw_ev_sid else None
+            if not parent_session_id and kind == "step_start" and ev_sid:
+                parent_session_id = ev_sid
+            if parent_session_id and ev_sid and ev_sid != parent_session_id:
+                continue
+
             sid = extract_session_id_from_obj(obj)
             if sid:
                 session_id = sid
-            if looks_like_expected_result(obj, req.result_kind):
-                structured = obj
-                structured_pos = idx
-                continue
-            part = obj.get("part")
-            if isinstance(part, dict):
-                ptext = part.get("text")
-                if isinstance(ptext, str):
-                    mid = str(part.get("messageID") or obj.get("messageID") or "_default")
-                    text_by_msg.setdefault(mid, []).append((idx, ptext))
-                candidate, _ = _extract_last_expected_result_with_end(ptext, req.result_kind)
-                if candidate is not None:
-                    structured = candidate
-                    structured_pos = idx
-            for key in ("structured_output", "text", "content", "message", "result"):
-                candidate, _ = _extract_last_expected_result_with_end(obj.get(key), req.result_kind)
-                if candidate is not None:
-                    structured = candidate
-                    structured_pos = idx
 
-        for entries in text_by_msg.values():
-            if not entries or entries[-1][0] < structured_pos:
+            if kind == "background_wait":
                 continue
-            joined = "".join(chunk for _, chunk in entries)
-            candidate, end_offset = _extract_last_expected_result_with_end(joined, req.result_kind)
-            if candidate is None or end_offset <= 0:
+
+            if kind in _RESET_EVENT_TYPES:
+                if kind == "step_start":
+                    saw_step_protocol = True
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = kind == "step_start"
                 continue
-            acc = 0
-            cand_pos = entries[-1][0]
-            for ev_idx, chunk in entries:
-                acc += len(chunk)
-                if end_offset <= acc:
-                    cand_pos = ev_idx
-                    break
-            if cand_pos > structured_pos:
-                structured = candidate
-                structured_pos = cand_pos
-        return session_id, structured
+
+            if kind == "step_finish":
+                saw_step_protocol = True
+                part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+                has_reason = ("reason" in part) or ("reason" in obj)
+                raw_reason = part.get("reason") if "reason" in part else obj.get("reason")
+                is_terminal = (raw_reason == "stop") if has_reason else True
+                raw_mid = part.get("messageID") if "messageID" in part else obj.get("messageID")
+                finish_mid = str(raw_mid) if raw_mid is not None and str(raw_mid) else None
+                if not is_terminal:
+                    final_result = None
+                else:
+                    if finish_mid is not None:
+                        chunks = step_msgs.get(finish_mid)
+                    elif step_order:
+                        chunks = step_msgs.get(step_order[-1])
+                    else:
+                        chunks = None
+                    if chunks:
+                        candidate, _ = _extract_last_expected_result_with_end("".join(chunks), req.result_kind)
+                        final_result = candidate
+                    else:
+                        final_result = None
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+                continue
+
+            if looks_like_expected_result(obj, req.result_kind):
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+                final_result = obj
+                continue
+
+            part = obj.get("part")
+            if kind in (None, "text") and isinstance(part, dict) and isinstance(part.get("text"), str):
+                final_result = None
+                step_open = True
+                raw_mid = part.get("messageID") if "messageID" in part else obj.get("messageID")
+                mid = str(raw_mid) if raw_mid is not None and str(raw_mid) else "_default"
+                if mid not in step_msgs:
+                    step_msgs[mid] = []
+                    step_order.append(mid)
+                step_msgs[mid].append(part["text"])
+                continue
+
+            if kind is None:
+                for key in ("structured_output", "text", "content", "message", "result"):
+                    candidate, _ = _extract_last_expected_result_with_end(obj.get(key), req.result_kind)
+                    if candidate is not None:
+                        step_msgs.clear()
+                        step_order.clear()
+                        step_open = False
+                        final_result = candidate
+
+        if step_open:
+            if saw_step_protocol:
+                return session_id, None
+            if step_order:
+                joined = "".join(step_msgs[step_order[-1]])
+                candidate, _ = _extract_last_expected_result_with_end(joined, req.result_kind)
+                return session_id, candidate
+            return session_id, None
+        return session_id, final_result

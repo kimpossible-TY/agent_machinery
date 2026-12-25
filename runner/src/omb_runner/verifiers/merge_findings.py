@@ -307,6 +307,52 @@ def collect_unverified_items(results_by_role) -> list[str]:
     return items
 
 
+def collect_merge_finder_defects(
+    finders: dict,
+    *,
+    expected_sha: str | None,
+    changed_files: list[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Return deduplicated (findings, unverified_items) for completed Finder SHA/evidence defects in merge mode."""
+    findings: list[str] = []
+    unverified: list[str] = []
+    target_paths = {p for p in (changed_files or []) if isinstance(p, str) and p}
+    spaced_matchers = _compile_spaced_path_matchers(target_paths) if target_paths else None
+
+    for role in ("finder1", "finder2"):
+        result = finders.get(role) if isinstance(finders, dict) else None
+        if not isinstance(result, dict):
+            continue
+        if expected_sha is not None and result.get("checked_sha") != expected_sha:
+            raw_sha = result.get("checked_sha")
+            sha_label = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing"
+            msg = f"{role}: missing or stale review (checked_sha={sha_label}, expected={expected_sha})"
+            entry = f"BLOCKER: {msg}"
+            if entry not in findings:
+                findings.append(entry)
+            if msg not in unverified:
+                unverified.append(msg)
+            continue
+        if changed_files is not None:
+            missing_paths = _missing_evidence_paths(result.get("evidence"), target_paths, spaced_matchers)
+            if missing_paths:
+                entry = f"BLOCKER: {role}: missing grounded evidence for {', '.join(missing_paths)}"
+                if entry not in findings:
+                    findings.append(entry)
+                for path in missing_paths:
+                    u_item = f"{role}: missing grounded evidence for {path}"
+                    if u_item not in unverified:
+                        unverified.append(u_item)
+        if result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
+            msg = f"{role}: incomplete or unsuccessful review"
+            entry = f"BLOCKER: {msg}"
+            if entry not in findings:
+                findings.append(entry)
+            if msg not in unverified:
+                unverified.append(msg)
+    return findings, unverified
+
+
 def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
     """Constrain pass verdicts, preserve distinct blocking findings, and attach revision-bound follow-ups."""
     if changed_files is None:
