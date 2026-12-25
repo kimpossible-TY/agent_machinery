@@ -61,9 +61,10 @@ def _git_modified_or_deleted_paths(
     """Return existing files modified, deleted, or type-changed relative to `base_sha` (excluding brand-new adds)."""
     if not isinstance(base_sha, str) or not base_sha.strip():
         return []
+    _verifiers = _collab("verifiers", verifiers)
     args = [
         "diff",
-        *verifiers.common._CANONICAL_GIT_DIFF_FLAGS,
+        *_verifiers.common.CANONICAL_GIT_DIFF_FLAGS,
         "--name-only",
         "--diff-filter=MDT",
         "-z",
@@ -273,7 +274,7 @@ def verify_push(
         else None
     )
 
-    canonical_diff_flags = verifiers.common._CANONICAL_GIT_DIFF_FLAGS
+    canonical_diff_flags = _verifiers.common.CANONICAL_GIT_DIFF_FLAGS
     touched_paths_set: set[str] = set()
     done_base_sha = done_run.get("base_sha")
     if done_base_sha:

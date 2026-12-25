@@ -199,25 +199,19 @@ def _run_code_test_isolated(
         write_paths_list = list(task.get("write_paths") or [])
         write_paths_snapshot = logs_dir / f"code-test-attempt-{att}-write-paths.json"
         inline_write_paths = _format_inline_path_list(
-            write_paths_list, MAX_INLINE_CHANGED_FILES_BYTES, write_paths_snapshot
+            write_paths_list, MAX_INLINE_CHANGED_FILES_BYTES, write_paths_snapshot, write_snapshot=True,
         )
-        if "생략" in inline_write_paths:
-            _write_text_atomic(write_paths_snapshot, json.dumps(write_paths_list, ensure_ascii=False, indent=2) + "\n")
         inline_changed_files = _format_inline_path_list(
             changed_files, MAX_INLINE_CHANGED_FILES_BYTES, changed_files_path, max_items=200
         )
         test_paths_snapshot = logs_dir / f"code-test-attempt-{att}-test-paths.json"
         inline_test_paths = _format_inline_path_list(
-            list(test_paths), MAX_INLINE_TASK_BYTES, test_paths_snapshot
+            list(test_paths), MAX_INLINE_TASK_BYTES, test_paths_snapshot, write_snapshot=True,
         )
-        if "생략" in inline_test_paths:
-            _write_text_atomic(test_paths_snapshot, json.dumps(list(test_paths), ensure_ascii=False, indent=2) + "\n")
         cmds_snapshot = logs_dir / f"code-test-attempt-{att}-commands.json"
         inline_configured_cmds = _format_inline_path_list(
-            configured_cmds, MAX_INLINE_TASK_BYTES, cmds_snapshot
+            configured_cmds, MAX_INLINE_TASK_BYTES, cmds_snapshot, write_snapshot=True,
         )
-        if "생략" in inline_configured_cmds:
-            _write_text_atomic(cmds_snapshot, json.dumps(configured_cmds, ensure_ascii=False, indent=2) + "\n")
         inline_diff_stat = _format_inline_diff_stat(diff_stat, MAX_INLINE_DIFF_STAT_BYTES, diff_stat_path)
         goal_text = str(task.get("goal") or "")
         goal_inline, _ = _format_inline_text_block(

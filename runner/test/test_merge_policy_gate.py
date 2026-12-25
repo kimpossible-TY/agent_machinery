@@ -3874,6 +3874,254 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertTrue((logs_dir / "code-test-attempt-1-write-paths.json").is_file())
         self.assertTrue((logs_dir / "code-test-attempt-1-goal.txt").is_file())
 
+    def test_opencode_read_review_progress_ignores_blank_and_whitespace_lines(self):
+        """Regression for opencode-parser-parity: blank/whitespace lines must not wipe confirmed stop or waiting_jobs."""
+        from omb_runner.adapters.opencode import read_review_progress
+
+        sha = "b" * 40
+        valid_report = {
+            "role": "docs-auditor",
+            "verdict": "fail",
+            "findings": ["[Major] stale section"],
+            "checked_sha": sha,
+            "evidence": ["checked guide.md"],
+            "unverified_items": [],
+            "next_action": None,
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        path = self.state / "oc-progress-blank-lines.jsonl"
+        lines = [
+            "",
+            "   ",
+            json.dumps({"type": "step_start", "sessionID": "ses-blank"}),
+            json.dumps({"type": "text", "sessionID": "ses-blank", "part": {"messageID": "m1", "text": json.dumps(valid_report)}}),
+            json.dumps({"type": "step_finish", "sessionID": "ses-blank", "timestamp": 777, "part": {"messageID": "m1", "reason": "stop"}}),
+            "",
+            "\t  ",
+            json.dumps({
+                "type": "background_wait",
+                "sessionID": "ses-blank",
+                "jobs": [{"id": "child-1", "title": "lens", "kind": "subagent"}],
+            }),
+            "",
+            "   ",
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        prog = read_review_progress(path)
+        self.assertTrue(prog.report_is_current)
+        self.assertEqual(prog.report_timestamp, 777)
+        self.assertEqual(prog.report, valid_report)
+        self.assertIn("child-1", prog.waiting_jobs)
+
+    def test_format_inline_path_list_offloads_single_oversized_item_and_avoids_literal_false_positive(self):
+        """Regression for prompt-offload-policy: single clipped item writes snapshot & pointer; literal '생략' does not false-trigger."""
+        from omb_runner.verifiers.common import _format_inline_path_list
+
+        self.state.mkdir(parents=True, exist_ok=True)
+        oversized = "python3 -c '" + ("x" * 2000) + "'"
+        snap_big = self.state / "single-oversized.json"
+        rendered_big = _format_inline_path_list([oversized], 256, snap_big, write_snapshot=True)
+        self.assertIn("항목 일부 잘림", rendered_big)
+        self.assertIn(str(snap_big), rendered_big)
+        self.assertTrue(snap_big.is_file())
+        self.assertEqual(json.loads(snap_big.read_text(encoding="utf-8")), [oversized])
+
+        # Path literally containing "생략" that fits within max_bytes must NOT trigger snapshot write or truncation notice.
+        literal_item = "docs/생략-가이드.md"
+        snap_literal = self.state / "literal-omitted-word.json"
+        rendered_literal = _format_inline_path_list([literal_item], 1024, snap_literal, write_snapshot=True)
+        self.assertEqual(rendered_literal, json.dumps([literal_item], ensure_ascii=False))
+        self.assertFalse(snap_literal.exists())
+
+    def test_code_test_isolated_offloads_single_oversized_command_snapshot(self):
+        """Regression for prompt-offload-policy: single oversized verification command in code-test-isolated writes commands snapshot."""
+        from types import SimpleNamespace
+
+        oversized_cmd = "python3 -B -c '" + ("print(1); " * 700) + "'"
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-code-test-single-cmd.sqlite3")
+        run_id = "run-code-test-single-cmd"
+        logs_dir = cfg.state_dir / "runs" / run_id / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        cf_path = logs_dir / "code-review-changed-files.json"
+        ds_path = logs_dir / "code-review-diff-stat.txt"
+        diff_path = logs_dir / "code-review-diff.patch"
+        cf_path.write_text(json.dumps(["a.py"]), encoding="utf-8")
+        ds_path.write_text(" a.py | 1 +\n", encoding="utf-8")
+        diff_path.write_text("diff --git a/a.py b/a.py\n+x\n", encoding="utf-8")
+
+        fake_bundle = {
+            "diff_path": str(diff_path),
+            "inline_excerpt": "+x\n",
+            "changed_files": ["a.py"],
+            "diff_stat": " a.py | 1 +",
+            "changed_files_path": str(cf_path),
+            "diff_stat_path": str(ds_path),
+            "truncation_banner": "",
+            "total_chars": 20,
+            "file_truncated": False,
+            "inline_truncated": False,
+            "jscpd_summary": None,
+            "jscpd_note": None,
+        }
+        run = {
+            "run_id": run_id,
+            "task_id": "T-CMD",
+            "repo_root": str(self.repo),
+            "base_sha": self.base_sha,
+            "current_sha": self.base_sha,
+        }
+        ctx = {
+            "task_snapshot": {
+                "task_id": "T-CMD",
+                "goal": "single oversized command",
+                "acceptance": ["pass"],
+                "write_paths": ["docs/생략.md"],
+                "verification": [oversized_cmd],
+            },
+            "verification_results": {},
+        }
+        spec = {"role": "code-tester", "strategy": "code-test-isolated", "test_paths": ["runner/test/**"]}
+        cand = {"id": "agy-neon-high", "executor": "agy", "model": "gemini-4-neon-high", "quota_group": "google-primary"}
+        captured_prompts: list[str] = []
+
+        def fake_tester_cli(_cfg, _run, _wt, _step, _cand, prompt, _att, _now_fn):
+            captured_prompts.append(prompt)
+            return 100, 101, CliResult(
+                status="ok",
+                exit_code=0,
+                session_id="ses-ct-cmd",
+                structured_output={
+                    "role": "code-tester",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": self.base_sha,
+                    "evidence": ["ok"],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=str(logs_dir / "ct.out"),
+                stderr_log_path=str(logs_dir / "ct.err"),
+                error_detail=None,
+                retry_after_sec=None,
+            )
+
+        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
+            wt_dir.mkdir(parents=True, exist_ok=True)
+
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+             patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
+             patch.object(verifiers, "_cleanup_isolated_worktree"), \
+             patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+             patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
+             patch.object(verifiers.code_test.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.01s\n\nOK\n", stderr="")):
+            _, outcome, _ = verifiers._run_code_test_isolated(
+                None,
+                cfg,
+                run,
+                ctx,
+                spec,
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1,
+                now_fn=lambda: 100,
+            )
+
+        self.assertEqual(outcome, "done")
+        cmds_snap = logs_dir / "code-test-attempt-1-commands.json"
+        self.assertTrue(cmds_snap.is_file())
+        self.assertEqual(json.loads(cmds_snap.read_text(encoding="utf-8")), [oversized_cmd])
+        self.assertIn(str(cmds_snap), captured_prompts[0])
+        self.assertFalse((logs_dir / "code-test-attempt-1-write-paths.json").exists())
+
+    def test_finder2_synth_and_merge_rules_route_untouched_sibling_refactors_to_follow_up(self):
+        """Unchanged sibling-module single-owner refactors (base==head) are routed to FOLLOW_UP, not SHOULD_FIX."""
+        from omb_runner.verifiers import CANONICAL_GIT_DIFF_FLAGS, merge_findings
+
+        self.assertEqual(verifiers.CANONICAL_GIT_DIFF_FLAGS, verifiers.common.CANONICAL_GIT_DIFF_FLAGS)
+        self.assertIn("--no-renames", CANONICAL_GIT_DIFF_FLAGS)
+        self.assertIn("기존 형제 파일(base==head)", merge_findings.MERGE_RULES)
+        self.assertIn("FOLLOW_UP으로 기록한다", merge_findings.MERGE_RULES)
+
+        head_sha = self.base_sha
+        captured_prompts: dict[str, str] = {}
+
+        def fake_cli(_cfg, _run, step, _cand, prompt, _att, _now_fn):
+            captured_prompts[step] = prompt
+            return 100, 101, CliResult(
+                status="ok",
+                exit_code=0,
+                session_id=f"ses-{step}",
+                structured_output={
+                    "role": "code-reviewer",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": head_sha,
+                    "evidence": ["checked runner/src/app.py call sites and behavior"],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=str(self.state / f"{step}.out"),
+                stderr_log_path=str(self.state / f"{step}.err"),
+                error_detail=None,
+                retry_after_sec=None,
+            )
+
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-sibling-boundary.sqlite3")
+        run = {
+            "run_id": "run-sibling-boundary",
+            "task_id": "T-SIB",
+            "repo_root": str(self.repo),
+            "base_sha": self.base_sha,
+            "current_sha": head_sha,
+        }
+        ctx = {
+            "task_snapshot": {"task_id": "T-SIB", "goal": "test", "acceptance": ["ok"], "write_paths": ["runner/src/app.py"]},
+            "verification_plan": {"stage": "merge", "changed_paths": ["runner/src/app.py"]},
+            "merge_candidate": {"base_sha": self.base_sha, "candidate_sha": head_sha},
+            "verification_results": {},
+        }
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep", "review_base": self.base_sha}
+        cand = {"id": "agy-neon-high", "executor": "agy", "model": "gemini-4-neon-high", "quota_group": "google-primary"}
+        fake_bundle = {
+            "diff_base_sha": self.base_sha,
+            "diff_path": str(self.state / "d.patch"),
+            "changed_files_path": str(self.state / "cf.json"),
+            "diff_stat_path": str(self.state / "ds.txt"),
+            "diff_stat": " runner/src/app.py | 2 +-\n",
+            "changed_files": ["runner/src/app.py"],
+            "inline_excerpt": "+pass\n",
+            "inline_truncated": False,
+            "file_truncated": False,
+            "total_chars": 6,
+            "truncation_banner": "",
+            "jscpd_summary": None,
+            "jscpd_note": None,
+            "diff_capture_error": None,
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        Path(fake_bundle["diff_path"]).write_text("+pass\n", encoding="utf-8")
+        Path(fake_bundle["changed_files_path"]).write_text(json.dumps(["runner/src/app.py"]), encoding="utf-8")
+        Path(fake_bundle["diff_stat_path"]).write_text(" runner/src/app.py | 2 +-\n", encoding="utf-8")
+
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+             patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_cli), \
+             patch.object(merge_findings, "collect_changed_paths", return_value=["runner/src/app.py"]):
+            _, outcome, _ = verifiers._run_code_review_deep(
+                None,
+                cfg,
+                run,
+                ctx,
+                spec,
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1,
+                now_fn=lambda: 100,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertIn("기존 형제 파일(base==head)", captured_prompts["verify:code-reviewer:finder2"])
+        self.assertIn("FOLLOW_UP으로 기록하라", captured_prompts["verify:code-reviewer:finder2"])
+        self.assertIn("기존 형제 파일(base==head)", captured_prompts["verify:code-reviewer:synth"])
+        self.assertIn("FOLLOW_UP으로 분류하고", captured_prompts["verify:code-reviewer:synth"])
+
 
 if __name__ == "__main__":
     unittest.main()

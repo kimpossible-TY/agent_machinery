@@ -4,7 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
-from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value
+from ..utf8_safe import sanitize_utf8_value
 
 
 @dataclass(frozen=True)

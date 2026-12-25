@@ -23,6 +23,7 @@ from .specs import (
     resolve_effective_test_paths,
 )
 from .common import (
+    CANONICAL_GIT_DIFF_FLAGS,
     IMPLEMENTER_REVIEW_CRITERIA,
     MAX_CLI_PROMPT_BYTES,
     MAX_FULL_DIFF_BYTES,

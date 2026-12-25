@@ -344,11 +344,8 @@ def _run_code_review_deep(
     write_paths_list = list(task.get("write_paths") or [])
     write_paths_json = json.dumps(write_paths_list, ensure_ascii=False, indent=2)
     inline_write_paths = _format_inline_path_list(
-        write_paths_list, MAX_INLINE_CHANGED_FILES_BYTES, write_paths_snapshot,
+        write_paths_list, MAX_INLINE_CHANGED_FILES_BYTES, write_paths_snapshot, write_snapshot=True,
     )
-    if "생략" in inline_write_paths:
-        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _write_text_atomic(write_paths_snapshot, write_paths_json + "\n")
     inline_changed_files = _format_inline_path_list(
         changed_files,
         MAX_INLINE_CHANGED_FILES_BYTES,
@@ -461,7 +458,7 @@ def _run_code_review_deep(
         finder2_tail = [
             "필수 검토 체크리스트(파일 수정 금지):",
             "1. 전체 변경 열람: 인라인 diff가 잘린 경우 반드시 전체 diff 파일과 changed_files의 모든 파일을 직접 읽은 뒤 판정하고, 실제 검토한 파일들을 evidence에 기재하라.",
-            "2. 교차 파일 정책 중복 감사: changed_files 전체와 형제 핸들러/모듈 간에 전송·캐싱·압축·프레이밍·입력검증 정책이 중복 구현되거나 서로 다른 기준으로 분산되지 않았는지 대조하고, 단일 소유자(single owner)로 통합해야 할 중복이나 불일치는 SHOULD_FIX로 보고하라.",
+            "2. 교차 파일 정책 중복 감사: changed_files 내부의 정책 중복·불일치와, 이번 변경으로 인해 기존 형제 핸들러/모듈·호출자와의 전송·캐싱·압축·프레이밍·입력검증 계약이 새로 깨지거나 모순·회귀·보안/무결성 위반이 발생하는 교차 경계 결함은 SHOULD_FIX(또는 BLOCKER)로 보고하라. 단, 이번 변경이 수정하지 않은 기존 형제 파일(base==head)에 원래부터 존재하던 정책 분산·중복 정리나 추가 단일 소유자화 리팩터링은 이번 변경으로 새로 깨지거나 계약이 모순되지 않는 한 SHOULD_FIX로 차단하지 말고 병합 검수에서는 FOLLOW_UP으로 기록하라.",
             "3. SOLID·의존 경계·YAGNI 및 명세 정합성: 불필요한 추상화/오버엔지니어링을 지적하되, review_context의 아키텍처 소유권 및 필수 문서/OpenSpec 계약 누락도 함께 점검하라.",
             *([MERGE_RULES, FINDER_RULES] if merge else [_SANDBOX_NOTE]),
         ]
@@ -645,7 +642,7 @@ def _run_code_review_deep(
         synth_entries.append((review_spec_context_block, True, review_spec_context_path, review_spec_context))
     synth_tail = [
         "판정 규칙: BLOCKER 또는 SHOULD_FIX 항목이 1건이라도 있으면 verdict='fail', 둘 다 0건이고 범위 내 코드/diff 검토를 완료했으면 verdict='pass'. 승인된 명세 변경 없이 코드 변경이 주입된 OpenSpec 계약(review_spec_context)의 기존 요구사항·설계 철학을 위반·모순하는 경우 반드시 BLOCKER로 판정하라. 반드시 전체 diff 스냅샷 파일(diff_path)과 changed_files의 모든 변경 파일을 직접 열어 두 Finder가 changed_files 전체를 실제로 검토했는지 evidence로 대조하고, 누락된 파일이나 교차 경계(클라이언트↔서버 수명주기, 삭제된 가드/본문 읽기 순서, 중복 검증/캐시 정책, 필수 OpenSpec)가 보이면 직접 확인해 반영하라.",
-        "findings의 BLOCKER:/SHOULD_FIX:/NIT: 항목에는 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·정책 중복·문서화된 계약 결함을 근거로 해야 하며, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
+        "findings의 BLOCKER:/SHOULD_FIX:/NIT: 항목에는 file:line 근거를 적을 것. SHOULD_FIX는 구체적인 정확성·회귀·보안·교차경계 불일치·changed_files 내부 정책 중복·문서화된 계약 결함을 근거로 해야 하며, 이번 변경이 건드리지 않은 기존 형제 파일(base==head)에 원래부터 존재하던 정책 분산·단일 소유자화 리팩터링(이번 변경으로 새로 깨지거나 계약이 모순되지 않는 경우)은 SHOULD_FIX가 아니라 병합 검수에서 FOLLOW_UP으로 분류하고, 요청하지 않은 기능을 요구하거나 기존 fallback 계약을 뒤집는 요구를 결함으로 삼지 말 것. 파일은 수정하지 말 것.",
         *([MERGE_RULES, SYNTH_RULES] if merge else [_SANDBOX_NOTE]),
     ]
     synth_entries.extend((line, False, None, None) for line in synth_tail)
