@@ -126,11 +126,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
                 retry_only = False
             response_id = None
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
-        elif event.get("type") == "step_start":
-            result.provider_error = None
-            retry_only = True
-            response_id = None
-        elif event.get("type") == "tool_use":
+        elif event.get("type") in ("step_start", "tool_use"):
             response_id = None
         elif event.get("type") == "text":
             part = _object(event.get("part"))
@@ -215,9 +211,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                     provider_retry_only = False
                 text_since_failure = False
                 progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
-            elif kind == "step_start" and established:
-                progress.provider_error = None
-                provider_retry_only = True
+            elif kind == "step_start":
                 text_since_failure = False
             if not progress.session_id:
                 continue

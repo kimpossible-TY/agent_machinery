@@ -1,4 +1,4 @@
-"""Vendored unchanged from model-selector/src/model_selector/opencode_stream.py."""
+"""OpenCode JSONL framing and provider diagnostics for the standalone runners."""
 from __future__ import annotations
 
 import json
@@ -294,19 +294,15 @@ def worker_output(path, resume_id=None, *, failed=False):
                     current_pid = None
                     retained.clear()
                     size = 0
-                prior_failure = failure
-                prior_retry_only = failure_retry_only
-                failure = None
-                failure_retry_only = True
+                # A new step resets the response, not the provider outcome.
+                # Retry diagnostics only expire after completed parent text.
                 text_since_failure = False
                 if just_established:
                     matching = [(t, k) for esid, t, k in pre_parent_errors if esid in (None, parent)]
                     pre_parent_errors = []
-                    parts = ([prior_failure] if prior_failure else []) + [t for t, _ in matching]
-                    failure_retry_only = (prior_retry_only if prior_failure else True) and all(
-                        k == "retry" for _, k in matching)
-                    if parts:
-                        failure = "\n".join(parts)[-limit:]
+                    if matching:
+                        failure_retry_only = all(k == "retry" for _, k in matching)
+                        failure = "\n".join(t for t, _ in matching)[-limit:]
             if diagnostic:
                 retained.clear()
                 size = 0

@@ -118,6 +118,41 @@ class CliRunnerTests(unittest.TestCase):
                 path.write_text("".join(json.dumps(e) + "\n" for e in (start, text, event)))
                 self.assertIsNone(read_review_progress(path, final=True, legacy_finish=True).report)
 
+    def test_parent_diagnostics_survive_new_steps_until_a_completed_retry(self):
+        from omb_runner.adapters.opencode import read_review_progress, worker_output
+
+        start = {"type": "step_start", "sessionID": "parent"}
+        retry = dict(start, type="retry", message="HTTP 429")
+        error = dict(start, type="error", message="HTTP 401")
+        text = dict(start, type="text", part={"messageID": "m", "text": "done"})
+        end = dict(start, type="step_finish", part={"messageID": "m", "reason": "stop"})
+        child = dict(error, sessionID="child")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events"
+            for events, marker in (
+                ([start, retry, start], "429"),
+                ([retry, start, child, start, end], "429"),
+                ([start, retry, text, start, end], "429"),
+                ([start, retry, child, start, text, end], None),
+                ([start, error, start, text, end], "401"),
+            ):
+                path.write_text("".join(json.dumps(e) + "\n" for e in events))
+                for resume in (None, "parent"):
+                    with self.subTest(events=events, resume=resume):
+                        failure = worker_output(path, resume)[2]
+                        if marker:
+                            self.assertIn(marker, failure or "")
+                        else:
+                            self.assertIsNone(failure)
+                for limit in (1, 1024 * 1024):
+                    with self.subTest(events=events, limit=limit), patch(
+                            "omb_runner.adapters.opencode.EGM_LOG_LIMIT", limit):
+                        failure = read_review_progress(path, final=True).provider_error
+                        if marker:
+                            self.assertIn(marker, failure or "")
+                        else:
+                            self.assertIsNone(failure)
+
     def test_review_and_worker_recover_framing_only_at_a_parent_step_boundary(self):
         from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress, worker_output
         report = {"verdict": "pass", "findings": []}
