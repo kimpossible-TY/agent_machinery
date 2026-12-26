@@ -2282,6 +2282,162 @@ sys.exit(1)
                 progress = read_review_progress(path, final=True)
             self.assertEqual(progress.session_id, "parent")
             self.assertIn("HTTP 429 after finish", progress.provider_error or "")
+    def test_regression_pr39_gate_findings(self):
+        """BLOCKER/SHOULD_FIX [pr39-gate]: linear prose-aware JSON extraction,
+        O(1) early-diagnostic buffering, string messageID validation,
+        parentless step_finish rejection, sessionless resets in the worker,
+        corrupt-line retry preservation, stringified structured errors,
+        structured_output precedence in streaming/worker paths, stripped
+        resume ids, and superseded-part protection in all three parsers."""
+        from omb_runner.adapters.base import extract_expected_from_envelope, extract_last_expected_result
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.envelope import extract_json_objects
+        from omb_runner.opencode_stream import EarlyDiagnosticBuffer, worker_output
+
+        verifier = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                    "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "x", "remaining_issues": [], "question": None}
+        start = {"type": "step_start", "sessionID": "parent"}
+
+        def stream(events):
+            return "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in events)
+
+        verifier_req = CliRequest(run_id="r", step_name="v", repo_root=".", executor="opencode",
+                                  model="opencode/test", effort="default", prompt="t", result_kind="verifier")
+        worker_req = CliRequest(run_id="r", step_name="w", repo_root=".", executor="opencode",
+                                model="opencode/test", effort="default", prompt="t")
+        adapter = OpencodeAdapter()
+
+        # Prose primitive brackets are skipped; object-bearing or truncated
+        # (incl. primitive-led) arrays fail closed.
+        for prose in ('arr[0]', 'footnote [1].', '[]', 'cfg["foo"]', '[note]'):
+            self.assertEqual(extract_json_objects(prose + " " + json.dumps(verifier)), [verifier])
+            self.assertEqual(extract_last_expected_result(prose + " " + json.dumps(worker), "worker"), worker)
+        self.assertIsNone(extract_json_objects("[0, " + json.dumps(verifier) + ", "))
+        self.assertIsNone(extract_json_objects("[true, " + json.dumps(verifier) + ", "))
+        self.assertIsNone(extract_json_objects(json.dumps([verifier])))
+        # Linear scan on prose-brace-heavy input (was quadratic).
+        heavy = "{a} " * 50000 + json.dumps(verifier)
+        began = time.monotonic()
+        self.assertEqual(extract_json_objects(heavy), [verifier])
+        self.assertLess(time.monotonic() - began, 2.0)
+
+        # O(1) early-diagnostic buffer keeps only the newest entry over limit.
+        buf = EarlyDiagnosticBuffer(100)
+        for _ in range(5000):
+            buf.append(None, "x" * 50, "error")
+        self.assertLessEqual(len(buf.items), 2)
+        self.assertLessEqual(buf.size, 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+
+            def check(events):
+                path.write_text(stream(events))
+                return path
+
+            # Unhashable messageID must not crash parse_envelope_output.
+            bad_id = [start,
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": ["m1"], "text": json.dumps(verifier)}},
+                      {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}]
+            self.assertEqual(adapter.parse_output(verifier_req, stream(bad_id), None)[1], verifier)
+            self.assertIsNone(worker_output(check(bad_id))[2])
+
+            # Orphan step_finish (no parent step_start) never certifies,
+            # and a sessionless step_start does not leak a foreign session.
+            orphan = [{"type": "text", "sessionID": "child",
+                       "part": {"messageID": "m1", "text": json.dumps(verifier)}},
+                      {"type": "step_finish", "sessionID": "child",
+                       "part": {"messageID": "m1", "reason": "stop"}}]
+            self.assertIsNone(adapter.parse_output(verifier_req, stream(orphan), None)[1])
+            leaked = [{"type": "step_start"}] + orphan
+            self.assertEqual(adapter.parse_output(verifier_req, stream(leaked), None), (None, None))
+
+            # Sessionless reset after a finished parent step invalidates it.
+            events = [start,
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "text": json.dumps(worker)}},
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m1", "reason": "stop"}},
+                      {"type": "turn.failed"}]
+            self.assertIsNotNone(worker_output(check(events))[2])
+
+            # Corrupt parent line preserves the preceding 429 (worker + overflow).
+            events = [start,
+                      {"type": "retry", "sessionID": "parent", "message": "HTTP 429 rate limit"},
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "text": "working"}},
+                      '{"type": broken',
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m1", "reason": "stop"}}]
+            self.assertIn("429", worker_output(check(events))[2] or "")
+            with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", 4):
+                progress = read_review_progress(check(events), final=True)
+            self.assertIn("429", progress.provider_error or "")
+
+            # Many pre-parent retries stay fast (linear buffer tracking).
+            retries = [{"type": "retry", "message": "HTTP 429 rate limit"}] * 8000 + [start]
+            began = time.monotonic()
+            progress = read_review_progress(check(retries), final=True)
+            self.assertLess(time.monotonic() - began, 3.0)
+            self.assertIn("429", progress.provider_error or "")
+
+            # Stringified structured error envelopes fail closed everywhere.
+            self.assertIsNone(extract_expected_from_envelope(
+                {"structured_output": '{"is_error": true}', "text": json.dumps(worker)},
+                ("structured_output", "text"), "worker"))
+            events = [start,
+                      {"type": "text", "sessionID": "parent",
+                       "structured_output": '{"status": "error"}',
+                       "part": {"messageID": "m1", "text": json.dumps(worker)}},
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m1", "reason": "stop"}}]
+            self.assertIsNone(adapter.parse_output(worker_req, stream(events), None)[1])
+
+            # Streaming verifier: structured_output outranks part.text, and
+            # structured-only text events are honored.
+            fail = dict(verifier, verdict="fail")
+            events = [start,
+                      {"type": "text", "sessionID": "parent", "structured_output": fail,
+                       "part": {"messageID": "m1", "text": json.dumps(verifier)}},
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m1", "reason": "stop"}}]
+            self.assertEqual(read_review_progress(check(events), final=True).report, fail)
+            events = [start,
+                      {"type": "text", "sessionID": "parent", "structured_output": verifier},
+                      {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}]
+            self.assertEqual(read_review_progress(check(events), final=True).report, verifier)
+            retained = worker_output(check(events))
+            self.assertIsNone(retained[2])
+            self.assertEqual(adapter.parse_output(verifier_req, retained[1], None)[1], verifier)
+
+            # Resumed streams without step_start, with whitespace-padded id.
+            events = [{"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "text": json.dumps(verifier)}},
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m1", "reason": "stop"}}]
+            progress = read_review_progress(check(events), final=True, resume_session_id=" parent ")
+            self.assertEqual((progress.session_id, progress.report), ("parent", verifier))
+            self.assertEqual(worker_output(check(events), " parent ")[0], "parent")
+
+            # Superseded-part trailing fragment ignored by every parser.
+            second = dict(verifier, verdict="fail", findings=["m2"])
+            events = [start,
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "text": json.dumps(verifier)}},
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m2", "text": json.dumps(second)}},
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "text": "trailing fragment"}},
+                      {"type": "step_finish", "sessionID": "parent",
+                       "part": {"messageID": "m2", "reason": "stop"}}]
+            self.assertEqual(adapter.parse_output(verifier_req, stream(events), None)[1], second)
+            self.assertEqual(read_review_progress(check(events), final=True).report, second)
+            retained = worker_output(check(events))
+            self.assertIsNone(retained[2])
+            self.assertEqual(adapter.parse_output(verifier_req, retained[1], None)[1], second)
 
 
 if __name__ == "__main__":

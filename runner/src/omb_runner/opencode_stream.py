@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .envelope import SESSION_ID_KEYS, extract_json_objects, extract_session_id_from_obj, is_error_envelope
+from .envelope import SESSION_ID_KEYS, extract_json_objects, extract_session_id_from_obj, is_error_envelope, normalize_session_id, stringified_error_envelope
 from .utf8_safe import sanitize_utf8_value
 
 __all__ = [
@@ -14,7 +14,8 @@ __all__ = [
     "classify_single_envelope", "parse_single_envelope",
     "extract_single_json_object", "parse_envelope_output", "worker_output",
     "plain_diagnostics", "read_tail", "diagnostic_tail", "is_child_line",
-    "extract_session_id_from_obj", "is_error_envelope",
+    "extract_session_id_from_obj", "is_error_envelope", "EarlyDiagnosticBuffer",
+    "normalize_session_id", "stringified_error_envelope",
 ]
 
 TAIL_BYTES = 65536
@@ -43,8 +44,53 @@ def has_response_text(text) -> bool:
     return isinstance(text, str) and bool(text.strip())
 
 
+class EarlyDiagnosticBuffer:
+    """Bounded pre-parent diagnostic buffer with O(1) size tracking.
+
+    Once the tracked size exceeds the limit only the most recent entry is
+    retained, exactly as the former ``sum(len(...))`` recomputation did,
+    but without rescanning the whole list on every append.
+    """
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.items: list[tuple] = []
+        self.size = 0
+
+    def append(self, sid, text, kind):
+        self.items.append((sid, text, kind))
+        self.size += len(text)
+        if self.size > self.limit:
+            self.items = self.items[-1:]
+            self.size = len(self.items[0][1]) if self.items else 0
+
+    def clear(self):
+        self.items = []
+        self.size = 0
+
+    def matching(self, parent):
+        """Entries attributable to parent (or unattributed); clears buffer."""
+        result = [(text, kind) for sid, text, kind in self.items if sid in (None, parent)]
+        self.clear()
+        return result
+
+    def texts(self):
+        return [text for _, text, _ in self.items]
+
+    def __bool__(self):
+        return bool(self.items)
+
+
 def response_message_id(event, part):
-    return part.get("messageID") or event.get("messageID") or "_default"
+    # Only a non-empty string messageID is usable as a tracking key.
+    # Malformed values (lists/dicts/ints/...) must never reach the
+    # seen-key sets, where unhashable types would crash the parser.
+    for source in (part, event):
+        if isinstance(source, dict):
+            value = source.get("messageID")
+            if isinstance(value, str) and value:
+                return value
+    return "_default"
 
 
 def finishes_response(event, message_id):
@@ -135,11 +181,7 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
     prior response. Structured envelope keys are evaluated in priority order
     before plain text so structured_output blocked/fail cannot be shadowed.
     """
-    def _sanitize_sid(value):
-        if isinstance(value, str) and value.strip():
-            return sanitize_utf8_value(value.strip())
-        return None
-    resume_sid = _sanitize_sid(resume_session_id)
+    resume_sid = normalize_session_id(resume_session_id)
     try:
         whole = json.loads(stdout_tail.strip())
     except (ValueError, RecursionError):
@@ -204,24 +246,37 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
         if parent and sid is None and stream_parent and not (
                 diagnostic or is_error_envelope(obj) or kind in RESET_EVENT_TYPES):
             continue
-        if sid:
-            session_id = sid
+        # A step_finish without an established parent session can never
+        # certify buffered text: enter step protocol, discard the buffer,
+        # and never leak the foreign session id into the result.
+        if kind == "step_finish" and parent is None:
+            saw_step_protocol = True
+            _reset_response()
+            continue
+        # Once step protocol has begun with no parent, later events are
+        # skipped without overwriting session_id with a foreign id.
+        # Legacy typeless/text events remain assignable until then.
         if malformed_type:
             _reset_response()
             continue
         if kind == "step_start":
             saw_step_protocol = True
-            if sid and parent == sid:
+            if sid and parent is not None and parent == sid:
+                session_id = sid
                 stream_parent = sid
             _reset_response()
             continue
         if is_error_envelope(obj) or diagnostic or kind in RESET_EVENT_TYPES:
+            if parent is not None and sid:
+                session_id = sid
             if kind in RESET_EVENT_TYPES:
                 saw_step_protocol = True
             _reset_response()
             continue
         if saw_step_protocol and parent is None:
             continue
+        if sid:
+            session_id = sid
         if kind == "background_wait":
             continue
         if kind == "step_finish":
@@ -260,7 +315,7 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             if key not in obj:
                 continue
             raw_val = obj.get(key)
-            if is_error_envelope(raw_val):
+            if is_error_envelope(raw_val) or stringified_error_envelope(raw_val):
                 envelope_error = True
                 break
             candidate = try_decode(raw_val)
@@ -382,7 +437,7 @@ def worker_output(path, resume_id=None, *, failed=False):
 
     deadline = time.monotonic() + 5
     limit = 1024 * 1024
-    parent, failure = (sanitize_utf8_value(resume_id) if resume_id else None), None
+    parent, failure = normalize_session_id(resume_id), None
     retained = deque()
     size = 0
     with path.open("rb") as stream:
@@ -415,13 +470,22 @@ def worker_output(path, resume_id=None, *, failed=False):
         current_mid = None
         current_pid = None
         finished = False
-        pre_parent_errors: list[tuple] = []
+        seen_keys: set[tuple] = set()
+        pre_parent_errors = EarlyDiagnosticBuffer(limit)
         failure_retry_only = True
         text_since_failure = False
         while stream.tell() < end:
             if time.monotonic() >= deadline:
                 # Keep terminal parent diagnostics, but never certify partial output.
+                # Skipping a gap must also drop any active response so a
+                # later finish cannot erase a preceding retry diagnostic.
                 incomplete = expired = True
+                retained.clear()
+                size = 0
+                finished = False
+                text_since_failure = False
+                current_mid = current_pid = None
+                seen_keys.clear()
                 start = max(stream.tell(), end - limit)
                 if start:
                     stream.seek(start - 1)
@@ -435,6 +499,13 @@ def worker_output(path, resume_id=None, *, failed=False):
                 is_child = is_child_line(raw, parent)
                 foreign_session |= is_child
                 incomplete |= not is_child
+                if not is_child:
+                    retained.clear()
+                    size = 0
+                    finished = False
+                    text_since_failure = False
+                    current_mid = current_pid = None
+                    seen_keys.clear()
                 while raw and not raw.endswith(b"\n") and stream.tell() < end and time.monotonic() < deadline:
                     raw = stream.readline(min(limit, end - stream.tell()))
                 continue
@@ -444,6 +515,13 @@ def worker_output(path, resume_id=None, *, failed=False):
                 is_child = is_child_line(raw, parent)
                 foreign_session |= is_child
                 incomplete |= not is_child
+                if not is_child:
+                    retained.clear()
+                    size = 0
+                    finished = False
+                    text_since_failure = False
+                    current_mid = current_pid = None
+                    seen_keys.clear()
                 continue
             if event is None:
                 if raw.strip() and parent:
@@ -456,6 +534,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     finished = False
                     text_since_failure = False
                     current_mid = current_pid = None
+                    seen_keys.clear()
                 continue
             sid = extract_session_id_from_obj(event)
             kind = event_kind(event)
@@ -467,13 +546,11 @@ def worker_output(path, resume_id=None, *, failed=False):
             if not parent and not just_established:
                 if diagnostic:
                     # Keep startup errors ordered until parent selection.
-                    pre_parent_errors.append((sid, raw.decode("utf-8", "replace"), kind))
-                    if sum(len(t) for _, t, _ in pre_parent_errors) > limit:
-                        pre_parent_errors = pre_parent_errors[-1:]
+                    pre_parent_errors.append(sid, raw.decode("utf-8", "replace"), kind)
                 elif sid or kind:
                     incomplete = True
                 continue
-            if parent and sid != parent and (sid or not diagnostic):
+            if parent and sid != parent and (sid or not (diagnostic or kind in RESET_EVENT_TYPES)):
                 foreign_session |= bool(sid)
                 continue
             if kind:
@@ -487,18 +564,28 @@ def worker_output(path, resume_id=None, *, failed=False):
                     current_pid = None
                     retained.clear()
                     size = 0
+                    seen_keys.clear()
+                elif parent and sid is None:
+                    # Sessionless step_start resets the response (but must
+                    # not clear `incomplete`, which only a parent step may).
+                    current_mid = None
+                    current_pid = None
+                    retained.clear()
+                    size = 0
+                    seen_keys.clear()
                 # A new step resets the response, not the provider outcome.
                 # Retry diagnostics only expire after completed parent text.
                 text_since_failure = False
                 if just_established:
-                    matching = [(t, k) for esid, t, k in pre_parent_errors if esid in (None, parent)]
-                    pre_parent_errors = []
+                    matching = pre_parent_errors.matching(parent)
                     if matching:
                         failure_retry_only = all(k == "retry" for _, k in matching)
                         failure = "\n".join(t for t, _ in matching)[-limit:]
             if diagnostic:
                 retained.clear()
                 size = 0
+                seen_keys.clear()
+                current_mid = current_pid = None
                 if kind != "retry":
                     failure_retry_only = False
                 text_since_failure = False
@@ -508,7 +595,6 @@ def worker_output(path, resume_id=None, *, failed=False):
                 continue
             part = event.get("part")
             if kind == "step_finish":
-                finish = part if isinstance(part, dict) else event
                 # Only a stop finish matching retained text certifies it;
                 # a textless stop (no current message) certifies nothing.
                 finished = bool(current_mid) and finishes_response(event, current_mid)
@@ -520,6 +606,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     # The step is closed: later text with the same
                     # messageID starts a new response, not an append.
                     current_mid = current_pid = None
+                    seen_keys.clear()
                 else:
                     # Non-stop/mismatched finish reopens the step and
                     # discards text retained before it.
@@ -527,6 +614,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     size = 0
                     text_since_failure = False
                     current_mid = current_pid = None
+                    seen_keys.clear()
                 continue
             # Only parent text is a response. Reasoning can interleave
             # with it, but examples in non-response events must never
@@ -541,32 +629,73 @@ def worker_output(path, resume_id=None, *, failed=False):
                     finished = False
                     text_since_failure = False
                     current_mid = current_pid = None
+                    seen_keys.clear()
                 continue
             if kind != "text":
                 retained.clear()
                 text_since_failure = finished = False
                 current_mid = current_pid = None
+                seen_keys.clear()
                 size = 0
                 continue
-            if not (isinstance(part, dict) and isinstance(part.get("text"), str)):
-                # Malformed text invalidates any prior retained response.
-                retained.clear()
-                size = 0
-                finished = False
-                text_since_failure = False
-                current_mid = current_pid = None
-                continue
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
+            part_text = part.get("text") if isinstance(part, dict) else None
+            if not isinstance(part_text, str):
+                # A text event carrying only structured_output (no part
+                # text) is still a parent response: retain its raw line
+                # for the envelope parser instead of discarding it. A
+                # structured error envelope fails closed like malformed
+                # text; truly malformed text invalidates prior response.
+                structured_val = None
+                structured_found = False
+                for source in (event, part if isinstance(part, dict) else {}):
+                    for skey in ("structured_output", "structuredOutput"):
+                        if skey in source:
+                            structured_val = source.get(skey)
+                            structured_found = True
+                            break
+                    if structured_found:
+                        break
+                if structured_found and not is_error_envelope(structured_val) \
+                        and not stringified_error_envelope(structured_val):
+                    finished = False
+                    mid = response_message_id(event, part if isinstance(part, dict) else event)
+                    pid = part.get("id") if isinstance(part, dict) and isinstance(part.get("id"), str) else None
+                    key = (mid, pid)
+                    if current_mid is not None and key != (current_mid, current_pid) and key in seen_keys:
+                        continue
+                    if mid != current_mid or pid != current_pid:
+                        retained.clear()
+                        text_since_failure = False
+                        current_mid = mid
+                        current_pid = pid
+                        seen_keys.add(key)
+                        size = 0
+                    text_since_failure = True
+                else:
+                    retained.clear()
+                    size = 0
+                    finished = False
+                    text_since_failure = False
+                    current_mid = current_pid = None
+                    seen_keys.clear()
+                    continue
+            else:
                 finished = False
                 mid = response_message_id(event, part)
                 pid = part.get("id") if isinstance(part.get("id"), str) else None
+                key = (mid, pid)
+                if current_mid is not None and key != (current_mid, current_pid) and key in seen_keys:
+                    # Trailing fragment of a superseded part: ignore it
+                    # instead of discarding the current response.
+                    continue
                 if mid != current_mid or pid != current_pid:
                     retained.clear()
                     text_since_failure = False
                     current_mid = mid
                     current_pid = pid
+                    seen_keys.add(key)
                     size = 0
-                text_since_failure |= has_response_text(part["text"])
+                text_since_failure |= has_response_text(part_text)
             size += len(raw)
             if size > limit:
                 # Never interpret a suffix of an oversized message in isolation.
@@ -575,7 +704,7 @@ def worker_output(path, resume_id=None, *, failed=False):
             retained.append(raw)
     if not parent and pre_parent_errors:
         # Preserve startup failures without a parent.
-        failure = "\n".join(t for _, t, _ in pre_parent_errors)[-limit:]
+        failure = "\n".join(pre_parent_errors.texts())[-limit:]
     if (incomplete or size > limit or ((stream_started or current_mid is not None) and not finished)
             or (foreign_session and not retained and not finished)):
         return parent, "", failure or INCOMPLETE_LOG
@@ -591,7 +720,7 @@ def plain_diagnostics(text: str, parent_session_id=None) -> str:
     # different session id is a child subagent's diagnostic and must not
     # trigger parent quota/auth classification; sessionless envelopes are
     # kept (they cannot be attributed to a child).
-    parent = sanitize_utf8_value(parent_session_id.strip()) if isinstance(parent_session_id, str) and parent_session_id.strip() else None
+    parent = normalize_session_id(parent_session_id)
     kept = []
     for line in text.splitlines():
         stripped = line.lstrip()

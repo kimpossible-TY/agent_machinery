@@ -4,7 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
-from ..envelope import extract_json_objects, extract_session_id_from_obj, is_error_envelope
+from ..envelope import extract_json_objects, extract_session_id_from_obj, is_error_envelope, stringified_error_envelope
 from ..utf8_safe import sanitize_utf8_value
 
 __all__ = [
@@ -122,7 +122,7 @@ def extract_expected_from_envelope(
         return sanitize_utf8_value(obj)
     for key in keys:
         val = obj.get(key)
-        if is_error_envelope(val):
+        if is_error_envelope(val) or stringified_error_envelope(val):
             return None
         candidate = extract_last_expected_result(val, result_kind)
         if candidate is not None:

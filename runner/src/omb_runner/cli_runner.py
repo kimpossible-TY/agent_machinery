@@ -314,7 +314,7 @@ def _egm_background_failure(req: CliRequest, stdout_path: Path, err_f: BinaryIO)
         last_line = tail.rstrip("\n").rsplit("\n", 1)[-1]
         if '"background_wait"' not in last_line:
             return None
-        progress = read_review_progress(stdout_path)
+        progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
     except OSError:
         return None
     report = _checked_egm_report(req, progress)
@@ -332,7 +332,7 @@ def _review_deadline(
     req: CliRequest, config: RunnerConfig, proc: subprocess.Popen,
     stdout_path: Path, err_f: BinaryIO, deadline: float,
 ) -> tuple[int | None, str | None, float | None, dict | None, str | None]:
-    progress = read_review_progress(stdout_path)
+    progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
     waiting = progress.waiting_jobs
     required = set(req.egm_required_jobs)
     pending_required = required.intersection(progress.launched_jobs.get(child) for child in waiting)
@@ -348,7 +348,7 @@ def _review_deadline(
         )
         if kill_reason != "timeout":
             return exit_code, kill_reason, rss_mb, None, None
-        progress = read_review_progress(stdout_path)
+        progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
         waiting = progress.waiting_jobs
 
     report = _checked_egm_report(req, progress)
@@ -531,7 +531,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                         midpoint_logged = True
                         verdict = None
                         if watch_egm:
-                            progress = read_review_progress(stdout_path)
+                            progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
                             report = _checked_egm_report(req, progress)
                             if report and progress.report_is_current:
                                 verdict = report["verdict"]
@@ -583,7 +583,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     # session/report from child events on timeout/deadline paths.
     if req.executor == "opencode" and req.result_kind == "verifier":
         # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0)
+        progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0, resume_session_id=req.resume_session_id)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
         if not timed_out and not review_deadline_detail and structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
             stdout_tail = _read_tail(stdout_path, 1024 * 1024)
