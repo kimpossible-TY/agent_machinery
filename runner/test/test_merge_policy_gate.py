@@ -219,6 +219,8 @@ class MergePolicyGateTest(unittest.TestCase):
             self.assertIn("동일 기준·후보 SHA에서 runner가 직접 통과시킨 검사", request.prompt)
             self.assertIn(self.test_command, request.prompt)
             self.assertIn("policy-preflight-1-0.log", request.prompt)
+            self.assertIn("검수 이후 러너가 수행", request.prompt)
+            self.assertNotIn("All configured verifiers and repository invariants", request.prompt)
             self.assertIn("기존 호출자·의존성", request.prompt)
             self.assertIn("finder1.2" if request.step_name.endswith(":synth") else "기존 문제", request.prompt)
             self.assertIn("필수 검증 누락만 unverified_items", request.prompt)
@@ -267,6 +269,274 @@ class MergePolicyGateTest(unittest.TestCase):
         code, result = self.run_deep_review(self.commit("src/changed.py", "value = 1"))
         self.assertEqual(code, 0, result)
         self.assertEqual(result["state"], "DONE")
+
+    def test_merge_still_blocks_real_evidence_gaps(self):
+        candidate = self.commit("src/changed.py", "value = 1")
+        code, result = self.run_deep_review(
+            candidate, lambda step: {"unverified_items": ["missing caller coverage"]} if step == "synth" else {},
+            check_reuse=False,
+        )
+        self.assertEqual(code, 1, result)
+        self.assertIn("missing caller coverage", str(result["gate_summary"]))
+        self.assertEqual(result["verification_results"]["code-reviewer"]["verdict"], "fail")
+
+    def test_resumed_deep_review_reruns_finder_from_older_scope(self):
+        """A Finder persisted under the pre-scoping prompt demands status
+        publication/merge in unverified_items; on resume it must be rerun
+        under the scoped prompt, not reused (which merge_findings rejects
+        even when a fresh Synth passes) nor silently edited."""
+        BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+        BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
+
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-stale-scope.sqlite3")
+        run = {"run_id": "run-stale-scope", "task_id": BRANCH_REVIEW_TASK_ID,
+               "repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
+        stale_finder = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": candidate,
+            "evidence": ["src/changed.py: checked callers directly"],
+            "unverified_items": ["omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함"],
+            "next_action": None,
+        }
+        ctx = {
+            "task_snapshot": {"task_id": BRANCH_REVIEW_TASK_ID, "title": "Branch-wide verification",
+                              "goal": "verify branch",
+                              "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+                              "write_paths": []},
+            "verification_plan": {"stage": "merge", "changed_paths": ["src/changed.py"]},
+            "merge_candidate": {"base_sha": self.base_sha, "candidate_sha": candidate},
+            "verification_results": {},
+            "verifier_substeps": {"code-reviewer": {"finders": {"finder1": stale_finder}}},
+        }
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep", "review_base": self.base_sha}
+        cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "d.patch").write_text("+value = 1\n", encoding="utf-8")
+        (self.state / "cf.json").write_text(json.dumps(["src/changed.py"]), encoding="utf-8")
+        (self.state / "ds.txt").write_text(" src/changed.py | 1 +\n", encoding="utf-8")
+        fake_bundle = {
+            "diff_path": str(self.state / "d.patch"), "changed_files_path": str(self.state / "cf.json"),
+            "diff_stat_path": str(self.state / "ds.txt"), "diff_stat": " src/changed.py | 1 +\n",
+            "changed_files": ["src/changed.py"], "inline_excerpt": "+value = 1\n",
+            "inline_truncated": False, "file_truncated": False, "total_chars": 10,
+            "truncation_banner": "", "jscpd_summary": None, "jscpd_note": None,
+        }
+        steps = []
+
+        def fake_cli(_cfg, _run, step, _cand, prompt, _att, _now_fn):
+            steps.append(step)
+            self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompt)
+            return 100, 101, CliResult(
+                status="ok", exit_code=0, session_id=f"ses-{step}",
+                structured_output={"role": "code-reviewer", "verdict": "pass", "findings": [],
+                                   "checked_sha": candidate,
+                                   "evidence": ["src/changed.py: verified callers and tests"],
+                                   "unverified_items": [], "next_action": None},
+                stdout_log_path=None, stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            )
+
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+                patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_cli):
+            _, outcome, _ = verifiers._run_code_review_deep(
+                None, cfg, run, ctx, spec,
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1,
+                now_fn=lambda: 100,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertIn("verify:code-reviewer:finder1", steps)
+        result = ctx["verification_results"]["code-reviewer"]
+        self.assertEqual(result["verdict"], "pass", result)
+        self.assertEqual(result["unverified_items"], [])
+        self.assertTrue(ctx["verifier_substeps"]["code-reviewer"].get("verifier_scope"))
+
+    def resume_merge_checkpoint(self, seed_context, *, state="VERIFYING"):
+        """Seed a legacy checkpoint after real merge preflight has passed."""
+        original = state_machine.HANDLERS["VERIFYING"]
+        seeded = False
+
+        def verifying(conn, config, run, now_fn):
+            nonlocal seeded
+            ctx = run["context"]
+            if not seeded and ctx.get("verification_preflight"):
+                seeded = True
+                seed_context(ctx)
+                return store.commit_step(
+                    conn, run["run_id"], next_state=state, reason="legacy_checkpoint",
+                    context=ctx, now=int(now_fn()),
+                )
+            return original(conn, config, run, now_fn)
+
+        return patch.dict(state_machine.HANDLERS, VERIFYING=verifying)
+
+    def legacy_review(self, candidate, **overrides):
+        return {
+            "role": "code-reviewer",
+            "verdict": "unverified",
+            "checked_sha": candidate,
+            "findings": [],
+            "evidence": [f"{path}: checked callers directly"
+                         for path in collect_changed_paths(self.repo, self.base_sha, candidate, merge=True)],
+            "unverified_items": ["omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함"],
+            "next_action": None,
+            **overrides,
+        }
+
+    def test_stale_scope_finder_blocking_defect_preserved_on_selector_failure(self):
+        cand = self.commit("src/stale_preserve.py", "x = 1\n")
+        finding = "SHOULD_FIX [audit]: stale finder real defect on stale_preserve.py:1"
+
+        def seed(ctx):
+            ctx["verification_specs"][0]["selection"] = {"required_tools": ["repository", "shell"]}
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {"finder1": self.legacy_review(cand, findings=[finding])}},
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            state_machine.integrations, "verifier_candidates", return_value=(1, None, "selector_down"),
+        ), patch.object(verifiers, "run_cli", side_effect=AssertionError("selector failed")):
+            code, result = self.merge_review(cand)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        entry = result["verification_results"]["code-reviewer"]
+        self.assertIn(finding, entry["findings"])
+        self.assertIn("verifier_selector_failed", entry["unverified_items"])
+        self.assertNotIn("상태 게시", str(entry["unverified_items"]))
+        report = (self.state / "runs" / result["run_id"] / "reports" / "code-review-deep.md").read_text()
+        self.assertIn(finding, report)
+        self.assertNotIn("상태 게시", report)
+
+    def test_resumed_stale_scope_verification_result_is_reviewed_again(self):
+        for state in ("VERIFYING", "GATING"):
+            with self.subTest(state=state):
+                cand = self.commit("src/rerun_scope.py", f"state = {state!r}\n")
+
+                def seed(ctx):
+                    ctx["verification_results"] = {"code-reviewer": self.legacy_review(cand)}
+
+                with self.resume_merge_checkpoint(seed, state=state):
+                    code, result = self.run_deep_review(cand)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["state"], "DONE")
+                self.assertEqual(result["verification_results"]["code-reviewer"]["unverified_items"], [])
+
+    def test_stale_scope_diff_failure_retries_only_when_no_real_defects_were_found(self):
+        finding = "SHOULD_FIX [audit]: candidate defect in diff_retry_scope.py:1"
+        for findings in ([], [finding]):
+            with self.subTest(findings=findings):
+                cand = self.commit("src/diff_retry_scope.py", f"has_defect = {bool(findings)!r}\n")
+
+                def seed(ctx):
+                    ctx["verifier_substeps"] = {
+                        "code-reviewer": {"finders": {"finder1": self.legacy_review(cand, findings=findings)}},
+                    }
+
+                self.test_marker.unlink(missing_ok=True)
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(cand)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                entry = first["verification_results"]["code-reviewer"]
+                self.assertEqual(entry["findings"], ["merge_review_diff_incomplete", *findings])
+                self.assertEqual(entry["unverified_items"], ["merge_review_diff_incomplete"])
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    saved = store.load_run(conn, first["run_id"])
+                self.assertEqual(saved["context"]["verifier_substeps"]["code-reviewer"]["finders"], {})
+                if findings:
+                    code, second = self.merge_review(cand)
+                    self.assertEqual(code, 1, second)
+                    self.assertEqual(second["run_id"], first["run_id"])
+                else:
+                    code, second = self.run_deep_review(cand)
+                    self.assertEqual(code, 0, second)
+                    self.assertNotEqual(second["run_id"], first["run_id"])
+
+    def test_standard_and_isolated_verifier_prompts_use_scoped_merge_task(self):
+        from types import SimpleNamespace
+        BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+        BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
+
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-scoped-prompts.sqlite3")
+        task = {"task_id": BRANCH_REVIEW_TASK_ID, "title": "Branch-wide verification",
+                "goal": "verify branch",
+                "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+                "write_paths": [], "verification": []}
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": candidate},
+               "verification_results": {}, "verification_preflight": None}
+        run = {"run_id": "run-scoped-prompts", "task_id": BRANCH_REVIEW_TASK_ID,
+               "repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
+        cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+
+        # Standard verifier path (_run_verifier_once -> _build_verifier_prompt).
+        prompts = []
+
+        def fake_run_cli(request, _config):
+            prompts.append(request.prompt)
+            return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                             stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                             structured_output={"role": "code-reviewer", "verdict": "pass", "findings": [],
+                                                "checked_sha": candidate, "evidence": [],
+                                                "unverified_items": [], "next_action": None})
+
+        with patch.object(state_machine, "run_cli", side_effect=fake_run_cli):
+            state_machine._run_verifier_once(
+                cfg, run, ctx,
+                {"role": "code-reviewer", "strategy": "standard", "read_only": True, "resources": []},
+                cand, 1, lambda: 100,
+            )
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompts[0])
+        self.assertIn("검수 이후 러너가 수행", prompts[0])
+
+        # Isolated code-tester path.
+        logs_dir = cfg.state_dir / "runs" / run["run_id"] / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "code-review-changed-files.json").write_text(json.dumps(["src/changed.py"]), encoding="utf-8")
+        (logs_dir / "code-review-diff-stat.txt").write_text(" src/changed.py | 1 +\n", encoding="utf-8")
+        (logs_dir / "code-review-diff.patch").write_text("+value = 1\n", encoding="utf-8")
+        fake_bundle = {
+            "diff_path": str(logs_dir / "code-review-diff.patch"), "inline_excerpt": "+value = 1\n",
+            "changed_files": ["src/changed.py"], "diff_stat": " src/changed.py | 1 +",
+            "changed_files_path": str(logs_dir / "code-review-changed-files.json"),
+            "diff_stat_path": str(logs_dir / "code-review-diff-stat.txt"),
+            "truncation_banner": "", "total_chars": 10, "file_truncated": False,
+            "inline_truncated": False, "jscpd_summary": None, "jscpd_note": None,
+        }
+        isolated_prompts = []
+
+        def fake_tester_cli(_cfg, _run, _wt, _step, _cand, prompt, _att, _now_fn):
+            isolated_prompts.append(prompt)
+            return 100, 101, CliResult(
+                status="ok", exit_code=0, session_id="ses-ct", structured_output={
+                    "role": "code-tester", "verdict": "pass", "findings": [],
+                    "checked_sha": candidate, "evidence": ["ok"], "unverified_items": [],
+                    "next_action": None},
+                stdout_log_path=None, stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            )
+
+        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
+            wt_dir.mkdir(parents=True, exist_ok=True)
+
+        iso_ctx = dict(ctx, verification_plan={"stage": "merge", "changed_paths": ["src/changed.py"]})
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+                patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
+                patch.object(verifiers, "_cleanup_isolated_worktree"), \
+                patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
+                patch.object(verifiers.code_test.subprocess, "run",
+                             return_value=SimpleNamespace(returncode=0, stdout="OK\n", stderr="")):
+            _, outcome, _ = verifiers._run_code_test_isolated(
+                None, cfg, run, iso_ctx,
+                {"role": "code-tester", "strategy": "code-test-isolated", "test_paths": ["runner/test/**"]},
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1, now_fn=lambda: 100,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, isolated_prompts[0])
+        self.assertIn("검수 이후 러너가 수행", isolated_prompts[0])
 
     def test_resumed_gate_rejects_stale_identity_and_review(self):
         original = state_machine.HANDLERS["GATING"]

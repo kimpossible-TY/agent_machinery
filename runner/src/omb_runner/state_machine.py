@@ -22,7 +22,15 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
-from .preflight import review_evidence_lines
+from .preflight import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    finder_results_current,
+    review_evidence_lines,
+    stamp_verifier_result,
+    verification_result_current,
+    verifier_task,
+)
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -93,17 +101,20 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
                 return False
             if collect_blocking_findings(finders_done, expected_sha=expected_sha):
                 return False
+            current_scope = finder_results_current(prior_ctx, role_sub)
             defect_findings, defect_unverified = collect_merge_finder_defects(
                 finders_done,
                 expected_sha=expected_sha,
                 changed_files=changed_paths,
+                include_verdict=current_scope,
             )
             if defect_findings or defect_unverified:
                 return False
             for finder_res in finders_done.values():
-                if not isinstance(finder_res, dict) or finder_res.get("verdict") != "pass":
+                if not isinstance(finder_res, dict):
                     return False
-                if finder_res.get("findings") or finder_res.get("unverified_items"):
+                if current_scope and (finder_res.get("verdict") != "pass"
+                                      or finder_res.get("findings") or finder_res.get("unverified_items")):
                     return False
         failed_roles.add(role)
     for role, vr in v_results.items():
@@ -120,9 +131,15 @@ def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
         return True
     v_results = ctx.get("verification_results") or {}
     for spec in ctx.get("verification_specs") or []:
-        if not spec.get("required", True) or spec.get("strategy") != "code-review-deep":
+        if not spec.get("required", True):
             continue
         vr = v_results.get(spec["role"])
+        if vr is not None and not verification_result_current(ctx, vr):
+            if completed:
+                return True
+            continue
+        if spec.get("strategy") != "code-review-deep":
+            continue
         if vr is None:
             if completed:
                 return True
@@ -704,14 +721,14 @@ def start_review_run(
         else f"Headless branch-wide code verification for {effective_base_ref}..{head_sha[:8]} ({len(branch_changed)} changed file(s): {changed_summary})"
     )
     synthetic_task = {
-        "task_id": "BRANCH-REVIEW",
+        "task_id": BRANCH_REVIEW_TASK_ID,
         "title": "Branch-wide verification",
         "goal": review_goal,
         "depends_on": [],
         "acceptance": [
             f"Audit the full branch diff ({effective_base_ref}..{head_sha[:8]}, {len(branch_changed)} changed file(s): {changed_summary}) and confirm zero BLOCKER or SHOULD_FIX findings.",
             "Headless CLI-only code review and automated test verification (no GUI or browser interaction required).",
-            "All configured verifiers and repository invariants pass cleanly.",
+            BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
         ],
         "verification": list(test_commands or []),
         "write_paths": [],
@@ -1909,7 +1926,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
     role = spec["role"]
     started_at = int(now_fn())
     prompt = _build_verifier_prompt(
-        ctx["task_snapshot"],
+        verifier_task(ctx),
         spec,
         worker_result=ctx.get("last_worker_result"),
         current_sha=run["current_sha"],
@@ -1979,7 +1996,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
             )
         )
         if res.status == "ok":
-            results_map[role] = res.structured_output
+            results_map[role] = stamp_verifier_result(ctx, res.structured_output)
         elif res.status == "quota_429":
             cooldown = res.retry_after_sec if res.retry_after_sec and res.retry_after_sec > 0 else config.default_quota_cooldown_sec
             reset_ts = finished_at + cooldown
@@ -2035,7 +2052,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 disabled_profiles = probe_disabled
                 needs_retry = True
             else:
-                results_map[role] = {
+                results_map[role] = stamp_verifier_result(ctx, {
                     "role": role,
                     "verdict": "blocked",
                     "findings": [res.error_detail or res.status],
@@ -2043,9 +2060,9 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                     "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
                     "unverified_items": [role],
                     "next_action": "inspect verifier logs",
-                }
+                })
         else:
-            results_map[role] = {
+            results_map[role] = stamp_verifier_result(ctx, {
                 "role": role,
                 "verdict": "blocked",
                 "findings": [res.error_detail or res.status],
@@ -2053,7 +2070,7 @@ def _apply_verifier_outcomes(config: RunnerConfig, run: dict, ctx: dict, outcome
                 "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
                 "unverified_items": [role],
                 "next_action": "inspect verifier logs",
-            }
+            })
 
     ctx["verification_results"] = results_map
     ctx["blocked_quota_groups"] = blocked_groups
@@ -2284,6 +2301,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    if ctx.get("verification_results"):
+        ctx["verification_results"] = {
+            role: result
+            for role, result in ctx["verification_results"].items()
+            if verification_result_current(ctx, result)
+        }
     if _is_stale_merge_run(ctx):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
@@ -2523,7 +2546,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 role = spec_item["role"]
                 attempt_records.extend(recs)
                 if role in (local_ctx.get("verification_results") or {}):
-                    results_map[role] = local_ctx["verification_results"][role]
+                    results_map[role] = stamp_verifier_result(ctx, local_ctx["verification_results"][role])
                 if role in (local_ctx.get("verifier_substeps") or {}):
                     substeps_map[role] = local_ctx["verifier_substeps"][role]
                 for g in local_ctx.get("blocked_quota_groups") or []:
@@ -2650,6 +2673,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if res_keys:
                 store.release_resource_keys(conn, run_id, res_keys)
 
+        results = ctx.get("verification_results") or {}
+        if spec["role"] in results:
+            results[spec["role"]] = stamp_verifier_result(ctx, results[spec["role"]])
         _invalidate_preflight_after_writable_verifier(ctx, spec)
         bind_work_item_evidence()
         end_now = int(now_fn())
@@ -2855,6 +2881,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     specs = ctx.get("verification_specs") or []
     if specs:
         v_results = ctx.get("verification_results") or {}
+        if (merge and not failures and not (ctx.get("verification_preflight") or {}).get("failures")
+                and any(spec["role"] in v_results and not verification_result_current(ctx, v_results[spec["role"]])
+                        for spec in specs)):
+            return store.commit_step(conn, run_id, next_state="VERIFYING", reason="verifier_scope_changed",
+                                     context=ctx, now=now)
         v_summary = {}
         for spec in specs:
             role = spec["role"]
@@ -2863,6 +2894,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if vr is not None and vr.get("verdict") == "pass" and vr.get("unverified_items"):
                 advisory_unverified[role] = list(vr["unverified_items"])
             if not spec.get("required", True):
+                continue
+            if merge and vr is not None and not verification_result_current(ctx, vr):
+                failures.append({"gate": "verifying", "role": role, "reason": "stale_verifier_scope"})
                 continue
             if merge and vr and vr.get("verdict") == "pass":
                 if vr.get("checked_sha") != merge["candidate_sha"] or vr.get("unverified_items"):

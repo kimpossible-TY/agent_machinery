@@ -6,7 +6,13 @@ import subprocess
 import sys
 
 from ..config import RunnerConfig
-from ..preflight import review_evidence_lines
+from ..preflight import (
+    finder_results_current,
+    review_evidence_lines,
+    stamp_verifier_result,
+    verifier_scope_id,
+    verifier_task,
+)
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
@@ -74,6 +80,35 @@ def _format_inline_finder_output(
     )
 
 
+def _discard_stale_finder_evidence(ctx: dict, role: str) -> dict:
+    """Invalidate old-scope substeps and retain their concrete defects for incomplete reports."""
+    substeps = dict(ctx.get("verifier_substeps") or {})
+    sub = dict(substeps.get(role) or {})
+    finders = sub.get("finders") or {}
+    if not finders or finder_results_current(ctx, sub):
+        return sub
+
+    expected_sha = ctx["merge_candidate"]["candidate_sha"]
+    changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
+    findings, unverified_items = collect_merge_finder_defects(
+        finders,
+        expected_sha=expected_sha,
+        changed_files=changed_paths if isinstance(changed_paths, list) else None,
+        include_verdict=False,
+    )
+    blocking = collect_blocking_findings(finders, expected_sha=expected_sha)
+    # The previous verdict and free-form unverified items depend on the old
+    # prompt. Retain explicit findings and independently checked SHA/path defects.
+    audit = sub.get("stale_finder_defects") or {}
+    sub = {"finders": {}, "stale_finder_defects": {
+        "findings": list(dict.fromkeys([*audit.get("findings", []), *blocking, *findings])),
+        "unverified_items": list(dict.fromkeys([*audit.get("unverified_items", []), *unverified_items])),
+    }}
+    substeps[role] = sub
+    ctx["verifier_substeps"] = substeps
+    return sub
+
+
 def _record_incomplete_deep_review(
     config: RunnerConfig,
     run: dict,
@@ -102,8 +137,8 @@ def _record_incomplete_deep_review(
     for item in collect_unverified_items((k, finders_done.get(k)) for k in ("finder1", "finder2")):
         if item not in unverified_items:
             unverified_items.append(item)
+    changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
     if merge:
-        changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
         defect_findings, defect_unverified = collect_merge_finder_defects(
             finders_done,
             expected_sha=expected_sha,
@@ -115,6 +150,14 @@ def _record_incomplete_deep_review(
         for item in defect_unverified:
             if item not in unverified_items:
                 unverified_items.append(item)
+    role_sub = (ctx.get("verifier_substeps") or {}).get(role) or {}
+    audit = role_sub.get("stale_finder_defects") or {}
+    for item in audit.get("findings", []):
+        if item not in combined_findings:
+            combined_findings.append(item)
+    for item in audit.get("unverified_items", []):
+        if item not in unverified_items:
+            unverified_items.append(item)
     findings_md = "\n".join(f"- {item}" for item in combined_findings)
     unverified_md = "\n".join(f"- {item}" for item in unverified_items)
     header = "\n".join([
@@ -139,7 +182,7 @@ def _record_incomplete_deep_review(
     }
     if incomplete_reason:
         entry["incomplete_reason"] = incomplete_reason
-    results[role] = sanitize_utf8_value(entry)
+    results[role] = sanitize_utf8_value(stamp_verifier_result(ctx, entry))
     ctx["verification_results"] = results
 
 
@@ -152,7 +195,6 @@ def preserve_exhausted_deep_reviews(
     reason: str | None = None,
 ) -> None:
     """Persist completed Finder blocking findings before terminal BLOCKED exits."""
-    substeps = ctx.get("verifier_substeps") or {}
     results = ctx.get("verification_results") or {}
     for spec in specs:
         if spec.get("strategy") != "code-review-deep":
@@ -160,9 +202,9 @@ def preserve_exhausted_deep_reviews(
         role = spec["role"]
         if role in results:
             continue
-        sub = substeps.get(role) or {}
+        sub = _discard_stale_finder_evidence(ctx, role)
         finders_done = sub.get("finders") or {}
-        if not finders_done:
+        if not finders_done and (reason is None or "stale_finder_defects" not in sub):
             continue
         missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
         if reason:
@@ -222,14 +264,14 @@ def _run_code_review_deep(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
+    sub = _discard_stale_finder_evidence(ctx, role)
     substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {"finders": {}})
     finders_done = dict(sub.get("finders") or {})
 
     try:
@@ -509,6 +551,7 @@ def _run_code_review_deep(
                 failed_finders.append((fkey, res.error_detail or res.status))
 
         sub["finders"] = finders_done
+        sub["verifier_scope"] = verifier_scope_id(ctx)
         substeps[role] = sub
         ctx["verifier_substeps"] = substeps
 
@@ -574,7 +617,7 @@ def _run_code_review_deep(
             f"## Findings\n- (none)\n",
         )
         results = dict(ctx.get("verification_results") or {})
-        results[role] = sanitize_utf8_value({
+        results[role] = sanitize_utf8_value(stamp_verifier_result(ctx, {
             "role": role,
             "verdict": "pass",
             "findings": [],
@@ -585,7 +628,7 @@ def _run_code_review_deep(
             "review_base_sha": effective_base_sha,
             "changed_files_count": len(changed_files),
             "synthesizer_skipped": True,
-        })
+        }))
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
@@ -727,6 +770,6 @@ def _run_code_review_deep(
     synth_out["role"] = role
     synth_out["review_base_sha"] = effective_base_sha
     synth_out["changed_files_count"] = len(changed_files)
-    results[role] = sanitize_utf8_value(synth_out)
+    results[role] = sanitize_utf8_value(stamp_verifier_result(ctx, synth_out))
     ctx["verification_results"] = results
     return attempt_records, "done", None

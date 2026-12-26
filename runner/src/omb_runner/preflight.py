@@ -1,6 +1,93 @@
 """Format revision-bound deterministic checks for independent review."""
 
+import hashlib
 import json
+
+from .utf8_safe import utf8_bytes
+
+BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
+VERIFIER_SCOPE_ACCEPTANCE = (
+    "담당 검증 범위에서 후보 변경과 필수 근거를 확인하라. 실제 필수 검증 누락은 unverified_items에 남긴다. "
+    "이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행한다. "
+    "이 후속 단계의 완료 여부를 검수하거나 unverified_items에 넣지 말라. "
+    "단, 변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다."
+)
+
+
+def verifier_task(ctx):
+    """Keep runner-owned outcomes out of the verifier's own prerequisites."""
+    task = ctx["task_snapshot"]
+    if not ctx.get("merge_candidate"):
+        return task
+
+    # Project only the runner's synthetic tasks. Keep the original for workers,
+    # reporting and final gating, including when resuming an existing run.
+    if ctx.get("deliver_mode"):
+        pr, base = ctx["deliver_pr"], ctx["deliver_base_ref"]
+        aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
+        goal = f"Verify the candidate diff against {base} for {task['title']}"
+    elif task.get("task_id") == BRANCH_REVIEW_TASK_ID:
+        aggregate = BRANCH_REVIEW_AGGREGATE_ACCEPTANCE
+        goal = task["goal"]
+    else:
+        return task
+
+    acceptance = [item for item in task["acceptance"] if item != aggregate]
+    acceptance.append(VERIFIER_SCOPE_ACCEPTANCE)
+    return {**task, "goal": goal, "acceptance": acceptance}
+
+
+def verifier_scope_required(ctx):
+    """Whether merge task projection actually changes the prompt shown to verifiers."""
+    if not ctx.get("merge_candidate"):
+        return False
+    original = ctx.get("task_snapshot")
+    if not isinstance(original, dict):
+        return False
+    return verifier_task(ctx) != original
+
+
+def verifier_scope_id(ctx):
+    """Fingerprint of the goal/acceptance actually shown to a verifier."""
+    task = verifier_task(ctx)
+    payload = json.dumps(
+        {"goal": task.get("goal"), "acceptance": task.get("acceptance")},
+        ensure_ascii=False, sort_keys=True,
+    )
+    return hashlib.sha256(utf8_bytes(payload)).hexdigest()
+
+
+def stamp_verifier_result(ctx, result):
+    """Bind a stored verification result to the verifier prompt scope that produced it."""
+    if not verifier_scope_required(ctx) or not isinstance(result, dict):
+        return result
+    scope = verifier_scope_id(ctx)
+    if result.get("verifier_scope") == scope:
+        return result
+    return {**result, "verifier_scope": scope}
+
+
+def verification_result_current(ctx, result):
+    """Whether a stored role result was produced under the current verifier scope."""
+    if not verifier_scope_required(ctx):
+        return True
+    return isinstance(result, dict) and result.get("verifier_scope") == verifier_scope_id(ctx)
+
+
+def finder_results_current(ctx, sub):
+    """Whether persisted Finder results were produced under the current scope.
+
+    Results are only stale when the merge projection actually changes the
+    task shown to verifiers; unscoped tasks keep their original prompt, so
+    legacy unstamped results remain valid there. A scoped result without a
+    matching stamp may have been produced under the pre-scoping prompt
+    (which asked the verifier to confirm its own gate/status/merge), so it
+    must be re-run rather than trusted or silently edited.
+    """
+    if not verifier_scope_required(ctx):
+        return True
+    return (sub or {}).get("verifier_scope") == verifier_scope_id(ctx)
 
 
 def review_evidence_lines(preflight, base_sha, candidate_sha):

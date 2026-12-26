@@ -8,6 +8,7 @@ import sys
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import gui_backends, store
+from ..preflight import verifier_task
 
 def _pkg():
     return sys.modules[__package__]
@@ -378,7 +379,7 @@ def _run_gui_verify(
     strategy = spec["strategy"]
     mode = "background" if strategy == "gui-background" else "live"
     safe_role = _pkg()._safe_gui_token(role)
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
