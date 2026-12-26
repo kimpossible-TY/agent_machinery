@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from .catalog_schema import json_text
+from .catalog_schema import json_loads_bounded, json_text
 
 
 def parse_models(executor, output):
@@ -40,7 +40,7 @@ def collect():
             continue
         try:
             if executor == "codex":
-                cache = json.loads((Path.home() / ".codex/models_cache.json").read_text())
+                cache = json_loads_bounded((Path.home() / ".codex/models_cache.json").read_text(encoding="utf-8"))
                 record["source"] = "codex_model_cache"
                 record["source_updated_at"] = cache.get("fetched_at")
                 record["models"] = [
@@ -82,7 +82,7 @@ def main():
     try:
         result = collect()
         if args.catalog:
-            result["catalog_checks"] = check_catalog(json.loads(Path(args.catalog).read_text()), result)
+            result["catalog_checks"] = check_catalog(json_loads_bounded(Path(args.catalog).read_text(encoding="utf-8")), result)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         print(json.dumps({"status": "error", "reason_codes": ["invalid_inventory_input"]}))
         return 1

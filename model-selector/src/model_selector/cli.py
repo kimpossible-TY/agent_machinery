@@ -10,7 +10,7 @@ import time
 from . import floors
 from .catalog_schema import (
     ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier,
-    json_digest, json_text, math_retry_pool, paths_conflict,
+    json_digest, json_loads_bounded, json_text, math_retry_pool, paths_conflict,
     reject_symlink_loops_in_family, reject_symlink_path, safe_resolve_path,
     validate_catalog,
 )
@@ -133,7 +133,7 @@ def _usable_prices(snapshot, clock, tracked):
 
 def load(path):
     try:
-        value = json.loads(Path(path).read_text())
+        value = json_loads_bounded(Path(path).read_text(encoding="utf-8"))
     except (ValueError, OverflowError, RecursionError) as exc:
         raise InvalidInput("invalid_json_input") from exc
     if not isinstance(value, dict):
@@ -378,7 +378,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
             if old[0] != digest:
                 raise InvalidInput("task_id already assigned with different input; use a revised task_id")
             try:
-                result = json.loads(old[1])
+                result = json_loads_bounded(old[1])
             except (ValueError, OverflowError, RecursionError) as exc:
                 raise InvalidInput("stored_assignment_invalid") from exc
             if not valid_assignment(task["task_id"], digest, result):

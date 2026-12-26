@@ -181,6 +181,77 @@ def json_digest(value, **kwargs) -> str:
     return hashlib.sha256(canonical_json_bytes(value, **kwargs)).hexdigest()
 
 
+MAX_JSON_DEPTH = 100
+
+
+def check_json_depth(data, max_depth=MAX_JSON_DEPTH) -> None:
+    """Iteratively bound {} / [] nesting depth in raw JSON text.
+
+    Python 3.14+/3.15's C decoder can decode 12,000-deep containers
+    without RecursionError, so catching RecursionError from json.loads
+    is not a depth bound. This scan respects JSON strings/escapes and
+    runs before json.loads on every version.
+    """
+    if type(max_depth) is not int or max_depth < 1:
+        raise InvalidInput("invalid_json_depth_limit")
+    depth = 0
+    in_string = False
+    escaped = False
+    if isinstance(data, (bytes, bytearray)):
+        text = bytes(data)
+        for byte in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif byte == 0x5C:  # backslash
+                    escaped = True
+                elif byte == 0x22:  # "
+                    in_string = False
+                continue
+            if byte == 0x22:
+                in_string = True
+            elif byte in (0x7B, 0x5B):  # { [
+                depth += 1
+                if depth > max_depth:
+                    raise InvalidInput("json_too_deeply_nested")
+            elif byte in (0x7D, 0x5D):  # } ]
+                if depth:
+                    depth -= 1
+        return
+    if not isinstance(data, str):
+        raise TypeError("json depth scan requires str or bytes")
+    for ch in data:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise InvalidInput("json_too_deeply_nested")
+        elif ch in "}]":
+            if depth:
+                depth -= 1
+
+
+def json_loads_bounded(data, *, object_pairs_hook=None, parse_constant=None,
+                       max_depth=MAX_JSON_DEPTH):
+    """Single-owner depth-bounded JSON loader for model_selector."""
+    check_json_depth(data, max_depth=max_depth)
+    kwargs = {}
+    if object_pairs_hook is not None:
+        kwargs["object_pairs_hook"] = object_pairs_hook
+    if parse_constant is not None:
+        kwargs["parse_constant"] = parse_constant
+    return json.loads(data, **kwargs)
+
+
 def write_json_atomic(path: Path, payload: dict) -> None:
     write_bytes_atomic(path, (json_text(payload, indent=2) + "\n").encode("utf-8"))
 
@@ -199,10 +270,44 @@ def _reject_symlink_loop(path: Path) -> None:
             raise InvalidInput("symlink_loop_rejected") from None
 
 
+def _normalized_target(path: Path) -> Path:
+    """Lexically-normalized final target without following its last component.
+
+    os.path.realpath(path.parent) collapses a nonexistent ``missing/..``
+    segment (strict=False) the same way the filesystem will once the
+    missing directory is created, so ``d/missing/../link.json`` maps to
+    ``d/link.json`` for symlink/loop checks even though lstat/stat on the
+    raw path return ENOENT. The final name is appended unresolved so a
+    symlink final component is visible to lstat.
+    """
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        return safe_resolve_path(path)
+    return safe_resolve_path(path.parent) / path.name
+
+
+def _lstat_is_symlink(path: Path) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InvalidInput("symlink_loop_rejected") from None
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        raise
+
+
 def reject_symlink_path(path: Path, reason: str = "refusing_symlink_target") -> None:
     """Reject a symlink target or a circular symlink in its path/ancestors."""
     path = Path(path)
     _reject_symlink_loop(path)
+    # Nonexistent-intermediate + ".." bypass: check the normalized target
+    # (and its realpath) before any mkdir/fetch/write can make it reachable.
+    normalized = _normalized_target(path)
+    _reject_symlink_loop(normalized)
+    _reject_symlink_loop(safe_resolve_path(path))
+    if _lstat_is_symlink(normalized):
+        raise InvalidInput(reason)
     try:
         info = os.lstat(path)
     except OSError as exc:
@@ -220,9 +325,13 @@ def safe_resolve_path(path: Path) -> Path:
     path = Path(path)
     _reject_symlink_loop(path)
     try:
-        return Path(os.path.realpath(path))
+        resolved = Path(os.path.realpath(path))
     except (OSError, RuntimeError):
         raise InvalidInput("symlink_loop_rejected") from None
+    # realpath(strict=False) lexically collapses missing/../loop.json to
+    # loop.json without stat-ing the raw path, so re-check the result.
+    _reject_symlink_loop(resolved)
+    return resolved
 
 
 def write_bytes_atomic(path: Path, encoded: bytes) -> None:
@@ -230,6 +339,10 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
     reject_symlink_path(path, "refusing_symlink_target")
     reject_symlink_loops_in_family(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Creating a previously-missing intermediate (e.g. missing/) can make
+    # a ".." segment reachable for the first time; re-check before writing.
+    reject_symlink_path(path, "refusing_symlink_target")
+    reject_symlink_loops_in_family(path)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(tmp_fd, "wb") as handle:
@@ -264,6 +377,8 @@ def reject_symlink_loops_in_family(path: Path) -> None:
     """Reject circular symlinks on a path, its SQLite sidecars, or its lock."""
     for member in protected_path_family(path):
         _reject_symlink_loop(member)
+        _reject_symlink_loop(_normalized_target(member))
+        _reject_symlink_loop(safe_resolve_path(member))
 
 
 def _samefile(first: Path, second: Path) -> bool:

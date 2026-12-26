@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import core, routing
 from .catalog_schema import (
-    ESCAPED_STORAGE_PREFIX, reject_symlink_loops_in_family, safe_resolve_path,
+    ESCAPED_STORAGE_PREFIX, json_loads_bounded, reject_symlink_loops_in_family, safe_resolve_path,
 )
 
 
@@ -81,7 +81,7 @@ def review_queue(path, *, limit, fixtures=False, order="lower_mass"):
             if isinstance(task_id, str) and task_id.startswith(ESCAPED_STORAGE_PREFIX):
                 task_id = task_id[len(ESCAPED_STORAGE_PREFIX):]
             try:
-                item = _row(task_id, digest, json.loads(raw), fixtures)
+                item = _row(task_id, digest, json_loads_bounded(raw), fixtures)
             except (ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError):
                 counts["invalid"] += 1
                 continue

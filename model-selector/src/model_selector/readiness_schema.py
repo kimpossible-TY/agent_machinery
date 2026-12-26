@@ -1,6 +1,7 @@
 """Shared readiness validation and updates."""
 from collections.abc import Mapping
 from copy import deepcopy
+import errno
 import hashlib
 import fcntl
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 import stat
 
 from .catalog_schema import (
-    InvalidInput, canonical_json_bytes, is_valid_identifier,
+    InvalidInput, canonical_json_bytes, is_valid_identifier, json_loads_bounded,
     reject_symlink_loops_in_family, reject_symlink_path, write_json_atomic,
 )
 
@@ -37,7 +38,7 @@ def _bad_constant(_value):
 
 def _parse_json_strict(raw: bytes) -> dict:
     try:
-        data = json.loads(
+        data = json_loads_bounded(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_object,
             parse_constant=_bad_constant,
@@ -235,11 +236,21 @@ def update_readiness(
     _require_nonneg_int(current_now, "now")
 
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Creating a missing intermediate can make a ".." segment / circular
+    # .lock reachable; re-check normalized targets before opening the lock.
+    reject_symlink_path(path, "readiness_symlink_rejected")
+    reject_symlink_loops_in_family(path)
+    reject_symlink_path(lock_path, "readiness_lock_symlink_rejected")
 
     applied = True
     stale = False
     target_profile = None
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InvalidInput("symlink_loop_rejected") from None
+        raise
     try:
         deadline = time.monotonic() + 3
         while True:

@@ -3,7 +3,7 @@ import json
 import urllib.error
 import urllib.request
 
-from .catalog_schema import canonical_json_bytes, json_text
+from .catalog_schema import canonical_json_bytes, json_loads_bounded, json_text
 from .core import CLARIFICATION_QUESTIONS
 from .diagnostics import SPEC_GAP
 
@@ -50,7 +50,7 @@ def send_request(payload, key, timeout):
             if len(raw) > 1_000_000:
                 raise ValueError("decision response exceeds size limit")
             try:
-                return json.loads(raw)
+                return json_loads_bounded(raw)
             except (ValueError, OverflowError, RecursionError) as exc:
                 raise ValueError("decision_invalid_response") from exc
     except urllib.error.HTTPError as e:

@@ -51,6 +51,35 @@ def _json_text(value: object, *, indent=None, sort_keys: bool = False,
     return text
 
 
+MAX_JSON_DEPTH = 100
+
+
+def _json_loads_bounded(raw: bytes):
+    """Depth-bounded JSON parse mirroring catalog_schema (standalone runner)."""
+    text = raw.decode("utf-8")
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("json_too_deeply_nested")
+        elif ch in "}]" and depth:
+            depth -= 1
+    return json.loads(text)
+
+
 def canonical_json_bytes(value: object) -> bytes:
     """Serialize value with deterministic canonical JSON rules (allow_nan=False)."""
     return _json_text(value, sort_keys=True, allow_nan=False).encode("utf-8")
@@ -426,8 +455,8 @@ def verify_target_manifest(
     result["target_manifest_sha256"] = bytes_sha256(raw_manifest)
 
     try:
-        manifest_obj = json.loads(raw_manifest.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        manifest_obj = _json_loads_bounded(raw_manifest)
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         result["error"] = "manifest_invalid_json"
         return result
 
@@ -702,7 +731,7 @@ def load_and_verify_cases(
         cases_manifest_verified = True
 
     try:
-        cases_doc = json.loads(raw_cases_bytes.decode("utf-8"))
+        cases_doc = _json_loads_bounded(raw_cases_bytes)
     except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         raise CasesValidationError(
             "cases_invalid_json",
@@ -836,7 +865,7 @@ def load_and_verify_cases(
             continue
 
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = _json_loads_bounded(raw_bytes)
         except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
             src_report["error"] = "source_invalid_json"
             all_sources_ok = False

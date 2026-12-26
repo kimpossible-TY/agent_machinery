@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from .catalog_schema import is_valid_identifier, json_text
+from .catalog_schema import is_valid_identifier, json_loads_bounded, json_text
 from .core import InvalidInput, eligible, route, validate
 from .credentials import read_api_key
 from .decision import evaluate
@@ -201,7 +201,7 @@ def main(argv=None, *, provider=None, key_loader=None):
     parser.add_argument("--timeout-seconds", type=float, default=30)
     args = parser.parse_args(argv)
     try:
-        read = lambda path: json.loads(Path(path).read_bytes().decode("utf-8"))
+        read = lambda path: json_loads_bounded(Path(path).read_bytes().decode("utf-8"))
         result = build_selector_review(read(args.review), read(args.catalog), read(args.inventory),
             read(args.readiness), Path(args.body_file).read_bytes().decode("utf-8"), live=args.live,
             timeout_seconds=args.timeout_seconds, provider=provider, key_loader=key_loader)

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from .catalog_schema import is_valid_identifier, json_digest, json_text
+from .catalog_schema import is_valid_identifier, json_digest, json_loads_bounded, json_text
 from .core import InvalidInput, classify, route, strings, validate
 
 POLICY_VERSION = "revmux-review-1"
@@ -216,7 +216,7 @@ def main():
     parser.add_argument("--timeout-seconds", type=float, default=5)
     args = parser.parse_args()
     try:
-        read = lambda path: json.loads(Path(path).read_bytes().decode("utf-8"))
+        read = lambda path: json_loads_bounded(Path(path).read_bytes().decode("utf-8"))
         result = build_review(read(args.review), read(args.catalog), read(args.inventory),
                               read(args.decisions_file), Path(args.body_file).read_bytes().decode("utf-8"),
                               args.timeout_seconds)

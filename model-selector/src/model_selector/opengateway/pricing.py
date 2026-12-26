@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
-from ..catalog_schema import reject_symlink_loops_in_family, reject_symlink_path
+from ..catalog_schema import json_loads_bounded, reject_symlink_loops_in_family, reject_symlink_path
 
 OPENGATEWAY_MODELS_URL = "https://apis.opengateway.ai/v1/models"
 OPENGATEWAY_QUOTA_GROUP = "opengateway"
@@ -43,7 +43,8 @@ def effective_agent_cost(
     if not all(math.isfinite(x) and x >= 0.0 for x in (p_in, p_out, p_cr)):
         return None
     w_in, w_out, w_cr = weights
-    return w_in * p_in + w_out * p_out + w_cr * p_cr
+    total = w_in * p_in + w_out * p_out + w_cr * p_cr
+    return total if math.isfinite(total) else None
 
 
 def _parse_iso_epoch(raw: str | None) -> int | None:
@@ -187,7 +188,7 @@ def load_pricing_cache(path: Path) -> dict | None:
     if len(raw) > MAX_CACHE_BYTES:
         return None
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = json_loads_bounded(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) and parsed.get("schema_version") == 1 else None
@@ -205,7 +206,7 @@ def fetch_opengateway_pricing(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         raw = resp.read(MAX_CACHE_BYTES * 4)
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        payload = json_loads_bounded(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
         raise ValueError("invalid_opengateway_models_payload") from exc
     return parse_models_api_payload(payload, fetched_at=current_now, ttl_sec=ttl_sec, source_url=url)

@@ -1575,6 +1575,115 @@ class JsonBoundaryHardeningTests(unittest.TestCase):
         self.assertEqual(json.loads(text)["status"], "error")
 
 
+class JsonDepthAndSymlinkDotDotRegressionTests(unittest.TestCase):
+    """Depth cap is version-independent (200 < Python 3.12 recursion limit
+    but above MAX_JSON_DEPTH) and missing/../ must not bypass symlink checks."""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _write(self, name, raw):
+        path = self.root / name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path
+
+    def test_depth_200_rejected_by_cli_decision_readiness_and_pricing(self):
+        from model_selector import decision
+        from model_selector.catalog_schema import check_json_depth
+        from model_selector.opengateway.pricing import fetch_opengateway_pricing, load_pricing_cache
+        from model_selector.readiness_schema import _parse_json_strict
+        deep_obj = self._write("deep200.json", b'{"x":' * 200 + b"0" + b"}" * 200)
+        deep_arr = self._write("deeparr.json", b'{"x":' + b"[" * 200 + b"0" + b"]" * 200 + b"}")
+        for path in (deep_obj, deep_arr):
+            with self.assertRaises(core.InvalidInput):
+                cli.load(path)
+            with self.assertRaises(core.InvalidInput):
+                _parse_json_strict(path.read_bytes())
+        # Braces/brackets inside strings do not count toward depth.
+        shallow = self._write("shallow.json", b'{"x": "[[[ {{{", "y": [1, {"z": 2}]}')
+        self.assertEqual(cli.load(shallow)["y"][1], {"z": 2})
+        with self.assertRaises(core.InvalidInput):
+            check_json_depth(b'{"x":' * 200 + b"0" + b"}" * 200)
+        pricing_cache = self._write(
+            "pricing-deep.json",
+            b'{"schema_version":1,"models":{"x":' + b"[" * 200 + b"0" + b"]" * 200 + b"}}")
+        self.assertIsNone(load_pricing_cache(pricing_cache))
+
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _size):
+                return deep_obj.read_bytes()
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Response()
+
+        with patch("model_selector.decision.urllib.request.build_opener", return_value=_Opener()):
+            with self.assertRaises(ValueError):
+                decision.send_request({"input": "x"}, "k", timeout=1)
+        with patch("model_selector.opengateway.pricing.urllib.request.urlopen", return_value=_Response()):
+            with self.assertRaises(ValueError):
+                fetch_opengateway_pricing(now=1)
+
+    def test_live_validation_bounded_loader_rejects_depth_200(self):
+        import importlib.util
+        tool = Path(__file__).resolve().parents[1] / "tools/live_validation_v2.py"
+        spec = importlib.util.spec_from_file_location("live_validation_v2_regression", tool)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaises(ValueError):
+            module._json_loads_bounded(b'{"x":' + b"[" * 200 + b"0" + b"]" * 200 + b"}")
+        self.assertEqual(module._json_loads_bounded(b'{"x": "[[["}'), {"x": "[[["})
+
+    def test_effective_cost_weighted_sum_overflow_is_rejected(self):
+        from model_selector.opengateway.pricing import effective_agent_cost
+        entry = {"prompt_per_1m": 1e308, "completion_per_1m": 0.0, "cache_read_per_1m": 1e308}
+        self.assertIsNone(effective_agent_cost(entry))
+        snapshot = {"schema_version": 1, "fetched_at": 1000, "ttl_sec": 900, "models": {"m": entry}}
+        self.assertFalse(is_cache_fresh(snapshot, 1000, {"m"}))
+
+    def test_missing_dotdot_symlink_loop_and_link_are_rejected_before_write(self):
+        from model_selector.catalog_schema import (
+            InvalidInput, paths_conflict, safe_resolve_path, write_bytes_atomic,
+        )
+        from model_selector.opengateway.pricing import load_or_refresh_pricing
+        d = self.root / "d"
+        d.mkdir()
+        (d / "target.json").write_text("original", encoding="utf-8")
+        os.symlink("target.json", d / "link.json")
+        os.symlink("loop.json", d / "loop.json")
+        with self.assertRaises(InvalidInput):
+            safe_resolve_path(d / "missing/../loop.json")
+        with self.assertRaises(InvalidInput):
+            paths_conflict(d / "missing/../loop.json", [])
+        with self.assertRaises(InvalidInput):
+            write_bytes_atomic(d / "missing1/../link.json", b"overwritten")
+        self.assertFalse((d / "missing1").exists())
+        self.assertTrue((d / "link.json").is_symlink())
+        self.assertEqual((d / "target.json").read_text(encoding="utf-8"), "original")
+        # Pricing must fail before any fetch when the normalized cache is a symlink.
+        os.symlink("target.json", d / "plink.json")
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            with self.assertRaises(InvalidInput):
+                load_or_refresh_pricing(d / "missing2/../plink.json", force_refresh=True)
+            fetch.assert_not_called()
+        self.assertFalse((d / "missing2").exists())
+        # Readiness: circular .lock behind missing/../ fails closed before mkdir.
+        os.symlink("rd.json.lock", d / "rd.json.lock")
+        with self.assertRaises(InvalidInput):
+            update_readiness(d / "missing3/../rd.json", event="quota_429",
+                             quota_group="g", blocked_until=9999999999)
+        self.assertFalse((d / "missing3").exists())
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))
