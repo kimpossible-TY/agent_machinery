@@ -1,5 +1,7 @@
+from contextlib import redirect_stdout
 import importlib.machinery
 import importlib.util
+import io
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -87,6 +89,9 @@ class GateTest(unittest.TestCase):
         with patch.object(gate, "api", return_value=[row]) as api:
             gate.publish(68, "a"*40, "success", "ok")
             self.assertEqual(api.call_count, 1)
-        with patch.object(gate, "api", side_effect=[[dict(row,state="pending"),row],row]) as api:
+        with redirect_stdout(io.StringIO()) as output, patch.object(
+            gate, "api", side_effect=[[dict(row,state="pending"),row],row],
+        ) as api:
             gate.publish(68, "a"*40, "success", "ok")
             self.assertEqual(api.call_count, 2)
+            self.assertIn("Publishing PR 68", output.getvalue())
