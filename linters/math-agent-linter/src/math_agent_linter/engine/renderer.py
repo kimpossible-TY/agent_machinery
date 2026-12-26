@@ -2302,8 +2302,14 @@ def _classify_compiled_dependency(
     repo_resolved: Path,
     package_roots: Sequence[tuple[str, Path]],
     strict: bool,
-) -> str | None:
-    """Map a Typst --deps path to a verified project-relative or package-relative key."""
+) -> list[tuple[str, str | None]]:
+    """Map a Typst --deps path to verified project-relative or package-relative key(s).
+
+    Each item is `(key, fixed_value)`. When `fixed_value` is `None`, the caller hashes `dep`'s
+    contents. For intra-repo symlinks, returns BOTH the canonical target file entry and an
+    explicit `symlink-><target>` binding on the logical path so later symlink retargeting is
+    caught even if the previous target file's bytes remain unchanged.
+    """
     try:
         rel = dep.relative_to(fork_resolved)
     except ValueError:
@@ -2317,15 +2323,18 @@ def _classify_compiled_dependency(
                 raise RenderError(f"Compiled dependency is unreadable: {rel.as_posix()}") from exc
             if not orig_resolved.is_relative_to(repo_resolved):
                 raise RenderError(f"Compiled dependency escapes project root via symlink: {rel.as_posix()}")
-            return orig_resolved.relative_to(repo_resolved).as_posix()
-        return rel.as_posix()
+            canon_rel = orig_resolved.relative_to(repo_resolved).as_posix()
+            if orig.is_symlink() or canon_rel != rel.as_posix():
+                return [(canon_rel, None), (rel.as_posix(), f"symlink->{canon_rel}")]
+            return [(canon_rel, None)]
+        return [(rel.as_posix(), None)]
 
     try:
         rel_repo = dep.relative_to(repo_resolved)
     except ValueError:
         rel_repo = None
     if rel_repo is not None:
-        return rel_repo.as_posix()
+        return [(rel_repo.as_posix(), None)]
 
     for prefix, pkg_root in package_roots:
         try:
@@ -2333,11 +2342,11 @@ def _classify_compiled_dependency(
         except ValueError:
             continue
         if len(rel_pkg.parts) >= 4 and ".." not in rel_pkg.parts:
-            return f"{prefix}/{rel_pkg.as_posix()}"
+            return [(f"{prefix}/{rel_pkg.as_posix()}", None)]
 
     if strict:
         raise RenderError(f"Compiled dependency escapes project root: {dep}")
-    return None
+    return []
 
 
 def _publish_pdf_atomic(staged_pdf: Path, dest_pdf: Path) -> None:
@@ -2484,10 +2493,11 @@ def _mark_target_includes(
     mounted: Path,
     *,
     original_hashes: dict[Path, str] | None = None,
-) -> str:
+) -> tuple[str, list[tuple[Path, str]]]:
     """Mark the candidate's literal markup include without changing its source bytes."""
     marker = "math-excerpt-" + uuid4().hex
     include_line = re.compile(r'^([ \t]*)#include[ \t]+"([^"\r\n]+)"([ \t]*(?://[^\r\n]*)?\r?)$', re.M)
+    marked_sites: list[tuple[Path, str]] = []
 
     for path in fork.rglob("*"):
         if path == mounted or path.suffix.lower() != ".typ" or not path.is_file():
@@ -2536,6 +2546,7 @@ def _mark_target_includes(
                                 m.end(),
                                 f'{indent}#({start} + (include "{name}") + place.flush() + {end}){suffix}',
                             ))
+                            marked_sites.append((path, name))
                         i = m.end()
                         line_start = False
                         continue
@@ -2555,7 +2566,7 @@ def _mark_target_includes(
             # Replace only the fork copy. A copied source can retain read-only permissions.
             path.unlink()
             path.write_bytes(marked.encode("utf-8", errors="surrogateescape"))
-    return marker
+    return marker, marked_sites
 
 
 def _verify_single_rendered_inclusion(
@@ -2563,21 +2574,88 @@ def _verify_single_rendered_inclusion(
     fork: Path,
     mounted: Path,
     marker: str,
+    marked_sites: Sequence[tuple[Path, str]],
     *,
     themes_inputs: Sequence[Mapping[str, str] | None],
     font_paths: Sequence[str | Path],
     typst_bin: str,
     timestamp: int | None,
+    work_root: Path,
 ) -> None:
-    """Confirm the mounted target is rendered exactly once and only inside the marked excerpt."""
+    """Confirm the mounted target is read and rendered ONLY via the single marked excerpt include.
+
+    1. Clone `mounted` under a unique sibling name with head & tail probes, and redirect ONLY
+       the marked literal include site(s) to that clone.
+    2. Compile with `--deps - --deps-format json`: if `mounted` still appears in Typst's inputs
+       (via any partial slice `.children.first()`, `read()`, `eval()`, `#box[...]`, etc.), fail
+       closed immediately.
+    3. Query `<start>`, `<head>`, `<tail>`, `<end>` markers: require exact 4-marker sequence with
+       monotonic pages so even duplicated wrapper includes or loops fail closed.
+    """
+    if not marked_sites:
+        raise RenderError(
+            "Compiled entry did not include the target exactly once as a rendered literal markup include."
+        )
     original_bytes = mounted.read_bytes()
-    probe = f"\n#context [#metadata(here().page()) <{marker}-body>]\n".encode("utf-8")
-    mounted.unlink()
-    mounted.write_bytes(original_bytes + probe)
-    expected_labels = [f"<{marker}-start>", f"<{marker}-body>", f"<{marker}-end>"]
-    selector = f"selector(<{marker}-start>).or(<{marker}-end>).or(<{marker}-body>)"
+    head_probe = f"#context [#metadata(here().page()) <{marker}-head>]\n".encode("utf-8")
+    tail_probe = f"\n#context [#metadata(here().page()) <{marker}-tail>]\n".encode("utf-8")
+    if original_bytes.startswith(b"\xef\xbb\xbf"):
+        clone_bytes = b"\xef\xbb\xbf" + head_probe + original_bytes[3:] + tail_probe
+    else:
+        clone_bytes = head_probe + original_bytes + tail_probe
+
+    clone_path = mounted.with_name(f".__math_linter_single_{marker}.typ")
+    clone_path.write_bytes(clone_bytes)
+    clone_resolved = clone_path.resolve()
+    mounted_resolved = mounted.resolve()
+    fork_resolved = fork.resolve()
+
+    saved_includers: dict[Path, bytes] = {}
     try:
-        for sys_inputs in themes_inputs:
+        for includer_path, raw_name in marked_sites:
+            if includer_path not in saved_includers:
+                saved_includers[includer_path] = includer_path.read_bytes()
+            text = includer_path.read_bytes().decode("utf-8", errors="surrogateescape")
+            if raw_name.startswith("/"):
+                clone_ref = "/" + clone_path.relative_to(fork_resolved).as_posix()
+            else:
+                clone_ref = os.path.relpath(clone_path, includer_path.parent).replace(os.sep, "/")
+            old_frag = f'<{marker}-start>]) + (include "{raw_name}") + place.flush()'
+            new_frag = f'<{marker}-start>]) + (include "{clone_ref}") + place.flush()'
+            updated = text.replace(old_frag, new_frag)
+            includer_path.unlink()
+            includer_path.write_bytes(updated.encode("utf-8", errors="surrogateescape"))
+
+        expected_labels = [
+            f"<{marker}-start>",
+            f"<{marker}-head>",
+            f"<{marker}-tail>",
+            f"<{marker}-end>",
+        ]
+        selector = (
+            f"selector(<{marker}-start>)"
+            f".or(<{marker}-head>)"
+            f".or(<{marker}-tail>)"
+            f".or(<{marker}-end>)"
+        )
+        for idx, sys_inputs in enumerate(themes_inputs):
+            probe_deps: list[Path] = []
+            compile_typst_to_pdf(
+                entry,
+                work_root / f"verify_single_{idx}.pdf",
+                repo_root=fork,
+                font_paths=font_paths,
+                sys_inputs=sys_inputs,
+                typst_bin=typst_bin,
+                required_input=clone_path,
+                creation_timestamp=timestamp,
+                dependencies_out=probe_deps,
+            )
+            if clone_resolved not in probe_deps or mounted_resolved in probe_deps:
+                raise RenderError(
+                    "Compiled entry rendered the target outside or beyond the single verified excerpt include."
+                )
+
             cmd = [
                 typst_bin,
                 "query",
@@ -2592,17 +2670,25 @@ def _verify_single_rendered_inclusion(
                 raise RenderError("Cannot verify single inclusion of the candidate across all Typst forms.") from exc
             if (
                 not isinstance(items, list)
-                or len(items) != 3
+                or len(items) != 4
                 or [item.get("label") if isinstance(item, dict) else None for item in items] != expected_labels
                 or any(type(item.get("value")) is not int for item in items)
-                or not (items[0]["value"] <= items[1]["value"] <= items[2]["value"])
+                or not (items[0]["value"] <= items[1]["value"] <= items[2]["value"] <= items[3]["value"])
             ):
                 raise RenderError(
                     "Compiled entry rendered the target outside or beyond the single verified excerpt include."
                 )
     finally:
-        mounted.unlink()
-        mounted.write_bytes(original_bytes)
+        for includer_path, orig in saved_includers.items():
+            try:
+                includer_path.unlink(missing_ok=True)
+                includer_path.write_bytes(orig)
+            except OSError:
+                pass
+        try:
+            clone_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _verified_page_range(
@@ -2777,8 +2863,9 @@ def render_section_excerpt(
 
                 original_hashes: dict[Path, str] = {}
                 marker = None
+                marked_sites: list[tuple[Path, str]] = []
                 if cover_file and mounted_target != compile_entry:
-                    marker = _mark_target_includes(
+                    marker, marked_sites = _mark_target_includes(
                         fork_root, mounted_target, original_hashes=original_hashes
                     )
                 prefix = "section" if is_section_mode else "book"
@@ -2809,19 +2896,26 @@ def render_section_excerpt(
                         for dep in deps:
                             if dep == mounted_resolved:
                                 continue
-                            rel = _classify_compiled_dependency(
+                            entries = _classify_compiled_dependency(
                                 dep,
                                 fork_resolved=fork_resolved,
                                 repo_resolved=repo,
                                 package_roots=package_roots,
                                 strict=cover_file,
                             )
-                            if rel is None:
+                            if not entries:
                                 continue
-                            if dep in original_hashes:
-                                theme_deps[rel] = original_hashes[dep]
-                            else:
-                                theme_deps[rel] = hashlib.sha256(dep.read_bytes()).hexdigest()
+                            content_sha = (
+                                original_hashes[dep]
+                                if dep in original_hashes
+                                else hashlib.sha256(dep.read_bytes()).hexdigest()
+                            )
+                            for rel_key, fixed_val in entries:
+                                val = content_sha if fixed_val is None else fixed_val
+                                prev = theme_deps.get(rel_key)
+                                if prev is not None and prev != val:
+                                    raise RenderError(f"Conflicting compiled dependency entry: {rel_key}")
+                                theme_deps[rel_key] = val
                     if cover_file:
                         sp, ep, tp = _verified_page_range(
                             compile_entry, fork_root, marker, full_pdf, sys_inputs=sys_inputs,
@@ -2921,10 +3015,12 @@ def render_section_excerpt(
                         fork_root,
                         mounted_target,
                         marker,
+                        marked_sites,
                         themes_inputs=compiled_theme_inputs,
                         font_paths=font_paths,
                         typst_bin=typst_bin,
                         timestamp=timestamp,
+                        work_root=work_root,
                     )
 
                 for staged_pdf, dest_pdf in staged_outputs:

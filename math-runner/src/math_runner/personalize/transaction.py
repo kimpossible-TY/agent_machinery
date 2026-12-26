@@ -17,7 +17,7 @@ from threading import Event, Thread
 import time
 
 from .. import gate, store
-from .._publish import open_directory
+from .._publish import PostPublishSyncError, open_directory
 from .._storage import decode, digest, read, require
 from ..typst_scope import infer_repo_root, resolve_scope
 from . import bundle, render, scope_args, source, storage
@@ -357,8 +357,15 @@ def _restore(info, paths):
     require(staged_identity is None or unpublished, "Unexpected staged manuscript")
     withdrawn = work / "withdrawn.typ"
     initial = paths.identity(target)
+    withdraw_sync_failed = False
     if initial == identity and not unpublished:
-        paths.move(target, withdrawn)
+        try:
+            paths.move(target, withdrawn)
+        except PostPublishSyncError:
+            # Rename already exposed withdrawn; continue restoring original so target is never left empty.
+            if paths.identity(target) is not None or paths.identity(withdrawn) != identity:
+                return "conflict"
+            withdraw_sync_failed = True
     elif initial is not None:
         current, _, mode = paths.snapshot(target)
         if (current, mode) != (b["base"], b["mode"]) or paths.identity(work / "displaced.typ") is not None:
@@ -384,6 +391,10 @@ def _restore(info, paths):
 
     # A writer with the withdrawn inode open may save after validation.
     result = _original(paths, b, legacy="workspace" not in record)
+    if withdraw_sync_failed and b["base"] == source.MISSING and result != "conflict":
+        os.fsync(paths.fds[target.parent])
+        if paths.fds[work] != paths.fds[target.parent]:
+            os.fsync(paths.fds[work])
     if paths.identity(withdrawn) is not None and not _matches_publication(paths, withdrawn, record):
         return "conflict"
     if unpublished and result != "conflict":

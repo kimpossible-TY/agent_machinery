@@ -133,8 +133,32 @@ def verify_book_dependencies(binding, project, expected_deps):
         and all(isinstance(k, str) and isinstance(v, str) for k, v in expected_deps.items()),
         "Book entry or dependency manifest changed",
     )
-    root = Path(binding["repo"])
+    root = Path(binding["repo"]).resolve()
     for rel, expected_sha in expected_deps.items():
+        if expected_sha.startswith("symlink->"):
+            target_rel = expected_sha[len("symlink->"):]
+            require(
+                target_rel in expected_deps and not expected_deps[target_rel].startswith("symlink->"),
+                f"Invalid symlink dependency binding: {rel}",
+            )
+            rel_path = Path(rel)
+            require(
+                not rel_path.is_absolute() and bool(rel_path.parts) and ".." not in rel_path.parts,
+                f"Invalid symlink dependency path: {rel}",
+            )
+            orig = root / rel_path
+            try:
+                resolved = orig.resolve(strict=True)
+                expected_target = (root / target_rel).resolve(strict=True)
+            except OSError as exc:
+                raise ValueError(f"Book dependency changed: {rel}") from exc
+            require(
+                (orig.is_symlink() or resolved != orig)
+                and resolved.is_relative_to(root)
+                and resolved == expected_target,
+                f"Book dependency changed: {rel}",
+            )
+            continue
         require(
             digest(_read_dependency(root, rel)) == expected_sha,
             f"Book dependency changed: {rel}",

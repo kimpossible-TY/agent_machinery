@@ -285,6 +285,26 @@ class PublicationRace(unittest.TestCase):
         with self.assertRaises(ValueError):
             cli.build_arg_parser().parse_args(["--state-d", "/tmp", "study", "design"])
 
+        # study.experiment live mode opens output BEFORE reserving budget in ledger.
+        from math_runner.study import experiment
+        with TemporaryDirectory() as tmp:
+            troot = Path(tmp).resolve()
+            f1, f2 = troot / "a.typ", troot / "b.typ"
+            f1.write_text("= A\n\nText A.\n")
+            f2.write_text("= B\n\nText B.\n")
+            ledger = troot / "ledger.json"
+            missing_out = troot / "missing-parent" / "out.json"
+            fake_report = {"request_sha256": "req-sha", "packets": [], "call_count": 0, "model": "m", "protocol": "p"}
+            with patch.object(experiment, "prepare", return_value=(dict(fake_report), [])):
+                with self.assertRaises(FileNotFoundError):
+                    experiment.evaluate(SimpleNamespace(
+                        study_command="compare", files=[f1, f2], bundle=None, seed=1, repeats=1,
+                        show_input=False, decision_file=None, live=True,
+                        expect_request_sha256="req-sha", ledger=ledger,
+                        max_calls=10, cost_per_call_usd=None, max_cost_usd=None, output=missing_out,
+                    ))
+            self.assertFalse(ledger.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

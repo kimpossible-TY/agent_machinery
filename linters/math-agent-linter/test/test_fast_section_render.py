@@ -593,7 +593,7 @@ def test_renderer_edge_cases_quotes_nonliteral_verify_input_packages_symlinks_an
             include_page_images=False,
         )
 
-    # (4b) Intra-repo symlink is canonicalized to its real target inside repo_root (compatible with O_NOFOLLOW).
+    # (4b) Intra-repo symlink records BOTH its real target hash and its symlink->target binding.
     (repo / "leak.typ").unlink()
     (repo / "style_real.typ").write_text("#let sty = [STY-OK]\n", encoding="utf-8")
     (repo / "style_alias.typ").symlink_to(repo / "style_real.typ")
@@ -613,7 +613,24 @@ def test_renderer_edge_cases_quotes_nonliteral_verify_input_packages_symlinks_an
     ) as art:
         assert art.compiled_inputs is not None
         assert "style_real.typ" in art.compiled_inputs
-        assert "style_alias.typ" not in art.compiled_inputs
+        assert art.compiled_inputs.get("style_alias.typ") == "symlink->style_real.typ"
+
+    # (4c) Partial re-rendering of candidate (e.g. .children.first() duplicating only heading) must fail closed.
+    (repo / "main.typ").write_text(
+        '#include "chapter.typ"\n#pagebreak()\n#(include "chapter.typ").children.first()\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+        render_section_excerpt(
+            target,
+            repo,
+            output_pdf=tmp_path / "partial_dup.pdf",
+            theme="light",
+            compile_mode="book",
+            verify_input=True,
+            verify_single_include=True,
+            include_page_images=False,
+        )
 
     # (6) document-check --compile-mode book --verify-input --dry-run must fail closed (exit 2).
     (repo / "main.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")

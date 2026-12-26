@@ -1625,6 +1625,60 @@ class Proofing(Example):
         self.assertIn("--verify-single-include", seen_argv[0])
         self.assertNotIn("--verify-single-include", seen_argv[1])
 
+        # 4. Intra-repo symlink retargeting is caught by verify_book_dependencies even when original target is unchanged.
+        style_a = self.repo / "style_a.typ"
+        style_b = self.repo / "style_b.typ"
+        style_alias = self.repo / "style_alias.typ"
+        style_a.write_text("#let sty = [A]\n")
+        style_b.write_text("#let sty = [B]\n")
+        style_alias.symlink_to(style_a)
+        symlink_deps = {
+            "main.typ": main_sha,
+            "style_a.typ": digest(style_a.read_bytes()),
+            "style_alias.typ": "symlink->style_a.typ",
+        }
+        bundle.verify_book_dependencies({"repo": str(self.repo), "target": str(self.target)}, True, symlink_deps)
+        style_alias.unlink()
+        style_alias.symlink_to(style_b)
+        with self.assertRaisesRegex(ValueError, "Book dependency changed: style_alias.typ"):
+            bundle.verify_book_dependencies({"repo": str(self.repo), "target": str(self.target)}, True, symlink_deps)
+
+        # 5. PostPublishSyncError on withdraw rename during rollback still restores original target (never leaves target empty).
+        from math_runner._publish import PostPublishSyncError
+        self.target.write_bytes(self.orig)
+        (self.repo / "main.typ").unlink()
+        with patch.object(render, "compile_pair", side_effect=synthetic_preview), \
+             patch.object(gate, "run_gate", side_effect=RuntimeError("forced gate failure")):
+            rb_state = self.path.parent
+            planned_rb = bundle.create(self.config, self.target, None, self.repo, SCOPE, SPEC, [], False, rb_state / "rb-plan")
+            form_rb = decode(read(rb_state / "rb-plan" / "review-template.json"))
+            for check in form_rb["checks"].values():
+                check.update(note="Rollback fixture", results=dict.fromkeys(bundle.CHECKS, True))
+            rb_review = rb_state / "rb-review.json"
+            rb_review.write_bytes(_bytes(form_rb))
+            rb_dec_path = rb_state / "rb-decision.json"
+            dec_rb = bundle.decide(self.config, rb_state / "rb-plan", planned_rb["plan_sha256"], rb_review, "bridge", "ok", rb_dec_path)
+
+            orig_move = transaction.PublicationPaths.move
+            injected = {"done": False}
+
+            def fail_fsync_on_withdraw(p_self, src, dest):
+                orig_move(p_self, src, dest)
+                if dest.name == "withdrawn.typ" and not injected["done"]:
+                    injected["done"] = True
+                    raise PostPublishSyncError("simulated post-withdraw dir fsync failure")
+
+            with patch.object(transaction.PublicationPaths, "move", fail_fsync_on_withdraw), self.connect() as conn:
+                self.sc = SCOPE
+                self.decision = rb_dec_path
+                self.pin = dec_rb["decision_sha256"]
+                run = self.start(conn, name="withdraw-fsync-rollback")
+                self.assertEqual(run["state"], "BLOCKED")
+                self.assertTrue(injected["done"])
+                loaded = store.load_run(conn, run["run_id"])
+                self.assertEqual(loaded["context"]["personalization"]["rollback"], "restored")
+                self.assertEqual(read(self.target), self.orig)
+
 
 class PDFGeometry(unittest.TestCase):
     """Layout evidence never supplies a reader label."""
