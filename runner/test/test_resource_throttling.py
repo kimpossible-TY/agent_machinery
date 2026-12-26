@@ -139,7 +139,7 @@ class ResourceThrottlingConfigTests(IsolatedRunnerTestCase):
             for k, v in os.environ.items()
             if k not in ("OMB_MAX_CONCURRENT_RUNS", "OMB_MAX_PARALLEL_VERIFIERS", "OMB_SUBPROCESS_NICE")
         }
-        with patch.dict(os.environ, clean_env, clear=True):
+        with patch.dict(os.environ, {**clean_env, "OMB_IGNORE_HOST_ENV": "1"}, clear=True):
             cfg = RunnerConfig.from_env(state_dir=self.root / "state")
             self.assertEqual(cfg.max_concurrent_runs, 1)
             self.assertEqual(cfg.max_parallel_verifiers, 1)
@@ -208,6 +208,152 @@ class ResourceThrottlingConfigTests(IsolatedRunnerTestCase):
 
 
 class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
+    def test_custom_vm_root_controls_admission_even_with_private_state(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        no_persisted = self.root / "no-machinery-root"
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
+            self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
+            del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
+            # Installed autostop watches the home-default machinery state,
+            # never an alternate/test checkout's runner/state.
+            import pwd as _pwd
+            expected = Path(_pwd.getpwuid(os.getuid()).pw_dir) / "Developer/agent_machinery/runner/state"
+            self.assertEqual(state_machine._vm_state_dir(cfg), expected)
+
+    def test_vm_state_dir_gated_and_unmapped_uid_safe(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        no_persisted = self.root / "no-machinery-root"
+        boot_only = lambda self: str(self).endswith("boot_id")  # noqa: E731
+        with patch.object(Path, "is_file", boot_only), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, {}, clear=True):
+            # Ordinary Linux host (no autostop installed, no env): no escape.
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine.pwd, "getpwuid", side_effect=KeyError("unmapped")):
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+
+    def test_persisted_machinery_root_file_controls_vm_fence(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        persisted = self.root / "machinery-root"
+        persisted.write_text(f"{self.root}/custom-root\n")
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted):
+            self.assertEqual(state_machine._vm_state_dir(cfg),
+                             self.root / "custom-root" / "runner/state")
+            persisted.write_text("relative/path\n")
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        # Symlinked persisted file must be refused (never silently fall back).
+        sym_persisted = self.root / "machinery-root-link"
+        persisted.write_text(f"{self.root}/custom-root\n")
+        sym_persisted.symlink_to(persisted)
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", sym_persisted):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        # Non-regular persisted roots (directory/FIFO) and unreadable
+        # persisted files must fail closed, never silently fall back to
+        # the home-default fence detached from vm-idle-autostop.
+        dir_persisted = self.root / "machinery-root-dir"
+        dir_persisted.mkdir()
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", dir_persisted):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        if hasattr(os, "mkfifo"):
+            fifo_persisted = self.root / "machinery-root-fifo"
+            os.mkfifo(fifo_persisted)
+            with patch.object(Path, "is_file", return_value=True), \
+                    patch.dict(os.environ, {}, clear=True), \
+                    patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", fifo_persisted):
+                with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                    state_machine._vm_state_dir(cfg)
+        persisted.write_text(f"{self.root}/custom-root\n")
+        _real_open = os.open
+        def _denied_open(path, flags, *a, **kw):
+            if Path(path) == persisted:
+                raise PermissionError("denied")
+            return _real_open(path, flags, *a, **kw)
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted), \
+                patch.object(state_machine.os, "open", side_effect=_denied_open):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        # IsolatedRunnerTestCase shields _vm_state_dir from host /etc/omb-runner/machinery-root
+        # and /usr/local/sbin/omb-idle-autostop by default.
+        self.assertIsNone(state_machine._vm_state_dir(cfg))
+        # A stale persisted file without the installed autostop binary must
+        # not escape the ordinary-host gate.
+        persisted.write_text(f"{self.root}/stale-root\n")
+        only_boot_and_persisted = lambda p: str(p) in (
+            "/proc/sys/kernel/random/boot_id", str(persisted))  # noqa: E731
+        with patch.object(Path, "is_file", only_boot_and_persisted), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted):
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+
+    def test_setup_timers_propagate_and_persist_machinery_root(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "setup-agent-vm.sh").read_text(
+            encoding="utf-8")
+        self.assertIn('getent passwd "${USER}"', script)
+        self.assertIn("Environment=OMB_REMOTE_MACHINERY_ROOT=${machinery_root}", script)
+        self.assertIn("/etc/omb-runner/machinery-root", script)
+        self.assertIn("--state-dir ${machinery_root}/runner/state", script)
+
+    def test_locks_dir_helper_is_single_shared_owner(self):
+        from omb_runner import cli_runner as _cli_runner
+        from omb_runner.state_locks import ensure_locks_dir
+        self.assertIs(state_machine.ensure_locks_dir, ensure_locks_dir)
+        self.assertIs(_cli_runner.ensure_locks_dir, ensure_locks_dir)
+        # The quota-queue path goes through the same helper: a symlinked
+        # locks dir is refused before any lock file is created inside it.
+        target = self.root / "elsewhere2"
+        target.mkdir()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "locks").symlink_to(target, target_is_directory=True)
+        from dataclasses import replace
+        cfg = RunnerConfig(state_dir=self.state_dir)
+        quota_cfg = replace(cfg, serialized_quota_groups=("g1",))
+        with self.assertRaises(OSError):
+            with _cli_runner._quota_group_queue_lock(quota_cfg, "g1"):
+                self.fail("entered quota lock on symlinked locks dir")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_ensure_locks_dir_refuses_symlink_without_creating_inside(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "locks").symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            state_machine._ensure_locks_dir(self.state_dir)
+        self.assertFalse((target / "admission.lock").exists())
+
+    def test_publisher_and_custom_state_share_vm_shutdown_fence(self):
+        vm = self.state_dir / "vm"
+        with patch.object(state_machine, "_vm_state_dir", return_value=vm):
+            for state in (vm / "github-merge-gate", self.state_dir / "other"):
+                with state_machine._run_admission(RunnerConfig(state_dir=state)):
+                    with (vm / "locks/admission.lock").open("r+b") as service:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (vm / "locks/admission.lock").open("r+b") as service:
+                fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                service.write(b"boot\n")
+            with (patch.object(Path, "is_file", return_value=True),
+                  patch.object(Path, "read_bytes", return_value=b"boot\n"),
+                  self.assertRaisesRegex(state_machine.RunnerError, "vm_shutdown_pending"),
+                  state_machine._run_admission(RunnerConfig(state_dir=vm / "github-merge-gate"))):
+                self.fail("admitted during shutdown")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -399,6 +545,7 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
 
             # Also refuse symlink locks directory itself.
             (locks_dir / "run-slot-0.lock").unlink()
+            (locks_dir / "admission.lock").unlink()
             locks_dir.rmdir()
             decoy_dir = self.root / "decoy-dir"
             decoy_dir.mkdir()
@@ -742,14 +889,17 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-10",
             db_path=self.root / "state-10" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
         )
         self.assertEqual(cfg_nice.subprocess_nice, 10)
         captured_argvs: list[list[str]] = []
         real_popen = cli_runner.subprocess.Popen
 
         def spy_popen(argv, *args, **kwargs):
-            captured_argvs.append(list(argv))
-            self.assertTrue(kwargs.get("start_new_session"))
+            # A slow launch may also spawn ps to sample the process group's RSS.
+            if mock_codex in argv:
+                captured_argvs.append(list(argv))
+                self.assertTrue(kwargs.get("start_new_session"))
             return real_popen(argv, *args, **kwargs)
 
         with patch.object(cli_runner.subprocess, "Popen", side_effect=spy_popen):
@@ -764,6 +914,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-0",
             db_path=self.root / "state-0" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
             subprocess_nice=0,
         )
         with patch.object(cli_runner.subprocess, "Popen", side_effect=spy_popen):

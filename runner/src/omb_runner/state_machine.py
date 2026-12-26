@@ -1,8 +1,9 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import copy
 import fcntl
+import pwd
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -29,6 +31,7 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
+from .state_locks import ensure_locks_dir
 from . import spec_successors
 from .push_gate import (
     RunnerError,
@@ -2093,31 +2096,8 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
 
 
 def _policy_snapshot(repo: str, head: str) -> str | None:
-    """Bind preflight evidence to tracked changes and untracked input bytes."""
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", repo, *args],
-            env=repo_profile.clean_git_env(), timeout=30,
-        )
-
-    try:
-        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
-            return None
-        digest = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"))
-        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
-            if not raw_path:
-                continue
-            path = Path(repo) / os.fsdecode(raw_path)
-            if path.is_symlink():
-                content = os.fsencode(os.readlink(path))
-            elif path.is_file():
-                content = integrations.sha256_file(path).encode("ascii")
-            else:
-                return None
-            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
-        return digest.hexdigest()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """Single policy-snapshot owner: delegate to integrations.policy_snapshot."""
+    return integrations.policy_snapshot(repo, head)
 
 
 def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
@@ -3337,6 +3317,120 @@ HANDLERS = {
 }
 
 
+_VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
+_VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
+
+
+def _validated_machinery_root(value: str) -> Path | None:
+    root = Path(value)
+    if not root.is_absolute() or ".." in root.parts:
+        return None
+    return root
+
+
+def _vm_state_dir(config):
+    # Gate strictly on VM autostop configuration so ordinary Linux hosts and
+    # explicit --state-dir isolation never leak locks outside the chosen
+    # state dir, and alternate/test checkouts never shadow the installed
+    # service's state dir.
+    #
+    # Discovery order (single contract with setup-agent-vm.sh, which passes
+    # --state-dir <root>/runner/state to omb-idle-autostop):
+    # 1. OMB_REMOTE_MACHINERY_ROOT env (systemd resume service, remote_vm
+    #    dispatch, or an operator's explicit custom root).
+    # 2. Root persisted at install time in _VM_MACHINERY_ROOT_FILE, so
+    #    standalone tools (e.g. omb-github-merge-gate with a custom
+    #    --state-dir) find the same fence without inheriting the env.
+    # 3. The installed-default home root, only when the autostop binary is
+    #    installed as a regular file.
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        return None
+    root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
+    if root:
+        validated = _validated_machinery_root(root)
+        if validated is None:
+            raise RunnerError("invalid_vm_machinery_root")
+        return validated / "runner/state"
+    autostop = _VM_AUTOSTOP_BIN
+    if not (autostop.is_file() and not autostop.is_symlink()):
+        return None
+    persisted = _VM_MACHINERY_ROOT_FILE
+    # Atomic fail-closed read (single contract with vm-idle-autostop and
+    # config._read_host_env_text): O_NOFOLLOW|O_NONBLOCK + fstat S_ISREG.
+    # Only a missing file (or empty content) falls through to the home
+    # default; symlink/non-regular/unreadable persisted roots raise so a
+    # custom-root fence is never silently detached.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(persisted, flags)
+    except FileNotFoundError:
+        fd = -1
+    except OSError as exc:
+        raise RunnerError("invalid_vm_machinery_root") from exc
+    if fd >= 0:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RunnerError("invalid_vm_machinery_root")
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                raw = stream.read(4096)
+        except RunnerError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise RunnerError("invalid_vm_machinery_root") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            recorded = raw.decode("utf-8").strip()
+        except UnicodeError as exc:
+            raise RunnerError("invalid_vm_machinery_root") from exc
+        if recorded:
+            validated = _validated_machinery_root(recorded)
+            if validated is None:
+                raise RunnerError("invalid_vm_machinery_root")
+            return validated / "runner/state"
+    # Installed service watches <home>/Developer/agent_machinery/runner/state
+    # (see setup-agent-vm.sh default machinery_root), not this checkout.
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+    if not pw_dir:
+        return None
+    return Path(pw_dir) / "Developer/agent_machinery/runner/state"
+
+
+@contextmanager
+def _run_admission(config: RunnerConfig):
+    with ExitStack() as stack:
+        vm = _vm_state_dir(config)
+        if vm is not None and vm.resolve() != config.state_dir.resolve():
+            stack.enter_context(_admission_lock(vm))
+        stack.enter_context(_admission_lock(config.state_dir))
+        yield
+
+
+def _ensure_locks_dir(state_dir) -> Path:
+    """Single symlink-safe locks-dir helper (shared owner: state_locks)."""
+    return ensure_locks_dir(state_dir)
+
+
+@contextmanager
+def _admission_lock(state_dir):
+    locks = _ensure_locks_dir(state_dir)
+    fd = os.open(locks / "admission.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        if (marker := os.read(fd, 64)):
+            boot = Path("/proc/sys/kernel/random/boot_id")
+            if boot.is_file() and boot.read_bytes() == marker:
+                raise RunnerError("vm_shutdown_pending")
+        yield
+    finally:
+        os.close(fd)
+
+
 def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
     lock_path = locks_dir / f"run-slot-{idx}.lock"
     if lock_path.is_symlink():
@@ -3351,10 +3445,7 @@ def _acquire_run_slot_lock(config: RunnerConfig):
     slots = config.max_concurrent_runs
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
-    locks_dir = config.state_dir / "locks"
-    if locks_dir.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    locks_dir = _ensure_locks_dir(config.state_dir)
 
     if slots == 1:
         lock_fd = _open_run_slot_lock(locks_dir, 0)
@@ -3403,7 +3494,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with _acquire_run_slot_lock(config):
+    with _run_admission(config), _acquire_run_slot_lock(config):
         store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:

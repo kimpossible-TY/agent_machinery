@@ -1,0 +1,79 @@
+#!/bin/sh
+# POSIX wrapper (mirrors common-tools/bin/omb-common): validate the chosen
+# interpreter here, scrub CWD from PYTHONPATH for children, and exec Python
+# exactly once with -I -B. No Python-level re-exec: -I ignores PYTHONPATH
+# and PYTHON* vars, and a relative/non-canonical OMB_PYTHON_BIN can never
+# loop or execute an untrusted ./python3 from CWD.
+_script=$0
+case "${_script}" in
+    */*) ;;
+    *) _script=$(command -v "${_script}") || exit 2 ;;
+esac
+_i=0
+while [ -L "${_script}" ] && [ "${_i}" -lt 40 ]; do
+    _dir=$(CDPATH= cd -- "$(dirname -- "${_script}")" && pwd) || exit 2
+    _link=$(readlink "${_script}") || exit 2
+    case "${_link}" in
+        /*) _script=${_link} ;;
+        *) _script=${_dir}/${_link} ;;
+    esac
+    _i=$((_i + 1))
+done
+base=$(CDPATH= cd -- "$(dirname -- "${_script}")/.." && pwd) || exit 2
+
+# Drop empty (CWD), ".", and "$PWD" PYTHONPATH segments for child processes.
+if [ -n "${PYTHONPATH+x}" ]; then
+    _scrubbed=""
+    _rest=${PYTHONPATH}
+    while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+            *:*)
+                _seg=${_rest%%:*}
+                _rest=${_rest#*:}
+                ;;
+            *)
+                _seg=${_rest}
+                _rest=""
+                ;;
+        esac
+        case "${_seg}" in
+            ""|"."|"${PWD}") ;;
+            *)
+                if [ -n "${_scrubbed}" ]; then
+                    _scrubbed="${_scrubbed}:${_seg}"
+                else
+                    _scrubbed=${_seg}
+                fi
+                ;;
+        esac
+    done
+    if [ -n "${_scrubbed}" ]; then
+        PYTHONPATH=${_scrubbed}
+        export PYTHONPATH
+    else
+        unset PYTHONPATH
+    fi
+fi
+
+# OMB_PYTHON_BIN is honored only as an absolute path to a regular,
+# executable file (a symlink to one is the normal python3 layout). Any
+# relative, directory, or missing value falls back instead of executing.
+_py=${OMB_PYTHON_BIN:-}
+case "${_py}" in
+    /*) ;;
+    *) _py="" ;;
+esac
+if [ -n "${_py}" ] && [ ! -f "${_py}" ]; then
+    _py=""
+fi
+if [ -n "${_py}" ] && [ ! -x "${_py}" ]; then
+    _py=""
+fi
+
+if [ -n "${_py}" ]; then
+    exec "${_py}" -I -B "$base/bin/omb-vm.py" "$@"
+fi
+if [ -x /opt/homebrew/bin/python3 ]; then
+    exec /opt/homebrew/bin/python3 -I -B "$base/bin/omb-vm.py" "$@"
+fi
+exec python3 -I -B "$base/bin/omb-vm.py" "$@"

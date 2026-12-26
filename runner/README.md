@@ -640,3 +640,16 @@ omb-runner work-item reopen --id "$item" --candidate-sha "$next_sha" \
 소급 반영에는 깨끗한 후보의 preflight, 실제 시도와 해당 SHA의 검증 결과가 필요합니다.
 각 역할의 검수 전후에 같은 커밋과 깨끗한 작업 트리를 확인합니다. 구버전 실행에
 저장소 확인 기록이 없으면 기존 preflight를 사용하며, 명시적인 확인 실패는 재연결해도 반영하지 않습니다.
+
+### VM 설치 경로와 상태
+
+선택 기능인 원격 실행의 설정과 비용, 동기화 범위는 [REMOTE_VM.md](REMOTE_VM.md)를 참고하세요.
+
+`remote.json`에서 `remote_machinery_root`를 변경했다면 VM에서 타이머를 설치할 때
+`OMB_REMOTE_MACHINERY_ROOT`에도 같은 절대 경로를 지정합니다. 설치 시 그 경로는
+`/etc/omb-runner/machinery-root`에도 영속되고, 재개 서비스와 원격 디스패치는
+`OMB_REMOTE_MACHINERY_ROOT`를 내보내며, 단독 도구(`omb-github-merge-gate` 등)는
+환경 변수가 없을 때 그 파일을 읽어 같은 아래 `runner/state` 종료 펜스를 적용합니다.
+재개 타이머와 유휴 종료 감시기는 그 아래 `runner/state`를 사용합니다. SSH 사용자나 상태 경로가 바뀌면
+새 미러를 받아야 원격 실행을 승인할 수 있습니다. 로컬 `--selector-state`를 지정하면
+자동 디스패치는 로컬 실행을 선택합니다. VM에서는 VM의 기본 Selector DB를 사용합니다.

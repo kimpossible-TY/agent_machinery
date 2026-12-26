@@ -18,6 +18,7 @@ from typing import BinaryIO
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
+from .state_locks import ensure_locks_dir
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 
@@ -395,10 +396,7 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
     if not quota_group or quota_group not in config.serialized_quota_groups:
         yield
         return
-    locks_dir = config.state_dir / "locks"
-    if locks_dir.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    locks_dir = ensure_locks_dir(config.state_dir)
     safe_qg = re.sub(r"[^A-Za-z0-9_.-]+", "_", quota_group)
     lock_path = locks_dir / f"qg-{safe_qg}.lock"
     if lock_path.is_symlink():

@@ -8,8 +8,10 @@ for every test class, including suites that only invoke ``cli.main()`` or spawn
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+import io
 import os
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -27,7 +29,9 @@ def _isolation_env_keys() -> frozenset[str]:
     if _ISOLATION_ENV_KEYS is None:
         from omb_runner.config import HOST_ENV_KEYS
 
-        _ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV"})
+        _ISOLATION_ENV_KEYS = frozenset(
+            HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "OMB_REMOTE_MACHINERY_ROOT"}
+        )
     return _ISOLATION_ENV_KEYS
 
 
@@ -44,7 +48,17 @@ def _isolated_host_tuning():
     os.environ["OMB_IGNORE_HOST_ENV"] = "1"
     os.environ["OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"] = "1"
     try:
-        with mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1):
+        with (
+            mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1),
+            mock.patch(
+                "omb_runner.state_machine._VM_AUTOSTOP_BIN",
+                Path("/nonexistent/omb-test-isolated-autostop"),
+            ),
+            mock.patch(
+                "omb_runner.state_machine._VM_MACHINERY_ROOT_FILE",
+                Path("/nonexistent/omb-test-isolated-machinery-root"),
+            ),
+        ):
             yield
     finally:
         for key in isolation_keys:
@@ -59,5 +73,10 @@ class IsolatedRunnerTestCase(unittest.TestCase):
         cls.enterClassContext(_isolated_host_tuning())
 
     def run(self, result=None):
-        with _isolated_host_tuning():
+        # Discard stray test stdout: under merged stdout+stderr capture
+        # (omb-common test-log), block-buffered prints would flush after
+        # unittest's stderr summary and fail terminal-summary parsing.
+        # Tests asserting output nest their own redirect_stdout, which
+        # shadows this buffer for its duration.
+        with _isolated_host_tuning(), redirect_stdout(io.StringIO()):
             return super().run(result)
