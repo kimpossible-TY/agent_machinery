@@ -1,4 +1,5 @@
 """Shared readiness validation and updates."""
+from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import fcntl
@@ -152,17 +153,19 @@ def load_readiness(path: Path) -> dict:
 def with_cooldowns(readiness, groups, now):
     now = _require_nonneg_int(int(time.time()) if now is None else now, "now")
     if readiness is not None:
-        if not isinstance(readiness, dict):
-            raise InvalidInput("readiness_must_be_object")
+        # Fail closed on a malformed snapshot before copying/overlaying:
+        # never silently repair corrupt sections, quota entries or timers.
+        validate_readiness(readiness)
         # Copy before mutating so direct API callers keep their snapshot.
         readiness = deepcopy(readiness)
-        for section in ("profiles", "quota_groups"):
-            if not isinstance(readiness.get(section), dict):
-                readiness[section] = {}
     # Validate every (group, until) pair before applying any of them so
     # a malformed container/entry fails closed as InvalidInput instead
-    # of leaking TypeError/ValueError from unpacking/iteration.
-    if isinstance(groups, (str, bytes)):
+    # of leaking TypeError/ValueError from unpacking/iteration. A Mapping
+    # (e.g. a runtime_cooldowns dict, whose .items() view is the accepted
+    # shape) and string/bytes-like containers are not pair sequences:
+    # iterating/unpacking them would corrupt 2-char/2-key entries into
+    # bogus (group, until) pairs.
+    if isinstance(groups, (str, bytes, bytearray, Mapping)):
         raise InvalidInput("quota_groups_must_be_pairs")
     try:
         pairs = list(groups)
@@ -170,10 +173,9 @@ def with_cooldowns(readiness, groups, now):
         raise InvalidInput("quota_groups_must_be_pairs") from None
     validated = []
     for item in pairs:
-        try:
-            group, until = item
-        except (TypeError, ValueError):
-            raise InvalidInput("quota_groups_must_be_pairs") from None
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise InvalidInput("quota_groups_must_be_pairs")
+        group, until = item
         _require_nonempty_str(group, "quota_group")
         if isinstance(until, str) and until.isascii() and until.isdecimal():
             until = int(until)
@@ -182,10 +184,8 @@ def with_cooldowns(readiness, groups, now):
         if readiness is None:
             readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
         entry = readiness["quota_groups"].setdefault(group, {})
-        if not isinstance(entry, dict):
-            entry = readiness["quota_groups"][group] = {}
         prev = entry.get("blocked_until")
-        entry["blocked_until"] = max(until, prev if type(prev) is int else 0)
+        entry["blocked_until"] = until if prev is None else max(until, prev)
     return readiness
 
 

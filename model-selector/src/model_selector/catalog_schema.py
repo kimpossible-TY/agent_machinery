@@ -14,6 +14,15 @@ def is_valid_identifier(value):
     return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
 
 
+def is_valid_family(value):
+    """Single-owner family rule: a valid identifier with no surrounding
+    whitespace. Catalog families are stored trimmed and compared by exact
+    equality, so a padded family must fail closed everywhere it is used
+    (validate_catalog and verifier_candidates' worker_family) rather than
+    silently never matching and bypassing family independence."""
+    return is_valid_identifier(value) and value == value.strip()
+
+
 def strings(value, name):
     if not isinstance(value, list) or any(not is_valid_identifier(x) for x in value):
         raise InvalidInput(f"{name} must be a list of nonempty strings")
@@ -51,8 +60,7 @@ def validate_catalog(catalog):
         if p["id"] in seen:
             raise InvalidInput("duplicate profile id")
         seen.add(p["id"])
-        if "family" in p and (not is_valid_identifier(p["family"])
-                              or p["family"] != p["family"].strip()):
+        if "family" in p and not is_valid_family(p["family"]):
             raise InvalidInput("invalid profile family")
         if "tools" not in p:
             raise InvalidInput("profile tools is required")

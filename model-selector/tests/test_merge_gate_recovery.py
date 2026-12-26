@@ -687,6 +687,112 @@ class SymmetricMalformedIntentAndCooldownTests(unittest.TestCase):
         self.assertEqual(readiness["quota_groups"]["g"]["blocked_until"], 1200)
 
 
+class GateReworkRegressionTests(unittest.TestCase):
+    """PR #36 gate rework: readiness validation before cooldown overlays,
+    cooldown pair shape, and trimmed worker_family (single-owner rule)."""
+
+    def _valid_readiness(self):
+        return {"schema_version": 1, "updated_at": 1000, "profiles": {},
+                "quota_groups": {"g": {"blocked_until": 1200}}}
+
+    def test_with_cooldowns_validates_readiness_before_overlay(self):
+        from model_selector.readiness_schema import with_cooldowns
+        base = self._valid_readiness()
+        malformed = [
+            dict(base, profiles="corrupt"),
+            dict(base, quota_groups={"g": "corrupt"}),
+            dict(base, quota_groups={"g": {"blocked_until": "bad"}}),
+            dict(base, quota_groups={"g": {"blocked_until": -5}}),
+            dict(base, profiles={"p": {"blocked_until": "bad"}}),
+            dict(base, schema_version=999),
+            dict(base, unknown_key=1),
+            dict(base, profiles={"p": {"availability": "available"}}),
+            {"schema_version": 1, "updated_at": 1000},
+            "corrupt",
+            ["not-a-dict"],
+        ]
+        for readiness in malformed:
+            for groups in ([("g", 2000)], []):
+                with self.subTest(readiness=repr(readiness)[:60], groups=groups), \
+                        self.assertRaises(core.InvalidInput):
+                    with_cooldowns(deepcopy(readiness), groups, 1000)
+
+    def test_with_cooldowns_preserves_none_and_copies_valid_snapshot(self):
+        from model_selector.readiness_schema import with_cooldowns
+        self.assertIsNone(with_cooldowns(None, [], 1000))
+        readiness = self._valid_readiness()
+        updated = with_cooldowns(readiness, [], 1000)
+        self.assertEqual(updated, readiness)
+        self.assertIsNot(updated, readiness)
+        updated = with_cooldowns(readiness, [("g", 900)], 1000)
+        self.assertEqual(updated["quota_groups"]["g"]["blocked_until"], 1200)
+        self.assertEqual(readiness["quota_groups"]["g"]["blocked_until"], 1200)
+
+    def test_with_cooldowns_rejects_non_pair_containers_and_items(self):
+        from model_selector.readiness_schema import with_cooldowns
+        bad = [
+            {"g1": 2000},
+            bytearray(b"g5"),
+            b"g5",
+            "g5",
+            ["g5"],
+            [{"g": 100, "5": 200}],
+            [123],
+            [("g", 2000), "h5"],
+            [("g", 2000), {"h": 1}],
+        ]
+        for groups in bad:
+            with self.subTest(groups=repr(groups)), self.assertRaises(core.InvalidInput):
+                with_cooldowns(None, groups, 1000)
+            with self.subTest(groups=repr(groups), snapshot=True), \
+                    self.assertRaises(core.InvalidInput):
+                with_cooldowns(self._valid_readiness(), groups, 1000)
+        # Accepted shapes: list-of-lists (argparse --cooling-group), tuples,
+        # and dict.items() (check-candidates runtime_cooldowns path).
+        for groups in ([["g", 2000]], [("g", 2000)], {"g": 2000}.items()):
+            with self.subTest(groups=repr(groups)):
+                updated = with_cooldowns(None, groups, 1000)
+                self.assertEqual(updated["quota_groups"]["g"]["blocked_until"], 2000)
+
+    def test_worker_family_whitespace_rejected_and_shared_with_catalog(self):
+        from model_selector.catalog_schema import is_valid_family, validate_catalog
+        self.assertTrue(is_valid_family("sol"))
+        for value in (" sol ", "sol ", " sol", "\tsol", "", " ", None, 3):
+            with self.subTest(value=value):
+                self.assertFalse(is_valid_family(value))
+        catalog = json.loads(LOCAL_CATALOG.read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        for kwargs in ({"worker_family": " sol "},
+                       {"worker_family": "sol "},
+                       {"worker_profile": "agy-neon-high", "worker_family": " neon "}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(core.InvalidInput):
+                verifier_candidates(catalog, "code-reviewer", ["shell", "repository"],
+                                    [2, 3], routing_intent="math", **kwargs)
+        # Catalog-side family shares the same rule.
+        bad_catalog = deepcopy(catalog)
+        next(p for p in bad_catalog["profiles"] if p.get("family"))["family"] = " sol "
+        with self.assertRaises(core.InvalidInput):
+            validate_catalog(bad_catalog)
+        # Valid family still constrains ranking (same-family not first).
+        result = verifier_candidates(catalog, "code-reviewer", ["shell", "repository"],
+                                     [2, 3], routing_intent="math", worker_family="sol")
+        self.assertIn("codex-sol-62", result["same_worker_family"])
+        self.assertNotEqual(result["candidates"][0]["id"], "codex-sol-62")
+
+    def test_cli_worker_family_whitespace_fails_closed(self):
+        catalog = json.loads(LOCAL_CATALOG.read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        with patch.object(cli, "load", return_value=catalog), \
+                redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["verifier-candidates", "--role", "code-reviewer",
+                           "--tool", "shell", "--tier", "2", "--tier", "3",
+                           "--catalog", "c", "--worker-family", " sol "])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "error")
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))

@@ -3,7 +3,7 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import reviewer_order, supports_step, InvalidInput, is_valid_identifier, strings, validate_catalog, VERIFIER_STRATEGIES
+from .catalog_schema import reviewer_order, supports_step, InvalidInput, is_valid_family, is_valid_identifier, strings, validate_catalog, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 from .selection_policy import candidate as public_profile, eligible_profile, pinned_pool, preference_key, sort_candidates as _sort_candidates
 
@@ -239,7 +239,12 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     routing_intent = _optional_label(routing_intent, "routing_intent")
     worker_profile = _optional_label(worker_profile, "worker_profile")
     worker_model = _optional_label(worker_model, "worker_model")
-    worker_family = _optional_label(worker_family, "worker_family")
+    # Family is the shared trimmed rule from catalog_schema: a padded
+    # worker_family would never equal a (trimmed) catalog family, leaving
+    # same_family empty and bypassing reviewer independence, and would
+    # suppress the profile/alias fallbacks below. Fail closed instead.
+    if worker_family is not None and not is_valid_family(worker_family):
+        raise InvalidInput("worker_family must be a nonempty string")
     # Strings are rejected by strings(): a bare string would otherwise
     # iterate characters and silently fail open.
     blocked_groups = strings(list(blocked_groups) if isinstance(blocked_groups, tuple) else blocked_groups,
