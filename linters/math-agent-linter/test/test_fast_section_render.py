@@ -452,3 +452,248 @@ def test_cli_compile_mode_flag_on_render_excerpt_and_document_check(
     sent_input = mock_genai.decisions.calls[0]["input"]
     img_blocks = [p for p in sent_input if isinstance(p, dict) and p.get("type") == "image"]
     assert len(img_blocks) == 4  # 2 pages * 2 themes
+
+
+def test_verify_input_rejects_duplicate_nonliteral_includes_and_reports_compiled_inputs(tmp_path: Path):
+    """BLOCKER regressions: excerpt-coverage (all Typst include forms) and stale-book-dependencies."""
+    repo = tmp_path / "book_dup"
+    repo.mkdir()
+    (repo / "macros.typ").write_text("#let tag = [verified]\n", encoding="utf-8")
+    (repo / "wrap.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")
+    target = repo / "chapter.typ"
+    target.write_text('#import "macros.typ": tag\n= Chapter One\n\nBody #tag.\n', encoding="utf-8")
+    (repo / "main.typ").write_text('#include "wrap.typ"\n', encoding="utf-8")
+
+    # 1. Valid single inclusion via intermediate wrapper reports full compiled_inputs (main, wrap, macros).
+    out_ok = tmp_path / "ok.pdf"
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=out_ok,
+        theme="both",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert set(art.compiled_inputs) == {"main.typ", "wrap.typ", "macros.typ"}
+
+    # 2. Duplicate inclusion via ANY non-line-level Typst form must fail closed under --verify-single-include,
+    #    and must NOT overwrite an existing output_pdf or create an unverified output_pdf.
+    duplicate_forms = [
+        '#(include "chapter.typ")',
+        '#include("chapter.typ")',
+        '#if true { include "chapter.typ" }',
+        '#box[#include "chapter.typ"]',
+    ]
+    sentinel = tmp_path / "sentinel.pdf"
+    sentinel.write_bytes(b"%PDF-1.4 ORIGINAL SENTINEL\n")
+    for idx, dup in enumerate(duplicate_forms):
+        (repo / "main.typ").write_text(f'#include "wrap.typ"\n{dup}\n', encoding="utf-8")
+        dest = sentinel if idx == 0 else tmp_path / f"dup_{idx}.pdf"
+        with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+            render_section_excerpt(
+                target,
+                repo,
+                output_pdf=dest,
+                theme="light",
+                compile_mode="book",
+                verify_input=True,
+                verify_single_include=True,
+                include_page_images=False,
+            )
+        if idx == 0:
+            assert sentinel.read_bytes() == b"%PDF-1.4 ORIGINAL SENTINEL\n"
+        else:
+            assert not dest.exists()
+
+
+def test_renderer_edge_cases_quotes_nonliteral_verify_input_packages_symlinks_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Regressions for all 6 linter edge cases from PR #19 merge review."""
+    from math_agent_linter.cli import main as cli_main
+
+    # (1) Plain --verify-input (without --verify-single-include) allows #(include ...) for general book compile.
+    repo = tmp_path / "book_nonliteral"
+    repo.mkdir()
+    target = repo / "chapter.typ"
+    target.write_text("= Chapter One\n\nBody text.\n", encoding="utf-8")
+    (repo / "main.typ").write_text('#(include "chapter.typ")\n', encoding="utf-8")
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=tmp_path / "nonliteral.pdf",
+        theme="light",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=False,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert "main.typ" in art.compiled_inputs
+
+    # (2) Unmatched Typst markup double quote `"` before literal #include must NOT hide the include.
+    (repo / "main.typ").write_text('Opening "unclosed quote in prose\n#include "chapter.typ"\n', encoding="utf-8")
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=tmp_path / "quotes.pdf",
+        theme="both",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert "main.typ" in art.compiled_inputs
+
+    # (3) Legitimate Typst package cache dependencies (@preview/...) are allowed and hashed.
+    pkg_cache = tmp_path / "typst-pkg-cache"
+    pkg_dir = pkg_cache / "preview" / "demo" / "0.1.0"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "typst.toml").write_text(
+        '[package]\nname = "demo"\nversion = "0.1.0"\nentrypoint = "lib.typ"\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "lib.typ").write_text("#let badge() = [PKG-OK]\n", encoding="utf-8")
+    monkeypatch.setenv("TYPST_PACKAGE_CACHE_PATH", str(pkg_cache))
+    (repo / "main.typ").write_text(
+        '#import "@preview/demo:0.1.0": badge\n#badge()\n#include "chapter.typ"\n',
+        encoding="utf-8",
+    )
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=tmp_path / "pkg.pdf",
+        theme="light",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert "@package-cache/preview/demo/0.1.0/lib.typ" in art.compiled_inputs
+
+    # (4) Out-of-tree symlink inside repo is never copied into fork_root.
+    outside = tmp_path / "outside_secret.typ"
+    outside.write_text("#let secret = [OUTSIDE]\n", encoding="utf-8")
+    (repo / "leak.typ").symlink_to(outside)
+    (repo / "main.typ").write_text('#import "leak.typ": secret\n#secret\n#include "chapter.typ"\n', encoding="utf-8")
+    with pytest.raises(RenderError):
+        render_section_excerpt(
+            target,
+            repo,
+            output_pdf=tmp_path / "leak.pdf",
+            theme="light",
+            compile_mode="book",
+            verify_input=True,
+            verify_single_include=True,
+            include_page_images=False,
+        )
+
+    # (4b) Intra-repo symlink records BOTH its real target hash and its symlink->target binding.
+    (repo / "leak.typ").unlink()
+    (repo / "style_real.typ").write_text("#let sty = [STY-OK]\n", encoding="utf-8")
+    (repo / "style_alias.typ").symlink_to(repo / "style_real.typ")
+    (repo / "main.typ").write_text(
+        '#import "style_alias.typ": sty\n#sty\n#show heading: _ => [Renamed Rendered Title]\n#include "chapter.typ"\n',
+        encoding="utf-8",
+    )
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=tmp_path / "intra_symlink.pdf",
+        theme="light",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert "style_real.typ" in art.compiled_inputs
+        assert art.compiled_inputs.get("style_alias.typ") == "symlink->style_real.typ"
+
+    # (4c) Partial re-rendering of candidate (e.g. .children.first() duplicating only heading) must fail closed.
+    (repo / "main.typ").write_text(
+        '#include "chapter.typ"\n#pagebreak()\n#(include "chapter.typ").children.first()\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+        render_section_excerpt(
+            target,
+            repo,
+            output_pdf=tmp_path / "partial_dup.pdf",
+            theme="light",
+            compile_mode="book",
+            verify_input=True,
+            verify_single_include=True,
+            include_page_images=False,
+        )
+
+    # (4d) Duplicate inclusion via intra-repo symlink alias pointing to target must fail closed.
+    (repo / "chapter_alias.typ").symlink_to(target)
+    (repo / "main.typ").write_text(
+        '#include "chapter.typ"\n#pagebreak()\n#include "chapter_alias.typ"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+        render_section_excerpt(
+            target,
+            repo,
+            output_pdf=tmp_path / "alias_dup.pdf",
+            theme="light",
+            compile_mode="book",
+            verify_input=True,
+            verify_single_include=True,
+            include_page_images=False,
+        )
+    (repo / "chapter_alias.typ").unlink()
+
+    # (5) Standalone document-check with --logical-target and --render-root (no main.typ) mounts outside candidate.
+    standalone_root = tmp_path / "standalone_repo"
+    standalone_root.mkdir()
+    (standalone_root / "macros.typ").write_text("#let s_ok = [STANDALONE-OK]\n", encoding="utf-8")
+    logical_file = standalone_root / "note.typ"
+    logical_file.write_text('#import "macros.typ": s_ok\n= Original\n\n#s_ok\n', encoding="utf-8")
+    candidate_copy = tmp_path / "outside_candidate.typ"
+    candidate_copy.write_text('#import "macros.typ": s_ok\n= Candidate\n\n#s_ok\n', encoding="utf-8")
+    from math_agent_linter.engine.decision_client import DecisionClient
+    from test_engine import MockGenAIClient
+
+    monkeypatch.setattr(
+        "math_agent_linter.cli.DecisionClient",
+        lambda *a, **kw: DecisionClient(client=MockGenAIClient(), no_cache=True),
+    )
+    rc_sa = cli_main([
+        "document-check",
+        str(candidate_copy),
+        "--logical-target",
+        str(logical_file),
+        "--repo-root",
+        str(standalone_root),
+        "--render-root",
+        str(standalone_root),
+        "--no-cache",
+        "--json",
+    ])
+    assert rc_sa == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
+    # (6) document-check --compile-mode book --verify-input --dry-run must fail closed (exit 2).
+    (repo / "main.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")
+    rc = cli_main([
+        "document-check",
+        str(target),
+        "--repo-root",
+        str(repo),
+        "--compile-mode",
+        "book",
+        "--verify-input",
+        "--dry-run",
+        "--json",
+    ])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False

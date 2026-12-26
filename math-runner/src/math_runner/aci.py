@@ -11,6 +11,7 @@ from typing import Any
 import uuid
 
 from .adapters import CliRequest, CliResult
+from . import reader_policy
 from .cli_runner import run_cli
 from .config import MathRunnerConfig
 from .gate import (
@@ -410,6 +411,8 @@ def build_aci_repair_prompt(
 
     body_lines.extend(
         [
+            "",
+            reader_policy.repair_prompt(text, config, merged_allowed if mode=="expand_structure" else merged_allowed[:24]),
             "",
             "ACI Execution & Output Contract (CRITICAL — READ CAREFULLY):",
             "- You are running in a READ-ONLY sandbox. Do NOT edit files on disk, compile Typst, or invoke linters/shell commands.",

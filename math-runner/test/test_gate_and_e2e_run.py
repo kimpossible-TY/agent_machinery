@@ -10,7 +10,9 @@ import textwrap
 from unittest import mock
 import unittest
 
+from math_runner import gate
 from math_runner.cli import main as cli_main
+from math_runner.config import MathRunnerConfig
 from math_runner.workspace_guard import sha256_file
 
 from helpers import FIXTURES_DIR, cleanup_tree_with_unlink, make_case_dir
@@ -159,6 +161,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                     sp.add_argument("--output-dark-pdf", default=None)
                     sp.add_argument("--theme", default="light")
                     sp.add_argument("--verify-input", action="store_true")
+                    sp.add_argument("--verify-single-include", action="store_true")
                     sp.add_argument("--dry-run", action="store_true")
                     sp.add_argument("--json", action="store_true")
                 args = p.parse_args()
@@ -747,6 +750,33 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertIn("PASS (1 warning)", out_txt)
         self.assertIn("Warnings (1, non-blocking):", out_txt)
         self.assertIn("P_missing_paragraph_break (0.61)", out_txt)
+
+    def test_cache_reuse_is_not_reported_as_a_gemini_api_call(self) -> None:
+        target = self.repo_dir / "cached.typ"
+        target.write_text("== Cached\n\nText.\n", encoding="utf-8")
+        cfg = MathRunnerConfig.from_env(state_dir=self.case_dir / "state2",
+                                        db_path=self.case_dir / "state2" / "db.sqlite3")
+        payload = {
+            "mode": "section-check", "passed": True, "tier1_math_gate_passed": True,
+            "overall_score": 0.94, "defects": [], "low_confidence_review_flags": [],
+            "quantitative_signals": {}, "subsection_scores": {"S01": 0.94},
+            "raw_answers": {"Q": {"noul": 0.94}}, "api_called": False,
+            "cache_stats": {"hits": 7, "misses": 0, "total": 7},
+            "gate_verdict": {"local_block_concentration_passed": True,
+                             "concentrated_defect_blocks": []},
+        }
+        with mock.patch.object(gate, "_run_json_command", return_value=(0, payload, "", "")):
+            summary, defects, api = gate.run_stage2_section_check(
+                cfg, target, subsection_id="S01", repo_root=self.repo_dir)
+            self.assertFalse(api)
+            self.assertEqual(defects, [])
+            self.assertEqual(summary["cache_stats"], {"hits": 7, "misses": 0, "total": 7})
+            doc_summary, doc_defects, pdfs, doc_api = gate.run_stage4_document_check(
+                cfg, target, repo_root=self.repo_dir, dry_run=False)
+            self.assertFalse(doc_api)
+            self.assertEqual(doc_defects, [])
+            self.assertEqual(doc_summary["api_called"], False)
+            self.assertEqual(doc_summary["cache_stats"], {"hits": 7, "misses": 0, "total": 7})
 
 
 if __name__ == "__main__":

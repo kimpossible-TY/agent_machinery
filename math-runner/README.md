@@ -1,4 +1,4 @@
-# `math-runner` (v0.1.0)
+# `math-runner` (v1.0.0)
 
 Standalone pure-Python (`python3 -B` stdlib) + SQLite WAL deterministic state machine for 4-stage mathematical Typst gating, authoring, and two-tier context-isolated repair (`ARCHITECT_REWRITE` + `SCOPED_FIX_LOOP`) over an In-Memory Span-Splicing ACI.
 
@@ -32,6 +32,32 @@ Unlike `omb-runner`, `math-runner` is purpose-built for mathematical Typst notes
 ---
 
 ## CLI Commands
+
+### Reviewed writing and revision in v1.0
+
+[Personalization](docs/STUDY-V100.md) compares an existing Typst section or
+a new draft with three local alternatives. Pick an earlier equality and the
+line that uses it. `personalize plan` writes native candidates, diffs and
+light and dark PDFs under a private `validation/<name>/state/` folder.
+`personalize decide` combines explicit checks with uncertainty relative to
+the original. `personalize explain` puts the equations and estimates on one
+page. `personalize verify` replays the decision. Observations are opt-in.
+
+Only `run --personalized … --expect-personalized-sha256 …` can install the
+selected version, after ordinary authorization. The exact file, scope and
+reviewed renderings are pinned, including the same excerpt layout for
+standalone material. A fresh full gate with semantic cache disabled is
+mandatory; actual API calls are distinguished from cached reuse. On failure
+the runner restores its own provisional edit and preserves conflicting
+changes. `personalize recover` is for interrupted installations only.
+See [validation](validation/2026-12-24-study-v100/README.md) for the scope
+of the experiments and the local-only tests.
+
+The study and personalization commands use the existing Typst syntax adapter.
+Set `MATH_RUNNER_TYPST_LINT_BIN` to the installed `typst-lint` executable beside
+`syntax_client.py`. Install Typst, Poppler, `qpdf` and `math-agent-linter` for rendering.
+Run `bin/math-runner study --help` to list local study tools. Reader records,
+prior surveys and generated reports stay outside version control.
 
 ### Manuscript review
 
@@ -98,8 +124,8 @@ math-runner cancel --run-id <ID> [--reason <text>] [--json]
 | `0` | `DONE`, passing `gate` (or `gate --dry-run`), or successful query / `approve` (without `--run-now`) / `cancel` |
 | `10` | `PAUSED_QUOTA` (`pause_reason="quota_exhausted"`, `resume_after` epoch seconds set) |
 | `11` | `PAUSED_APPROVAL` (`awaiting_authorization`, `dry_run_ready`, `needs_input`, or `resource_conflict`) |
-| `1` | `BLOCKED` / `FAILED` on `run`, or failed hard gate on `gate` |
-| `2` | Input / CLI usage / missing file / DB / environment error |
+| `1` | `BLOCKED` / `FAILED` on `run`, failed hard gate on `gate`, or `recovery_conflict` on `personalize recover` / `run` |
+| `2` | Input / CLI usage / missing file / DB / environment error, or `study` result with `status="incomplete"` |
 
 ---
 
