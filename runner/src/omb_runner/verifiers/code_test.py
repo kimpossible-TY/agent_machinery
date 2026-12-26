@@ -520,7 +520,7 @@ def _run_code_test_isolated(
                 "exit_code": c_code,
                 "timed_out": timed_out,
                 "log_path": str(cmd_log_path),
-                "test_log": None,
+                "test_status": "n/a",
             }
             if c_code != 0 or timed_out:
                 with cmd_log_path.open("rb") as stream:
@@ -533,12 +533,13 @@ def _run_code_test_isolated(
                     cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))
                 )
                 if log_fmt:
-                    rc_tl, tl_out, _ = _pkg().integrations.test_log(config, str(cmd_log_path), c_code, fmt=log_fmt)
-                    rec["test_log"] = tl_out
-                    tl_test_status = (tl_out.get("result") or {}).get("test_status") if isinstance(tl_out, dict) else None
-                    if rc_tl != 0 or not tl_out or tl_out.get("status") != "ok" or tl_test_status != "passed":
+                    check = _pkg().integrations.check_required_log(
+                        config, cmd_log_path, c_code, timed_out, fmt=log_fmt,
+                    )
+                    rec["test_status"] = check.summary
+                    if not check.passed:
                         det_unverified.append(f"{role}:{log_fmt}_log_unverified:{idx}")
-                        det_failures.append(f"{log_fmt}_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
+                        det_failures.append(f"{log_fmt}_log_unverified ({cmd}): {check.summary}")
             cmd_results.append(rec)
             current = _pkg()._snapshot_worktree_files(worktree_dir)
             modified = sorted(path for path in after_snap.keys() | current.keys()
@@ -604,7 +605,7 @@ def _run_code_test_isolated(
         if not cmd_results:
             report_lines.append("- (no test commands executed)")
         for rec in cmd_results:
-            tl_status = (rec["test_log"].get("result") or {}).get("test_status") if isinstance(rec["test_log"], dict) else "n/a"
+            tl_status = rec["test_status"]
             report_lines.append(
                 f"- `{rec['command']}` -> exit={rec['exit_code']}, timed_out={rec['timed_out']}, test_log={tl_status}, log={rec['log_path']}"
             )

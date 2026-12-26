@@ -1036,7 +1036,7 @@ def finalize_and_push_fix(
                             "log_path": str(lpath),
                         })
                     elif fmt := integrations.detect_test_log_format(cmd, strict_unittest_log=bool(ctx.get("strict_unittest_log"))):
-                        if integrations.test_log(config, str(lpath), rc, fmt=fmt)[0]:
+                        if not integrations.check_required_log(config, lpath, rc, timed_out, fmt=fmt).passed:
                             failures.append({"gate": "test_log", "reason": f"{fmt}_log_unverified", "log_path": str(lpath)})
 
     failures.extend(_prepush_guards(config, profile, branch_rw, base_sha, new_head, log_dir,
