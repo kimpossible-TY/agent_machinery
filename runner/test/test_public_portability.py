@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -149,6 +150,22 @@ class PublicPortabilityTests(IsolatedRunnerTestCase):
         uninstall_text = (RUNNER_ROOT / "scripts" / "uninstall-launchagent.sh").read_text(encoding="utf-8")
         self.assertIn("OMB_LAUNCHAGENT_LABEL:-com.omb.runner-resume", install_text)
         self.assertIn("OMB_LAUNCHAGENT_LABEL:-com.omb.runner-resume", uninstall_text)
+
+    def test_gui_verifiers_importable_without_pythonpath(self) -> None:
+        # Directly importing/running test_gui_verifiers.py without
+        # PYTHONPATH=src must work: the suite inserts runner/src itself, and
+        # IsolatedRunnerTestCase must not import omb_runner before that.
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [sys.executable, "-c", "import test_gui_verifiers; print('IMPORT_OK')"],
+            cwd=RUNNER_ROOT / "test",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("IMPORT_OK", proc.stdout)
 
     def test_pyproject_metadata(self) -> None:
         pyproject_path = RUNNER_ROOT / "pyproject.toml"

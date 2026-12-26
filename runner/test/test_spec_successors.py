@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
-from unittest.mock import patch
 
 from omb_runner import store
 from test_protected_spec_guard import _git, _init_repo, _commit_file

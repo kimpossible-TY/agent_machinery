@@ -129,7 +129,7 @@ def _lookup_env(name: str, host_env: dict[str, str] | None = None) -> str | None
 
 def _load_host_env_defaults() -> dict[str, str]:
     """Load optional per-host tuning overrides from ~/.config/omb-runner/host.env."""
-    if os.environ.get("OMB_IGNORE_HOST_ENV", "").strip().lower() in ("1", "true", "yes", "on"):
+    if _bool_env("OMB_IGNORE_HOST_ENV", False):
         return {}
     raw_path = os.environ.get("OMB_HOST_ENV_FILE")
     env_path = Path(raw_path).expanduser() if raw_path else (Path.home() / ".config" / "omb-runner" / "host.env")

@@ -13,14 +13,28 @@ import os
 import unittest
 from unittest import mock
 
-from omb_runner.config import HOST_ENV_KEYS
+_ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
-_ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV"})
+
+def _isolation_env_keys() -> frozenset[str]:
+    # Deferred import: suites may import this helper before they have put
+    # ``runner/src`` on sys.path, while ``omb_runner.config`` also reads host
+    # tuning at import/call time.  Resolving HOST_ENV_KEYS lazily (once, at
+    # first test run, when the importing suite has set up its path) keeps
+    # ``from runner_test_case import IsolatedRunnerTestCase`` importable
+    # regardless of import order relative to the suite's sys.path.insert.
+    global _ISOLATION_ENV_KEYS
+    if _ISOLATION_ENV_KEYS is None:
+        from omb_runner.config import HOST_ENV_KEYS
+
+        _ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV"})
+    return _ISOLATION_ENV_KEYS
 
 
 @contextmanager
 def _isolated_host_tuning():
-    saved = {key: os.environ[key] for key in list(os.environ) if key in _ISOLATION_ENV_KEYS}
+    isolation_keys = _isolation_env_keys()
+    saved = {key: os.environ[key] for key in list(os.environ) if key in isolation_keys}
     for key in saved:
         os.environ.pop(key, None)
     # OMB_IGNORE_HOST_ENV protects both in-process config reads and
@@ -33,7 +47,7 @@ def _isolated_host_tuning():
         with mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1):
             yield
     finally:
-        for key in _ISOLATION_ENV_KEYS:
+        for key in isolation_keys:
             os.environ.pop(key, None)
         os.environ.update(saved)
 
