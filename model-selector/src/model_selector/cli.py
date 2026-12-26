@@ -38,6 +38,16 @@ def _valid_id(value):
     return is_valid_identifier(value)
 
 
+def _validate_assessment_routing_intent(assessment):
+    # Omitted/None falls back to the task intent; any other value must be
+    # a valid identifier. A malformed truthy value must not silently
+    # bypass the math outage/fallback guards, and a falsy malformed
+    # value must fail closed instead of looking like "no intent".
+    if "routing_intent" in assessment and assessment["routing_intent"] is not None \
+            and not is_valid_identifier(assessment["routing_intent"]):
+        raise InvalidInput("assessment routing_intent must be a nonempty string")
+
+
 def _validate_minimum_tier(assessment):
     if "minimum_tier" in assessment:
         minimum = assessment["minimum_tier"]
@@ -87,6 +97,7 @@ def validate_packet(packet):
     if "include_quota_resets" in packet and type(packet["include_quota_resets"]) is not bool:
         raise InvalidInput("include_quota_resets must be a boolean")
     _validate_minimum_tier(packet["assessment"])
+    _validate_assessment_routing_intent(packet["assessment"])
     return {
         "candidates": _packet_profiles(packet, "candidates", required=True),
         "assigned_workers": _packet_profiles(packet, "assigned_workers"),
@@ -138,19 +149,53 @@ def _packet_cooldowns(packet):
 
 
 def _deadlines(readiness, candidates, now):
-    """Use only cooldowns on the supplied profiles, from one validated snapshot."""
+    """Use only cooldowns on the supplied profiles, from one validated snapshot.
+
+    Partial/stale candidates (missing ``quota_group``, unhashable or
+    non-string route fields) are skipped exactly as ``_same_route``
+    filters them, instead of crashing ``check-candidates`` when quota
+    resets are requested alongside valid sibling candidates.
+    """
     deadlines = {}
-    if readiness:
-        for c in candidates:
-            until = max(readiness[section].get(c[key], {}).get("blocked_until") or 0
-                        for section, key in (("profiles", "id"), ("quota_groups", "quota_group")))
-            if until > now:
-                deadlines[c["id"]] = until
+    if not isinstance(readiness, dict) or not readiness:
+        return deadlines
+    sections = {name: readiness.get(name) if isinstance(readiness.get(name), dict) else {}
+                for name in ("profiles", "quota_groups")}
+    for c in candidates or ():
+        if not isinstance(c, dict) or not _valid_id(c.get("id")):
+            continue
+        until = 0
+        for section, ident in (("profiles", c["id"]), ("quota_groups", c.get("quota_group"))):
+            if not _valid_id(ident):
+                continue
+            row = sections[section].get(ident)
+            if isinstance(row, dict):
+                value = row.get("blocked_until")
+                if type(value) is int and value > until:
+                    until = value
+        if until > now:
+            deadlines[c["id"]] = until
     return deadlines
 
 
 def assignment_intent(task, catalog, assessment):
-    return assessment.get("routing_intent") or task_intent(task, catalog)
+    if not isinstance(assessment, dict):
+        raise InvalidInput("assessment must be a JSON object")
+    _validate_assessment_routing_intent(assessment)
+    intent = assessment.get("routing_intent")
+    if intent is not None:
+        return intent
+    if not isinstance(task, dict):
+        raise InvalidInput("task must be a JSON object")
+    task_routing = task.get("routing_intent")
+    if task_routing is not None and not is_valid_identifier(task_routing):
+        raise InvalidInput("routing_intent must be a nonempty string")
+    if not isinstance(catalog, dict):
+        raise InvalidInput("catalog must be a JSON object")
+    fallback = task_intent(task, catalog)
+    if fallback is not None and not is_valid_identifier(fallback):
+        raise InvalidInput("routing_intent must be a nonempty string")
+    return fallback
 
 
 def _math_outages(task, assessment, assigned, raw_catalog, readiness, routes, now):
@@ -178,6 +223,7 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
             not isinstance(c, dict) or not _valid_id(c.get("id")) for c in candidates):
         raise InvalidInput("candidates must be a list of profile objects with nonempty id")
     minimum = _validate_minimum_tier(assessment)
+    _validate_assessment_routing_intent(assessment)
     if preferred is not None and not _valid_id(preferred):
         raise InvalidInput("preferred_worker must be a nonempty string")
     # A falsy non-list ("", 0, False, {}) must fail closed, not be skipped.
@@ -579,7 +625,7 @@ def main(argv=None):
             if cooling:
                 recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values()), pricing=pricing))
                 recovered_cooldowns = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
-                                        "quota_group": c["quota_group"]}
+                                        "quota_group": c.get("quota_group")}
                                        for c in recovered["candidates"] if c["id"] in cooling]
                 if recovered_cooldowns:
                     result["cooldowns"] = recovered_cooldowns
@@ -624,7 +670,7 @@ def main(argv=None):
                     recovered = resolve_catalog(raw_cat, readiness, now=max(cooling.values()))
                     peers = current_candidates(packet["task"], recovered, packet["candidates"], packet["assessment"],
                                                fallback_ids=fields["assigned_fallback_ids"])
-                    result["cooldowns"] = [{"id": c["id"], "quota_group": c["quota_group"],
+                    result["cooldowns"] = [{"id": c["id"], "quota_group": c.get("quota_group"),
                                             "until": cooling[c["id"]]} for c in peers if c["id"] in cooling]
                     result["quota_resets"] = sorted({row["until"] for row in result["cooldowns"]})
             print(json.dumps(result))

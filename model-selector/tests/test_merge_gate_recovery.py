@@ -516,6 +516,116 @@ class SymlinkSidecarAndStaleWriteTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
 
 
+class AssessmentRoutingIntentValidationTests(unittest.TestCase):
+    MALFORMED = ("   ", "math\x00", 123, True, ["math"], "", False, 0)
+
+    def test_validate_packet_rejects_malformed_assessment_routing_intent(self):
+        task, _, _ = _examples()
+        for value in self.MALFORMED:
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                cli.validate_packet({"task": task,
+                                     "assessment": {"routing_intent": value},
+                                     "candidates": []})
+
+    def test_validate_packet_allows_omitted_none_and_valid_intent(self):
+        task, _, _ = _examples()
+        for assessment in ({}, {"routing_intent": None}, {"routing_intent": "math"}):
+            with self.subTest(assessment=assessment):
+                cli.validate_packet({"task": task, "assessment": assessment,
+                                     "candidates": []})
+
+    def test_current_candidates_and_assignment_intent_reject_malformed(self):
+        task, catalog, _ = _examples()
+        task = dict(task, routing_intent="math")
+        for value in self.MALFORMED:
+            with self.subTest(value=value):
+                with self.assertRaises(core.InvalidInput):
+                    cli.current_candidates(task, catalog, [], {"routing_intent": value})
+                with self.assertRaises(core.InvalidInput):
+                    cli.assignment_intent(task, catalog, {"routing_intent": value})
+        # Omitted/None assessment intent falls back to the task intent.
+        self.assertEqual(cli.assignment_intent(task, catalog, {}), "math")
+        self.assertEqual(cli.assignment_intent(task, catalog, {"routing_intent": None}), "math")
+        self.assertEqual(cli.assignment_intent(task, catalog, {"routing_intent": "analysis"}), "analysis")
+
+    def test_malformed_assessment_intent_cannot_authorize_paid_math_fallback(self):
+        task, catalog, response = _examples()
+        task["routing_intent"] = "math"
+        deep = next(p for p in catalog["profiles"] if p["id"] == "deep")
+        deep["fallback_only"] = True
+        standard = next(p for p in catalog["profiles"] if p["id"] == "standard")
+        first = core.route(task, catalog, response)
+        for value in ("   ", "math\x00", 123, True, ["math"], "", False, 0):
+            with self.subTest(value=value):
+                assessment = {**first["assessment"], "routing_intent": value}
+                packet = {"task": task, "assessment": assessment,
+                          "assigned_workers": [core.public_profile(standard)],
+                          "disabled_profiles": ["standard"],
+                          "candidates": [core.public_profile(deep)]}
+                with patch.object(cli, "load", side_effect=[packet, catalog]), \
+                        redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(
+                        cli.main(["check-candidates", "--packet", "p", "--catalog", "c"]), 1)
+                self.assertNotIn('"deep"', output.getvalue())
+
+
+class CooldownPartialCandidateTests(unittest.TestCase):
+    def test_deadlines_skip_partial_and_unhashable_candidates(self):
+        readiness = {"profiles": {}, "quota_groups": {"g": {"blocked_until": 2000}}}
+        candidates = [{"id": "stale-worker"},
+                      {"id": "list-group", "quota_group": ["g"]},
+                      {"id": "dict-group", "quota_group": {"g": 1}},
+                      {"quota_group": "g"},
+                      "not-a-dict",
+                      {"id": "standard", "quota_group": "g"},
+                      {"id": "profile-only", "quota_group": "other"}]
+        readiness["profiles"]["profile-only"] = {"blocked_until": 1500}
+        self.assertEqual(cli._deadlines(readiness, candidates, 1000),
+                         {"standard": 2000, "profile-only": 1500})
+
+    def test_check_candidates_with_quota_resets_tolerates_partial_candidates(self):
+        task, catalog, _ = _examples()
+        task = dict(task, routing_intent="math")
+        standard = next(p for p in catalog["profiles"] if p["id"] == "standard")
+        packet = {"task": task, "assessment": {"independent_verification_recommended": True},
+                  "candidates": [core.public_profile(standard),
+                                 {"id": "stale-worker"},
+                                 {"id": "list-group", "quota_group": ["g"]},
+                                 {"id": "dict-group", "quota_group": {"g": 1}}],
+                  "runtime_cooldowns": {"g": 2000},
+                  "include_quota_resets": True}
+        with patch.object(cli, "load", side_effect=[packet, catalog]), \
+                redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["check-candidates", "--packet", "p", "--catalog", "c",
+                           "--now", "1000"])
+        self.assertEqual(rc, 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([c["id"] for c in result["candidates"]], ["standard"])
+        self.assertEqual(result["cooldowns"], [])
+        self.assertEqual(result["quota_resets"], [])
+
+
+class DirectApiValidationTests(unittest.TestCase):
+    def test_validate_catalog_rejects_non_dict(self):
+        for value in (None, [], "catalog", 3):
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                core.validate_catalog(value)
+
+    def test_verifier_candidates_rejects_non_iterable_tiers(self):
+        catalog = json.loads(LOCAL_CATALOG.read_text())
+        for value in (3, None):
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                verifier_candidates(catalog, "code-reviewer", ["shell"], value)
+
+    def test_with_cooldowns_does_not_mutate_supplied_readiness(self):
+        from model_selector.readiness_schema import with_cooldowns
+        readiness = {"schema_version": 1, "updated_at": 1000, "profiles": {},
+                     "quota_groups": {"g": {"blocked_until": 1200}}}
+        updated = with_cooldowns(readiness, [("g", 2000)], 1000)
+        self.assertEqual(readiness["quota_groups"]["g"]["blocked_until"], 1200)
+        self.assertEqual(updated["quota_groups"]["g"]["blocked_until"], 2000)
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))

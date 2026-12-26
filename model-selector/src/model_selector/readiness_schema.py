@@ -1,4 +1,5 @@
 """Shared readiness validation and updates."""
+from copy import deepcopy
 import hashlib
 import fcntl
 import time
@@ -150,6 +151,14 @@ def load_readiness(path: Path) -> dict:
 
 def with_cooldowns(readiness, groups, now):
     now = _require_nonneg_int(int(time.time()) if now is None else now, "now")
+    if readiness is not None:
+        if not isinstance(readiness, dict):
+            raise InvalidInput("readiness_must_be_object")
+        # Copy before mutating so direct API callers keep their snapshot.
+        readiness = deepcopy(readiness)
+        for section in ("profiles", "quota_groups"):
+            if not isinstance(readiness.get(section), dict):
+                readiness[section] = {}
     for group, until in groups:
         _require_nonempty_str(group, "quota_group")
         if isinstance(until, str) and until.isascii() and until.isdecimal():
@@ -158,7 +167,10 @@ def with_cooldowns(readiness, groups, now):
         if readiness is None:
             readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
         entry = readiness["quota_groups"].setdefault(group, {})
-        entry["blocked_until"] = max(until, entry.get("blocked_until") or 0)
+        if not isinstance(entry, dict):
+            entry = readiness["quota_groups"][group] = {}
+        prev = entry.get("blocked_until")
+        entry["blocked_until"] = max(until, prev if type(prev) is int else 0)
     return readiness
 
 

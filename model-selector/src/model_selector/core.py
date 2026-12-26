@@ -200,7 +200,13 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     if strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
     strings(required_tools, "required_tools")
-    if not allowed_tiers or any(type(t) is not int or t < 0 for t in allowed_tiers):
+    if isinstance(allowed_tiers, (str, bytes)):
+        raise InvalidInput("allowed_tiers must contain capability tiers")
+    try:
+        tiers = list(allowed_tiers)
+    except TypeError:
+        raise InvalidInput("allowed_tiers must contain capability tiers") from None
+    if not tiers or any(type(t) is not int or t < 0 for t in tiers):
         raise InvalidInput("allowed_tiers must contain capability tiers")
 
     def _optional_label(value, name):
@@ -229,7 +235,7 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
             "routing_intent": role, "preference": "economy", "blocked_quota_groups": blocked_groups}
     pool = (catalog.get("routing_preferences") or {}).get(role, [])
     authorized = [p for p in eligible(task, catalog)
-                  if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
+                  if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in tiers]
     routes = (catalog.get("verifier_routes") or {}).get(role, {})
     if not worker_model:
         worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)

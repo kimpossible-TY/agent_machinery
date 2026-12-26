@@ -37,6 +37,8 @@ def supports_step(profile, substep, required_jobs):
 
 
 def validate_catalog(catalog):
+    if not isinstance(catalog, dict):
+        raise InvalidInput("catalog must be a JSON object")
     if not isinstance(catalog.get("profiles"), list):
         raise InvalidInput("profiles must be a list")
     seen = set()

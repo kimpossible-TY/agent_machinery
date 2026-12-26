@@ -8,6 +8,7 @@ import re
 import sys
 import time
 
+from .catalog_schema import is_valid_identifier
 from .core import InvalidInput, classify, route, strings, validate
 
 POLICY_VERSION = "revmux-review-1"
@@ -35,8 +36,7 @@ def review_slots(review):
                             "blocked_quota_groups", "finders", "synthesis", "verify"})
     require(type(review.get("schema_version")) is int and review["schema_version"] == 1)
     require(isinstance(review.get("review_id"), str) and NAME.fullmatch(review["review_id"]))
-    require(isinstance(review.get("revision"), str) and bool(review["revision"].strip())
-            and "\x00" not in review["revision"])
+    require(is_valid_identifier(review.get("revision")))
     require(review.get("preference", "balanced") in ("balanced", "quality", "economy"))
     strings(review.get("blocked_quota_groups", []), "blocked_quota_groups")
     finders = review.get("finders")
@@ -56,8 +56,7 @@ def review_slots(review):
     for _, role, item in slots:
         allowed = {"goal", "acceptance", "requested_effort"}
         require(set(item) <= (allowed | {"name", "lenses"} if role == "finder" else allowed))
-        require(isinstance(item.get("goal"), str) and bool(item["goal"].strip())
-                and "\x00" not in item["goal"])
+        require(is_valid_identifier(item.get("goal")))
         strings(item.get("acceptance", []), "acceptance")
         require(item.get("requested_effort", "auto") in ("auto",) + EFFORTS)
     return slots
@@ -171,7 +170,7 @@ def build_review(review, catalog, inventory, fixture, body, timeout_seconds=5, c
     require(type(timeout_seconds) in (int, float) and math.isfinite(timeout_seconds) and 0 < timeout_seconds <= 60)
     deadline = clock() + timeout_seconds
     slots = review_slots(review)
-    require(isinstance(body, str) and bool(body.strip()) and "\0" not in body)
+    require(is_valid_identifier(body))
     require(isinstance(inventory, dict))
     require(isinstance(fixture, dict) and set(fixture) == {"schema_version", "simulation", "review_sha256", "decisions"})
     require(type(fixture["schema_version"]) is int and fixture["schema_version"] == 1 and fixture["simulation"] is True)
