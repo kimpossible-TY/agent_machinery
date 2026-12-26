@@ -382,20 +382,31 @@ def commit_step(
     resume_after=_UNSET,
     authorized=_UNSET,
     now: int | None = None,
+    now_fn=None,
     required_lease: tuple[str, str] | None = None,
     commit_guard=None,
 ) -> dict:
-    ts = int(time.time()) if now is None else now
     encoded_ctx = json.dumps(context, ensure_ascii=False)
     with transaction(conn):
-        if required_lease is not None:
+        def _current_ts() -> int:
+            if now_fn is not None:
+                return int(now_fn())
+            return int(time.time()) if now is None else now
+
+        def _check_required_lease() -> None:
+            if required_lease is None:
+                return
             key, owner_step = required_lease
+            lease_now = _current_ts()
             if conn.execute(
                 """SELECT 1 FROM resource_leases
                    WHERE resource_key = ? AND run_id = ? AND owner_step = ? AND expires_at > ?""",
-                (key, run_id, owner_step, ts),
+                (key, run_id, owner_step, lease_now),
             ).fetchone() is None:
                 raise InvalidTransitionError("Target lease lost")
+
+        ts = _current_ts()
+        _check_required_lease()
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {run_id}")
@@ -416,6 +427,8 @@ def commit_step(
         )
         if commit_guard is not None:
             commit_guard()
+            _check_required_lease()
+            ts = _current_ts()
 
         # Enforce hard invariant at DB commit level: DONE requires GATING source state
         # AND a fresh passing gate matching current_sha256.

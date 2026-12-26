@@ -2317,6 +2317,7 @@ def _classify_compiled_dependency(
                 raise RenderError(f"Compiled dependency is unreadable: {rel.as_posix()}") from exc
             if not orig_resolved.is_relative_to(repo_resolved):
                 raise RenderError(f"Compiled dependency escapes project root via symlink: {rel.as_posix()}")
+            return orig_resolved.relative_to(repo_resolved).as_posix()
         return rel.as_posix()
 
     try:

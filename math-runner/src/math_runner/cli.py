@@ -24,6 +24,10 @@ from . import personalize, store, study, wiki
 class _CliArgumentParser(argparse.ArgumentParser):
     review_prefix: tuple[str, ...] | None = None
 
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
     def parse_known_args(self, args=None, namespace=None):
         # Only the selected leaf delegates its remaining argv, including --help.
         if self.review_prefix is not None:
@@ -64,6 +68,7 @@ def _add_shared_state_flags(p: argparse.ArgumentParser) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = _CliArgumentParser(
         prog="math-runner",
+        allow_abbrev=False,
         description=(
             "Standalone pure-Python + SQLite WAL state machine for 4-stage mathematical "
             "Typst gating, authoring, and context-isolated scoped repair."

@@ -280,6 +280,11 @@ class PublicationRace(unittest.TestCase):
         self.assertFalse(hasattr(_compat, "PUBLICATION_ADAPTED"))
         self.assertEqual(len(_compat._PRESERVED_CODE), 7)
 
+        # CLI disables flag abbreviation so root parser and _json_by_default agree.
+        from math_runner import cli
+        with self.assertRaises(ValueError):
+            cli.build_arg_parser().parse_args(["--state-d", "/tmp", "study", "design"])
+
 
 if __name__ == "__main__":
     unittest.main()

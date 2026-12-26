@@ -620,13 +620,6 @@ def step(conn, config, run, now_fn):
 
             def verify_commit():
                 b = info["binding"]
-                paths.check_route()
-                if b["base"] != source.MISSING:
-                    original, _, mode = paths.snapshot(paths.work / "displaced.typ")
-                    require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
-                record = _publication(paths.journal, info, paths.fds[paths.journal])
-                require(record and _matches_publication(paths, paths.target, record), "Target changed at commit")
-                require(paths.snapshot(paths.target)[0] == sha, "Target changed at commit")
                 bundle.verify_book_dependencies(
                     b,
                     info["project_render"],
@@ -634,11 +627,18 @@ def step(conn, config, run, now_fn):
                 )
                 bundle.recheck_inputs(info["path"], info["decision_sha256"])
                 paths.check_route()
+                if b["base"] != source.MISSING:
+                    original, _, mode = paths.snapshot(paths.work / "displaced.typ")
+                    require((original, mode) == (b["base"], b["mode"]), "Displaced manuscript changed")
+                record = _publication(paths.journal, info, paths.fds[paths.journal])
+                require(record and _matches_publication(paths, paths.target, record), "Target changed at commit")
+                require(paths.snapshot(paths.target)[0] == sha, "Target changed at commit")
+                paths.check_route()
 
             finish = int(now_fn())
             ctx["personalization"] = dict(info, rollback="not_needed")
             return store.commit_step(conn, run_id, next_state="DONE", reason="verified_personalized_change",
-                context=ctx, current_sha256=sha, verified_gate_sha256=sha, now=finish,
+                context=ctx, current_sha256=sha, verified_gate_sha256=sha, now=finish, now_fn=now_fn,
                 required_lease=(lease.key, lease.owner_step), commit_guard=verify_commit,
                 attempt_record=store.AttemptRecord(step_name="personalized_gate",
                     attempt=store.next_attempt_number(conn, run_id, "personalized_gate"),

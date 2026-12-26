@@ -593,6 +593,28 @@ def test_renderer_edge_cases_quotes_nonliteral_verify_input_packages_symlinks_an
             include_page_images=False,
         )
 
+    # (4b) Intra-repo symlink is canonicalized to its real target inside repo_root (compatible with O_NOFOLLOW).
+    (repo / "leak.typ").unlink()
+    (repo / "style_real.typ").write_text("#let sty = [STY-OK]\n", encoding="utf-8")
+    (repo / "style_alias.typ").symlink_to(repo / "style_real.typ")
+    (repo / "main.typ").write_text(
+        '#import "style_alias.typ": sty\n#sty\n#show heading: _ => [Renamed Rendered Title]\n#include "chapter.typ"\n',
+        encoding="utf-8",
+    )
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=tmp_path / "intra_symlink.pdf",
+        theme="light",
+        compile_mode="book",
+        verify_input=True,
+        verify_single_include=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert "style_real.typ" in art.compiled_inputs
+        assert "style_alias.typ" not in art.compiled_inputs
+
     # (6) document-check --compile-mode book --verify-input --dry-run must fail closed (exit 2).
     (repo / "main.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")
     rc = cli_main([

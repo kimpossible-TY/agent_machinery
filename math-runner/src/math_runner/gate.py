@@ -499,6 +499,8 @@ def run_scoped_compile(
     scope: ResolvedScope,
     replace_in_repo: str | None,
     compile_mode: str | None,
+    *,
+    verify_single_include: bool = False,
 ) -> list[dict[str, Any]]:
     """Compile the actual candidate, routing only diagnostics owned by the requested scope."""
     main = repo_root / "main.typ"
@@ -514,6 +516,8 @@ def run_scoped_compile(
                 argv.extend(["--replace-in-repo", replace_in_repo])
             if compile_mode:
                 argv.extend(["--compile-mode", compile_mode])
+            if verify_single_include and compile_mode == "book":
+                argv.append("--verify-single-include")
         else:
             argv = ["typst", "compile", "--root", str(repo_root), str(target), str(pdf)]
         rc, payload, stdout, stderr = _run_json_command(
@@ -2214,6 +2218,7 @@ def run_gate(
         compile_root = resolved_target.parent if source_snapshot is not None and standalone_themes else repo_root
         compile_defects = run_scoped_compile(
             config, resolved_target, compile_root, scope, replace_in_repo, compile_mode,
+            verify_single_include=verify_book_input,
         )
         if sha256_file(resolved_target) != compiled_sha:
             raise GateInputError("Target changed during compile verification.")

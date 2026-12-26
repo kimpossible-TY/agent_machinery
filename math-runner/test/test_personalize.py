@@ -1537,6 +1537,94 @@ class Proofing(Example):
                 with self.assertRaisesRegex(ValueError, "Book dependency changed: @package-cache/preview/mannot/0.1.0/lib.typ"):
                     bundle.verify_book_dependencies({"repo": str(self.repo), "target": str(self.target)}, True, bridge_deps)
 
+    def test_commit_rechecks_target_after_dependency_check_and_checks_lease_after_lock(self):
+        """BLOCKER regressions: verify_commit target ordering and post-BEGIN IMMEDIATE lease expiry."""
+        # 1. Target edited during recheck_inputs inside verify_commit must block commit (never record DONE).
+        (self.repo / "main.typ").write_text('#include "test.typ"\n')
+        main_sha = digest(read(self.repo / "main.typ"))
+
+        def book_preview(config, binding, raw, project, parent, *, sheet=False):
+            reports, files = synthetic_preview(config, binding, raw, project, parent, sheet=sheet)
+            for rec in reports.values():
+                rec["dependencies"] = {"main.typ": main_sha}
+            return reports, files
+
+        def book_gate(config, target, **kw):
+            res = synthetic_gate(config, target, **kw)
+            res["document_result"]["compiled_inputs"] = {"main.typ": main_sha}
+            return res
+
+        with patch.object(render, "compile_pair", side_effect=book_preview), \
+             patch.object(gate, "run_gate", side_effect=book_gate):
+            planned = bundle.create(self.config, self.target, None, self.repo, SCOPE, SPEC, [], True, self.path)
+            form = decode(read(self.path / "review-template.json"))
+            for check in form["checks"].values():
+                check.update(note="Book fixture", results=dict.fromkeys(bundle.CHECKS, True))
+            self.review.write_bytes(_bytes(form))
+            dec = bundle.decide(self.config, self.path, planned["plan_sha256"], self.review, "bridge", "ok", self.decision)
+
+            orig_recheck = bundle.recheck_inputs
+            calls = {"n": 0}
+
+            def edit_target_inside_verify_commit(path, pin):
+                calls["n"] += 1
+                res = orig_recheck(path, pin)
+                if calls["n"] == 2:
+                    self.target.write_bytes(self.orig + b"\n% editor save during commit guard\n")
+                return res
+
+            with patch.object(bundle, "recheck_inputs", side_effect=edit_target_inside_verify_commit), self.connect() as conn:
+                self.sc = SCOPE
+                self.pin = dec["decision_sha256"]
+                run = self.start(conn, name="target-save-during-commit-guard")
+                self.assertEqual(run["state"], "BLOCKED")
+
+        # 2. Lease expiring while waiting for BEGIN IMMEDIATE (expires_at=110, lock acquired at now_fn()=111) must fail.
+        with self.connect() as conn:
+            store.create_run(
+                conn,
+                run_id="lease-expiry-race",
+                target_file=str(self.target),
+                repo_root=str(self.repo),
+                scope_mode="subsection",
+                base_sha256=digest(self.orig),
+                context={"dry_run": False},
+                authorized=True,
+                now=100,
+            )
+            for st in ("SCOPE_VALIDATED", "MODEL_SELECTED", "AUTHORING", "GATING"):
+                store.commit_step(conn, "lease-expiry-race", next_state=st, reason="test", context={"dry_run": False}, now=100)
+            key, = store.build_target_lease_keys(str(self.target), canonical=True)
+            ok, _ = store.acquire_leases(conn, run_id="lease-expiry-race", owner_step="PERSONALIZED", resource_keys=[key], now=100, ttl_sec=10)
+            self.assertTrue(ok)  # expires_at == 110
+            with self.assertRaisesRegex(store.InvalidTransitionError, "Target lease lost"):
+                store.commit_step(
+                    conn,
+                    "lease-expiry-race",
+                    next_state="DONE",
+                    reason="test",
+                    context={"dry_run": False},
+                    current_sha256=digest(self.orig),
+                    verified_gate_sha256=digest(self.orig),
+                    now=109,
+                    now_fn=lambda: 111,
+                    required_lease=(key, "PERSONALIZED"),
+                )
+            self.assertEqual(store.load_run(conn, "lease-expiry-race")["state"], "GATING")
+
+        # 3. run_scoped_compile passes --verify-single-include when verify_single_include=True in book mode.
+        seen_argv = []
+        def fake_json_cmd(argv, **_kw):
+            seen_argv.append(list(argv))
+            Path(argv[argv.index("--output-pdf") + 1]).write_bytes(b"%PDF-1.4 ok\n")
+            return 0, {}, "", ""
+        with patch.object(gate, "_run_json_command", side_effect=fake_json_cmd):
+            scope_obj = gate.resolve_scope(self.target, subsection_id="S01")
+            gate.run_scoped_compile(self.config, self.target, self.repo, scope_obj, None, "book", verify_single_include=True)
+            gate.run_scoped_compile(self.config, self.target, self.repo, scope_obj, None, "book", verify_single_include=False)
+        self.assertIn("--verify-single-include", seen_argv[0])
+        self.assertNotIn("--verify-single-include", seen_argv[1])
+
 
 class PDFGeometry(unittest.TestCase):
     """Layout evidence never supplies a reader label."""
