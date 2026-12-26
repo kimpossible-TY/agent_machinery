@@ -132,6 +132,15 @@ class EditorialReplayTest(unittest.TestCase):
         result = run_editorial(data=self.data)
         self.assertEqual(result.returncode, 2)
 
+    def test_missing_archive_member_is_a_cli_error_not_traceback(self):
+        for member in ("inputs.json", "runs.json", "a.typ.gz"):
+            with self.subTest(member=member):
+                write_editorial_archive(self.data)
+                (self.data / member).unlink()
+                result = run_editorial(data=self.data)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_live_invocation_has_timeout_and_honours_linter_bin(self):
         write_editorial_archive(self.data)
         module = load_module("editorial_replay_under_test", EDITORIAL / "replay.py")
@@ -174,6 +183,24 @@ def write_tool_archive(root):
     intro = data / "2026-12-12-tool-introduction"
     intro.mkdir(parents=True, exist_ok=True)
     (intro / "held-out.json").write_text(json.dumps(held_out), encoding="utf-8")
+    results = []
+    for topic in ("difference", "kernel"):
+        for variant, expected, text in (
+                ("old", True, f"{topic} OLD text\n"),
+                ("latest" if topic == "difference" else "edited", False,
+                 f"{topic} {'NEW' if topic == 'difference' else 'NEW2'} text\n")):
+            for _ in range(2):
+                results.append({
+                    "topic": topic, "variant": variant,
+                    "input_sha256": sha(text), "target_line": 1,
+                    "expect_warning": expected,
+                })
+    for _ in range(2):
+        results.append({
+            "topic": "T1", "variant": "v1", "input_sha256": sha("replaced\n"),
+            "target_line": 1, "expect_warning": True,
+        })
+    (intro / "results.json").write_text(json.dumps(results), encoding="utf-8")
     return study, data
 
 
@@ -228,6 +255,132 @@ class ToolIntroductionReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(self.module.read_cases(self.study, self.data))
 
+    def test_symlinked_pde_book_directory_is_rejected(self):
+        outside = self.root / "outside-pde"
+        outside.mkdir()
+        os.symlink(outside, self.study / "Partial_Differential_Equations")
+        with self.assertRaises(self.module.archive.ArchiveError):
+            list(self.module.read_cases(self.study, self.data))
+
+    def test_variant_substitution_uses_shared_archive_policy(self):
+        inputs_path = self.data / "2026-12-12-editorial-feedback" / "inputs.json"
+        inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
+        inputs["difference"]["old"] = 123
+        inputs_path.write_text(json.dumps(inputs), encoding="utf-8")
+        with self.assertRaises(self.module.archive.ArchiveError):
+            list(self.module.read_cases(self.study, self.data))
+
+    def test_missing_archive_or_study_source_is_a_cli_error_not_traceback(self):
+        missing_held_out_source = self.study / "Book" / "ch.typ"
+        missing_held_out_source.unlink()
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+        self.study, self.data = write_tool_archive(self.root / "fresh")
+        results_path = self.data / "2026-12-12-tool-introduction" / "results.json"
+        results_path.unlink()
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_offline_cli_verifies_results_json(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"matched_cases": 5, "api_calls": 0})
+        results_path = self.data / "2026-12-12-tool-introduction" / "results.json"
+        results = json.loads(results_path.read_text(encoding="utf-8"))
+        results[0]["input_sha256"] = "0" * 64
+        results_path.write_text(json.dumps(results), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("differ from archived inputs", result.stderr)
+
+    def test_run_uses_utf8_linter_bin_and_timeout(self):
+        case = next(c for c in self.module.read_cases(self.study, self.data)
+                    if c[0] == "T1")
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            report = {
+                "reader_tool_advisory": {
+                    "paragraphs": [{"paragraph": "α ünïcode"}],
+                    "error": None, "cache_stats": {"hits": 0},
+                },
+                "scoped_passed": True,
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps(report, ensure_ascii=False))
+
+        with mock.patch.dict(os.environ, {"MATH_RUNNER_MATH_LINTER_BIN": "/fake/linter with spaces",
+                                          "PYTHONUTF8": "0", "LC_ALL": "C"}), \
+                mock.patch.object(self.module.subprocess, "run", fake_run):
+            result = self.module.run((1, case))
+        self.assertEqual(calls[0][0][0], "/fake/linter with spaces")
+        self.assertEqual(calls[0][1].get("timeout"), 240)
+        self.assertEqual(calls[0][1].get("encoding"), "utf-8")
+        self.assertEqual(result["advisory"]["paragraph"], "α ünïcode")
+
+    def test_live_output_preflight_rejects_unsafe_paths_before_running(self):
+        cases = {}
+        link_target = self.root / "target.json"
+        link_target.write_text("keep", encoding="utf-8")
+        cases["symlink"] = self.root / "link.json"
+        os.symlink(link_target, cases["symlink"])
+        cases["dangling-symlink"] = self.root / "dangling.json"
+        os.symlink(self.root / "missing.json", cases["dangling-symlink"])
+        cases["directory"] = self.root / "out-dir"
+        cases["directory"].mkdir()
+        cases["fifo"] = self.root / "out.fifo"
+        os.mkfifo(cases["fifo"])
+        read_only = self.root / "readonly.json"
+        read_only.write_text("old", encoding="utf-8")
+        read_only.chmod(0o444)
+        self.addCleanup(read_only.chmod, 0o644)
+        cases["read-only-file"] = read_only
+        for label, output in cases.items():
+            with self.subTest(label=label):
+                result = subprocess.run(
+                    [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+                     "--data", str(self.data), "--live", "--output", str(output)],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--output", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(link_target.read_text(encoding="utf-8"), "keep")
+        read_only_dir = self.root / "readonly-dir"
+        read_only_dir.mkdir()
+        read_only_dir.chmod(0o555)
+        self.addCleanup(read_only_dir.chmod, 0o755)
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data), "--live",
+             "--output", str(read_only_dir / "o.json")],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--output parent", result.stderr)
+
+    def test_output_write_never_follows_symlink(self):
+        target = self.root / "target.txt"
+        target.write_text("keep", encoding="utf-8")
+        link = self.root / "link.txt"
+        os.symlink(target, link)
+        with self.assertRaises(self.module.archive.ArchiveError):
+            self.module.archive.write_output_text(link, "replacement")
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
     def test_abbreviated_live_flag_is_rejected(self):
         result = subprocess.run(
             [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
@@ -278,7 +431,7 @@ class MathReviewVerifyCasesTest(unittest.TestCase):
             finally:
                 os.chdir(cwd)
         self.assertTrue(explicit)
-        self.assertEqual(path, self.root / "rel" / "cases.json")
+        self.assertEqual(path, self.root.resolve() / "rel" / "cases.json")
 
     def test_explicit_symlink_is_not_dereferenced_and_fails_closed(self):
         real = self.root / "real.json"
@@ -301,6 +454,49 @@ class MathReviewVerifyCasesTest(unittest.TestCase):
                 self.module.verify()
         with mock.patch.dict(os.environ, {"MATH_REVIEW_CASES": str(self.root)}):
             with self.assertRaises(ValueError):
+                self.module.verify()
+
+    def test_command_decodes_utf8_independent_of_locale(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps(
+                    {"call_count": 0, "simulation": True, "note": "한글 ünïcode"},
+                    ensure_ascii=False))
+
+        with mock.patch.object(self.module.subprocess, "run", fake_run):
+            data = self.module.command("reader", "read", "reader.typ")
+        self.assertEqual(calls[0][1].get("encoding"), "utf-8")
+        self.assertEqual(data["note"], "한글 ünïcode")
+
+    def test_explicit_cases_disappearing_during_verify_is_not_skipped(self):
+        cases = self.root / "cases.json"
+        cases.write_text("{}", encoding="utf-8")
+        reports_dir = self.module.HERE / "reports"
+
+        def fake_command(name, *args):
+            if cases.exists():
+                cases.unlink()
+            if name == "calibration":
+                raise ValueError("calibration must not be skipped")
+            report = json.loads((reports_dir / (name + ".json")).read_bytes())
+            if "--decision-file" in args:
+                return {
+                    "status": "evaluated", "decision_source": "fixture",
+                    "changes": report.get("changes"),
+                    "passages": report.get("passages"),
+                }
+            return {
+                "status": "preview",
+                **{key: report[key] for key in
+                   ("request_sha256", "request_count", "question_count", "model")},
+            }
+
+        with mock.patch.dict(os.environ, {"MATH_REVIEW_CASES": str(cases)}), \
+                mock.patch.object(self.module, "command", fake_command):
+            with self.assertRaisesRegex(ValueError, "calibration must not be skipped"):
                 self.module.verify()
 
     def test_explicit_regular_file_is_usable(self):

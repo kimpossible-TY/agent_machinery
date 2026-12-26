@@ -61,13 +61,76 @@ def _contained(root, parts):
 
 def _read_regular_bytes(path):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ArchiveError(f"Expected a regular file: {path}")
-        with os.fdopen(fd, "rb") as stream:
-            fd = None
-            return stream.read()
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise ArchiveError(f"Cannot open archive file {path}: {error}") from error
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ArchiveError(f"Expected a regular file: {path}")
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                return stream.read()
+        except OSError as error:
+            raise ArchiveError(f"Cannot read archive file {path}: {error}") from error
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def validate_output_file(path):
+    """Preflight an explicit output path before any paid/live work.
+
+    Rejects directory, symlink, non-regular, and unwritable existing
+    paths as well as an unwritable parent directory.
+    """
+    path = Path(path)
+    parent = path.parent if str(path.parent) else Path(".")
+    try:
+        parent_stat = os.stat(parent)
+    except OSError as error:
+        raise ArchiveError(
+            f"--output parent must be an existing writable directory: {parent}: {error}"
+        ) from error
+    if (not stat.S_ISDIR(parent_stat.st_mode)
+            or not (stat.S_IMODE(parent_stat.st_mode) & 0o222)
+            or not os.access(parent, os.W_OK | os.X_OK)):
+        raise ArchiveError(
+            f"--output parent must be an existing writable directory: {parent}")
+    try:
+        target_stat = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ArchiveError(f"Cannot inspect --output path {path}: {error}") from error
+    if stat.S_ISLNK(target_stat.st_mode):
+        raise ArchiveError(f"--output must not be a symlink: {path}")
+    if not stat.S_ISREG(target_stat.st_mode):
+        raise ArchiveError(f"--output must be a regular file: {path}")
+    if (not (stat.S_IMODE(target_stat.st_mode) & 0o222)
+            or not os.access(path, os.W_OK)):
+        raise ArchiveError(f"--output file is not writable: {path}")
+
+
+def write_output_text(path, text):
+    """Write UTF-8 text to a regular output file without following symlinks."""
+    path = Path(path)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as error:
+        raise ArchiveError(f"Cannot open --output file {path}: {error}") from error
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ArchiveError(f"--output must be a regular file: {path}")
+            with os.fdopen(fd, "wb") as stream:
+                fd = None
+                stream.write(text.encode("utf-8"))
+        except OSError as error:
+            raise ArchiveError(f"Cannot write --output file {path}: {error}") from error
     finally:
         if fd is not None:
             os.close(fd)
@@ -78,7 +141,10 @@ def read_bytes(root, *parts):
 
 
 def read_text(root, *parts):
-    return read_bytes(root, *parts).decode("utf-8")
+    try:
+        return read_bytes(root, *parts).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ArchiveError(f"Archive file is not valid UTF-8: {error}") from error
 
 
 def load_json(root, *parts):
@@ -111,6 +177,16 @@ def variant_candidate(source, item, variant):
     return source.replace(old, item["variants"][variant])
 
 
+def contained_study_path(study, *parts):
+    """Resolve a path below ``study`` using the shared containment policy.
+
+    The target need not exist (offline archive checks may refer to a
+    manuscript directory that is absent locally), but any symlink
+    component below the study root or any escape from it is rejected.
+    """
+    return _contained(study, parts)
+
+
 def read_study_source(study, book, file_name):
     """Read a ``.typ`` source below ``study/book``; return ``(text, book_dir)``.
 
@@ -120,11 +196,14 @@ def read_study_source(study, book, file_name):
     """
     if not isinstance(file_name, str) or not file_name.endswith(".typ") or len(file_name) <= 4:
         raise ArchiveError(f"Expected a Typst file name: {file_name!r}")
-    book_dir = _contained(study, (book,))
+    book_dir = contained_study_path(study, book)
     if not book_dir.is_dir():
         raise ArchiveError(f"Book directory does not exist: {book!r}")
-    target = _contained(study, (book, file_name))
-    return _read_regular_bytes(target).decode("utf-8"), book_dir
+    target = contained_study_path(study, book, file_name)
+    try:
+        return _read_regular_bytes(target).decode("utf-8"), book_dir
+    except UnicodeDecodeError as error:
+        raise ArchiveError(f"Study source is not valid UTF-8: {error}") from error
 
 
 def sha256_text(text):

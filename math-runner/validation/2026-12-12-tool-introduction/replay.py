@@ -3,7 +3,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
-import os
 from pathlib import Path
 import random
 import subprocess
@@ -23,16 +22,14 @@ archive = _load_archive_module()
 
 def read_cases(study, data):
     history = '2026-12-12-editorial-feedback'
+    book = archive.contained_study_path(study, 'Partial_Differential_Equations')
     inputs = archive.load_json(data, history, 'inputs.json')
     for key, variants in [('difference', ['old', 'latest']), ('kernel', ['old', 'edited'])]:
         item = inputs[key]
         source = archive.load_gz_text(data, item['file'], history)
-        if source.count(item['old']) != 1:
-            raise ValueError('Expected a unique source passage')
         for variant in variants:
-            yield (key, variant, variant == 'old',
-                   Path(study).resolve() / 'Partial_Differential_Equations',
-                   source.replace(item['old'], item['variants'][variant]), item['first_line'])
+            yield (key, variant, variant == 'old', book,
+                   archive.variant_candidate(source, item, variant), item['first_line'])
     for task in archive.load_json(data, '2026-12-12-tool-introduction', 'held-out.json'):
         source, book = archive.read_study_source(study, task['book'], task['file'])
         if archive.sha256_text(source) != task['source_sha256']:
@@ -54,7 +51,7 @@ def run(job):
         # Use a line scope; no adjacent paragraphs are additional evaluation targets.
         result = subprocess.run([archive.linter_bin(), 'reader-check', str(path), '--repo-root',
                                  str(book), '--lines', f'{line}:{line}', '--no-cache', '--json'],
-                                text=True, capture_output=True, timeout=240)
+                                text=True, encoding='utf-8', capture_output=True, timeout=240)
     if result.returncode not in (0, 1):
         raise RuntimeError(result.stderr)
     report = json.loads(result.stdout)
@@ -68,22 +65,18 @@ def run(job):
                 advisory_cache=advisory['cache_stats'])
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--study', type=Path, required=True)
     parser.add_argument('--data', type=Path, required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--live', action='store_true', help='Run the actual reader-check (may incur charges)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.live and not args.output:
         parser.error('--live requires --output')
-    if args.live:
-        parent = args.output.parent if str(args.output.parent) else Path('.')
-        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
-            parser.error(f'--output parent must be an existing writable directory: {parent}')
-        if args.output.is_dir():
-            parser.error(f'--output must be a file, not a directory: {args.output}')
     try:
+        if args.live:
+            archive.validate_output_file(args.output)
         cases = list(read_cases(args.study, args.data))
         records = archive.load_json(
             args.data, '2026-12-12-tool-introduction', 'results.json')
@@ -100,10 +93,18 @@ if __name__ == '__main__':
         parser.error(f'Invalid archive: {error}')
     if not args.live:
         print(json.dumps({'matched_cases': len(cases), 'api_calls': 0}))
-        raise SystemExit(0)
+        return 0
     jobs = [(rep, case) for rep in (1, 2) for case in cases]
     random.Random(43).shuffle(jobs)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(run, jobs))
-    args.output.write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n',
-                           encoding='utf-8')
+    try:
+        archive.write_output_text(
+            args.output, json.dumps(results, ensure_ascii=False, indent=2) + '\n')
+    except archive.ArchiveError as error:
+        parser.error(str(error))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
