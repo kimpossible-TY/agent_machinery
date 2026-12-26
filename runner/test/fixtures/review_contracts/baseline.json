@@ -1,0 +1,27 @@
+{
+  "pr": 14,
+  "no_fix": true,
+  "rounds": [
+    {"head": "7431ec2", "candidate": "5a83ee5", "blockers": 3, "should_fix": 20},
+    {"head": "794ab0f", "candidate": "56ccc3b", "blockers": 1, "should_fix": 7},
+    {"head": "e899d65", "candidate": "11f7a2f", "blockers": 0, "should_fix": 16}
+  ],
+  "observations": [
+    {"head": "794ab0f", "severity": "NIT", "causes": ["surface"]},
+    {"head": "e899d65", "severity": "SHOULD_FIX", "causes": ["role", "surface", "target"]}
+  ],
+  "closure_controls": {
+    "previous": ["surface", "role", "target"],
+    "mentioned": ["role"],
+    "verified_closed": ["target"],
+    "expected_open": ["role", "surface"]
+  },
+  "report_kinds": ["passed", "failed", "unverified", "rejected", "absent", "invalidJson", "noResult", "badResult"],
+  "unittest_samples": [
+    {"name": "normal", "exit": 0, "log": "Ran 2 tests in 0.1s\n\nOK (skipped=1)\n", "accept": true},
+    {"name": "failure", "exit": 1, "log": "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n", "accept": false},
+    {"name": "empty", "exit": 0, "log": "Ran 0 tests in 0.1s\n\nOK\n", "accept": false},
+    {"name": "all_skipped", "exit": 0, "log": "Ran 1 test in 0.1s\n\nOK (skipped=1)\n", "accept": false},
+    {"name": "truncated", "exit": 0, "log": "Ran 1 test in 0.1s\n", "accept": false}
+  ]
+}
