@@ -289,7 +289,10 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
             return model.split("/")[-1].removeprefix("antigravity-")
         aliases = {p.get("family") for p in catalog["profiles"]
                    if worker_model and model_name(p["model"]) == model_name(worker_model) and isinstance(p.get("family"), str)}
-        if not worker_family and len(aliases) == 1:
+        # The executed model is the authoritative family evidence: a stale
+        # caller family (for example from a reused profile id) must never
+        # suppress inference from the actual model's catalog aliases.
+        if worker_model and len(aliases) == 1:
             worker_family = next(iter(aliases))
         same_family = {p["id"] for p in authorized if not p.get("family")
                        or p.get("family") == worker_family

@@ -96,7 +96,7 @@ Immediately before each worker attempt the runner calls `check-candidates` with 
 
 ## Integration and next steps
 
-PM invokes the CLI and consumes `selection`, `fallbacks`, `candidate_order`, `deferred_fallbacks`, `quota_resets`, and `reason_codes`. It preserves
+PM invokes the CLI and consumes `selection`, `fallbacks`, `candidate_order`, `deferred_fallbacks`, `deferred_fallback_resets`, `quota_resets`, and `reason_codes`. It preserves
 the Planner DAG and checks shared file/window conflicts. `agent-desktop` parallel capability
 is not artificially serialized by this selector. MCP adapter, catalog discovery, per-task
 OpenMausBot model application, outcome recording, and failure reclassification remain
@@ -151,6 +151,12 @@ DeepSeek V4.1 Flash Eco, GPT-6.2 Sol and Gemini 4 Neon. Each route starts with
 `availability: unknown`. Run the inventory check and verify the relevant execution
 path before activating a profile. Offline fixtures use separate catalogs.
 
+Recommend responses for automatic math assignments include `deferred_fallback_resets`
+(profile id to absolute resume timestamp) alongside `deferred_fallbacks` and
+`quota_resets` so callers preserve each cooling peer's exact deadline. Callers must
+not fold transient readiness cooldowns into the task identity or `blocked_quota_groups`;
+pass them via readiness/`--cooling-group` instead.
+
 ## Runner/Math-Runner call contracts
 
 These flags are the shared contract between the standalone runners and this CLI; keep
@@ -178,11 +184,13 @@ this section in sync when their meaning changes.
   snapshot. The `--output` catalog file, when given, still holds the effective
   catalog only.
 - `verifier-candidates --role ROLE --tier N ...`: selects verifiers within the
-  allowed tiers. `--protected-merge` excludes `fallback_only` profiles,
+  allowed tiers. `--protected-merge` excludes `fallback_only` profiles and omits
+  both domain hints (`--routing-intent` and `--goal-stdin`),
   `--codebase-required-jobs` requires an opencode-capable profile for the
   `codebase-details` substep, and `--worker-model` / `--worker-family` /
   `--worker-profile` identify the worker so same-family candidates can be
-  reported. The response contains `candidates` and, when applicable,
+  reported. `--cooling-group GROUP UNTIL` overlays runtime quota-group timers.
+  The response contains `candidates` and, when applicable,
   `same_worker_family`, `substeps` (per-substep ordered ids for routed
   strategies), `cooldowns` (cooling candidates with their recovery deadlines,
   computed with the same pricing overlay as the active candidates), and

@@ -1,10 +1,13 @@
 """Regression tests for gate rework findings (path alias, verified flag, snapshot)."""
 import io
 import json
+import sys
 from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from model_selector import cli, core
 from model_selector.catalog_schema import paths_conflict
@@ -116,6 +119,190 @@ class MathReadinessSnapshotTests(unittest.TestCase):
             rec = {p["id"]: p["availability"] for p in json.loads(recovered.read_text())["profiles"]}
             self.assertEqual(eff["verified-one"], "unavailable")
             self.assertEqual(rec["verified-one"], "available")
+
+
+class DeferredDeadlineTests(unittest.TestCase):
+    def test_deferred_fallback_resets_keep_each_candidate_deadline(self):
+        def profile(pid, group):
+            return {"id": pid, "executor": "codex", "model": f"model-{pid}", "effort": "high",
+                    "environment": "local", "quota_group": group,
+                    "tools": ["repository", "shell"], "capability_tier": 3,
+                    "availability": "available", "priority": 1, "usage_rank": 1,
+                    "latency_rank": 1}
+        catalog = {
+            "version": "t-deferred",
+            "profiles": [profile("p1", "g1"), profile("p2", "g2"), profile("p3", "g3")],
+            "routing_preferences": {"math": ["p3", "p1", "p2"]},
+        }
+        task = {"task_id": "task-deferred", "goal": "prove a theorem",
+                "acceptance": ["ok"], "required_tools": ["repository", "shell"],
+                "routing_intent": "math", "requested_profile": "p3",
+                "preference": "quality", "environment": "local"}
+        readiness = {"schema_version": 1, "updated_at": 1000,
+                     "profiles": {"p1": {"blocked_until": 1200},
+                                  "p2": {"blocked_until": 1500}},
+                     "quota_groups": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = cli.recommend(task, catalog, None, Path(tmp) / "state.sqlite3",
+                                   readiness=readiness, now=1000)
+        self.assertEqual(result["status"], "assigned")
+        self.assertEqual(result["selection"]["id"], "p3")
+        self.assertEqual({c["id"] for c in result["deferred_fallbacks"]}, {"p1", "p2"})
+        self.assertEqual(result["deferred_fallback_resets"], {"p1": 1200, "p2": 1500})
+        self.assertEqual(sorted(result["quota_resets"]), [1200, 1500])
+
+
+class VerifiedReadinessBypassTests(unittest.TestCase):
+    def _catalog(self):
+        return {
+            "version": "t-verified",
+            "require_verified_math_profiles": True,
+            "profiles": [{
+                "id": "p1", "executor": "codex", "model": "m1", "effort": "high",
+                "environment": "local", "quota_group": "g1",
+                "tools": ["repository", "shell"], "capability_tier": 3,
+                "availability": "available", "priority": 1, "usage_rank": 1,
+                "latency_rank": 1, "verified_availability": True,
+            }],
+            "routing_preferences": {"math": ["p1"]},
+        }
+
+    def _task(self):
+        return {"task_id": "task-verified", "goal": "prove a theorem",
+                "acceptance": ["ok"], "required_tools": ["repository", "shell"],
+                "routing_intent": "math", "requested_profile": "p1",
+                "preference": "quality", "environment": "local"}
+
+    def test_check_candidates_without_readiness_rejects_static_verified_flag(self):
+        catalog = self._catalog()
+        candidate = {k: catalog["profiles"][0][k] for k in
+                     ("id", "executor", "model", "effort", "environment", "quota_group")}
+        packet = {"task": self._task(), "assessment": {},
+                  "candidates": [candidate]}
+        with patch.object(cli, "load", side_effect=[packet, catalog]), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["check-candidates", "--packet", "p",
+                                       "--catalog", "c", "--now", "1000"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["candidates"], [])
+
+    def test_recommend_without_readiness_rejects_static_verified_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = cli.recommend(self._task(), self._catalog(), None,
+                                   Path(tmp) / "state.sqlite3", now=1000)
+        self.assertEqual(result["status"], "unavailable")
+
+
+class ProtectedMergeHintTests(unittest.TestCase):
+    def test_protected_merge_ignores_routing_intent_and_goal_stdin(self):
+        catalog = json.loads((Path(__file__).resolve().parents[1] / "config/catalog.local.json").read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_path = Path(tmp) / "catalog.json"
+            cat_path.write_text(json.dumps(catalog))
+
+            def run(argv, stdin_text=""):
+                with patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+                        redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(argv), 0)
+                return json.loads(out.getvalue())
+
+            base = ["verifier-candidates", "--role", "code-reviewer", "--tier", "2",
+                    "--tier", "3", "--catalog", str(cat_path), "--now", "1000",
+                    "--tool", "repository", "--tool", "shell", "--protected-merge"]
+            plain = run(base)
+            hinted = run([*base, "--routing-intent", "analysis"])
+            inferred = run([*base, "--goal-stdin"], "analyze repository structure")
+            self.assertEqual([c["id"] for c in hinted["candidates"]],
+                             [c["id"] for c in plain["candidates"]])
+            self.assertEqual([c["id"] for c in inferred["candidates"]],
+                             [c["id"] for c in plain["candidates"]])
+            self.assertNotIn("routing_intent", hinted)
+            unprotected = run([a for a in base if a != "--protected-merge"]
+                              + ["--routing-intent", "analysis"])
+            self.assertNotEqual([c["id"] for c in unprotected["candidates"]],
+                                [c["id"] for c in plain["candidates"]])
+
+
+class ReviewerFamilyIdentityTests(unittest.TestCase):
+    def test_stale_worker_family_does_not_override_executed_model_family(self):
+        catalog = json.loads((Path(__file__).resolve().parents[1] / "config/catalog.local.json").read_text())
+        for profile in catalog["profiles"]:
+            profile["availability"] = "available"
+        result = core.verifier_candidates(
+            catalog, "code-reviewer", ["shell", "repository"], [2, 3],
+            strategy="standard", routing_intent="math",
+            worker_profile="agy-neon-high", worker_model="gpt-6.2-sol",
+            worker_family="neon")
+        self.assertIn("codex-sol-62", result["same_worker_family"])
+        self.assertNotIn("agy-neon-high", result["same_worker_family"])
+        self.assertNotIn(result["candidates"][0]["id"], result["same_worker_family"])
+
+
+class NumericSnapshotAliasTests(unittest.TestCase):
+    def test_numeric_existing_ancestor_still_detects_case_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            numeric = root / "123"
+            numeric.mkdir()
+            probe = root.parent / root.name.swapcase()
+            if root.name.swapcase() == root.name or not probe.exists():
+                self.skipTest("volume is case-sensitive")
+            self.assertTrue(paths_conflict(numeric / "out.json", [numeric / "Out.json"]))
+
+
+class JsonPolicySingleOwnerTests(unittest.TestCase):
+    def test_live_validation_uses_shared_json_policy(self):
+        import importlib.util
+        from model_selector import catalog_schema, json_policy
+        tool = Path(__file__).resolve().parents[1] / "tools/live_validation_v2.py"
+        spec = importlib.util.spec_from_file_location("live_validation_v2_policy_regression", tool)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        self.assertIs(catalog_schema.InvalidInput, json_policy.InvalidInput)
+        self.assertEqual(Path(runner._json_policy.__file__).resolve(),
+                         Path(json_policy.__file__).resolve())
+        deep = b'{"x":' + b"[" * 200 + b"0" + b"]" * 200 + b"}"
+        for loader in (json_policy.json_loads_bounded, runner._json_loads_bounded):
+            with self.assertRaises(ValueError):
+                loader(deep)
+        surrogate = "a\udcff"
+        self.assertEqual(runner._json_text({"x": surrogate}),
+                         json_policy.json_text({"x": surrogate}))
+        utf16 = ('{"x":' + "[" * 101 + "0" + "]" * 101 + "}").encode("utf-16")
+        for loader in (json_policy.json_loads_bounded, runner._json_loads_bounded):
+            with self.assertRaises(ValueError):
+                loader(utf16)
+
+
+class CheckCandidatesRuntimeCooldownTests(unittest.TestCase):
+    def test_runtime_cooldown_without_readiness_reports_recovery_deadline(self):
+        catalog = {
+            "version": "t-runtime",
+            "profiles": [{
+                "id": "p1", "executor": "codex", "model": "m1", "effort": "high",
+                "environment": "local", "quota_group": "g1",
+                "tools": ["repository", "shell"], "capability_tier": 3,
+                "availability": "available", "priority": 1, "usage_rank": 1,
+                "latency_rank": 1,
+            }],
+        }
+        candidate = {"id": "p1", "executor": "codex", "model": "m1", "effort": "high",
+                     "environment": "local", "quota_group": "g1"}
+        packet = {"task": {"task_id": "t", "goal": "prove a theorem",
+                           "acceptance": ["ok"], "required_tools": ["repository", "shell"],
+                           "routing_intent": "math", "requested_profile": "p1",
+                           "preference": "quality", "environment": "local"},
+                  "assessment": {}, "candidates": [candidate],
+                  "runtime_cooldowns": {"g1": 1500}, "include_quota_resets": True}
+        with patch.object(cli, "load", side_effect=[packet, catalog]), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["check-candidates", "--packet", "p",
+                                       "--catalog", "c", "--now", "1000"]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["quota_resets"], [1500])
+        self.assertEqual(result["cooldowns"][0]["until"], 1500)
 
 
 if __name__ == "__main__":

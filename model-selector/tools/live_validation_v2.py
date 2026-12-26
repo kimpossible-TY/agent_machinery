@@ -32,57 +32,32 @@ REQUIRED_LIVE_CASE_COUNT = 7
 CANONICAL_CASES_REL = "examples/live-validation-v2/cases.json"
 
 
-def _json_text(value: object, *, indent=None, sort_keys: bool = False,
-               allow_nan: bool = True) -> str:
-    """Surrogate-safe JSON text mirroring catalog_schema.json_text.
+def _load_shared_json_policy():
+    """Load the stdlib-only shared JSON policy without importing model_selector.
 
-    This runner is standalone (it imports the target's model_selector only
-    after pinning), so it cannot import the shared helper. Valid text keeps
-    the historical ensure_ascii=False form byte-for-byte; surrogate-carrying
-    values fall back to ASCII \\uXXXX escaping, which json.loads restores
-    exactly and which strict UTF-8 readers accept.
+    The runner keeps its pre-pin boundary (no target model_selector imports
+    before the manifest/cases/output checks finish). Loading this sibling
+    source module by path executes no package __init__ and shares the exact
+    surrogate/depth implementation with catalog_schema.
     """
-    kwargs = {"indent": indent, "sort_keys": sort_keys, "allow_nan": allow_nan}
-    text = json.dumps(value, ensure_ascii=False, **kwargs)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(value, ensure_ascii=True, **kwargs)
-    return text
+    policy_path = Path(__file__).resolve().parents[1] / "src" / "model_selector" / "json_policy.py"
+    spec = importlib.util.spec_from_file_location("_live_validation_json_policy", policy_path)
+    if spec is None or spec.loader is None:
+        raise ImportError("shared_json_policy_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-MAX_JSON_DEPTH = 100
-
-
-def _json_loads_bounded(raw: bytes):
-    """Depth-bounded JSON parse mirroring catalog_schema (standalone runner)."""
-    text = raw.decode("utf-8")
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-            if depth > MAX_JSON_DEPTH:
-                raise ValueError("json_too_deeply_nested")
-        elif ch in "}]" and depth:
-            depth -= 1
-    return json.loads(text)
+_json_policy = _load_shared_json_policy()
+MAX_JSON_DEPTH = _json_policy.MAX_JSON_DEPTH
+_json_text = _json_policy.json_text
+_json_loads_bounded = _json_policy.json_loads_bounded
 
 
 def canonical_json_bytes(value: object) -> bytes:
     """Serialize value with deterministic canonical JSON rules (allow_nan=False)."""
-    return _json_text(value, sort_keys=True, allow_nan=False).encode("utf-8")
+    return _json_policy.canonical_json_bytes(value, sort_keys=True, allow_nan=False)
 
 
 def canonical_sha256(value: object) -> str:

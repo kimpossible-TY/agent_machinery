@@ -264,8 +264,10 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
             eligible_peers = current_candidates(task, recovered, peers, assessment, fallback_ids=ids)
             deferred = [p for p in eligible_peers if p["id"] in cooling]
             if deferred:
-                available.update(deferred_fallbacks=deferred, fallback_order=ids,
-                                 quota_resets=sorted({cooling[p["id"]] for p in deferred}))
+                available.update(
+                    deferred_fallbacks=deferred, fallback_order=ids,
+                    deferred_fallback_resets={p["id"]: cooling[p["id"]] for p in deferred},
+                    quota_resets=sorted({cooling[p["id"]] for p in deferred}))
     if assignment_intent(task, catalog, assessment) == "math":
         allowed = {c["id"] for c in [result["selection"], *active, *available.get("deferred_fallbacks", [])]}
         # Older rows only recorded a selection followed by ordered peers.
@@ -327,8 +329,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     state = Path(state)
     _validate_state_and_output(state, resolved_output, key_file, conflict_inputs)
     raw_catalog = catalog
-    if readiness is not None or pricing is not None:
-        catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
+    # Always resolve through the readiness policy owner so a static catalog
+    # cannot bypass verified-math readiness evidence or timer handling.
+    catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
     if resolved_output:
         write_json_atomic(Path(resolved_output), catalog)
@@ -626,7 +629,11 @@ def main(argv=None):
             readiness = _with_cooldowns(readiness, args.cooling_group, now)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, now)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
-            intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
+            # Protected merge reviews omit both domain hints (routing intent
+            # and goal inference) regardless of what the caller supplied.
+            intent = (None if args.protected_merge else
+                      (task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin
+                       else args.routing_intent))
 
             def select(resolved):
                 excluded = list(args.disabled_profile)

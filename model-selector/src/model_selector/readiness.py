@@ -31,6 +31,10 @@ def resolve_catalog(
     current_now = _require_nonneg_int(int(time.time()) if now is None else now, "now")
     resolved = copy.deepcopy(catalog)
     if readiness is None:
+        # Static catalog fields are never verification evidence: only a
+        # validated readiness snapshot can stamp verified_availability.
+        for profile in resolved["profiles"]:
+            profile["verified_availability"] = False
         return apply_opengateway_pricing(resolved, pricing) if pricing is not None else resolved
 
     validate_readiness(readiness)

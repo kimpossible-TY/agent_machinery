@@ -13,6 +13,7 @@ import time
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .. import quota_state
 from .. import store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 
@@ -690,9 +691,7 @@ def _record_quota_or_auth(config: RunnerConfig, run_id: str, ctx: dict, cand: di
         if cand["quota_group"] not in groups:
             groups.append(cand["quota_group"])
         ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets", []))
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
+        quota_state.record_runtime_cooldown(ctx, cand["quota_group"], reset_ts, now=finished_at)
     elif res.status == "auth_error":
         if ctx.get("readiness_path"):
             _pkg().integrations.update_readiness(

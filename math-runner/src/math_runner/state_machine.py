@@ -90,11 +90,116 @@ def _refresh_deferred_candidates(ctx: dict, now: int) -> None:
         return
     order = [p for p in (ctx.get("candidate_order") or []) if isinstance(p, str)]
     rank = {pid: i for i, pid in enumerate(order)}
+    fallback_rank = len(order)
     start = int(ctx.get("active_candidate_idx") or 0)
     head = list(ctx.get("candidates", [])[:start])
     tail = list(ctx.get("candidates", [])[start:])
-    merged = sorted(tail + recovered, key=lambda c: rank.get(c["id"], len(rank)))
+    merged = sorted(tail + recovered, key=lambda c: rank.get(c["id"], fallback_rank))
     ctx["candidates"] = head + merged
+
+
+def _refresh_dispatch_state(ctx: dict, config: MathRunnerConfig, run_id: str, now: int) -> bool:
+    """Re-evaluate readiness and approved candidate order immediately before dispatch.
+
+    Re-reads one validated readiness snapshot (when configured) so extended
+    cooldowns, new auth failures and expired group timers are reflected in the
+    dispatch list.  Recovered deferred candidates return to their stored
+    ``candidate_order`` position; still-cooling candidates move back to the
+    deferred list with their exact per-candidate resume deadline.
+    """
+    rreq = ctx.get("routing_request") if isinstance(ctx.get("routing_request"), dict) else {}
+    readiness_path = rreq.get("readiness_path")
+    catalog_path = rreq.get("catalog_path")
+    snapshot = None
+    if readiness_path and Path(readiness_path).is_file() and catalog_path and Path(catalog_path).is_file():
+        snapshot = selector.load_math_readiness_snapshot(
+            config, run_dir=_run_dir(config, run_id), catalog_path=catalog_path,
+            readiness_path=readiness_path, now=now,
+            effective_filename="dispatch-resolved-catalog.json",
+        )
+        if snapshot is None:
+            return False
+    approved = ctx.get("approved_candidates")
+    approved = dict(approved) if isinstance(approved, dict) else {}
+    for cand in [*(ctx.get("candidates") or []), *(ctx.get("deferred_fallbacks") or [])]:
+        if isinstance(cand, dict) and isinstance(cand.get("id"), str):
+            approved.setdefault(cand["id"], cand)
+    ctx["approved_candidates"] = approved
+    order = [pid for pid in (ctx.get("candidate_order") or []) if isinstance(pid, str)]
+    existing = [c.get("id") for c in [*(ctx.get("candidates") or []), *(ctx.get("deferred_fallbacks") or [])]
+                if isinstance(c, dict) and isinstance(c.get("id"), str)]
+    for pid in [*existing, *approved.keys()]:
+        if pid in approved and pid not in order:
+            order.append(pid)
+
+    old_candidates = list(ctx.get("candidates") or [])
+    start = int(ctx.get("active_candidate_idx") or 0)
+    consumed = old_candidates[:start]
+    consumed_ids = {c.get("id") for c in consumed if isinstance(c, dict)}
+
+    runtime = ctx.get("runtime_cooldowns") if isinstance(ctx.get("runtime_cooldowns"), dict) else {}
+    runtime = {str(k): v for k, v in runtime.items() if type(v) is int and v > now}
+    ctx["runtime_cooldowns"] = runtime
+    profile_resets = snapshot["profile_resets"] if snapshot else {}
+    group_resets = snapshot["group_resets"] if snapshot else {}
+    permanently_disabled = set(snapshot["permanently_disabled"]) if snapshot else set()
+    effective_profiles = {}
+    if snapshot:
+        effective_profiles = {
+            p["id"]: p for p in (snapshot.get("effective_catalog") or {}).get("profiles", [])
+            if isinstance(p, dict) and isinstance(p.get("id"), str)
+        }
+    runtime_disabled = set(ctx.get("disabled_profiles") or [])
+    previous_deferred = ctx.get("deferred_fallback_resets")
+    previous_deferred = previous_deferred if isinstance(previous_deferred, dict) else {}
+    active_list: list[dict] = []
+    deferred_list: list[dict] = []
+    deferred_resets: dict[str, int] = {}
+    for pid in order:
+        if pid not in approved or pid in consumed_ids:
+            continue
+        cand = approved[pid]
+        group = cand.get("quota_group")
+        deadline_values = [profile_resets.get(pid), group_resets.get(group), runtime.get(group)]
+        if snapshot is None:
+            # Without a readiness snapshot the previous deferred timer is
+            # the only available source; with a snapshot, timers are
+            # authoritative so an expired/cleared cooldown recovers.
+            deadline_values.append(previous_deferred.get(pid))
+        deadlines = [value for value in deadline_values if type(value) is int and value > now]
+        until = max(deadlines) if deadlines else None
+        if pid in runtime_disabled or pid in permanently_disabled:
+            continue
+        profile = effective_profiles.get(pid) if snapshot else None
+        if snapshot and (profile is None or profile.get("availability") != "available"):
+            if until is not None:
+                deferred_list.append(cand)
+                deferred_resets[pid] = until
+            continue
+        if until is not None:
+            deferred_list.append(cand)
+            deferred_resets[pid] = until
+        else:
+            active_list.append(cand)
+
+    ctx["candidates"] = consumed + active_list
+    ctx["active_candidate_idx"] = len(consumed)
+    ctx["deferred_fallbacks"] = deferred_list
+    ctx["deferred_fallback_resets"] = deferred_resets
+    ctx["candidate_order"] = order
+    active_group_timers = {
+        group: until for group, until in {**group_resets, **runtime}.items()
+        if type(until) is int and until > now
+    }
+    ctx["blocked_quota_groups"] = sorted(active_group_timers)
+    resets = {
+        value for value in (
+            *profile_resets.values(), *group_resets.values(), *runtime.values(),
+            *deferred_resets.values(),
+        ) if type(value) is int and value > now
+    }
+    ctx["quota_resets"] = sorted(resets)
+    return True
 
 
 def _run_dir(config: MathRunnerConfig, run_id: str) -> Path:
@@ -621,9 +726,16 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     if r_status == "assigned":
         ctx["routing_mode"] = routing["routing_mode"]
         ctx["candidates"] = routing["candidates"]
-        ctx["candidate_order"] = routing.get("candidate_order") or [c["id"] for c in routing["candidates"]]
+        ctx["candidate_order"] = routing.get("candidate_order") or [
+            c["id"] for c in [*routing["candidates"], *(routing.get("deferred_fallbacks") or [])]]
         ctx["deferred_fallbacks"] = routing.get("deferred_fallbacks") or []
         ctx["deferred_fallback_resets"] = routing.get("deferred_fallback_resets") or {}
+        approved = {}
+        for cand in [*routing["candidates"], *(routing.get("deferred_fallbacks") or [])]:
+            if isinstance(cand, dict) and isinstance(cand.get("id"), str):
+                approved[cand["id"]] = cand
+        ctx["approved_candidates"] = approved
+        ctx["runtime_cooldowns"] = {}
         ctx["active_candidate_idx"] = 0
         # Merge active cooldowns from readiness file so _pick_next_candidate skips cooling quota_groups
         bg = list(ctx.get("blocked_quota_groups") or [])
@@ -818,7 +930,16 @@ def _execute_cli_with_boundary(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    _refresh_deferred_candidates(ctx, now)
+    if not _refresh_dispatch_state(ctx, config, run_id, now):
+        committed = store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="dispatch_readiness_unavailable",
+            context=ctx,
+            now=now,
+        )
+        return "committed", committed
     idx, cand = _pick_next_candidate(ctx)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
@@ -963,6 +1084,12 @@ def _execute_cli_with_boundary(
         resets = list(ctx.get("quota_resets") or [])
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
+        runtime_cooldowns = dict(ctx.get("runtime_cooldowns") or {})
+        previous_until = runtime_cooldowns.get(cand["quota_group"])
+        runtime_cooldowns[cand["quota_group"]] = (
+            max(previous_until, reset_ts) if type(previous_until) is int else reset_ts
+        )
+        ctx["runtime_cooldowns"] = runtime_cooldowns
         ctx["active_candidate_idx"] = idx + 1
 
         next_idx, _ = _pick_next_candidate(ctx)
@@ -1159,7 +1286,15 @@ def _execute_aci_repair_step(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    _refresh_deferred_candidates(ctx, now)
+    if not _refresh_dispatch_state(ctx, config, run_id, now):
+        return store.commit_step(
+            conn,
+            run_id,
+            next_state="BLOCKED",
+            reason="dispatch_readiness_unavailable",
+            context=ctx,
+            now=now,
+        )
     idx, cand = _pick_next_candidate(ctx)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
@@ -1282,6 +1417,12 @@ def _execute_aci_repair_step(
         resets = list(ctx.get("quota_resets") or [])
         resets.append(reset_ts)
         ctx["quota_resets"] = resets
+        runtime_cooldowns = dict(ctx.get("runtime_cooldowns") or {})
+        previous_until = runtime_cooldowns.get(cand["quota_group"])
+        runtime_cooldowns[cand["quota_group"]] = (
+            max(previous_until, reset_ts) if type(previous_until) is int else reset_ts
+        )
+        ctx["runtime_cooldowns"] = runtime_cooldowns
         ctx["active_candidate_idx"] = idx + 1
         next_idx, _ = _pick_next_candidate(ctx)
         has_fallback = next_idx is not None

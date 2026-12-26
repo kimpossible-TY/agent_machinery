@@ -1,16 +1,14 @@
 """Catalog validation and shared helpers for model-selector."""
-import codecs
 import errno
-import hashlib
-import json
 import os
 from pathlib import Path
 import stat
 import tempfile
 
-
-class InvalidInput(ValueError):
-    pass
+from .json_policy import (
+    InvalidInput, MAX_JSON_DEPTH, canonical_json_bytes, check_json_depth,
+    json_digest, json_loads_bounded, json_text,
+)
 
 
 def is_valid_identifier(value):
@@ -149,105 +147,6 @@ def escape_id_text(text: str) -> str:
         else:
             out.append(f"\\U{cp:08x}")
     return "".join(out)
-
-
-def json_text(value, *, indent=None, sort_keys=False, separators=None,
-              allow_nan=True) -> str:
-    """JSON text that safely round-trips any surrogate code points.
-
-    Valid text keeps the historical ensure_ascii=False form. Values
-    carrying surrogates (surrogateescape paths or lone surrogates)
-    fall back to ASCII \\uXXXX escaping, which json.loads restores
-    exactly and which is legal UTF-8 for strict readers and SQLite
-    TEXT columns. The fallback is injective: surrogateescape text is
-    never collapsed to the valid UTF-8 bytes it would decode to.
-    """
-    kwargs = {"indent": indent, "sort_keys": sort_keys,
-              "separators": separators, "allow_nan": allow_nan}
-    text = json.dumps(value, ensure_ascii=False, **kwargs)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(value, ensure_ascii=True, **kwargs)
-    return text
-
-
-def canonical_json_bytes(value, **kwargs) -> bytes:
-    """UTF-8 bytes of :func:`json_text`; safe for any surrogate input."""
-    return json_text(value, **kwargs).encode("utf-8")
-
-
-def json_digest(value, **kwargs) -> str:
-    """SHA-256 of the canonical JSON bytes (single surrogate-safe owner)."""
-    return hashlib.sha256(canonical_json_bytes(value, **kwargs)).hexdigest()
-
-
-MAX_JSON_DEPTH = 100
-
-
-def _normalize_json_text(data):
-    """Decode bytes once with the same encoding detection as json.loads.
-
-    A UTF-8 BOM is rejected (matching the str loader, which refuses it)
-    rather than silently stripped. The decoded str is used for both the
-    depth scan and parsing so the scanner and decoder always agree on
-    character boundaries across UTF-8/16/32 inputs.
-    """
-    if isinstance(data, str):
-        return data
-    if isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
-        if raw.startswith(codecs.BOM_UTF8):
-            raise InvalidInput("invalid_json_encoding")
-        return raw.decode(json.detect_encoding(raw), "surrogatepass")
-    raise TypeError("json depth scan requires str or bytes")
-
-
-def check_json_depth(data, max_depth=MAX_JSON_DEPTH) -> None:
-    """Iteratively bound {} / [] nesting depth in raw JSON text.
-
-    Python 3.14+/3.15's C decoder can decode 12,000-deep containers
-    without RecursionError, so catching RecursionError from json.loads
-    is not a depth bound. This scan respects JSON strings/escapes and
-    runs before json.loads on every version.
-    """
-    if type(max_depth) is not int or max_depth < 1:
-        raise InvalidInput("invalid_json_depth_limit")
-    text = _normalize_json_text(data)
-    depth = 0
-    in_string = False
-    escaped = False
-    for ch in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-            if depth > max_depth:
-                raise InvalidInput("json_too_deeply_nested")
-        elif ch in "}]":
-            if depth:
-                depth -= 1
-
-
-def json_loads_bounded(data, *, object_pairs_hook=None, parse_constant=None,
-                       max_depth=MAX_JSON_DEPTH):
-    """Single-owner depth-bounded JSON loader for model_selector."""
-    text = _normalize_json_text(data)
-    check_json_depth(text, max_depth=max_depth)
-    kwargs = {}
-    if object_pairs_hook is not None:
-        kwargs["object_pairs_hook"] = object_pairs_hook
-    if parse_constant is not None:
-        kwargs["parse_constant"] = parse_constant
-    return json.loads(text, **kwargs)
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -448,26 +347,53 @@ def _samefile(first: Path, second: Path) -> bool:
         return False
 
 
+def _probe_case_alias(base: Path, name: str) -> bool | None:
+    """Probe whether ``base/name.swapcase()`` aliases ``base/name``.
+
+    Returns None when the name has no cased characters to vary; otherwise
+    True only when both spellings resolve to the same inode (so an
+    unrelated sibling directory with swapped case on a case-sensitive
+    volume is not mistaken for aliasing).
+    """
+    if name.swapcase() == name:
+        return None
+    try:
+        return os.path.samefile(base / name, base / name.swapcase())
+    except OSError:
+        return False
+
+
 def _volume_case_insensitive(path: Path) -> bool:
-    """Probe an existing ancestor with a case-varied name.
+    """Probe an existing ancestor (or parent chain) with a case-varied name.
 
     On a case-insensitive volume a differently-cased spelling of an
-    existing directory still resolves; on a case-sensitive volume it
-    does not.  Only the first existing ancestor is probed, so this
-    never creates files.
+    existing directory still resolves to the same inode; on a
+    case-sensitive volume it does not. Numeric-only directory names have
+    no cased characters, so continue walking up the parent chain until a
+    cased component is found. This never creates files.
     """
     ancestor = path
     while not ancestor.exists():
         if ancestor.parent == ancestor:
             return False
         ancestor = ancestor.parent
-    varied = ancestor.parent / ancestor.name.swapcase()
-    if varied == ancestor:
-        return False
+    probe = ancestor
+    while probe.parent != probe:
+        result = _probe_case_alias(probe.parent, probe.name)
+        if result is not None:
+            return result
+        probe = probe.parent
+    # Numeric-only existing path: fall back to probing an existing directory
+    # entry with cased characters inside the nearest existing ancestor.
     try:
-        return os.path.lexists(varied)
+        entries = os.listdir(ancestor)
     except OSError:
-        return False
+        entries = []
+    for name in entries:
+        result = _probe_case_alias(ancestor, name)
+        if result is not None:
+            return result
+    return False
 
 
 def _case_alias(first: Path, second: Path) -> bool:
