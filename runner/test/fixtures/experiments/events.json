@@ -1,0 +1,13 @@
+{
+  "eventId": "evt_11111111111111111111111111111111",
+  "name": "runner.experiment_recheck",
+  "timestamp": "2026-12-26T00:00:00Z",
+  "cursor": null,
+  "data": {
+    "project": "agent_machinery",
+    "experiment_id": "finder-ranking",
+    "revision": 1,
+    "occurrence": "exp_22222222222222222222222222222222",
+    "reason": "measurement_blocked"
+  }
+}

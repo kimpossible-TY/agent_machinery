@@ -1,0 +1,64 @@
+{
+  "name": "runner.experiment_recheck",
+  "description": "Recheck a registered agent_machinery experiment through an authorized read-only channel. Never approve, resume, merge, or change policy.",
+  "delivery": [
+    "webhook"
+  ],
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "project": {
+        "type": "string",
+        "enum": [
+          "agent_machinery"
+        ]
+      }
+    },
+    "required": [
+      "project"
+    ],
+    "additionalProperties": false
+  },
+  "payloadSchema": {
+    "type": "object",
+    "properties": {
+      "project": {
+        "type": "string",
+        "enum": [
+          "agent_machinery"
+        ]
+      },
+      "experiment_id": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,62}$"
+      },
+      "revision": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2147483647
+      },
+      "occurrence": {
+        "type": "string",
+        "pattern": "^exp_[0-9a-f]{32}$"
+      },
+      "reason": {
+        "type": "string",
+        "enum": [
+          "measurement_blocked",
+          "review_due",
+          "decision_overdue",
+          "safety_violation",
+          "rollback_needed"
+        ]
+      }
+    },
+    "required": [
+      "project",
+      "experiment_id",
+      "revision",
+      "occurrence",
+      "reason"
+    ],
+    "additionalProperties": false
+  }
+}
