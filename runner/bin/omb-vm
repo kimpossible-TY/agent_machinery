@@ -22,7 +22,7 @@ done
 base=$(CDPATH= cd -- "$(dirname -- "${_script}")/.." && pwd) || exit 2
 
 # Drop empty (CWD), ".", and "$PWD" PYTHONPATH segments for child processes.
-if [ -n "${PYTHONPATH:+x}" ]; then
+if [ -n "${PYTHONPATH+x}" ]; then
     _scrubbed=""
     _rest=${PYTHONPATH}
     while [ -n "${_rest}" ]; do

@@ -28,6 +28,63 @@ import subprocess
 import time
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
+_VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
+
+
+def _validated_abs_path(path: Path) -> Path | None:
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    return path
+
+
+def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
+    """Resolve state dir using the shared VM machinery-root contract."""
+    if explicit_state_dir is not None:
+        return _validated_abs_path(explicit_state_dir)
+    env_root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
+    if env_root:
+        root = _validated_abs_path(Path(env_root))
+        return (root / "runner/state") if root is not None else None
+    persisted = _VM_MACHINERY_ROOT_FILE
+    try:
+        info = persisted.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError:
+        return None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        try:
+            fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        try:
+            fh = os.fdopen(fd, "rb")
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            with fh:
+                recorded = fh.read().decode("utf-8").strip()
+        except (OSError, UnicodeError):
+            return None
+        if recorded:
+            root = _validated_abs_path(Path(recorded))
+            return (root / "runner/state") if root is not None else None
+    if pw.pw_dir:
+        home = _validated_abs_path(Path(pw.pw_dir))
+        return (home / "Developer/agent_machinery/runner/state") if home is not None else None
+    return None
 
 
 def _uptime_sec() -> float:
@@ -151,18 +208,8 @@ def main() -> int:
         return 2
     idle_sec = max(args.idle_minutes, 10) * 60
     now = int(time.time())
-    if args.state_dir is not None:
-        state_dir = args.state_dir
-    elif os.environ.get("OMB_REMOTE_MACHINERY_ROOT"):
-        root = Path(os.environ["OMB_REMOTE_MACHINERY_ROOT"])
-        if not root.is_absolute() or ".." in root.parts:
-            return 2
-        state_dir = root / "runner/state"
-    elif pw.pw_dir:
-        state_dir = Path(pw.pw_dir) / "Developer/agent_machinery/runner/state"
-    else:
-        return 2
-    if not state_dir.is_absolute():
+    state_dir = _resolve_state_dir(args.state_dir, pw)
+    if state_dir is None:
         return 2
 
     # Drop privileges BEFORE touching state_dir/locks/DB as the service user.

@@ -605,10 +605,12 @@ def decide_dispatch(
             continue
         cleaned.append(tok)
 
+    if forced is not None:
+        return forced, cleaned
     env_target = (environ.get("OMB_EXEC_TARGET") or "auto").strip().lower()
-    if forced == "local" or env_target == "local":
+    if env_target == "local":
         return "local", cleaned
-    if forced == "vm" or env_target == "vm":
+    if env_target == "vm":
         return "vm", cleaned
     if not cfg.enabled:
         return "local", cleaned
@@ -720,7 +722,7 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
 
 _LOCK_SCRIPT = (
     "import fcntl, os, signal, subprocess, sys\n"
-    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
     "fcntl.flock(fd, fcntl.LOCK_EX)\n"
     "rc = subprocess.run(['/bin/sh', '-ec', sys.argv[2]]).returncode\n"
     "if rc < 0:\n"
@@ -758,7 +760,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     if not snapshot:
         raise ValueError("cannot fingerprint local checkout")
     with integrations.review_git_env(local_dir) as env:
-        command = integrations.canonical_git_diff_cmd(local_dir, "--binary")
+        command = integrations.canonical_git_diff_cmd(local_dir, "--binary", patch=True)
         env = integrations.review_patch_env(env)
         staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
         working = subprocess.check_output([*command, "--"], env=env, timeout=30)
@@ -919,8 +921,7 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
             path_map[str(Path(local_repo).expanduser())] = remote_repo
 
     staging_local = Path(tempfile.mkdtemp(prefix="omb-vm-stage-"))
-    remote_stage_dir = f"/home/{cfg.user}/.cache/omb-staged/{staging_local.name}"
-    staged_any = False
+    remote_stage_dir: str | None = None
 
     try:
         for idx, (matched_flag, val, original) in enumerate(inputs):
@@ -932,9 +933,32 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                 if lp.is_symlink():
                     raise ValueError("refusing symlink staged input")
                 if lp.is_file():
-                    if not staged_any:
-                        _remote_checked(cfg, ip, f"umask 077; mkdir -p {remote_stage_dir}")
-                        staged_any = True
+                    if remote_stage_dir is None:
+                        stage_name = staging_local.name
+                        if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage_name):
+                            raise ValueError("unexpected local staging directory name")
+                        resolved_stage = _remote_checked(
+                            cfg,
+                            ip,
+                            f'set -eu; umask 077; [ -n "${{HOME:-}}" ]; '
+                            f'd="${{HOME%/}}/.cache/omb-staged/{stage_name}"; '
+                            f'mkdir -p "$d"; printf "%s\\n" "$d"',
+                        )
+                        stage_path = Path(resolved_stage) if isinstance(resolved_stage, str) else Path("")
+                        if (
+                            not isinstance(resolved_stage, str)
+                            or not resolved_stage
+                            or not stage_path.is_absolute()
+                            or ".." in stage_path.parts
+                            or "\n" in resolved_stage
+                            or "\r" in resolved_stage
+                            or "\0" in resolved_stage
+                            or stage_path.name != stage_name
+                            or stage_path.parent.name != "omb-staged"
+                            or stage_path.parent.parent.name != ".cache"
+                        ):
+                            raise ValueError("unexpected VM staging directory path")
+                        remote_stage_dir = resolved_stage
                     staged_copy = _rewrite_staged_file_copy(lp, staging_local, path_map, matched_flag)
                     remote_file = f"{remote_stage_dir}/{idx}-{staged_copy.name}"
                     _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", staged_copy.read_bytes())

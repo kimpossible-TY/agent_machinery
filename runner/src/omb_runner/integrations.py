@@ -20,18 +20,36 @@ class IntegrationError(RuntimeError):
     pass
 
 
-# Single canonical git-diff policy for Runner: every review/sync/merge diff
-# renders patch bytes with these options so producers and hashers agree.
-# --no-renames is final (rename detection is disabled; a rename appears as
-# a delete plus an add), so no rename-detection flags may precede it.
-REVIEW_DIFF_OPTIONS = (
-    "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
-    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
-    "--indent-heuristic", "--inter-hunk-context=0",
+# Mode-agnostic canonical git-diff comparison flags (safe for --stat,
+# --name-only, --raw, diff-tree, and patch output). --no-renames is final
+# (rename detection is disabled; a rename appears as a delete plus an add),
+# so no rename-detection flags may follow it.
+CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
     "--ignore-submodules=none",
-    "--unified=3", "--no-renames",
 )
-CANONICAL_GIT_DIFF_FLAGS = REVIEW_DIFF_OPTIONS
+
+# Patch-rendering options layered on top of CANONICAL_GIT_DIFF_FLAGS for
+# deterministic unified patch output (policy_snapshot, sync_repo_to_vm,
+# review/merge patch capture). --unified=3 implies --patch in Git and MUST
+# NOT be included in mode-agnostic CANONICAL_GIT_DIFF_FLAGS.
+REVIEW_PATCH_OPTIONS: tuple[str, ...] = (
+    "--no-color",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--diff-algorithm=myers",
+    "--indent-heuristic",
+    "--inter-hunk-context=0",
+    "--unified=3",
+)
+
+REVIEW_DIFF_OPTIONS: tuple[str, ...] = (
+    *CANONICAL_GIT_DIFF_FLAGS,
+    *REVIEW_PATCH_OPTIONS,
+)
 
 
 def review_patch_env(env=None):
@@ -42,9 +60,17 @@ def review_patch_env(env=None):
             }
 
 
-def canonical_git_diff_cmd(repo, *diff_args):
-    """Canonical git-diff argv (single owner for all Runner diff invocations)."""
-    return [*review_git_command(repo), "diff", *CANONICAL_GIT_DIFF_FLAGS, *diff_args]
+def canonical_git_diff_cmd(repo, *diff_args, patch: bool = False):
+    """Canonical git-diff argv (single owner for all Runner diff invocations).
+
+    Uses mode-agnostic ``CANONICAL_GIT_DIFF_FLAGS`` by default (safe with
+    ``--stat``, ``--name-only``, ``--raw``). Pass ``patch=True`` when
+    generating unified patch bytes so ``REVIEW_DIFF_OPTIONS`` (including
+    ``--unified=3``) are applied without leaking patch hunks into
+    non-patch modes.
+    """
+    flags = REVIEW_DIFF_OPTIONS if patch else CANONICAL_GIT_DIFF_FLAGS
+    return [*review_git_command(repo), "diff", *flags, *diff_args]
 
 
 def review_git_command(repo):
@@ -142,16 +168,17 @@ def policy_snapshot(repo: str, head: str) -> str | None:
         digest = hashlib.sha256()
         with review_git_env(repo) as env:
             env = review_patch_env(env)
-            diff = [*review_git_command(repo), "diff"]
             staged = hashlib.sha256()
             stream_command_stdout(
-                [*diff, "--cached", "--raw", "--no-abbrev",
-                 "--no-renames", "--no-ext-diff", "-z", head, "--"], staged.update, env=env,
+                canonical_git_diff_cmd(
+                    repo, "--cached", "--raw", "--no-abbrev", "-z", head, "--",
+                ),
+                staged.update, env=env,
             )
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
             stream_command_stdout(
-                canonical_git_diff_cmd(repo, "--binary", head, "--"),
+                canonical_git_diff_cmd(repo, "--binary", head, "--", patch=True),
                 digest.update, env=env,
             )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):

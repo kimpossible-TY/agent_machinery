@@ -210,7 +210,10 @@ class ResourceThrottlingConfigTests(IsolatedRunnerTestCase):
 class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
     def test_custom_vm_root_controls_admission_even_with_private_state(self):
         cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
-        with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
+        no_persisted = self.root / "no-machinery-root"
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
             self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
             del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
             # Installed autostop watches the home-default machinery state,
@@ -221,11 +224,16 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
 
     def test_vm_state_dir_gated_and_unmapped_uid_safe(self):
         cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        no_persisted = self.root / "no-machinery-root"
         boot_only = lambda self: str(self).endswith("boot_id")  # noqa: E731
-        with patch.object(Path, "is_file", boot_only), patch.dict(os.environ, {}, clear=True):
+        with patch.object(Path, "is_file", boot_only), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, {}, clear=True):
             # Ordinary Linux host (no autostop installed, no env): no escape.
             self.assertIsNone(state_machine._vm_state_dir(cfg))
-        with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, {}, clear=True), \
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", no_persisted), \
+                patch.dict(os.environ, {}, clear=True), \
                 patch.object(state_machine.pwd, "getpwuid", side_effect=KeyError("unmapped")):
             self.assertIsNone(state_machine._vm_state_dir(cfg))
 
@@ -241,6 +249,18 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
             persisted.write_text("relative/path\n")
             with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
                 state_machine._vm_state_dir(cfg)
+        # Symlinked persisted file must be refused (never silently fall back).
+        sym_persisted = self.root / "machinery-root-link"
+        persisted.write_text(f"{self.root}/custom-root\n")
+        sym_persisted.symlink_to(persisted)
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", sym_persisted):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        # IsolatedRunnerTestCase shields _vm_state_dir from host /etc/omb-runner/machinery-root
+        # and /usr/local/sbin/omb-idle-autostop by default.
+        self.assertIsNone(state_machine._vm_state_dir(cfg))
         # A stale persisted file without the installed autostop binary must
         # not escape the ordinary-host gate.
         persisted.write_text(f"{self.root}/stale-root\n")

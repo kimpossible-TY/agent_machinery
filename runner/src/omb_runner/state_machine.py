@@ -3354,7 +3354,9 @@ def _vm_state_dir(config):
     if not (autostop.is_file() and not autostop.is_symlink()):
         return None
     persisted = _VM_MACHINERY_ROOT_FILE
-    if persisted.is_file() and not persisted.is_symlink():
+    if persisted.is_symlink():
+        raise RunnerError("invalid_vm_machinery_root")
+    if persisted.is_file():
         try:
             recorded = persisted.read_text(encoding="utf-8").strip()
         except OSError:

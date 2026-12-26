@@ -22,14 +22,7 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        try:
-            handle = os.fdopen(tmp_fd, "wb")
-        except BaseException:
-            try:
-                os.close(tmp_fd)
-            except OSError:
-                pass
-            raise
+        handle = os.fdopen(tmp_fd, "wb")
         tmp_fd = -1
         with handle:
             os.fchmod(handle.fileno(), 0o600)
@@ -39,8 +32,10 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
         os.replace(tmp_name, path)
     except BaseException:
         if tmp_fd >= 0:
+            fd = tmp_fd
+            tmp_fd = -1
             try:
-                os.close(tmp_fd)
+                os.close(fd)
             except OSError:
                 pass
         try:

@@ -188,6 +188,17 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             result = subprocess.run(["/bin/sh", "-ec", command], env=env,
                                     capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
+            # Lock open refuses symlinks (O_NOFOLLOW).
+            decoy = root / "decoy.lock"
+            decoy.write_text("untouched")
+            lock.unlink()
+            lock.symlink_to(decoy)
+            out.unlink()
+            sym_res = subprocess.run(["/bin/sh", "-ec", command], env=env,
+                                     capture_output=True, timeout=20)
+            self.assertNotEqual(sym_res.returncode, 0)
+            self.assertFalse(out.exists())
+            self.assertEqual(decoy.read_text(), "untouched")
 
     def test_omb_vm_wrapper_rejects_cwd_hijack_and_bad_interpreters(self):
         from subprocess import CompletedProcess
@@ -255,6 +266,10 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                                           "PYTHONPATH": f".:{root.resolve()}::{keep}:"})
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertEqual(result.stdout.decode(), str(keep))
+            # Explicitly exported empty PYTHONPATH="" must also be unset.
+            empty_res = run(root.resolve(), {"OMB_PYTHON_BIN": str(probe), "PYTHONPATH": ""})
+            self.assertEqual(empty_res.returncode, 0, empty_res.stderr.decode())
+            self.assertEqual(empty_res.stdout.decode(), "<unset>")
 
     def test_validate_local_inputs_shared_owner_without_archive_build(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,15 +314,24 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         self.assertIn("OMB_REMOTE_MACHINERY_ROOT=/srv/custom-machinery", remote_cmd)
 
     def test_atomic_write_single_owner_and_canonical_diff_consolidation(self):
-        from omb_runner import atomic_write, integrations
+        from omb_runner import atomic_write, integrations, verifiers
+        from omb_runner.config import RunnerConfig
         from omb_runner.verifiers import common as vcommon
         self.assertNotIn("--find-renames=50%", integrations.REVIEW_DIFF_OPTIONS)
         self.assertNotIn("-l1000", integrations.REVIEW_DIFF_OPTIONS)
         self.assertIn("--no-renames", integrations.REVIEW_DIFF_OPTIONS)
+        self.assertIn("--unified=3", integrations.REVIEW_DIFF_OPTIONS)
+        self.assertNotIn("--unified=3", integrations.CANONICAL_GIT_DIFF_FLAGS)
         self.assertEqual(vcommon.CANONICAL_GIT_DIFF_FLAGS, integrations.CANONICAL_GIT_DIFF_FLAGS)
-        self.assertEqual(vcommon._canonical_git_diff_cmd("/r", "--stat"),
-                         integrations.canonical_git_diff_cmd("/r", "--stat"))
-        self.assertIn("--no-replace-objects", vcommon._canonical_git_diff_cmd("/r"))
+        stat_cmd = vcommon._canonical_git_diff_cmd("/r", "--stat")
+        self.assertEqual(stat_cmd, integrations.canonical_git_diff_cmd("/r", "--stat"))
+        self.assertNotIn("--unified=3", stat_cmd)
+        self.assertIn("--no-replace-objects", stat_cmd)
+        patch_cmd = vcommon._canonical_git_diff_cmd("/r", "--binary", patch=True)
+        self.assertEqual(patch_cmd, integrations.canonical_git_diff_cmd("/r", "--binary", patch=True))
+        self.assertIn("--unified=3", patch_cmd)
+        patch_flags = [tok for tok in patch_cmd[patch_cmd.index("diff") + 1:] if tok.startswith("--")]
+        self.assertEqual(len(patch_flags), len(set(patch_flags)))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "snap.txt"
@@ -329,17 +353,25 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     atomic_write.write_bytes_atomic(victim, b"x")
             self.assertEqual([p.name for p in root.iterdir()
                               if p.name.startswith(".victim")], [])
-            # fdopen failure still closes the mkstemp fd and removes the temp file.
+            # fdopen failure closes the mkstemp fd exactly once and removes the temp file.
             leaked = []
+            closed = []
+            real_close = os.close
 
             def fail_fdopen(fd, *a, **kw):
                 leaked.append(fd)
                 raise OSError("fdopen failed")
 
-            with patch.object(atomic_write.os, "fdopen", side_effect=fail_fdopen):
+            def spy_close(fd):
+                closed.append(fd)
+                return real_close(fd)
+
+            with (patch.object(atomic_write.os, "fdopen", side_effect=fail_fdopen),
+                  patch.object(atomic_write.os, "close", side_effect=spy_close)):
                 with self.assertRaises(OSError):
                     atomic_write.write_bytes_atomic(root / "fdopen-fail.txt", b"x")
             self.assertEqual(len(leaked), 1)
+            self.assertEqual(closed, leaked)
             with self.assertRaises(OSError):
                 os.fstat(leaked[0])
             self.assertEqual([p.name for p in root.iterdir()
@@ -356,6 +388,63 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
             with self.assertRaises(subprocess.CalledProcessError):
                 vcommon._stream_merge_diff(bad, dict(os.environ), 10)
+
+            # Regression (diff-stat-patch-leak): _capture_diff_bundle's diff("--stat")
+            # must never emit unified patch hunks, must stay bounded under large/non-UTF-8
+            # diffs, and must not pass duplicate flags in merge or worker review mode.
+            repo = root / "diff-repo"
+            repo.mkdir()
+            git_env = vm.repo_profile.clean_git_env()
+
+            def _git(*gargs):
+                return subprocess.check_output(["git", "-C", str(repo), *gargs], env=git_env)
+
+            _git("init", "-q", "-b", "main")
+            _git("config", "user.email", "test@example.org")
+            _git("config", "user.name", "Test")
+            (repo / "latin.txt").write_bytes(b"line0\n")
+            _git("add", "latin.txt")
+            _git("commit", "-qm", "base")
+            base_sha = _git("rev-parse", "HEAD").decode().strip()
+            # Large non-UTF-8 text change (no NUL bytes -> treated as text by Git).
+            (repo / "latin.txt").write_bytes(b"\xff\xfe" + b"payload-line\n" * 200)
+            _git("add", "latin.txt")
+            _git("commit", "-qm", "large-non-utf8")
+            head_sha = _git("rev-parse", "HEAD").decode().strip()
+
+            cfg = RunnerConfig(state_dir=root / "state")
+            run_rec = {
+                "run_id": "r-diff-stat",
+                "repo_root": str(repo),
+                "base_sha": base_sha,
+                "current_sha": head_sha,
+                "context": {"task_snapshot": {"write_paths": ["latin.txt"]}},
+            }
+            seen_cmds: list[list[str]] = []
+            real_run = vcommon.subprocess.run
+
+            def spy_run(cmd, *a, **kw):
+                if isinstance(cmd, list) and "diff" in cmd:
+                    seen_cmds.append(list(cmd))
+                return real_run(cmd, *a, **kw)
+
+            with (patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 256),
+                  patch.object(vcommon.subprocess, "run", side_effect=spy_run)):
+                merge_bundle = vcommon._capture_diff_bundle(
+                    cfg, run_rec, {"role": "code-reviewer"}, root / "run-merge", merge=True,
+                )
+                worker_bundle = vcommon._capture_diff_bundle(
+                    cfg, run_rec, {"role": "code-reviewer"}, root / "run-worker", merge=False,
+                )
+            for bundle in (merge_bundle, worker_bundle):
+                self.assertNotIn("diff --git ", bundle["diff_stat"])
+                self.assertIn("latin.txt", bundle["diff_stat"])
+                self.assertLess(len(bundle["diff_stat"]), 256)
+            self.assertTrue(merge_bundle["file_truncated"])
+            self.assertGreaterEqual(len(seen_cmds), 3)
+            for cmd in seen_cmds:
+                opts = [tok for tok in cmd[cmd.index("diff") + 1:] if tok.startswith("--") and tok != "--"]
+                self.assertEqual(len(opts), len(set(opts)), f"duplicate flags in {cmd}")
 
     def test_mirror_never_extracts_links_or_parent_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -473,17 +562,40 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             )
             self.assertEqual(t, "vm")
 
-            # Explicit --local / --vm overrides strip flag
+            # Explicit --local / --vm overrides strip flag and take precedence over OMB_EXEC_TARGET
             t, clean = decide_dispatch(
                 ["--local", "review", "--repo", "/workspace/app"],
                 remote_cfg=self.cfg,
                 local_db=local_db,
                 mirror_db=mirror_db,
-                env={},
+                env={"OMB_EXEC_TARGET": "vm"},
                 repo_has_remote_fn=lambda _: True,
             )
             self.assertEqual(t, "local")
             self.assertNotIn("--local", clean)
+
+            t, clean = decide_dispatch(
+                ["--vm", "review", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={"OMB_EXEC_TARGET": "local"},
+                repo_has_remote_fn=lambda _: False,
+            )
+            self.assertEqual(t, "vm")
+            self.assertNotIn("--vm", clean)
+
+            t, clean = decide_dispatch(
+                ["--local", "--vm", "review", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={"OMB_EXEC_TARGET": "local"},
+                repo_has_remote_fn=lambda _: False,
+            )
+            self.assertEqual(t, "vm")
+            self.assertNotIn("--local", clean)
+            self.assertNotIn("--vm", clean)
 
     def test_run_id_status_uses_mirror_and_mutations_route_to_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -592,9 +704,24 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 if argv and argv[0] == "ssh":
                     return subprocess.CompletedProcess([], 0)
                 return _real_run(argv, **kwargs)
+            remote_home = root / "remote-home"
+            remote_home.mkdir()
+
+            _real_run = subprocess.run
+
+            def _fake_remote(_cfg, _ip, cmd, data=None, timeout=120):
+                proc = _real_run(
+                    ["/bin/sh", "-ec", cmd],
+                    input=data,
+                    env={**os.environ, "HOME": str(remote_home)},
+                    capture_output=True,
+                    check=True,
+                )
+                return proc.stdout.decode("utf-8").strip()
+
             with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
                   patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
-                  patch.object(vm, "_remote_checked") as uploads,
+                  patch.object(vm, "_remote_checked", side_effect=_fake_remote) as uploads,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
                   patch.object(vm, "pull_mirror"),
                   patch.object(vm.subprocess, "run", side_effect=_fake_run) as ssh):
@@ -612,13 +739,28 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         from subprocess import CompletedProcess
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            remote_home = root / "custom-user-home"
+            remote_home.mkdir()
             flags = ("--catalog", "--readiness", "--decision-file")
             files = [root / f"{flag[2:]}.json" for flag in flags]
             for index, path in enumerate(files):
                 path.write_text(json.dumps({"value": index}))
             args = ["start", flags[0], str(files[0]), f"{flags[1]}={files[1]}", flags[2], str(files[2])]
+
+            _real_run = subprocess.run
+
+            def _fake_remote(_cfg, _ip, cmd, data=None, timeout=120):
+                proc = _real_run(
+                    ["/bin/sh", "-ec", cmd],
+                    input=data,
+                    env={**os.environ, "HOME": str(remote_home)},
+                    capture_output=True,
+                    check=True,
+                )
+                return proc.stdout.decode("utf-8").strip()
+
             with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
-                  patch.object(vm, "_remote_checked") as uploads,
+                  patch.object(vm, "_remote_checked", side_effect=_fake_remote) as uploads,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
                   patch.object(vm, "pull_mirror"),
                   patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)) as ssh):
@@ -626,8 +768,22 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             remote_args = shlex.split(ssh.call_args.args[0][-1])
             for flag, name, uploaded in zip(flags, files, uploads.call_args_list[1:]):
                 remote_file = remote_args[remote_args.index(flag) + 1]
+                self.assertTrue(remote_file.startswith(f"{remote_home}/.cache/omb-staged/"))
+                self.assertNotIn(f"/home/{self.cfg.user}/.cache/omb-staged/", remote_file)
                 self.assertIn(remote_file, uploaded.args[2])
                 self.assertEqual(uploaded.args[3], name.read_bytes())
+                self.assertEqual(Path(remote_file).read_bytes(), name.read_bytes())
+
+            # Invalid resolved staging directory paths from remote must be rejected before upload.
+            for bad_stage in ("relative/.cache/omb-staged/x", "/tmp/../.cache/omb-staged/x",
+                              "/etc/cron.d", ""):
+                with (self.subTest(bad_stage=bad_stage),
+                      patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                      patch.object(vm, "_remote_checked", return_value=bad_stage) as bad_uploads,
+                      patch.object(vm, "pull_mirror")):
+                    with self.assertRaisesRegex(ValueError, "unexpected VM staging directory path"):
+                        vm.run_remote_omb(self.cfg, ["start", "--catalog", str(files[0])])
+                    self.assertEqual(bad_uploads.call_count, 1)
 
     def test_final_mirror_timeout_preserves_remote_runner_exit_status(self):
         from contextlib import redirect_stderr

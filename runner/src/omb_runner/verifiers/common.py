@@ -320,8 +320,8 @@ CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = integrations.CANONICAL_GIT_DIFF_FLAG
 _CANONICAL_GIT_DIFF_FLAGS = CANONICAL_GIT_DIFF_FLAGS
 
 
-def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str) -> list[str]:
-    return integrations.canonical_git_diff_cmd(repo, *diff_args)
+def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str, patch: bool = False) -> list[str]:
+    return integrations.canonical_git_diff_cmd(repo, *diff_args, patch=patch)
 
 
 class _DiffLimitReached(Exception):
@@ -405,24 +405,21 @@ def _capture_diff_bundle(
     )
     git_env = _pkg().repo_profile.clean_git_env()
 
-    def diff_cmd(*options: str) -> list[str]:
-        if merge:
-            return _canonical_git_diff_cmd(
-                repo,
-                "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
-                *options, effective_base, run["current_sha"], "--",
-            )
+    def diff_cmd(*options: str, patch: bool = False) -> list[str]:
+        tail = (effective_base, run["current_sha"], "--") if merge else (effective_base, "--")
+        if patch:
+            return _canonical_git_diff_cmd(repo, *options, *tail, patch=True)
         return _canonical_git_diff_cmd(
             repo,
             "--no-color", "--submodule=short",
-            *options, effective_base, "--",
+            *options, *tail,
         )
 
-    def diff(*options: str) -> str:
+    def diff(*options: str, patch: bool = False) -> str:
         # Merge evidence must come from the two immutable revisions. Ordinary
         # worker reviews also include local changes and untracked files.
         proc = subprocess.run(
-            diff_cmd(*options),
+            diff_cmd(*options, patch=patch),
             capture_output=True,
             text=not merge,
             encoding=None if merge else "utf-8",
@@ -448,7 +445,7 @@ def _capture_diff_bundle(
     file_truncated = False
     if merge:
         raw_diff, file_truncated, raw_prefix = _stream_merge_diff(
-            diff_cmd("--binary", "--full-index"), git_env, limit,
+            diff_cmd("--binary", "--full-index", patch=True), git_env, limit,
         )
         if file_truncated:
             expected_prefix = b"diff --git "[:min(11, len(raw_prefix))]
@@ -462,7 +459,7 @@ def _capture_diff_bundle(
             if not changed_files or not diff_stat or not diff_text.startswith("diff --git ") or len(headers) != len(changed_files):
                 raise ValueError("incomplete merge diff")
     else:
-        diff_text = diff()
+        diff_text = diff(patch=True)
 
     untracked_rels = [] if merge else _pkg()._collect_untracked_files(repo)
     untracked_parts: list[str] = []
