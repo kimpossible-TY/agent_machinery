@@ -89,6 +89,7 @@ HOST_ENV_KEYS = frozenset({
     "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
 })
 _HOST_ENV_MAX_BYTES = 65536
+_MAX_SUBPROCESS_RSS_MB = 1024 * 1024
 
 
 def _read_host_env_text(env_path: Path) -> str:
@@ -103,12 +104,18 @@ def _read_host_env_text(env_path: Path) -> str:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"refusing non-regular host env file: {env_path}")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+        with os.fdopen(fd, "rb") as stream:
             fd = -1
-            return stream.read(_HOST_ENV_MAX_BYTES)
+            data = stream.read(_HOST_ENV_MAX_BYTES + 1)
     finally:
         if fd >= 0:
             os.close(fd)
+    if len(data) > _HOST_ENV_MAX_BYTES:
+        head = data[:_HOST_ENV_MAX_BYTES]
+        last_newline = head.rfind(b"\n")
+        # Never parse a line that was sliced by the byte cap.
+        data = head[:last_newline + 1] if last_newline >= 0 else b""
+    return data.decode("utf-8", errors="replace")
 
 
 def _lookup_env(name: str, host_env: dict[str, str] | None = None) -> str | None:
@@ -188,6 +195,20 @@ def _csv_tuple_env(
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def _bool_env(name: str, default: bool, *, env_map: dict[str, str] | None = None) -> bool:
+    raw = _lookup_env(name, env_map)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{name} must be a boolean (1/0, true/false, yes/no, on/off), got {raw!r}"
+    )
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     runner_root: Path = RUNNER_ROOT
@@ -245,9 +266,10 @@ class RunnerConfig:
             raise ValueError(
                 f"subprocess_nice must be an integer between 0 and 20, got {self.subprocess_nice!r}"
             )
-        if type(self.max_subprocess_rss_mb) is not int or self.max_subprocess_rss_mb < 0:
+        if type(self.max_subprocess_rss_mb) is not int or not (0 <= self.max_subprocess_rss_mb <= _MAX_SUBPROCESS_RSS_MB):
             raise ValueError(
-                f"max_subprocess_rss_mb must be an integer >= 0, got {self.max_subprocess_rss_mb!r}"
+                "max_subprocess_rss_mb must be an integer between 0 and "
+                f"{_MAX_SUBPROCESS_RSS_MB}, got {self.max_subprocess_rss_mb!r}"
             )
         if type(self.block_on_critical_memory_pressure) is not bool:
             raise ValueError(
@@ -258,6 +280,16 @@ class RunnerConfig:
                 "linux_critical_mem_available_mb must be a positive integer >= 1, "
                 f"got {self.linux_critical_mem_available_mb!r}"
             )
+        for field_name in (
+            "default_cli_timeout_sec",
+            "default_gui_timeout_sec",
+            "default_gate_timeout_sec",
+        ):
+            value = getattr(self, field_name)
+            if type(value) is not int or value < 1:
+                raise ValueError(
+                    f"{field_name} must be a positive integer >= 1, got {value!r}"
+                )
 
     @classmethod
     def from_env(cls, *, state_dir: Path | None = None, db_path: Path | None = None) -> "RunnerConfig":
@@ -267,7 +299,6 @@ class RunnerConfig:
         ms_root = Path(os.environ.get("OMB_MODEL_SELECTOR_ROOT", str(hub / "model-selector")))
         sdir = Path(state_dir or os.environ.get("OMB_RUNNER_STATE_DIR") or cls.state_dir)
         dpath = Path(db_path or os.environ.get("OMB_RUNNER_DB") or (sdir / "runner.sqlite3"))
-        block_pressure_raw = _lookup_env("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", host_env) or "1"
         return cls(
             runner_root=RUNNER_ROOT,
             state_dir=sdir,
@@ -341,11 +372,13 @@ class RunnerConfig:
                 "OMB_MAX_SUBPROCESS_RSS_MB",
                 cls.max_subprocess_rss_mb,
                 min_value=0,
-                max_value=1024 * 1024,
+                max_value=_MAX_SUBPROCESS_RSS_MB,
                 env_map=host_env,
             ),
-            block_on_critical_memory_pressure=(
-                block_pressure_raw.strip().lower() not in ("0", "false", "no", "off")
+            block_on_critical_memory_pressure=_bool_env(
+                "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE",
+                cls.block_on_critical_memory_pressure,
+                env_map=host_env,
             ),
             linux_critical_mem_available_mb=_positive_int_env(
                 "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",

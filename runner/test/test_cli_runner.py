@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner.adapters import CliRequest
@@ -20,12 +21,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-class CliRunnerTests(unittest.TestCase):
-    def setUp(self):
-        # Fake executors should reach the adapter regardless of host load.
-        # Pressure-specific tests override this probe with critical pressure.
-        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
-
+class CliRunnerTests(IsolatedRunnerTestCase):
     def test_oversize_review_snapshot_is_not_parsed(self):
         from omb_runner.adapters.opencode import read_review_progress
         with tempfile.TemporaryDirectory() as root:
@@ -1288,6 +1284,90 @@ sys.exit(1)
                 cfg = RunnerConfig.from_env(state_dir=root / "state")
                 self.assertEqual(cfg.max_concurrent_runs, 1)
 
+    def test_host_env_boundary_straddle_never_parses_sliced_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            # The setting starts at byte 65508, so the 64 KiB cap slices it to
+            # "OMB_RUNNER_CLI_TIMEOUT_SEC=1"; that partial line must be dropped.
+            host_env.write_bytes(b"#" * 65507 + b"\n" + b"OMB_RUNNER_CLI_TIMEOUT_SEC=1800\n")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_RUNNER_CLI_TIMEOUT_SEC", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.default_cli_timeout_sec, 900)
+
+    def test_host_env_cap_counts_utf8_bytes_not_characters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            # 30k Korean characters are < 64 Ki characters but > 64 KiB bytes.
+            padding = ("#" + "가" * 30000 + "\n").encode("utf-8")
+            self.assertLess(len(padding.decode("utf-8")), 65536)
+            self.assertGreater(len(padding), 65536)
+            host_env.write_bytes(padding + b"OMB_RUNNER_CLI_TIMEOUT_SEC=1800\n")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_RUNNER_CLI_TIMEOUT_SEC", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.default_cli_timeout_sec, 900)
+
+    def test_block_on_critical_memory_pressure_boolean_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for raw, expected in (
+                ("1", True), ("true", True), ("YES", True), ("on", True),
+                ("0", False), ("false", False), ("No", False), ("off", False),
+            ):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": raw},
+                    clear=False,
+                ):
+                    self.assertIs(
+                        RunnerConfig.from_env(state_dir=root / "state").block_on_critical_memory_pressure,
+                        expected,
+                    )
+            for raw in ("flase", "maybe", "2", "y"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+            host_env = root / "host.env"
+            host_env.write_text("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE=flase\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", None)
+                with self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+    def test_direct_config_construction_validates_timeouts_and_rss_cap(self):
+        for kwargs in (
+            {"default_cli_timeout_sec": 0},
+            {"default_cli_timeout_sec": -1},
+            {"default_cli_timeout_sec": True},
+            {"default_gui_timeout_sec": 0},
+            {"default_gate_timeout_sec": -5},
+            {"max_subprocess_rss_mb": -1},
+            {"max_subprocess_rss_mb": 1024 * 1024 + 1},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                RunnerConfig(**kwargs)
+        cfg = RunnerConfig(default_cli_timeout_sec=1, default_gui_timeout_sec=1,
+                           default_gate_timeout_sec=1, max_subprocess_rss_mb=1024 * 1024)
+        self.assertEqual(cfg.max_subprocess_rss_mb, 1024 * 1024)
+
     def test_host_env_fifo_is_rejected_without_blocking(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1315,7 +1395,11 @@ sys.exit(1)
             pid_file = root / "child.pid"
             bin_path = _write_exec(root / "mock-opencode", (
                 "import os, time\n"
-                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                f"path = {str(pid_file)!r}\n"
+                "tmp = path + '.tmp'\n"
+                "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "os.replace(tmp, path)\n"
                 "time.sleep(30)\n"
             ))
             cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path,
@@ -1326,14 +1410,27 @@ sys.exit(1)
                 timeout_sec=30,
             )
             def interrupted_wait(*args, **kwargs):
-                time.sleep(0.5)
+                proc = args[0] if args else None
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        if pid_file.is_file():
+                            int(pid_file.read_text(encoding="utf-8").strip())
+                            break
+                    except (OSError, ValueError):
+                        pass
+                    if proc is not None and proc.poll() is not None:
+                        raise AssertionError(f"child exited early ({proc.returncode}) before writing pid file")
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("child did not write pid file before interrupt")
                 raise KeyboardInterrupt
 
             with patch("omb_runner.cli_runner._wait_with_memory_guard",
                        side_effect=interrupted_wait):
                 with self.assertRaises(KeyboardInterrupt):
                     run_cli(req, cfg)
-            pid = int(pid_file.read_text())
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 try:

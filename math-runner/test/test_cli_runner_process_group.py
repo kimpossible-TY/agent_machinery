@@ -21,7 +21,11 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
             bin_path.write_text(
                 f"#!{sys.executable} -B\n"
                 "import os, time\n"
-                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                f"path = {str(pid_file)!r}\n"
+                "tmp = path + '.tmp'\n"
+                "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "os.replace(tmp, path)\n"
                 "time.sleep(30)\n",
                 encoding="utf-8",
             )
@@ -33,13 +37,26 @@ class CliRunnerProcessGroupTests(unittest.TestCase):
                 timeout_sec=30,
             )
             def interrupted_wait(*args, **kwargs):
-                time.sleep(0.5)
+                proc = args[0] if args else None
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        if pid_file.is_file():
+                            int(pid_file.read_text(encoding="utf-8").strip())
+                            break
+                    except (OSError, ValueError):
+                        pass
+                    if proc is not None and proc.poll() is not None:
+                        raise AssertionError(f"child exited early ({proc.returncode}) before writing pid file")
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("child did not write pid file before interrupt")
                 raise KeyboardInterrupt
 
             with patch("math_runner.cli_runner._wait_group", side_effect=interrupted_wait):
                 with self.assertRaises(KeyboardInterrupt):
                     run_cli(req, cfg)
-            pid = int(pid_file.read_text())
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 try:

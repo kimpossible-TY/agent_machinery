@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli, integrations, semantic, state_machine, store
@@ -31,7 +32,7 @@ def fixture(preview, choices):
     return {"request_sha256": preview["request_sha256"], "answers": answers}
 
 
-class SemanticTests(unittest.TestCase):
+class SemanticTests(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

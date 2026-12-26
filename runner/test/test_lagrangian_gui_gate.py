@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 LOADER = importlib.machinery.SourceFileLoader("lg_gate", str(Path(__file__).resolve().parents[1] / "bin/omb-lagrangian-gui-gate"))
@@ -15,7 +16,7 @@ gate = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.na
 LOADER.exec_module(gate)
 
 
-class GateTest(unittest.TestCase):
+class GateTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import state_machine as runner
@@ -22,7 +23,7 @@ def profile(pid, **overrides):
                  "latency_rank": 1}, **overrides)
 
 
-class SelectionPolicyTest(unittest.TestCase):
+class SelectionPolicyTest(IsolatedRunnerTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "catalog.json"

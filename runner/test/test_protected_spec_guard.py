@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import repo_profile, state_machine, store, verifiers
@@ -94,11 +95,7 @@ def _create_run_at_gating(
     return run
 
 
-class ProtectedSpecGuardTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
-        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
-
+class ProtectedSpecGuardTests(IsolatedRunnerTestCase):
     def test_profile_validation_glob_matching_and_lagrangian_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)

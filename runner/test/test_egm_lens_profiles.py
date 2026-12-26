@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import state_machine, verifiers
@@ -17,9 +18,8 @@ from omb_runner.verifiers.egm_docs import EGM_LENS_MAP, _run_egm_docs
 from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification_specs
 
 
-class EgmLensProfilesTest(unittest.TestCase):
+class EgmLensProfilesTest(IsolatedRunnerTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)

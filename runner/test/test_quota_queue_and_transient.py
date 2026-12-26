@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli_runner, state_machine, store
@@ -19,10 +20,8 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-class QuotaGroupQueueAndTransientTests(unittest.TestCase):
+class QuotaGroupQueueAndTransientTests(IsolatedRunnerTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
-        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import state_machine, store, verifiers
 from omb_runner.config import RunnerConfig
@@ -32,7 +33,7 @@ def _catalog(root: Path) -> Path:
     return path
 
 
-class WorkerPromptTests(unittest.TestCase):
+class WorkerPromptTests(IsolatedRunnerTestCase):
     def test_first_attempt_includes_criteria_contexts_and_gate_bar(self):
         prompt = state_machine._build_worker_prompt(
             TASK,
@@ -81,7 +82,7 @@ class WorkerPromptTests(unittest.TestCase):
         self.assertEqual(state_machine._review_gate_summary({}), {"code_review": False, "code_test": False})
 
 
-class EscalationTests(unittest.TestCase):
+class EscalationTests(IsolatedRunnerTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -253,7 +254,7 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(state_machine._pick_verifier_candidate(updated["context"], {"role": "code-reviewer"})["id"], "codex-sol")
 
 
-class TieredFixLoopRoutingTests(unittest.TestCase):
+class TieredFixLoopRoutingTests(IsolatedRunnerTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)

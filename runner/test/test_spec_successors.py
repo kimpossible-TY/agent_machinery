@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import store
@@ -13,9 +14,8 @@ from test_protected_spec_guard import _git, _init_repo, _commit_file
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class SpecSuccessorTests(unittest.TestCase):
+class SpecSuccessorTests(IsolatedRunnerTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name) / "repo"
