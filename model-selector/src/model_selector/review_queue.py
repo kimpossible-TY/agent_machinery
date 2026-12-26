@@ -7,6 +7,7 @@ import math
 import sqlite3
 
 from . import core, routing
+from .catalog_schema import ESCAPED_STORAGE_PREFIX
 
 
 def checksum(digest, result):
@@ -72,6 +73,10 @@ def review_queue(path, *, limit, fixtures=False, order="lower_mass"):
 
     def rows(db):
         for task_id, digest, raw in db.execute("SELECT task_id, digest, result FROM assignments"):
+            # Escaped non-UTF-8 rows are stored under a namespaced key; the
+            # assignment identity inside the result is the escaped task_id.
+            if isinstance(task_id, str) and task_id.startswith(ESCAPED_STORAGE_PREFIX):
+                task_id = task_id[len(ESCAPED_STORAGE_PREFIX):]
             try:
                 item = _row(task_id, digest, json.loads(raw), fixtures)
             except (ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError):

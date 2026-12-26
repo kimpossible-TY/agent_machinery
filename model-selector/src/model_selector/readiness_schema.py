@@ -1,4 +1,4 @@
-"""Shared readiness validation, updates and legacy timer recovery."""
+"""Shared readiness validation and updates."""
 import hashlib
 import fcntl
 import time
@@ -149,7 +149,7 @@ def load_readiness(path: Path) -> dict:
     return validate_readiness(_parse_json_strict(raw))
 
 def with_cooldowns(readiness, groups, now):
-    now = int(time.time()) if now is None else now
+    now = _require_nonneg_int(int(time.time()) if now is None else now, "now")
     for group, until in groups:
         _require_nonempty_str(group, "quota_group")
         if isinstance(until, str) and until.isascii() and until.isdecimal():

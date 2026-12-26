@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import dispatch_order, escape_id_text, math_retry_pool, paths_conflict
+from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, math_retry_pool, paths_conflict
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -21,20 +21,85 @@ from .review_queue import checksum, review_queue, valid_assignment
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
+def _sample_now(now):
+    """Single validated clock sample for a command or function call."""
+    return _require_nonneg_int(int(time.time()) if now is None else now, "now")
+
+
+def _pricing_cache_path(pricing_cache_arg=None, readiness_path=None, fallback=None):
+    if pricing_cache_arg:
+        return Path(pricing_cache_arg)
+    if readiness_path:
+        return Path(readiness_path).parent / "opengateway_pricing.local.json"
+    return fallback
+
+
+def _valid_id(value):
+    return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+
+
+def _packet_str_list(packet, key):
+    if key not in packet:
+        return []
+    # strings() rejects bare strings and falsy non-lists ("", 0, False, {})
+    # instead of iterating them character-by-character / skipping them.
+    return list(strings(packet[key], key))
+
+
+def _packet_profiles(packet, key, *, required=False):
+    if key not in packet:
+        if required:
+            raise InvalidInput(f"{key} is required")
+        return []
+    value = packet[key]
+    if not isinstance(value, list) or any(
+            not isinstance(item, dict) or not _valid_id(item.get("id")) for item in value):
+        raise InvalidInput(f"{key} must be a list of profile objects with nonempty id")
+    return value
+
+
+def _packet_optional_label(packet, key):
+    if key not in packet or packet[key] is None:
+        return None
+    if not _valid_id(packet[key]):
+        raise InvalidInput(f"{key} must be a nonempty string")
+    return packet[key]
+
+
+def validate_packet(packet):
+    """Fail closed on malformed check-candidates packet fields."""
+    if not isinstance(packet, dict):
+        raise InvalidInput("packet must be a JSON object")
+    if not isinstance(packet.get("task"), dict):
+        raise InvalidInput("packet task must be a JSON object")
+    if not isinstance(packet.get("assessment"), dict):
+        raise InvalidInput("packet assessment must be a JSON object")
+    if "include_quota_resets" in packet and type(packet["include_quota_resets"]) is not bool:
+        raise InvalidInput("include_quota_resets must be a boolean")
+    return {
+        "candidates": _packet_profiles(packet, "candidates", required=True),
+        "assigned_workers": _packet_profiles(packet, "assigned_workers"),
+        "disabled_profiles": _packet_str_list(packet, "disabled_profiles"),
+        "assigned_worker_ids": _packet_str_list(packet, "assigned_worker_ids"),
+        "assigned_fallback_ids": _packet_str_list(packet, "assigned_fallback_ids"),
+        "preferred_worker": _packet_optional_label(packet, "preferred_worker"),
+        "include_quota_resets": packet.get("include_quota_resets", False),
+    }
+
+
 def _resolve_pricing_overlay(catalog, readiness_path, pricing_cache_arg=None, no_pricing=False, now=None):
+    if now is not None:
+        _require_nonneg_int(now, "now")
     if no_pricing or os.environ.get("MODEL_SELECTOR_OPENGATEWAY_PRICING", "1").strip().lower() in _FALSY:
         return None
     tracked = collect_tracked_model_ids(catalog)
     if len(tracked) < 2:
         return None  # A single provider model cannot change relative price order.
-    if pricing_cache_arg:
-        cache_path = Path(pricing_cache_arg)
-    elif readiness_path:
-        cache_path = Path(readiness_path).parent / "opengateway_pricing.local.json"
-    else:
+    cache_path = _pricing_cache_path(pricing_cache_arg, readiness_path)
+    if cache_path is None:
         return None
     snapshot = load_pricing_cache(cache_path)
-    clock = int(time.time()) if now is None else now
+    clock = _sample_now(now)
     return _usable_prices(snapshot, clock, tracked)
 
 
@@ -96,9 +161,19 @@ def _same_route(profile, candidate):
 
 def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=(), preferred=None):
     validate(task, catalog)
+    if not isinstance(assessment, dict):
+        raise InvalidInput("assessment must be a JSON object")
+    if not isinstance(candidates, list) or any(
+            not isinstance(c, dict) or not _valid_id(c.get("id")) for c in candidates):
+        raise InvalidInput("candidates must be a list of profile objects with nonempty id")
+    if preferred is not None and not _valid_id(preferred):
+        raise InvalidInput("preferred_worker must be a nonempty string")
+    # A falsy non-list ("", 0, False, {}) must fail closed, not be skipped.
+    if not isinstance(fallback_ids, (list, tuple)):
+        raise InvalidInput("assigned_fallback_ids must be a list of nonempty strings")
     minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
-        strings(fallback_ids, "assigned_fallback_ids")
+        strings(list(fallback_ids), "assigned_fallback_ids")
         if assignment_intent(task, catalog, assessment) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
             fallback_ids = ()
     if not task.get("requested_profile"):
@@ -152,6 +227,13 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
         available["selection"], available["fallbacks"] = ranked[0], ranked[1:]
         if "fallback_order" in available:
             available["fallback_order"] = [pid for pid in order if pid != ranked[0]["id"]]
+        if "deferred_fallbacks" in available:
+            # Emit deferred fallbacks in candidate_order, not pool order:
+            # after a cached rotation the stored selection may be cooling
+            # while a higher-ranked peer has recovered.
+            rank = {pid: index for index, pid in enumerate(order)}
+            available["deferred_fallbacks"] = sorted(
+                available["deferred_fallbacks"], key=lambda c: rank.get(c["id"], len(order)))
     if "review_checksum" in available:
         available["review_checksum"] = checksum(digest, available)
     return available
@@ -169,7 +251,7 @@ def _check_resolved_output(output, *inputs):
 
 
 def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
-    now = int(time.time()) if now is None else now
+    now = _sample_now(now)
     raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
@@ -183,12 +265,25 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     # SQLite; escape it once (same scheme for every caller) so the
     # stored key, digest and returned identity agree.
     original = task
-    task = {**task, "task_id": escape_id_text(task["task_id"])}
+    raw_id = original["task_id"]
+    escaped_id = escape_id_text(raw_id)
+    task = {**task, "task_id": escaped_id}
 
     def task_digest(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
 
-    digest = task_digest(task)
+    digest_esc = task_digest(task)
+    digest_raw = task_digest(original)
+    non_utf8 = any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_id)
+    if non_utf8:
+        # Namespaced storage key plus the raw-input digest: an escaped
+        # non-UTF-8 identity can never alias a legacy literal UTF-8 row
+        # (whose key and digest derive from the escaped text itself).
+        storage_key = ESCAPED_STORAGE_PREFIX + escaped_id
+        digest = digest_raw
+    else:
+        storage_key = escaped_id
+        digest = digest_esc
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
     fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
@@ -197,14 +292,15 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     with closing(sqlite3.connect(state, timeout=35)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS assignments (task_id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
-        old = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (task["task_id"],)).fetchone()
+        old = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (storage_key,)).fetchone()
         # Older selectors stored valid UTF-8 task IDs literally. Reuse that
         # binding only for its exact input, never for an escaped byte alias.
-        raw = original["task_id"]
-        if raw != task["task_id"] and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
-            legacy = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (raw,)).fetchone()
-            if legacy and (not old or legacy[0] == task_digest(original)):
-                task, digest, old = original, task_digest(original), legacy
+        # Non-UTF-8 inputs never take this path: their storage key is
+        # namespaced above, so a legacy literal row can never be hit.
+        if not non_utf8 and raw_id != escaped_id:
+            legacy = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (raw_id,)).fetchone()
+            if legacy and (not old or legacy[0] == digest_raw):
+                task, digest, old, storage_key = original, digest_raw, legacy, raw_id
         if old:
             if old[0] != digest:
                 raise InvalidInput("task_id already assigned with different input; use a revised task_id")
@@ -309,7 +405,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
                 result.setdefault("candidate_order", [c["id"] for c in [result["selection"], *result["fallbacks"]]])
             if "decision_engine" in result:
                 result["review_checksum"] = checksum(digest, result)
-            db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (task["task_id"], digest, json.dumps(result)))
+            db.execute("INSERT INTO assignments VALUES (?, ?, ?)", (storage_key, digest, json.dumps(result)))
             if math:
                 return _available_assignment(result, task, catalog, raw_catalog, readiness, now, digest)
         return result
@@ -431,10 +527,10 @@ def main(argv=None):
             print(json.dumps(timers))
             return 0
         if args.command == "verifier-candidates":
+            now = _sample_now(args.now)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, args.now)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, now)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
-            now = int(time.time()) if args.now is None else args.now
             readiness = _with_cooldowns(readiness, args.cooling_group, now)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
@@ -450,7 +546,17 @@ def main(argv=None):
                                            blocked_groups=args.blocked_group, disabled_profiles=excluded)
 
             result = select(catalog)
-            cooling = _deadlines(readiness, catalog["profiles"], now)
+            # Gate cooldowns on the queried verifier pool (role + tier,
+            # minus disabled/protected exclusions), not the whole catalog:
+            # an unrelated profile's timer must not emit "cooldowns".
+            _excluded = set(args.disabled_profile)
+            if args.protected_merge:
+                _excluded |= {p["id"] for p in raw_cat.get("profiles", []) if p.get("fallback_only")}
+            _role_pool = (raw_cat.get("routing_preferences") or {}).get(args.role, [])
+            _pool_profiles = [p for p in raw_cat.get("profiles", [])
+                              if p.get("id") in _role_pool and p.get("capability_tier") in args.tier
+                              and p.get("id") not in _excluded]
+            cooling = _deadlines(readiness, _pool_profiles, now)
             if cooling:
                 # Re-evaluate all other restrictions with only the timers expired.
                 recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values()), pricing=pricing))
@@ -460,17 +566,20 @@ def main(argv=None):
             print(json.dumps(result))
             return 0
         if args.command == "check-candidates":
-            now = int(time.time()) if args.now is None else args.now
+            now = _sample_now(args.now)
             packet = load(args.packet)
+            fields = validate_packet(packet)
             raw_cat = load(args.catalog)
             # Dispatch rechecks eligibility in the assigned order without pricing I/O.
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             readiness = _with_cooldowns(readiness, _packet_cooldowns(packet), now)
             catalog = resolve_catalog(raw_cat, readiness, now=now)
-            assigned = set(packet.get("assigned_worker_ids", [])) | {c["id"] for c in packet["candidates"]}
-            disabled = set(packet.get("disabled_profiles", [])) & assigned
+            assigned = (set(fields["assigned_worker_ids"])
+                        | {c["id"] for c in fields["assigned_workers"]}
+                        | {c["id"] for c in packet["candidates"]})
+            disabled = set(fields["disabled_profiles"]) & assigned
             if assignment_intent(packet["task"], catalog, packet["assessment"]) == "math":
-                routes = [*packet.get("assigned_workers", []), *packet["candidates"]]
+                routes = [*fields["assigned_workers"], *packet["candidates"]]
                 if not packet["task"].get("requested_profile"):
                     disabled.update(_math_outages(packet["task"], packet["assessment"], assigned,
                                                    raw_cat, readiness, routes, now))
@@ -480,33 +589,34 @@ def main(argv=None):
             else:
                 packet["candidates"] = [c for c in packet["candidates"] if c["id"] not in disabled]
             current = current_candidates(packet["task"], catalog, packet["candidates"], packet["assessment"],
-                                         fallback_ids=packet.get("assigned_fallback_ids", []),
-                                         preferred=packet.get("preferred_worker"))
+                                         fallback_ids=fields["assigned_fallback_ids"],
+                                         preferred=fields["preferred_worker"])
             active_ids = {c["id"] for c in current}
             families = {p["id"]: p["family"] for p in catalog["profiles"]
                         if p["id"] in active_ids and isinstance(p.get("family"), str)}
             result = {"candidates": current, "execution_authorized": False, "candidate_families": families}
-            if packet.get("include_quota_resets"):
+            if fields["include_quota_resets"]:
+                # Contract: include_quota_resets always yields both keys.
+                result["cooldowns"] = []
+                result["quota_resets"] = []
                 cooling = _deadlines(readiness, packet["candidates"], now)
                 if cooling:
                     recovered = resolve_catalog(raw_cat, readiness, now=max(cooling.values()))
                     peers = current_candidates(packet["task"], recovered, packet["candidates"], packet["assessment"],
-                                               fallback_ids=packet.get("assigned_fallback_ids", []))
+                                               fallback_ids=fields["assigned_fallback_ids"])
                     result["cooldowns"] = [{"id": c["id"], "quota_group": c["quota_group"],
                                             "until": cooling[c["id"]]} for c in peers if c["id"] in cooling]
                     result["quota_resets"] = sorted({row["until"] for row in result["cooldowns"]})
-                else:
-                    result["quota_resets"] = []
             print(json.dumps(result))
             return 0
         if args.command == "recommend":
-            price_path = args.pricing_cache or (Path(args.readiness).parent / "opengateway_pricing.local.json"
-                                                if args.readiness else None)
+            now = _sample_now(args.now)
+            price_path = _pricing_cache_path(args.pricing_cache, args.readiness)
             _check_resolved_output(args.resolved_output, args.task, args.catalog, args.decision_file,
                                    args.readiness, price_path)
             raw_cat = load(args.catalog)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, now)
             result = recommend(
                 load(args.task),
                 raw_cat,
@@ -514,20 +624,20 @@ def main(argv=None):
                 Path(args.state),
                 args.live,
                 args.key_file,
-                readiness=_with_cooldowns(readiness_data, args.cooling_group, args.now),
-                now=args.now,
+                readiness=_with_cooldowns(readiness_data, args.cooling_group, now),
+                now=now,
                 pricing=pricing, resolved_output=args.resolved_output,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
-            price_path = args.pricing_cache or Path(args.readiness).parent / "opengateway_pricing.local.json"
+            clock = _sample_now(args.now)
+            price_path = _pricing_cache_path(args.pricing_cache, args.readiness)
             _check_resolved_output(args.output, args.catalog, args.readiness, price_path, args.planning_output)
             _check_resolved_output(args.planning_output, args.catalog, args.readiness, price_path)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, args.now)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, clock)
             readiness = load_readiness(Path(args.readiness))
-            clock = int(time.time()) if args.now is None else args.now
             resolved = resolve_catalog(raw_cat, readiness, now=clock, pricing=pricing)
             if args.planning_output or args.include_cooldowns:
                 timers = _deadlines(readiness, resolved["profiles"], clock)
@@ -544,23 +654,22 @@ def main(argv=None):
             return 0
         if args.command == "sync-opengateway-pricing":
             raw_cat = load(args.catalog)
-            cache_path = (
-                Path(args.cache)
-                if args.cache
-                else (Path(args.readiness).parent / "opengateway_pricing.local.json"
-                      if args.readiness else Path(".state/opengateway_pricing.local.json"))
-            )
+            cache_path = _pricing_cache_path(
+                args.cache, args.readiness, fallback=Path(".state/opengateway_pricing.local.json"))
             _check_resolved_output(cache_path, args.catalog, args.readiness)
+            clock = _sample_now(None)
             snapshot = load_or_refresh_pricing(
                 cache_path,
                 catalog=raw_cat,
                 force_refresh=args.force,
                 write_atomic=write_json_atomic,
+                now=clock,
             )
-            snapshot = _usable_prices(snapshot, int(time.time()), collect_tracked_model_ids(raw_cat))
+            snapshot = _usable_prices(snapshot, clock, collect_tracked_model_ids(raw_cat))
             resolved = resolve_catalog(
                 raw_cat,
                 load_readiness(Path(args.readiness)) if args.readiness else None,
+                now=clock,
                 pricing=snapshot,
             )
             print(json.dumps({

@@ -152,7 +152,9 @@ def is_cache_fresh(snapshot: dict | None, now: int, tracked_model_ids: set[str] 
     fetched_at = snapshot.get("fetched_at")
     ttl_sec = snapshot.get("ttl_sec", DEFAULT_TTL_SEC)
     models = snapshot.get("models")
-    if type(fetched_at) is not int or type(ttl_sec) is not int or not isinstance(models, dict):
+    if type(now) is not int or now < 0:
+        return False
+    if type(fetched_at) is not int or fetched_at < 0 or type(ttl_sec) is not int or ttl_sec < 0 or not isinstance(models, dict):
         return False
     if fetched_at + ttl_sec <= now:
         return False
@@ -219,7 +221,9 @@ def load_or_refresh_pricing(
 
     Fail-safe: returns stale cached snapshot (or None) on network/parse failure.
     """
-    current_now = int(time.time()) if now is None else int(now)
+    if now is not None and (type(now) is not int or now < 0):
+        raise ValueError("invalid_now")
+    current_now = int(time.time()) if now is None else now
     tracked = collect_tracked_model_ids(catalog) if isinstance(catalog, dict) else None
     cached = load_pricing_cache(cache_path)
     if not force_refresh and is_cache_fresh(cached, current_now, tracked):

@@ -196,17 +196,41 @@ def sort_candidates(candidates, task, catalog):
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
                         strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False, worker_model=None, worker_family=None):
     """Rank each verification step within the same authorized role, tools and tiers."""
+    validate_catalog(catalog)
     if strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
     strings(required_tools, "required_tools")
     if not allowed_tiers or any(type(t) is not int or t < 0 for t in allowed_tiers):
         raise InvalidInput("allowed_tiers must contain capability tiers")
+
+    def _optional_label(value, name):
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+            raise InvalidInput(f"{name} must be a nonempty string")
+        return value
+
+    role = _optional_label(role, "role") if role is not None else None
+    if role is None:
+        raise InvalidInput("role is required")
+    routing_intent = _optional_label(routing_intent, "routing_intent")
+    worker_profile = _optional_label(worker_profile, "worker_profile")
+    worker_model = _optional_label(worker_model, "worker_model")
+    worker_family = _optional_label(worker_family, "worker_family")
+    # Strings are rejected by strings(): a bare string would otherwise
+    # iterate characters and silently fail open.
+    blocked_groups = strings(list(blocked_groups) if isinstance(blocked_groups, tuple) else blocked_groups,
+                             "blocked_groups")
+    disabled_profiles = strings(list(disabled_profiles) if isinstance(disabled_profiles, tuple) else disabled_profiles,
+                                "disabled_profiles")
+    if type(required_jobs) is not bool:
+        raise InvalidInput("required_jobs must be a boolean")
     task = {"goal": "verification", "required_tools": required_tools, "environment": "local",
             "routing_intent": role, "preference": "economy", "blocked_quota_groups": blocked_groups}
     pool = (catalog.get("routing_preferences") or {}).get(role, [])
     authorized = [p for p in eligible(task, catalog)
                   if p["id"] in pool and p["id"] not in disabled_profiles and p["capability_tier"] in allowed_tiers]
-    routes = catalog.get("verifier_routes", {}).get(role, {})
+    routes = (catalog.get("verifier_routes") or {}).get(role, {})
     if not worker_model:
         worker = next((p for p in catalog["profiles"] if p["id"] == worker_profile), None)
         if worker:
@@ -231,7 +255,7 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
         sort_candidates(ranked, dict(task, routing_intent=order), catalog)
         # Do not downgrade a specialist verdict or advance a paid fallback
         # solely for family diversity. Finders and lenses keep their specialties.
-        if choices and same_family and ("." not in step or step.endswith(".synth")):
+        if same_family and ("." not in step or step.endswith(".synth")):
             return reviewer_order(ranked, same_family)
         return ranked
 

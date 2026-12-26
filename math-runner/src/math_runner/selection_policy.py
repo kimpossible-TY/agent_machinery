@@ -40,17 +40,37 @@ def preference_key(profile, preference):
     return (usage + latency, priority, profile["id"])
 
 
+def _preference_rank(order_source):
+    """First occurrence wins; unlisted ids rank after ``len(order_source)``."""
+    rank = {}
+    for index, pid in enumerate(order_source):
+        rank.setdefault(pid, index)
+    return rank, len(order_source)
+
+
+def _validated_preference_list(value, name):
+    if (not isinstance(value, list)
+            or any(not isinstance(pid, str) or not pid.strip() or "\x00" in pid for pid in value)):
+        raise ValueError(f"invalid {name}")
+    return value
+
+
 def sort_candidates(candidates, task, catalog, *, review_only=False):
     """Preserve the generic review queue's soft Tier 2 preference after explicit intent."""
     intent = task.get("routing_intent") or ("review" if review_only else None)
-    preferences = catalog.get("routing_preferences") or {}
-    preferred = preferences.get(intent, []) if intent else []
-    rank = {}
-    for index, pid in enumerate(preferred):
-        rank.setdefault(pid, index)
+    preferences = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
+    if preferences is None:
+        preferred = []
+    elif not isinstance(preferences, dict):
+        raise ValueError("routing_preferences must be a mapping")
+    elif intent and intent in preferences:
+        preferred = _validated_preference_list(preferences[intent], "routing_preferences")
+    else:
+        preferred = []
+    rank, unlisted_rank = _preference_rank(preferred)
     candidates.sort(key=lambda p: (
         p.get("fallback_only", False),
-        rank.get(p["id"], len(preferred)),
+        rank.get(p["id"], unlisted_rank),
         review_only and p.get("capability_tier", 0) < 2,
         preference_key(p, task.get("preference", "balanced")),
     ))
@@ -94,14 +114,18 @@ def math_candidates(catalog, pin, blocked, disabled):
             raise ValueError("pin requires capability tiers")
         pool = pinned_pool(pool, pin)
     prefs = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
-    preferred = prefs.get("math") if isinstance(prefs, dict) else None
-    if (isinstance(preferred, list) and preferred
-            and all(isinstance(pid, str) and pid.strip() for pid in preferred)):
-        order_source = preferred
-    else:
+    if prefs is None:
         order_source = DEFAULT_MATH_PROFILE_ORDER
-    order = {pid: i for i, pid in enumerate(order_source)}
-    pool.sort(key=lambda p: (p["id"] != pin, p.get("fallback_only", False), order.get(p["id"], len(order))))
+    elif not isinstance(prefs, dict):
+        raise ValueError("routing_preferences must be a mapping")
+    elif "math" not in prefs or prefs["math"] == []:
+        order_source = DEFAULT_MATH_PROFILE_ORDER
+    else:
+        # Present but malformed preferences fail closed (like validate_catalog);
+        # only an omitted or empty math list falls back to the default order.
+        order_source = _validated_preference_list(prefs["math"], "routing_preferences.math")
+    order, unlisted_rank = _preference_rank(order_source)
+    pool.sort(key=lambda p: (p["id"] != pin, p.get("fallback_only", False), order.get(p["id"], unlisted_rank)))
     return [candidate(p) for p in pool]
 
 

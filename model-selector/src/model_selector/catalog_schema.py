@@ -62,7 +62,7 @@ def validate_catalog(catalog):
         if not isinstance(routing_prefs, dict):
             raise InvalidInput("routing_preferences must be a mapping")
         for intent_name, profile_ids in routing_prefs.items():
-            if not isinstance(intent_name, str) or not intent_name.strip():
+            if not isinstance(intent_name, str) or not intent_name.strip() or "\x00" in intent_name:
                 raise InvalidInput("routing_preferences keys must be nonempty strings")
             strings(profile_ids, f"routing_preferences.{intent_name}")
     if type(catalog.get("require_verified_math_profiles", False)) is not bool:
@@ -79,8 +79,10 @@ def validate_catalog(catalog):
             raise InvalidInput("unknown verifier_routes strategy or substep")
         for step, choices in steps.items():
             if (not isinstance(step, str) or not step or not isinstance(choices, dict)
-                    or "default" not in choices or any(not isinstance(v, str) or v not in routing_prefs
-                                                      for v in choices.values())):
+                    or "default" not in choices
+                    or any(not isinstance(k, str) or not k.strip() or "\x00" in k for k in choices)
+                    or any(not isinstance(v, str) or not routing_prefs or v not in routing_prefs
+                           for v in choices.values())):
                 raise InvalidInput("verifier_routes must reference existing routing preferences")
 
 
@@ -193,15 +195,19 @@ def dispatch_order(candidates, profiles, pin, preferred):
     return sorted(candidates, key=lambda c: (c["id"] != pin, c["id"] in paid, c["id"] != preferred))
 
 
-def reviewer_order(candidates, same_family, prior=None):
-    """Keep billing and the selected tier floor ahead of continuity."""
+def reviewer_order(candidates, same_family):
+    """Keep billing and the selected tier floor ahead of family independence."""
     if not candidates:
         return []
-    reuse = prior in candidates and not prior.get("fallback_only") if isinstance(prior, dict) else False
     floor = candidates[0]["capability_tier"]
-    if reuse:
-        floor = max(floor, prior["capability_tier"])
     return sorted(candidates, key=lambda p: (
         bool(p.get("fallback_only")), p["capability_tier"] < floor,
-        p["id"] in same_family, reuse and p != prior,
+        p["id"] in same_family,
     ))
+
+
+# Storage-key namespace for non-UTF-8 (surrogateescape) task IDs. The
+# prefix contains literal NUL bytes, which escape_id_text never emits
+# (control bytes become \xNN text), so a namespaced key can never equal
+# an escaped ID or a legacy literal UTF-8 task_id row key.
+ESCAPED_STORAGE_PREFIX = "\x00model-selector:escaped\x00"
