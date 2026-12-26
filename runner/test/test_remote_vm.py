@@ -1,10 +1,14 @@
+import fcntl
 import json
 import io
+import os
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 import shlex
+import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -14,6 +18,37 @@ from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import archive, cli, remote_vm as vm, store
 from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
+
+
+def _flock_free_path(bin_dir: Path) -> str:
+    """PATH with every usual tool symlinked except the util-linux flock CLI."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    for entry in ["/bin", "/usr/bin", *os.environ.get("PATH", "").split(os.pathsep)]:
+        if not entry or entry in seen:
+            continue
+        seen.add(entry)
+        directory = Path(entry)
+        if not directory.is_dir():
+            continue
+        try:
+            tools = list(directory.iterdir())
+        except OSError:
+            continue
+        for tool in tools:
+            if tool.name == "flock" or (bin_dir / tool.name).exists() or (bin_dir / tool.name).is_symlink():
+                continue
+            try:
+                (bin_dir / tool.name).symlink_to(tool)
+            except OSError:
+                pass
+    # The interpreter under test must resolve even if PATH lacked python3
+    # (and must not pick an unrelated host /usr/bin/python3).
+    link = bin_dir / "python3"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(sys.executable)
+    return str(bin_dir)
 
 
 def _make_db(path: Path, run_ids: list[str]) -> None:
@@ -95,10 +130,15 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
                                  remote_machinery_root=str(root / "tools"))
 
+            # Regression (macos-flock-compat): the offline host has no
+            # util-linux flock(1) (stock macOS); sync must still work.
+            flock_free = _flock_free_path(root / "flock-free-bin")
+            self.assertIsNone(shutil.which("flock", path=flock_free))
+
             def offline_ssh(_cfg, _ip, command, **kwargs):
                 env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
                            GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{local}.insteadOf",
-                           GIT_CONFIG_VALUE_0=origin)
+                           GIT_CONFIG_VALUE_0=origin, PATH=flock_free)
                 # Keep the remote's original origin string when checking its URL.
                 command = command.replace("remote get-url origin", "config remote.origin.url")
                 return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
@@ -118,6 +158,204 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 (local / "auth.json").write_text("{}")
                 with self.assertRaises(ValueError):
                     vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+
+    def test_remote_locked_command_needs_no_flock_binary_and_serializes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flock_free = _flock_free_path(root / "bin")
+            self.assertIsNone(shutil.which("flock", path=flock_free))
+            base = root / "base"
+            lock = base / "mirror.lock"
+            out = base / "ran.txt"
+            command = vm._remote_locked_command(str(base), str(lock), f"printf locked-ok > {out}")
+            self.assertNotIn("flock 9", command)
+            env = dict(os.environ, PATH=flock_free)
+            result = subprocess.run(["/bin/sh", "-ec", command], env=env,
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(out.read_text(), "locked-ok")
+            # Serialization: while this process holds the fcntl lock, the
+            # locked command must block; after release it must proceed.
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    subprocess.run(["/bin/sh", "-ec", command], env=env,
+                                   capture_output=True, timeout=3)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            result = subprocess.run(["/bin/sh", "-ec", command], env=env,
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_omb_vm_wrapper_rejects_cwd_hijack_and_bad_interpreters(self):
+        from subprocess import CompletedProcess
+        wrapper = Path(__file__).resolve().parents[1] / "bin" / "omb-vm"
+        self.assertTrue(wrapper.is_file())
+
+        def run(cwd: Path, extra_env: dict) -> CompletedProcess:
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OMB_PYTHON_BIN")}
+            env.update(extra_env)
+            return subprocess.run([str(wrapper), "--help"], cwd=cwd, env=env,
+                                  capture_output=True, timeout=20)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "hijacked"
+            for mod in ("pathlib", "shlex"):
+                (root / f"{mod}.py").write_text(
+                    f"raise SystemExit('hijacked')\n"
+                    f"open({str(marker)!r}, 'w').write('x')\n"
+                )
+            for pythonpath in (".", ":/tmp", "/tmp:", ":"):
+                with self.subTest(pythonpath=pythonpath):
+                    result = run(root, {"PYTHONPATH": pythonpath})
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    self.assertFalse(marker.exists())
+            # Relative OMB_PYTHON_BIN must not execute CWD ./python3.
+            fake = root / "python3"
+            fake.write_text("#!/bin/sh\necho CWD_PY_EXECUTED\nexit 42\n")
+            fake.chmod(0o755)
+            result = run(root, {"OMB_PYTHON_BIN": "python3"})
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertNotIn(b"CWD_PY_EXECUTED", result.stdout + result.stderr)
+            self.assertFalse(marker.exists())
+            # Non-canonical absolute path: no re-exec loop (would time out).
+            exe = Path(sys.executable)
+            # Guaranteed non-canonical spelling of the real interpreter.
+            noncanonical = f"{exe.parent}/../{exe.parent.name}/{exe.name}"
+            result = run(root, {"OMB_PYTHON_BIN": noncanonical})
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            # Absolute symlink to the real interpreter works exactly once.
+            link = root / "py-link"
+            link.symlink_to(exe)
+            result = run(root, {"OMB_PYTHON_BIN": str(link)})
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            # Directory / missing values fall back to the system interpreter.
+            for bad in (str(root), "/nonexistent/python3"):
+                with self.subTest(bad=bad):
+                    result = run(root, {"OMB_PYTHON_BIN": bad})
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+            # Invoking the wrapper itself through a symlink still locates
+            # its companion Python entrypoint.
+            wrapper_link = root / "omb-vm-link"
+            wrapper_link.symlink_to(wrapper)
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OMB_PYTHON_BIN")}
+            result = subprocess.run([str(wrapper_link), "--help"], cwd=root, env=env,
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            # Wrapper scrubs CWD and empty PYTHONPATH segments for children,
+            # preserving unrelated directories.
+            probe = root / "env-probe"
+            probe.write_text("#!/bin/sh\nprintf '%s' \"${PYTHONPATH-<unset>}\"\n")
+            probe.chmod(0o700)
+            keep = root / "keep"
+            result = run(root.resolve(), {"OMB_PYTHON_BIN": str(probe),
+                                          "PYTHONPATH": f".:{root.resolve()}::{keep}:"})
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode(), str(keep))
+
+    def test_validate_local_inputs_shared_owner_without_archive_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "local"
+            local.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", local, *args],
+                                               env=vm.repo_profile.clean_git_env())
+
+            inputs = [("--repo", str(local), ["--repo", str(local)])]
+            with patch.object(vm, "_untracked_archive",
+                              side_effect=AssertionError("archive built during prestart")):
+                # No HEAD yet: prestart validation must fail before VM start.
+                git("init", "-q", "-b", "main")
+                git("config", "user.email", "t@example.org")
+                git("config", "user.name", "T")
+                git("remote", "add", "origin", "https://example.invalid/team/p.git")
+                with self.assertRaises((ValueError, subprocess.SubprocessError)):
+                    vm._validate_local_inputs(inputs)
+                (local / "a").write_text("a\n")
+                git("add", "a")
+                git("commit", "-qm", "base")
+                (local / "visible").write_text("new")
+                self.assertEqual(vm._validate_local_inputs(inputs), str(local))
+                (local / "auth.json").write_text("{}")
+                with self.assertRaises(ValueError):
+                    vm._validate_local_inputs(inputs)
+
+    def test_run_remote_omb_exports_machinery_root_to_remote_runner(self):
+        from dataclasses import replace
+        from subprocess import CompletedProcess
+        cfg = replace(self.cfg, remote_machinery_root="/srv/custom-machinery")
+        with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+              patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+              patch.object(vm.subprocess, "run",
+                           return_value=CompletedProcess([], 0)) as ssh,
+              patch.object(vm, "pull_mirror")):
+            self.assertEqual(vm.run_remote_omb(cfg, ["resume", "--due"]), 0)
+        remote_cmd = ssh.call_args.args[0][-1]
+        self.assertIn("OMB_REMOTE_MACHINERY_ROOT=/srv/custom-machinery", remote_cmd)
+
+    def test_atomic_write_single_owner_and_canonical_diff_consolidation(self):
+        from omb_runner import atomic_write, integrations
+        from omb_runner.verifiers import common as vcommon
+        self.assertNotIn("--find-renames=50%", integrations.REVIEW_DIFF_OPTIONS)
+        self.assertNotIn("-l1000", integrations.REVIEW_DIFF_OPTIONS)
+        self.assertIn("--no-renames", integrations.REVIEW_DIFF_OPTIONS)
+        self.assertEqual(vcommon.CANONICAL_GIT_DIFF_FLAGS, integrations.CANONICAL_GIT_DIFF_FLAGS)
+        self.assertEqual(vcommon._canonical_git_diff_cmd("/r", "--stat"),
+                         integrations.canonical_git_diff_cmd("/r", "--stat"))
+        self.assertIn("--no-replace-objects", vcommon._canonical_git_diff_cmd("/r"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "snap.txt"
+            vcommon._write_text_atomic(target, "lone\ud800surrogate\n")
+            self.assertEqual(target.read_bytes(), b"lone?surrogate\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            # Symlink targets are refused by the single owner.
+            real = root / "real.txt"
+            real.write_text("real")
+            link = root / "link.txt"
+            link.symlink_to(real)
+            with self.assertRaises(ValueError):
+                vcommon._write_text_atomic(link, "evil")
+            self.assertEqual(real.read_text(), "real")
+            # BaseException during replace must not leak the temp file.
+            victim = root / "victim.txt"
+            with patch.object(atomic_write.os, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    atomic_write.write_bytes_atomic(victim, b"x")
+            self.assertEqual([p.name for p in root.iterdir()
+                              if p.name.startswith(".victim")], [])
+            # fdopen failure still closes the mkstemp fd and removes the temp file.
+            leaked = []
+
+            def fail_fdopen(fd, *a, **kw):
+                leaked.append(fd)
+                raise OSError("fdopen failed")
+
+            with patch.object(atomic_write.os, "fdopen", side_effect=fail_fdopen):
+                with self.assertRaises(OSError):
+                    atomic_write.write_bytes_atomic(root / "fdopen-fail.txt", b"x")
+            self.assertEqual(len(leaked), 1)
+            with self.assertRaises(OSError):
+                os.fstat(leaked[0])
+            self.assertEqual([p.name for p in root.iterdir()
+                              if p.name.startswith(".fdopen-fail")], [])
+            # json_text follows the single utf8_safe replacement policy.
+            self.assertEqual(atomic_write.json_text({"p": "lone\ud800surrogate"}),
+                             '{"p": "lone?surrogate"}')
+            # Streamed merge diff delegates to the single streaming owner:
+            # over-limit output truncates, nonzero exit raises.
+            big = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*100)"]
+            raw, truncated, prefix = vcommon._stream_merge_diff(big, dict(os.environ), 10)
+            self.assertTrue(truncated)
+            self.assertEqual((len(raw), prefix), (10, b"x" * 11))
+            bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
+            with self.assertRaises(subprocess.CalledProcessError):
+                vcommon._stream_merge_diff(bad, dict(os.environ), 10)
 
     def test_mirror_never_extracts_links_or_parent_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

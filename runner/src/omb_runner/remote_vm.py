@@ -664,60 +664,114 @@ def _remote_checked(cfg, ip, command, data=None, timeout=120):
     return result.stdout.decode("utf-8").strip()
 
 
+def _validate_untracked_paths(root: Path, paths: bytes) -> None:
+    """Reject sensitive/symlink untracked inputs without building an archive."""
+    for raw in paths.split(b"\0"):
+        if not raw:
+            continue
+        rel = Path(os.fsdecode(raw))
+        path = root / rel
+        if (path.resolve() != path or not path.is_relative_to(root) or not path.is_file()
+                or rel.name.startswith(".env") or rel.suffix in {".pem", ".key", ".sqlite3", ".db"}
+                or rel.name in {"auth.json", "credentials.json", "id_rsa", "id_ed25519"}):
+            raise ValueError("unsupported or sensitive untracked input; use --local")
+
+
 def _untracked_archive(root: Path, paths: bytes) -> bytes:
     """Only Git-visible regular files; never traverse ignored directories or symlinks."""
+    _validate_untracked_paths(root, paths)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as archive:
         for raw in paths.split(b"\0"):
             if not raw:
                 continue
             rel = Path(os.fsdecode(raw))
-            path = root / rel
-            if (path.resolve() != path or not path.is_relative_to(root) or not path.is_file()
-                    or rel.name.startswith(".env") or rel.suffix in {".pem", ".key", ".sqlite3", ".db"}
-                    or rel.name in {"auth.json", "credentials.json", "id_rsa", "id_ed25519"}):
-                raise ValueError("unsupported or sensitive untracked input; use --local")
-            archive.add(path, arcname=str(rel), recursive=False)
+            archive.add(root / rel, arcname=str(rel), recursive=False)
     return buf.getvalue()
+
+
+def _local_git(local_dir: Path, *args, env=None):
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(local_dir), *args],
+        timeout=120, env=env or repo_profile.clean_git_env())
+
+
+def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
+    """Single local-repo validation owner shared by pre-start and sync.
+
+    Returns (root, HEAD, origin, untracked NUL-list). Validates repository
+    root, credential-free origin, HEAD, and untracked-input sensitivity --
+    but never builds/compresses the untracked archive (sync builds it once).
+    """
+    local_dir = Path(local_repo_path).expanduser().resolve()
+    if not local_dir.is_dir():
+        raise FileNotFoundError(f"Repository path not found: {local_dir}")
+    if Path(os.fsdecode(_local_git(local_dir, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
+        raise ValueError("sync requires the repository root")
+    origin = _local_git(local_dir, "remote", "get-url", "origin").decode().strip()
+    if not _valid_git_origin(origin):
+        raise ValueError("expected a credential-free HTTPS or Git SSH origin")
+    head = _local_git(local_dir, "rev-parse", "--verify", "HEAD").decode().strip()
+    others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
+    if others:
+        _validate_untracked_paths(local_dir, others)
+    return local_dir, head, origin, others
+
+
+_LOCK_SCRIPT = (
+    "import fcntl, os, signal, subprocess, sys\n"
+    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+    "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+    "rc = subprocess.run(['/bin/sh', '-ec', sys.argv[2]]).returncode\n"
+    "if rc < 0:\n"
+    "    signal.signal(-rc, signal.SIG_DFL)\n"
+    "    os.kill(os.getpid(), -rc)\n"
+    "sys.exit(rc)\n"
+)
+
+
+def _remote_locked_command(base: str, lock_path: str, body: str) -> str:
+    """Run `body` under an exclusive fcntl.flock via portable Python.
+
+    Never shells out to the util-linux `flock(1)` binary: the command runs
+    not only on the Linux VM but also in offline tests on the local host
+    (stock macOS ships no flock CLI), so python3 + fcntl is the portable
+    owner. The lock is held by the Python parent for the body's lifetime
+    and stdin (e.g. a bundle payload) is inherited by the inner shell.
+    """
+    return (
+        f"set -eu; umask 077; mkdir -p {base}; "
+        f"python3 -I -B -c {shlex.quote(_LOCK_SCRIPT)} "
+        f"{shlex.quote(lock_path)} {shlex.quote(body)}"
+    )
 
 
 def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     """Create an isolated detached checkout, including deletions and the separate index."""
     cfg.require_target()
-    local_dir = Path(local_repo_path).expanduser().resolve()
-    if not local_dir.is_dir():
-        raise FileNotFoundError(f"Repository path not found: {local_dir}")
+    local_dir, head, origin, others = _validate_local_repo(local_repo_path)
 
     def git(*args, env=None):
-        return subprocess.check_output(["git", "-C", str(local_dir), *args], timeout=120,
-                                       env=env or repo_profile.clean_git_env())
+        return _local_git(local_dir, *args, env=env)
 
-    if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
-        raise ValueError("sync requires the repository root")
-    origin = git("remote", "get-url", "origin").decode().strip()
-    if not _valid_git_origin(origin):
-        raise ValueError("expected a credential-free HTTPS or Git SSH origin")
-    head = git("rev-parse", "--verify", "HEAD").decode().strip()
     snapshot = integrations.policy_snapshot(str(local_dir), head)
     if not snapshot:
         raise ValueError("cannot fingerprint local checkout")
     with integrations.review_git_env(local_dir) as env:
-        command = [*integrations.review_git_command(local_dir), "diff", *integrations.REVIEW_DIFF_OPTIONS,
-                   "--binary"]
+        command = integrations.canonical_git_diff_cmd(local_dir, "--binary")
         env = integrations.review_patch_env(env)
         staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
         working = subprocess.check_output([*command, "--"], env=env, timeout=30)
-    others = git("ls-files", "--others", "--exclude-standard", "-z")
     untracked = _untracked_archive(local_dir, others) if others else None
     key = hashlib.sha256(origin.encode()).hexdigest()[:16]
     base = cfg.remote_worktrees_root
     mirror = f"{base}/omb-{key}"
     mirror_lock = f"{base}/.omb-{key}.lock"
     # Serialize shared-mirror clone/fetch/worktree-add across concurrent
-    # dispatches (OMB_MAX_CONCURRENT_RUNS>1). Each flock-guarded remote
+    # dispatches (OMB_MAX_CONCURRENT_RUNS>1). Each fcntl.flock-guarded remote
     # invocation re-checks its preconditions while holding the lock.
     def locked(body: str) -> str:
-        return f"set -eu; umask 077; mkdir -p {base}; exec 9>{mirror_lock}; flock 9; {body}"
+        return _remote_locked_command(base, mirror_lock, body)
     # Never overwrite the installed runner, an existing task or a developer's checkout.
     _remote_checked(cfg, ip, locked(
         f"if [ ! -d {mirror}/.git ]; then git clone --no-checkout -- {shlex.quote(origin)} {mirror}; "
@@ -821,13 +875,15 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
     return [entry for i, entry in enumerate(entries) if latest.get(entry[0], i) == i]
 
 
-def _validate_local_inputs(args: list[str], inputs: list[tuple[str, str, list[str]]]) -> str | None:
+def _validate_local_inputs(inputs: list[tuple[str, str, list[str]]]) -> str | None:
     """Validate every local precondition *before* starting (and billing) the VM.
 
     Returns the effective --repo value (from the superseded-aware upload
     parse) or None. Raises ValueError/FileNotFoundError for invalid origins,
-    non-root repos, sensitive/symlink untracked files, or symlinked staged
-    inputs -- the same checks sync_repo_to_vm enforces remotely.
+    non-root repos, missing HEAD, sensitive/symlink untracked files, or
+    symlinked staged inputs. Repository validation is delegated to the
+    single shared owner (_validate_local_repo) that sync_repo_to_vm also
+    uses; no untracked archive is built (or compressed) here.
     """
     local_repo: str | None = None
     for flag, val, _original in inputs:
@@ -838,20 +894,7 @@ def _validate_local_inputs(args: list[str], inputs: list[tuple[str, str, list[st
             if lp.is_symlink():
                 raise ValueError("refusing symlink staged input")
     if local_repo:
-        local_dir = Path(local_repo).expanduser().resolve()
-        if not local_dir.is_dir():
-            raise FileNotFoundError(f"Repository path not found: {local_dir}")
-
-        def git(*a):
-            return subprocess.check_output(["git", "--no-optional-locks", "-C", str(local_dir), *a],
-                                           timeout=120, env=repo_profile.clean_git_env())
-        if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
-            raise ValueError("sync requires the repository root")
-        if not _valid_git_origin(git("remote", "get-url", "origin").decode().strip()):
-            raise ValueError("expected a credential-free HTTPS or Git SSH origin")
-        others = git("ls-files", "--others", "--exclude-standard", "-z")
-        if others:
-            _untracked_archive(local_dir, others)  # raise on sensitive/symlink inputs
+        _validate_local_repo(local_repo)
     return local_repo
 
 
@@ -859,7 +902,7 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     if any(tok.split("=", 1)[0] == "--selector-state" for tok in args):
         raise ValueError("use VM default selector state or run locally")
     inputs = _upload_arguments(args)
-    local_repo = _validate_local_inputs(args, inputs)
+    local_repo = _validate_local_inputs(inputs)
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
     path_map = {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
@@ -902,6 +945,7 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
         use_tty = ("watch" in rewritten or "--watch" in rewritten) and sys.stdin.isatty() and sys.stdout.isatty()
         remote_cmd = (
             f"export PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin\"; "
+            f"export OMB_REMOTE_MACHINERY_ROOT={shlex.quote(cfg.remote_machinery_root)}; "
             f"{shlex.quote(cfg.remote_runner_bin)} "
             + " ".join(shlex.quote(a) for a in rewritten)
         )

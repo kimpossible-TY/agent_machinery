@@ -1,33 +1,79 @@
-#!/usr/bin/env python3
-"""Entrypoint for omb-vm (isolated: CWD is never placed on sys.path)."""
-import os
-from pathlib import Path
-import sys
+#!/bin/sh
+# POSIX wrapper (mirrors common-tools/bin/omb-common): validate the chosen
+# interpreter here, scrub CWD from PYTHONPATH for children, and exec Python
+# exactly once with -I -B. No Python-level re-exec: -I ignores PYTHONPATH
+# and PYTHON* vars, and a relative/non-canonical OMB_PYTHON_BIN can never
+# loop or execute an untrusted ./python3 from CWD.
+_script=$0
+case "${_script}" in
+    */*) ;;
+    *) _script=$(command -v "${_script}") || exit 2 ;;
+esac
+_i=0
+while [ -L "${_script}" ] && [ "${_i}" -lt 40 ]; do
+    _dir=$(CDPATH= cd -- "$(dirname -- "${_script}")" && pwd) || exit 2
+    _link=$(readlink "${_script}") || exit 2
+    case "${_link}" in
+        /*) _script=${_link} ;;
+        *) _script=${_dir}/${_link} ;;
+    esac
+    _i=$((_i + 1))
+done
+base=$(CDPATH= cd -- "$(dirname -- "${_script}")/.." && pwd) || exit 2
 
-sys.dont_write_bytecode = True
+# Drop empty (CWD), ".", and "$PWD" PYTHONPATH segments for child processes.
+if [ -n "${PYTHONPATH:+x}" ]; then
+    _scrubbed=""
+    _rest=${PYTHONPATH}
+    while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+            *:*)
+                _seg=${_rest%%:*}
+                _rest=${_rest#*:}
+                ;;
+            *)
+                _seg=${_rest}
+                _rest=""
+                ;;
+        esac
+        case "${_seg}" in
+            ""|"."|"${PWD}") ;;
+            *)
+                if [ -n "${_scrubbed}" ]; then
+                    _scrubbed="${_scrubbed}:${_seg}"
+                else
+                    _scrubbed=${_seg}
+                fi
+                ;;
+        esac
+    done
+    if [ -n "${_scrubbed}" ]; then
+        PYTHONPATH=${_scrubbed}
+        export PYTHONPATH
+    else
+        unset PYTHONPATH
+    fi
+fi
 
-# Honor OMB_PYTHON_BIN by re-execing under that interpreter in isolated mode
-# (-I implies -P/-s/-E: no CWD/script-dir pollution, PYTHONPATH ignored).
-_py_bin = os.environ.get("OMB_PYTHON_BIN") or ""
-if _py_bin and Path(_py_bin) != Path(sys.executable) and os.access(_py_bin, os.X_OK):
-    os.execv(_py_bin, [_py_bin, "-I", "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+# OMB_PYTHON_BIN is honored only as an absolute path to a regular,
+# executable file (a symlink to one is the normal python3 layout). Any
+# relative, directory, or missing value falls back instead of executing.
+_py=${OMB_PYTHON_BIN:-}
+case "${_py}" in
+    /*) ;;
+    *) _py="" ;;
+esac
+if [ -n "${_py}" ] && [ ! -f "${_py}" ]; then
+    _py=""
+fi
+if [ -n "${_py}" ] && [ ! -x "${_py}" ]; then
+    _py=""
+fi
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-
-# Never leak a CWD-poisoned PYTHONPATH (empty segment counts as CWD) to
-# this process's children (omb-runner exec, SSH, repo scripts).
-_cwd = str(Path.cwd())
-_parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-          if p and p not in (".", _cwd)]
-if _parts:
-    os.environ["PYTHONPATH"] = os.pathsep.join(_parts)
-else:
-    os.environ.pop("PYTHONPATH", None)
-
-from omb_runner.remote_vm import main
-
-if __name__ == "__main__":
-    sys.exit(main())
+if [ -n "${_py}" ]; then
+    exec "${_py}" -I -B "$base/bin/omb-vm.py" "$@"
+fi
+if [ -x /opt/homebrew/bin/python3 ]; then
+    exec /opt/homebrew/bin/python3 -I -B "$base/bin/omb-vm.py" "$@"
+fi
+exec python3 -I -B "$base/bin/omb-vm.py" "$@"

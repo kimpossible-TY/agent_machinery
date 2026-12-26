@@ -4,16 +4,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import selectors
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
 
 from ..adapters import CliRequest
+from ..atomic_write import write_bytes_atomic
 from ..config import RunnerConfig
-from .. import store
+from .. import integrations, store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 
 def _pkg():
@@ -141,19 +139,8 @@ def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write(text)
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    # Single atomic-write owner; utf8_bytes preserves replacement encoding.
+    write_bytes_atomic(path, utf8_bytes(text))
 
 
 _utf8_bytes = utf8_bytes
@@ -326,21 +313,19 @@ def _finalize_bounded_prompt(
     return clipped
 
 
-CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-renames",
-    "--ignore-submodules=none",
-)
+# Canonical git-diff policy and deadline streaming are owned by
+# integrations (single owner); these names are re-exported for existing
+# verifier/push-gate callers.
+CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = integrations.CANONICAL_GIT_DIFF_FLAGS
 _CANONICAL_GIT_DIFF_FLAGS = CANONICAL_GIT_DIFF_FLAGS
 
 
 def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str) -> list[str]:
-    return [
-        "git", "--no-optional-locks", "--no-replace-objects",
-        "-c", "core.quotePath=false", "-C", str(repo), "diff",
-        *CANONICAL_GIT_DIFF_FLAGS, *diff_args,
-    ]
+    return integrations.canonical_git_diff_cmd(repo, *diff_args)
+
+
+class _DiffLimitReached(Exception):
+    pass
 
 
 def _stream_merge_diff(
@@ -350,55 +335,29 @@ def _stream_merge_diff(
     *,
     timeout: float = 30.0,
 ) -> tuple[bytes, bool, bytes]:
-    """Stream merge diff bytes up to `limit`, terminating Git early when exceeded."""
+    """Stream merge diff bytes up to `limit`, terminating Git early when exceeded.
+
+    Delegates deadline/selector/process-group handling to
+    integrations.stream_command_stdout (the single streaming owner); the
+    consumer aborts the stream as soon as the buffered bytes exceed `limit`.
+    """
     cap = max(0, int(limit))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     buf = bytearray()
-    truncated = False
-    deadline = time.monotonic() + timeout
+
+    def consume(data: bytes) -> None:
+        buf.extend(data)
+        if len(buf) > cap:
+            raise _DiffLimitReached
+
     try:
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        os.set_blocking(fd, False)
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                if not sel.select(remaining):
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                want = min(65536, cap + 1 - len(buf))
-                try:
-                    chunk = os.read(fd, max(1, want))
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if len(buf) > cap:
-                    truncated = True
-                    break
-        if truncated:
-            return bytes(buf[:cap]), True, bytes(buf[:11])
-        remaining = max(0.0, deadline - time.monotonic())
-        rc = proc.wait(timeout=remaining)
-        if rc != 0:
-            raise subprocess.CalledProcessError(rc, cmd)
-        raw = bytes(buf)
-        return raw, False, raw[:11]
-    finally:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        integrations.stream_command_stdout(
+            cmd, consume, timeout=timeout, env=env,
+            read_size=lambda: min(65536, cap + 1 - len(buf)),
+        )
+    except _DiffLimitReached:
+        return bytes(buf[:cap]), True, bytes(buf[:11])
+    raw = bytes(buf)
+    return raw, False, raw[:11]
 
 
 def collect_changed_paths(

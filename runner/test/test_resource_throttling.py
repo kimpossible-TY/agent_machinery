@@ -229,6 +229,55 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
                 patch.object(state_machine.pwd, "getpwuid", side_effect=KeyError("unmapped")):
             self.assertIsNone(state_machine._vm_state_dir(cfg))
 
+    def test_persisted_machinery_root_file_controls_vm_fence(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        persisted = self.root / "machinery-root"
+        persisted.write_text(f"{self.root}/custom-root\n")
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted):
+            self.assertEqual(state_machine._vm_state_dir(cfg),
+                             self.root / "custom-root" / "runner/state")
+            persisted.write_text("relative/path\n")
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        # A stale persisted file without the installed autostop binary must
+        # not escape the ordinary-host gate.
+        persisted.write_text(f"{self.root}/stale-root\n")
+        only_boot_and_persisted = lambda p: str(p) in (
+            "/proc/sys/kernel/random/boot_id", str(persisted))  # noqa: E731
+        with patch.object(Path, "is_file", only_boot_and_persisted), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted):
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+
+    def test_setup_timers_propagate_and_persist_machinery_root(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "setup-agent-vm.sh").read_text(
+            encoding="utf-8")
+        self.assertIn('getent passwd "${USER}"', script)
+        self.assertIn("Environment=OMB_REMOTE_MACHINERY_ROOT=${machinery_root}", script)
+        self.assertIn("/etc/omb-runner/machinery-root", script)
+        self.assertIn("--state-dir ${machinery_root}/runner/state", script)
+
+    def test_locks_dir_helper_is_single_shared_owner(self):
+        from omb_runner import cli_runner as _cli_runner
+        from omb_runner.state_locks import ensure_locks_dir
+        self.assertIs(state_machine.ensure_locks_dir, ensure_locks_dir)
+        self.assertIs(_cli_runner.ensure_locks_dir, ensure_locks_dir)
+        # The quota-queue path goes through the same helper: a symlinked
+        # locks dir is refused before any lock file is created inside it.
+        target = self.root / "elsewhere2"
+        target.mkdir()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "locks").symlink_to(target, target_is_directory=True)
+        from dataclasses import replace
+        cfg = RunnerConfig(state_dir=self.state_dir)
+        quota_cfg = replace(cfg, serialized_quota_groups=("g1",))
+        with self.assertRaises(OSError):
+            with _cli_runner._quota_group_queue_lock(quota_cfg, "g1"):
+                self.fail("entered quota lock on symlinked locks dir")
+        self.assertEqual(list(target.iterdir()), [])
+
     def test_ensure_locks_dir_refuses_symlink_without_creating_inside(self):
         target = self.root / "elsewhere"
         target.mkdir()

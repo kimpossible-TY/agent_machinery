@@ -107,5 +107,33 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             self.assertLess(names.index("drop"), names.index("slotcheck"))
 
 
+    def test_main_default_state_dir_uses_pw_dir_not_home_literal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pw_dir = root / "actual-home"
+            state = pw_dir / "Developer/agent_machinery/runner/state"
+            (state / "locks").mkdir(parents=True)
+            (state / "locks" / "admission.lock").write_text("")
+            pw = Mock(pw_name="svc", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=str(pw_dir))
+            captured = {}
+            def fake_dbcheck(db_path, now, idle_sec, uid=None):
+                captured["db"] = db_path
+                return False
+            with (patch.object(autostop.pwd, "getpwnam", return_value=pw),
+                  patch.object(autostop, "_drop_privileges", return_value=True),
+                  patch.object(autostop, "_uptime_sec", return_value=999999.0),
+                  patch.object(autostop, "_db_has_active_or_due_work", side_effect=fake_dbcheck),
+                  patch.object(autostop, "_any_run_slot_locked", return_value=False),
+                  patch.object(autostop, "_recent_pty_activity", return_value=False),
+                  patch.object(autostop, "_is_owned_regular", return_value=True),
+                  patch.object(autostop.os, "geteuid", return_value=os.getuid()),
+                  patch.dict(os.environ, {}, clear=True)):
+                import sys as _sys
+                with patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                    self.assertEqual(autostop.main(), 0)
+            self.assertEqual(captured["db"], state / "runner.sqlite3")
+            self.assertNotIn("/home/svc", str(captured["db"]))
+
+
 if __name__ == "__main__":
     unittest.main()

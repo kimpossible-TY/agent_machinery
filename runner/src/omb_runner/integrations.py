@@ -20,17 +20,18 @@ class IntegrationError(RuntimeError):
     pass
 
 
-# Share rendering rules across review diffs. Only patch commands request context:
-# --unified also enables patch output, and --no-patch can suppress metadata on older Git.
-# The verifier and its offline observer must hash the same delete/add patch.
-# Rename relationships are separately collected from the metadata stream.
+# Single canonical git-diff policy for Runner: every review/sync/merge diff
+# renders patch bytes with these options so producers and hashers agree.
+# --no-renames is final (rename detection is disabled; a rename appears as
+# a delete plus an add), so no rename-detection flags may precede it.
 REVIEW_DIFF_OPTIONS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
     "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
     "--indent-heuristic", "--inter-hunk-context=0",
-    "--find-renames=50%", "-l1000", "--ignore-submodules=none",
+    "--ignore-submodules=none",
     "--unified=3", "--no-renames",
 )
+CANONICAL_GIT_DIFF_FLAGS = REVIEW_DIFF_OPTIONS
 
 
 def review_patch_env(env=None):
@@ -41,9 +42,14 @@ def review_patch_env(env=None):
             }
 
 
+def canonical_git_diff_cmd(repo, *diff_args):
+    """Canonical git-diff argv (single owner for all Runner diff invocations)."""
+    return [*review_git_command(repo), "diff", *CANONICAL_GIT_DIFF_FLAGS, *diff_args]
+
+
 def review_git_command(repo):
     return [
-        "git", "--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+        "git", "--no-optional-locks", "--no-replace-objects", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
         "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false",
         "-c", f"core.attributesFile={os.devnull}",
         "-c", "diff.suppressBlankEmpty=false", "-c", "diff.outputIndicatorNew=+",
@@ -81,8 +87,13 @@ def review_git_env(repo):
         yield env
 
 
-def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0):
-    """Stream subprocess output under one wall-clock deadline."""
+def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0, read_size=65536):
+    """Stream subprocess output under one wall-clock deadline.
+
+    `read_size` is an int or a zero-arg callable returning the next read
+    size, so a bounded consumer can stop reading exactly at its limit
+    instead of reading (and buffering) a full chunk past it.
+    """
     deadline = time.monotonic() + timeout
     stderr = bytearray()
     with subprocess.Popen(command, env=env or repo_profile.clean_git_env(), stdout=subprocess.PIPE,
@@ -99,7 +110,8 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
                     if not ready:
                         raise subprocess.TimeoutExpired(command, timeout, stderr=bytes(stderr))
                     for key, _ in ready:
-                        data = os.read(key.fd, 65536)
+                        size = read_size() if callable(read_size) else read_size
+                        data = os.read(key.fd, max(1, int(size)))
                         if not data:
                             events.unregister(key.fileobj)
                         elif key.fileobj is proc.stdout:
@@ -139,7 +151,7 @@ def policy_snapshot(repo: str, head: str) -> str | None:
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
             stream_command_stdout(
-                [*diff, *REVIEW_DIFF_OPTIONS, "--binary", head, "--"],
+                canonical_git_diff_cmd(repo, "--binary", head, "--"),
                 digest.update, env=env,
             )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):

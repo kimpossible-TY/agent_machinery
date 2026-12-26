@@ -151,7 +151,17 @@ def main() -> int:
         return 2
     idle_sec = max(args.idle_minutes, 10) * 60
     now = int(time.time())
-    state_dir = args.state_dir or Path(f"/home/{args.user}/Developer/agent_machinery/runner/state")
+    if args.state_dir is not None:
+        state_dir = args.state_dir
+    elif os.environ.get("OMB_REMOTE_MACHINERY_ROOT"):
+        root = Path(os.environ["OMB_REMOTE_MACHINERY_ROOT"])
+        if not root.is_absolute() or ".." in root.parts:
+            return 2
+        state_dir = root / "runner/state"
+    elif pw.pw_dir:
+        state_dir = Path(pw.pw_dir) / "Developer/agent_machinery/runner/state"
+    else:
+        return 2
     if not state_dir.is_absolute():
         return 2
 

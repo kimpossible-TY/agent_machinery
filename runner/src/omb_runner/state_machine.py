@@ -30,6 +30,7 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
+from .state_locks import ensure_locks_dir
 from . import spec_successors
 from .push_gate import (
     RunnerError,
@@ -3315,30 +3316,65 @@ HANDLERS = {
 }
 
 
+_VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
+_VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
+
+
+def _validated_machinery_root(value: str) -> Path | None:
+    root = Path(value)
+    if not root.is_absolute() or ".." in root.parts:
+        return None
+    return root
+
+
 def _vm_state_dir(config):
     # Gate strictly on VM autostop configuration so ordinary Linux hosts and
     # explicit --state-dir isolation never leak locks outside the chosen
     # state dir, and alternate/test checkouts never shadow the installed
     # service's state dir.
+    #
+    # Discovery order (single contract with setup-agent-vm.sh, which passes
+    # --state-dir <root>/runner/state to omb-idle-autostop):
+    # 1. OMB_REMOTE_MACHINERY_ROOT env (systemd resume service, remote_vm
+    #    dispatch, or an operator's explicit custom root).
+    # 2. Root persisted at install time in _VM_MACHINERY_ROOT_FILE, so
+    #    standalone tools (e.g. omb-github-merge-gate with a custom
+    #    --state-dir) find the same fence without inheriting the env.
+    # 3. The installed-default home root, only when the autostop binary is
+    #    installed as a regular file.
     if not Path("/proc/sys/kernel/random/boot_id").is_file():
         return None
     root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
     if root:
-        if not Path(root).is_absolute() or ".." in Path(root).parts:
+        validated = _validated_machinery_root(root)
+        if validated is None:
             raise RunnerError("invalid_vm_machinery_root")
-        return Path(root) / "runner/state"
-    autostop = Path("/usr/local/sbin/omb-idle-autostop")
-    if autostop.is_file() and not autostop.is_symlink():
-        # Installed service watches <home>/Developer/agent_machinery/runner/state
-        # (see setup-agent-vm.sh default machinery_root), not this checkout.
+        return validated / "runner/state"
+    autostop = _VM_AUTOSTOP_BIN
+    if not (autostop.is_file() and not autostop.is_symlink()):
+        return None
+    persisted = _VM_MACHINERY_ROOT_FILE
+    if persisted.is_file() and not persisted.is_symlink():
         try:
-            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
-        except KeyError:
-            return None
-        if not pw_dir:
-            return None
-        return Path(pw_dir) / "Developer/agent_machinery/runner/state"
-    return None
+            recorded = persisted.read_text(encoding="utf-8").strip()
+        except OSError:
+            recorded = ""
+        except UnicodeError:
+            raise RunnerError("invalid_vm_machinery_root")
+        if recorded:
+            validated = _validated_machinery_root(recorded)
+            if validated is None:
+                raise RunnerError("invalid_vm_machinery_root")
+            return validated / "runner/state"
+    # Installed service watches <home>/Developer/agent_machinery/runner/state
+    # (see setup-agent-vm.sh default machinery_root), not this checkout.
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+    if not pw_dir:
+        return None
+    return Path(pw_dir) / "Developer/agent_machinery/runner/state"
 
 
 @contextmanager
@@ -3352,14 +3388,8 @@ def _run_admission(config: RunnerConfig):
 
 
 def _ensure_locks_dir(state_dir) -> Path:
-    """Single symlink-safe locks-dir helper (check before mkdir)."""
-    locks = Path(state_dir) / "locks"
-    if locks.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks}")
-    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if locks.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks}")
-    return locks
+    """Single symlink-safe locks-dir helper (shared owner: state_locks)."""
+    return ensure_locks_dir(state_dir)
 
 
 @contextmanager

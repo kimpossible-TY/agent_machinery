@@ -4,21 +4,12 @@ import os
 from pathlib import Path
 import tempfile
 
+from .utf8_safe import sanitize_utf8_value
+
 
 def json_text(value, *, indent=None) -> str:
-    """JSON text that safely round-trips surrogateescape code points.
-
-    Valid text keeps the historical ensure_ascii=False form. Values
-    carrying surrogateescape code points (non-UTF-8 paths) fall back to
-    ASCII \\uXXXX escaping, which json.loads restores exactly and which
-    is legal UTF-8 for strict readers and SQLite TEXT columns.
-    """
-    text = json.dumps(value, indent=indent, ensure_ascii=False)
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        text = json.dumps(value, indent=indent, ensure_ascii=True)
-    return text
+    """JSON text under the single utf8_safe surrogate policy (replacement)."""
+    return json.dumps(sanitize_utf8_value(value), indent=indent, ensure_ascii=False)
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -31,13 +22,27 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        with os.fdopen(tmp_fd, "wb") as handle:
+        try:
+            handle = os.fdopen(tmp_fd, "wb")
+        except BaseException:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+            raise
+        tmp_fd = -1
+        with handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
