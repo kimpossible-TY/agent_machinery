@@ -35,7 +35,8 @@ def review_slots(review):
                             "blocked_quota_groups", "finders", "synthesis", "verify"})
     require(type(review.get("schema_version")) is int and review["schema_version"] == 1)
     require(isinstance(review.get("review_id"), str) and NAME.fullmatch(review["review_id"]))
-    require(isinstance(review.get("revision"), str) and bool(review["revision"].strip()))
+    require(isinstance(review.get("revision"), str) and bool(review["revision"].strip())
+            and "\x00" not in review["revision"])
     require(review.get("preference", "balanced") in ("balanced", "quality", "economy"))
     strings(review.get("blocked_quota_groups", []), "blocked_quota_groups")
     finders = review.get("finders")
@@ -55,7 +56,8 @@ def review_slots(review):
     for _, role, item in slots:
         allowed = {"goal", "acceptance", "requested_effort"}
         require(set(item) <= (allowed | {"name", "lenses"} if role == "finder" else allowed))
-        require(isinstance(item.get("goal"), str) and bool(item["goal"].strip()))
+        require(isinstance(item.get("goal"), str) and bool(item["goal"].strip())
+                and "\x00" not in item["goal"])
         strings(item.get("acceptance", []), "acceptance")
         require(item.get("requested_effort", "auto") in ("auto",) + EFFORTS)
     return slots

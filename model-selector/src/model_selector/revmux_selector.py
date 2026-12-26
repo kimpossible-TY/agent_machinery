@@ -42,7 +42,8 @@ def verified_catalog(catalog, inventory, readiness, now):
         require(isinstance(item, dict) and set(item) == {"profile_id", "profile_sha256", "checks", "evidence_id"})
         require(isinstance(item["profile_id"], str) and item["profile_id"] not in evidence)
         require(isinstance(item["profile_sha256"], str))
-        require(isinstance(item["evidence_id"], str) and bool(item["evidence_id"].strip()))
+        require(isinstance(item["evidence_id"], str) and bool(item["evidence_id"].strip())
+                and "\x00" not in item["evidence_id"])
         checks = item["checks"]
         require(isinstance(checks, dict) and set(checks) == {"authentication", "quota", "repository", "shell"})
         require(all(type(v) is bool for v in checks.values()))

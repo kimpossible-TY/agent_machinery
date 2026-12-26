@@ -9,7 +9,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, math_retry_pool, paths_conflict
+from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, math_retry_pool, paths_conflict
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -35,7 +35,17 @@ def _pricing_cache_path(pricing_cache_arg=None, readiness_path=None, fallback=No
 
 
 def _valid_id(value):
-    return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+    return is_valid_identifier(value)
+
+
+def _validate_minimum_tier(assessment):
+    if "minimum_tier" in assessment:
+        minimum = assessment["minimum_tier"]
+        # type() excludes bool (False == 0 would authorise low tiers);
+        # non-int/negative must fail closed as InvalidInput, not TypeError.
+        if type(minimum) is not int or minimum < 0:
+            raise InvalidInput("assessment minimum_tier must be a nonnegative integer")
+    return assessment.get("minimum_tier", 0)
 
 
 def _packet_str_list(packet, key):
@@ -76,6 +86,7 @@ def validate_packet(packet):
         raise InvalidInput("packet assessment must be a JSON object")
     if "include_quota_resets" in packet and type(packet["include_quota_resets"]) is not bool:
         raise InvalidInput("include_quota_resets must be a boolean")
+    _validate_minimum_tier(packet["assessment"])
     return {
         "candidates": _packet_profiles(packet, "candidates", required=True),
         "assigned_workers": _packet_profiles(packet, "assigned_workers"),
@@ -166,12 +177,12 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     if not isinstance(candidates, list) or any(
             not isinstance(c, dict) or not _valid_id(c.get("id")) for c in candidates):
         raise InvalidInput("candidates must be a list of profile objects with nonempty id")
+    minimum = _validate_minimum_tier(assessment)
     if preferred is not None and not _valid_id(preferred):
         raise InvalidInput("preferred_worker must be a nonempty string")
     # A falsy non-list ("", 0, False, {}) must fail closed, not be skipped.
     if not isinstance(fallback_ids, (list, tuple)):
         raise InvalidInput("assigned_fallback_ids must be a list of nonempty strings")
-    minimum = assessment.get("minimum_tier", 0)
     if fallback_ids:
         strings(list(fallback_ids), "assigned_fallback_ids")
         if assignment_intent(task, catalog, assessment) != "math" or not task.get("requested_profile") or "minimum_tier" not in assessment:
@@ -258,7 +269,10 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     validate(task, catalog)
     if resolved_output:
         db = state.resolve()
-        _check_resolved_output(resolved_output, db,
+        # Pass state as well as its resolution: a symlinked state makes
+        # SQLite create -wal/-shm/-journal sidecars beside the symlink
+        # path too, so both families must conflict with the output.
+        _check_resolved_output(resolved_output, db, state,
                                key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
     # A task_id derived from a non-UTF-8 file name cannot be bound in
@@ -275,10 +289,13 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     digest_esc = task_digest(task)
     digest_raw = task_digest(original)
     non_utf8 = any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_id)
-    if non_utf8:
-        # Namespaced storage key plus the raw-input digest: an escaped
-        # non-UTF-8 identity can never alias a legacy literal UTF-8 row
-        # (whose key and digest derive from the escaped text itself).
+    escaped = raw_id != escaped_id
+    if escaped:
+        # Namespace EVERY escaped row (non-UTF-8 surrogates and valid
+        # UTF-8 backslash/control IDs alike) with the raw-input digest:
+        # an escaped identity can never alias a distinct raw ID whose
+        # literal/escaped form equals another ID's escaped form, nor a
+        # legacy literal UTF-8 row.
         storage_key = ESCAPED_STORAGE_PREFIX + escaped_id
         digest = digest_raw
     else:
@@ -293,13 +310,17 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         db.execute("CREATE TABLE IF NOT EXISTS assignments (task_id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (storage_key,)).fetchone()
-        # Older selectors stored valid UTF-8 task IDs literally. Reuse that
-        # binding only for its exact input, never for an escaped byte alias.
-        # Non-UTF-8 inputs never take this path: their storage key is
-        # namespaced above, so a legacy literal row can never be hit.
-        if not non_utf8 and raw_id != escaped_id:
+        # Older selectors stored valid UTF-8 task IDs literally. Adopt
+        # that binding only when no namespaced row exists (`not old`)
+        # and its digest matches this exact raw input; a digest
+        # mismatch still rejects rather than shadowing the legacy row
+        # with a new namespaced one. Non-UTF-8 inputs never take this
+        # path: a legacy literal row cannot hold surrogateescape text.
+        if escaped and not old and not non_utf8:
             legacy = db.execute("SELECT digest, result FROM assignments WHERE task_id=?", (raw_id,)).fetchone()
-            if legacy and (not old or legacy[0] == digest_raw):
+            if legacy:
+                if legacy[0] != digest_raw:
+                    raise InvalidInput("task_id already assigned with different input; use a revised task_id")
                 task, digest, old, storage_key = original, digest_raw, legacy, raw_id
         if old:
             if old[0] != digest:
@@ -546,23 +567,22 @@ def main(argv=None):
                                            blocked_groups=args.blocked_group, disabled_profiles=excluded)
 
             result = select(catalog)
-            # Gate cooldowns on the queried verifier pool (role + tier,
-            # minus disabled/protected exclusions), not the whole catalog:
-            # an unrelated profile's timer must not emit "cooldowns".
-            _excluded = set(args.disabled_profile)
-            if args.protected_merge:
-                _excluded |= {p["id"] for p in raw_cat.get("profiles", []) if p.get("fallback_only")}
-            _role_pool = (raw_cat.get("routing_preferences") or {}).get(args.role, [])
-            _pool_profiles = [p for p in raw_cat.get("profiles", [])
-                              if p.get("id") in _role_pool and p.get("capability_tier") in args.tier
-                              and p.get("id") not in _excluded]
-            cooling = _deadlines(readiness, _pool_profiles, now)
+            # select() is the single owner of verifier eligibility
+            # (availability, tools, environment, blocked groups,
+            # disabled/protected, role pool and tiers). Do not duplicate
+            # a partial pre-filter here: recover timers and let the
+            # recovered select() decide who is actually pool-eligible.
+            # Emit "cooldowns" only when that recovered list is
+            # non-empty, so unverified/unavailable/blocked profiles and
+            # unrelated timers never surface an empty cooldown entry.
+            cooling = _deadlines(readiness, catalog["profiles"], now)
             if cooling:
-                # Re-evaluate all other restrictions with only the timers expired.
                 recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values()), pricing=pricing))
-                result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
+                recovered_cooldowns = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
                                         "quota_group": c["quota_group"]}
                                        for c in recovered["candidates"] if c["id"] in cooling]
+                if recovered_cooldowns:
+                    result["cooldowns"] = recovered_cooldowns
             print(json.dumps(result))
             return 0
         if args.command == "check-candidates":
@@ -613,7 +633,7 @@ def main(argv=None):
             now = _sample_now(args.now)
             price_path = _pricing_cache_path(args.pricing_cache, args.readiness)
             _check_resolved_output(args.resolved_output, args.task, args.catalog, args.decision_file,
-                                   args.readiness, price_path)
+                                   args.readiness, price_path, args.state)
             raw_cat = load(args.catalog)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, now)

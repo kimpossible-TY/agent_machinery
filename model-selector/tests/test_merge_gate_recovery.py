@@ -11,10 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from model_selector import cli, core
-from model_selector.catalog_schema import reviewer_order
+from model_selector.catalog_schema import ESCAPED_STORAGE_PREFIX, escape_id_text, reviewer_order, strings
 from model_selector.core import verifier_candidates
 from model_selector.opengateway import is_cache_fresh
-from model_selector.readiness import resolve_catalog
+from model_selector.readiness import resolve_catalog, update_readiness
+from model_selector.readiness_schema import validate_readiness
 from model_selector.selection_policy import math_candidates, sort_candidates
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -303,7 +304,222 @@ class DeferredOrderTests(unittest.TestCase):
                          ["standard", "deep"])
 
 
+class BackslashAliasRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.task, self.catalog, self.response = _examples()
+
+    def _state(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name) / "assignments.sqlite3"
+
+    def test_distinct_backslash_ids_do_not_alias_same_goal(self):
+        state = self._state()
+        single = dict(self.task, task_id=r"a\b")
+        double = dict(self.task, task_id=r"a\\b")
+        first = cli.recommend(single, self.catalog, self.response, state, now=1000)
+        second = cli.recommend(double, self.catalog, self.response, state, now=1000)
+        self.assertEqual((first["status"], second["status"]), ("assigned", "assigned"))
+        self.assertNotIn("reused", second)
+        self.assertNotEqual(first["task_id"], second["task_id"])
+        again = cli.recommend(single, self.catalog, self.response, state, now=1000)
+        self.assertTrue(again.get("reused"))
+        self.assertEqual(again["task_id"], first["task_id"])
+
+    def test_distinct_backslash_ids_do_not_reject_different_goal(self):
+        state = self._state()
+        cli.recommend(dict(self.task, task_id=r"a\b"), self.catalog, self.response, state, now=1000)
+        other = dict(self.task, task_id=r"a\\b", goal="A completely different goal here")
+        result = cli.recommend(other, self.catalog, self.response, state, now=1000)
+        self.assertEqual(result["status"], "assigned")
+
+    def test_backslash_ids_do_not_hijack_catalog(self):
+        state = self._state()
+        double = dict(self.task, task_id=r"a\\b")
+        single = dict(self.task, task_id=r"a\b")
+        cat_a = dict(self.catalog, version="cat-A")
+        cat_b = dict(self.catalog, version="cat-B")
+        cli.recommend(double, cat_a, self.response, state, now=1000)
+        cli.recommend(single, cat_b, self.response, state, now=1000)
+        again = cli.recommend(double, cat_a, self.response, state, now=1000)
+        self.assertTrue(again.get("reused"))
+        self.assertEqual(again["catalog_version"], "cat-A")
+
+    def test_legacy_digest_mismatch_rejects_without_shadowing(self):
+        state = self._state()
+        literal = dict(self.task, task_id=r"a\b")
+        seeded = cli.recommend(literal, self.catalog, self.response,
+                               state.with_name("seed.sqlite3"), now=1000)
+        stored = {k: v for k, v in seeded.items() if k != "reused"}
+        stored["task_id"] = literal["task_id"]
+        if "decision_engine" in stored:
+            from model_selector.review_queue import checksum
+            stored["review_checksum"] = checksum(
+                TaskIdAliasTests._digest(literal), stored)
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("CREATE TABLE assignments "
+                       "(task_id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT NOT NULL)")
+            db.execute("INSERT INTO assignments VALUES (?, ?, ?)",
+                       (literal["task_id"], TaskIdAliasTests._digest(literal), json.dumps(stored)))
+        changed = dict(literal, goal="Changed goal after legacy assignment")
+        with self.assertRaises(core.InvalidInput):
+            cli.recommend(changed, self.catalog, self.response, state, now=1000)
+        with closing(sqlite3.connect(state)) as db:
+            count = db.execute("SELECT COUNT(*) FROM assignments").fetchone()[0]
+        self.assertEqual(count, 1)
+
+
+class NamespaceInvariantTests(unittest.TestCase):
+    def test_nul_and_control_task_ids_rejected_or_escaped(self):
+        _, catalog, _ = _examples()
+        for task_id in (ESCAPED_STORAGE_PREFIX + "foo", "a\x00b", "  ", None):
+            with self.subTest(task_id=task_id), self.assertRaises(core.InvalidInput):
+                core.validate({"task_id": task_id, "goal": "g"}, catalog)
+        self.assertNotIn("\x00", escape_id_text(ESCAPED_STORAGE_PREFIX + "foo"))
+        self.assertEqual(escape_id_text("a\x00b"), r"a\x00b")
+        self.assertEqual(escape_id_text("a\x01b"), r"a\x01b")
+        self.assertEqual(escape_id_text("plain"), "plain")
+
+    def test_whitespace_and_nul_requested_profile_rejected(self):
+        task, catalog, _ = _examples()
+        for value in (" ", "  \t ", "deep\x00", "\x00deep"):
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                core.validate(dict(task, requested_profile=value), catalog)
+
+
+class CrossLayerValidationTests(unittest.TestCase):
+    def test_nul_rejected_across_layers(self):
+        task, catalog, _ = _examples()
+        bad_catalog = deepcopy(catalog)
+        bad_catalog["routing_preferences"] = {"math": ["standard\x00"]}
+        with self.assertRaises(core.InvalidInput):
+            resolve_catalog(bad_catalog, None, now=1000)
+        with self.assertRaises(core.InvalidInput):
+            strings(["a\x00"], "x")
+        packet = {"task": task, "assessment": {}, "candidates": [],
+                  "assigned_worker_ids": ["a\x00"]}
+        with self.assertRaises(core.InvalidInput):
+            cli.validate_packet(packet)
+        with self.assertRaises(core.InvalidInput):
+            cli.validate_packet({"task": task, "assessment": {},
+                                   "candidates": [{"id": "a\x00"}]})
+        with self.assertRaises(core.InvalidInput):
+            cli._packet_cooldowns({"runtime_cooldowns": {"g\x00": 100}})
+        local = json.loads(LOCAL_CATALOG.read_text())
+        for p in local["profiles"]:
+            p["availability"] = "available"
+        for kwargs in ({"required_tools": ["shell\x00"]},
+                       {"blocked_groups": ["g\x00"]},
+                       {"disabled_profiles": ["x\x00"]}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(core.InvalidInput):
+                if "required_tools" in kwargs:
+                    verifier_candidates(local, "code-reviewer", kwargs["required_tools"], [2])
+                else:
+                    verifier_candidates(local, "code-reviewer", ["shell"], [2], **kwargs)
+        base = {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}}
+        for mutated in (dict(base, profiles={"p\x00": {}}),
+                        dict(base, quota_groups={"g\x00": {}})):
+            with self.assertRaises(core.InvalidInput):
+                validate_readiness(mutated)
+
+
+class MinimumTierValidationTests(unittest.TestCase):
+    def test_malformed_minimum_tier_rejected_everywhere(self):
+        task, catalog, _ = _examples()
+        for value in (False, True, -1, "3", 1.5, None):
+            with self.subTest(value=value):
+                with self.assertRaises(core.InvalidInput):
+                    cli.validate_packet({"task": task,
+                                           "assessment": {"minimum_tier": value},
+                                           "candidates": []})
+                with self.assertRaises(core.InvalidInput):
+                    cli.current_candidates(task, catalog, [],
+                                           {"minimum_tier": value})
+
+    def test_pinned_math_fallback_not_authorized_by_false_tier(self):
+        task, catalog, _ = _examples()
+        task = dict(task, task_id="pinned-math", requested_profile="deep",
+                    routing_intent="math")
+        candidates = [core.public_profile(p) for p in catalog["profiles"]]
+        with self.assertRaises(core.InvalidInput):
+            cli.current_candidates(task, catalog, candidates,
+                                   {"minimum_tier": False},
+                                   fallback_ids=["fast"])
+        current = cli.current_candidates(task, catalog, candidates,
+                                         {"minimum_tier": 3},
+                                         fallback_ids=["fast"])
+        self.assertEqual([c["id"] for c in current], ["deep"])
+
+
+class VerifierCooldownContractRegressionTests(unittest.TestCase):
+    def _run(self, catalog, readiness, extra=()):
+        with patch.object(cli, "load", return_value=catalog), \
+                patch.object(cli, "load_readiness", return_value=readiness), \
+                redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["verifier-candidates", "--role", "code-reviewer",
+                           "--tier", "2", "--tier", "3", "--catalog", "c",
+                           "--readiness", "r", "--now", "1000", *extra])
+        self.assertEqual(rc, 0)
+        return json.loads(output.getvalue())
+
+    def _pool_profile(self, catalog):
+        pool = catalog["routing_preferences"]["code-reviewer"]
+        return next(p for p in catalog["profiles"]
+                    if p["id"] in pool and p["capability_tier"] in (2, 3))
+
+    def test_no_cooldowns_key_for_unknown_unavailable_or_blocked_pool(self):
+        catalog = json.loads(LOCAL_CATALOG.read_text())  # static availability unknown
+        profile = self._pool_profile(catalog)
+        readiness = {"schema_version": 1, "updated_at": 1000,
+                     "profiles": {profile["id"]: {"blocked_until": 2000}},
+                     "quota_groups": {}}
+        self.assertNotIn("cooldowns", self._run(catalog, readiness))
+
+        for p in catalog["profiles"]:
+            p["availability"] = "available"
+        demoted = {"schema_version": 1, "updated_at": 1000,
+                   "profiles": {profile["id"]: {"availability": "unavailable",
+                                                 "blocked_until": 2000}},
+                   "quota_groups": {}}
+        self.assertNotIn("cooldowns", self._run(catalog, demoted))
+        blocked = {"schema_version": 1, "updated_at": 1000,
+                   "profiles": {profile["id"]: {"blocked_until": 2000}},
+                   "quota_groups": {}}
+        result = self._run(catalog, blocked,
+                           ("--blocked-group", profile["quota_group"]))
+        self.assertNotIn("cooldowns", result)
+
+
+class SymlinkSidecarAndStaleWriteTests(unittest.TestCase):
+    def test_recommend_rejects_resolved_output_at_symlinked_state_sidecar(self):
+        task, catalog, response = _examples()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "real.sqlite3"
+            state = root / "link.sqlite3"
+            state.symlink_to(target)
+            with self.assertRaises(core.InvalidInput):
+                cli.recommend(task, catalog, response, state, now=1000,
+                              resolved_output=str(state) + "-wal")
+
+    def test_stale_readiness_update_does_not_rewrite_file(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            update_readiness(path, event="set-availability", now=2000,
+                             profile_id="p1", availability="available",
+                             verified_by="operator")
+            before = path.read_bytes()
+            result = update_readiness(path, event="auth_error", now=1000,
+                                      profile_id="p1")
+            self.assertFalse(result["applied"])
+            self.assertTrue(result["stale"])
+            self.assertEqual(path.read_bytes(), before)
+
+
 class HygieneTests(unittest.TestCase):
+    def test_core_does_not_import_unused_verifier_steps(self):
+        self.assertFalse(hasattr(core, "VERIFIER_STEPS"))
+
     def test_reviewer_order_has_no_unused_prior_parameter(self):
         import inspect
         self.assertEqual(list(inspect.signature(reviewer_order).parameters),

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 
-from .catalog_schema import InvalidInput, write_json_atomic
+from .catalog_schema import InvalidInput, is_valid_identifier, write_json_atomic
 
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
@@ -51,7 +51,7 @@ def _require_nonneg_int(value, label: str) -> int:
 
 
 def _require_nonempty_str(value, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if not is_valid_identifier(value):
         raise InvalidInput(f"invalid_{label}")
     return value
 
@@ -342,10 +342,15 @@ def update_readiness(
         else:
             raise InvalidInput("unknown_readiness_event")
 
-        prev_updated = data.get("updated_at")
-        data["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
-        validate_readiness(data)
-        write_json_atomic(path, data)
+        # A stale event changed nothing: skip the bump/rewrite entirely
+        # when the file already exists instead of doing needless I/O.
+        if not (stale and path.exists()):
+            prev_updated = data.get("updated_at")
+            data["updated_at"] = max(prev_updated, current_now) if type(prev_updated) is int else current_now
+            validate_readiness(data)
+            write_json_atomic(path, data)
+        else:
+            validate_readiness(data)
         row = data["profiles"].get(target_profile, {}) if target_profile else {}
         availability_seq = row.get("availability_seq") if isinstance(row, dict) else None
         return {

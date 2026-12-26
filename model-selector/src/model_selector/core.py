@@ -3,7 +3,7 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import reviewer_order, supports_step, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
+from .catalog_schema import reviewer_order, supports_step, InvalidInput, is_valid_identifier, strings, validate_catalog, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
 from .selection_policy import candidate as public_profile, eligible_profile, pinned_pool, preference_key, sort_candidates as _sort_candidates
 
@@ -39,7 +39,7 @@ def validate(task, catalog):
     if not isinstance(task, dict) or not isinstance(catalog, dict):
         raise InvalidInput("task and catalog must be JSON objects")
     for key in ("task_id", "goal"):
-        if not isinstance(task.get(key), str) or not task[key].strip():
+        if not is_valid_identifier(task.get(key)):
             raise InvalidInput(f"{key} is required")
     strings(task.get("acceptance", []), "acceptance")
     strings(task.get("required_tools", []), "required_tools")
@@ -49,10 +49,10 @@ def validate(task, catalog):
         raise InvalidInput("unknown preference")
     validate_catalog(catalog)
     explicit = task.get("requested_profile")
-    if explicit is not None and (not isinstance(explicit, str) or not explicit):
+    if explicit is not None and not is_valid_identifier(explicit):
         raise InvalidInput("requested_profile must be a nonempty profile id")
     intent = task.get("routing_intent")
-    if intent is not None and (not isinstance(intent, str) or not intent.strip() or "\x00" in intent):
+    if intent is not None and not is_valid_identifier(intent):
         raise InvalidInput("routing_intent must be a nonempty string")
 
 
@@ -206,7 +206,7 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
     def _optional_label(value, name):
         if value is None:
             return None
-        if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        if not is_valid_identifier(value):
             raise InvalidInput(f"{name} must be a nonempty string")
         return value
 

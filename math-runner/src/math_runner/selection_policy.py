@@ -15,14 +15,14 @@ def eligible_profile(profile, *, environment=None, tools=(), blocked=(), disable
     """Use only resolved availability. A missing or provisional state cannot grant execution."""
     if not isinstance(profile, dict) or profile.get("availability") != "available":
         return False
-    if not all(isinstance(profile.get(k), str) and profile[k].strip() for k in PROFILE_FIELDS):
+    if not all(isinstance(profile.get(k), str) and profile[k].strip() and "\x00" not in profile[k] for k in PROFILE_FIELDS):
         return False
     if (environment and profile["environment"] != environment
             or profile["id"] in disabled or profile["quota_group"] in blocked
             or type(profile.get("fallback_only", False)) is not bool):
         return False
     supplied = profile.get("tools", [])
-    return (isinstance(supplied, list) and all(isinstance(t, str) and t.strip() for t in supplied)
+    return (isinstance(supplied, list) and all(isinstance(t, str) and t.strip() and "\x00" not in t for t in supplied)
             and set(tools).issubset(supplied))
 
 
@@ -93,7 +93,7 @@ def local_pool(catalog, *, tools, blocked=(), disabled=()):
     pool = []
     for profile in profiles:
         pid = profile.get("id") if isinstance(profile, dict) else None
-        if not isinstance(pid, str) or not pid.strip() or pid in seen:
+        if not isinstance(pid, str) or not pid.strip() or "\x00" in pid or pid in seen:
             raise ValueError("invalid or duplicate profile id")
         seen.add(pid)
         if eligible_profile(profile, environment="local", tools=tools, blocked=blocked, disabled=disabled):

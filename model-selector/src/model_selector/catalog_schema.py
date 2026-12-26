@@ -9,8 +9,13 @@ class InvalidInput(ValueError):
     pass
 
 
+def is_valid_identifier(value):
+    """Single identifier rule shared across catalog/task/readiness layers."""
+    return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+
+
 def strings(value, name):
-    if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+    if not isinstance(value, list) or any(not is_valid_identifier(x) for x in value):
         raise InvalidInput(f"{name} must be a list of nonempty strings")
     return value
 
@@ -39,12 +44,12 @@ def validate_catalog(catalog):
         if not isinstance(p, dict):
             raise InvalidInput("profile must be a JSON object")
         for key in ("id", "executor", "model", "effort", "environment", "quota_group"):
-            if not isinstance(p.get(key), str) or not p[key].strip():
+            if not is_valid_identifier(p.get(key)):
                 raise InvalidInput(f"profile {key} is required")
         if p["id"] in seen:
             raise InvalidInput("duplicate profile id")
         seen.add(p["id"])
-        if "family" in p and (not isinstance(p["family"], str) or not p["family"]
+        if "family" in p and (not is_valid_identifier(p["family"])
                               or p["family"] != p["family"].strip()):
             raise InvalidInput("invalid profile family")
         if "tools" not in p:
@@ -62,7 +67,7 @@ def validate_catalog(catalog):
         if not isinstance(routing_prefs, dict):
             raise InvalidInput("routing_preferences must be a mapping")
         for intent_name, profile_ids in routing_prefs.items():
-            if not isinstance(intent_name, str) or not intent_name.strip() or "\x00" in intent_name:
+            if not is_valid_identifier(intent_name):
                 raise InvalidInput("routing_preferences keys must be nonempty strings")
             strings(profile_ids, f"routing_preferences.{intent_name}")
     if type(catalog.get("require_verified_math_profiles", False)) is not bool:
@@ -80,7 +85,7 @@ def validate_catalog(catalog):
         for step, choices in steps.items():
             if (not isinstance(step, str) or not step or not isinstance(choices, dict)
                     or "default" not in choices
-                    or any(not isinstance(k, str) or not k.strip() or "\x00" in k for k in choices)
+                    or any(not is_valid_identifier(k) for k in choices)
                     or any(not isinstance(v, str) or not routing_prefs or v not in routing_prefs
                            for v in choices.values())):
                 raise InvalidInput("verifier_routes must reference existing routing preferences")
@@ -89,11 +94,14 @@ def validate_catalog(catalog):
 def escape_id_text(text: str) -> str:
     """Render an identifier (e.g. a task_id derived from a file name) safely.
 
-    Valid UTF-8 without a backslash is returned unchanged. Every other
-    value (non-UTF-8 bytes arriving via surrogateescape, or a literal
-    backslash) is escaped byte-wise as ``\\xNN`` with backslashes
-    doubled, so the result is pure ASCII and injective, keeping the
-    identifier bindable in SQLite and storable in JSON.
+    Valid UTF-8 without a backslash or control byte is returned
+    unchanged. Every other value (non-UTF-8 bytes arriving via
+    surrogateescape, a literal backslash, or a control/NUL byte) is
+    escaped byte-wise as ``\\xNN`` with backslashes doubled, so the
+    result is pure ASCII and injective and can never contain a literal
+    NUL -- keeping the ESCAPED_STORAGE_PREFIX namespace disjoint from
+    every escaped or legacy literal ID -- and remains bindable in
+    SQLite and storable in JSON.
     """
     raw = os.fsencode(text)
     try:
@@ -101,7 +109,7 @@ def escape_id_text(text: str) -> str:
     except UnicodeDecodeError:
         pass
     else:
-        if "\\" not in text:
+        if "\\" not in text and all(0x20 <= ord(ch) != 0x7F for ch in text):
             return text
     out = []
     for byte in raw:
