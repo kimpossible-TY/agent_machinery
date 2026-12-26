@@ -102,6 +102,8 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             last_text_key = None
             structured = None
             continue
+        if obj.get("type") not in (None, "text"):
+            continue
         sid = extract_session_id(obj)
         if sid:
             session_id = sid
@@ -322,12 +324,15 @@ def worker_output(path, resume_id=None, *, failed=False):
                     failure = None
                     text_since_failure = False
                 continue
-            if kind == "tool_use":
+            # Only parent text is a response. Reasoning can interleave
+            # with it, but examples in non-response events must never
+            # stand in for a result or clear a provider retry.
+            if kind in ("thinking", "reasoning"):
+                continue
+            if kind != "text":
                 retained.clear()
-                text_since_failure = False
-                tool_part = part if isinstance(part, dict) else event
-                current_mid = tool_part.get("messageID") or event.get("messageID") or None
-                current_pid = None
+                text_since_failure = finished = False
+                current_mid = current_pid = None
                 size = 0
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):

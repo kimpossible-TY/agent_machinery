@@ -179,7 +179,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                     chunks.clear()
                     message_id = None
                 continue
-            kind, sid = event.get("type"), raw_session_id(event)
+            kind, sid = _event_kind(event), raw_session_id(event)
             diagnostic = _is_diagnostic_event(event, failed=failed) or is_error_envelope(event)
             established = bool(progress.session_id)
             if not established and kind == "step_start" and isinstance(sid, str):

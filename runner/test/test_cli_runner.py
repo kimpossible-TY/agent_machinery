@@ -114,6 +114,35 @@ class CliRunnerTests(IsolatedRunnerTestCase):
                 path.write_text("".join(json.dumps(e) + "\n" for e in (start, text, event)))
                 self.assertIsNone(read_review_progress(path, final=True, legacy_finish=True).report)
 
+    def test_non_response_events_cannot_supply_a_completed_worker_result(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress, worker_output
+
+        example = {"status": "completed", "changed_files": [], "commit_sha": None,
+                   "test_summary": "example", "remaining_issues": [], "question": None}
+        start = {"type": "step_start", "sessionID": "parent"}
+        retry = dict(start, type="retry", message="HTTP 429")
+        finish = dict(start, type="step_finish", part={"messageID": "m", "reason": "stop"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events"
+            req = CliRequest(run_id="r", step_name="work", repo_root=tmp, executor="opencode",
+                             model="opencode/test", effort="default", prompt="test")
+            for kind in ("reasoning", "thinking", "patch", "synthetic", [], {"bad": True}):
+                with self.subTest(kind=kind):
+                    event = dict(start, type=kind, part={"messageID": "m", "text": json.dumps(example)})
+                    path.write_text("".join(json.dumps(e) + "\n" for e in (start, retry, event, finish)))
+                    progress = read_review_progress(path, final=True)
+                    self.assertFalse(progress.report_is_current)
+                    self.assertIn("429", progress.provider_error or "")
+                    parent, output, failure = worker_output(path)
+                    self.assertEqual(parent, "parent")
+                    self.assertIsNone(OpencodeAdapter().parse_output(req, output, None)[1])
+                    self.assertIn("429", failure or "")
+            event = dict(start, type="text", part={"messageID": "m", "text": json.dumps(example)})
+            path.write_text("".join(json.dumps(e) + "\n" for e in (start, retry, event, finish)))
+            _, output, failure = worker_output(path)
+            self.assertIsNone(failure)
+            self.assertEqual(OpencodeAdapter().parse_output(req, output, None)[1], example)
+
     def test_parent_diagnostics_survive_new_steps_until_a_completed_retry(self):
         from omb_runner.adapters.opencode import read_review_progress, worker_output
 
