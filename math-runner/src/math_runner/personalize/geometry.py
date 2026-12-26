@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from math import dist
 import re
-import subprocess
 from unicodedata import normalize
 
 from .._pdf import pdf_pages, pdf_word_box
 from .._storage import digest, local_file, require
+from .._subprocess import run as run_bounded
 from . import render
 
 MM = 25.4 / 72
@@ -71,11 +71,15 @@ def _extract(xml, premise, conclusion, op):
 def locate(pdf, premise, conclusion, operation):
     """Return no location for missing, ambiguous, fragmented or unexpected output."""
     try:
-        proc = subprocess.run(["pdftotext", "-bbox-layout", "-", "-"], input=pdf,
-                              capture_output=True, timeout=45)
-        if not proc.returncode and len(proc.stdout) <= 32 << 20:
-            return _extract(proc.stdout, premise, conclusion, operation)
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError):
+        stdout = run_bounded(
+            ["pdftotext", "-bbox-layout", "-", "-"],
+            pdf,
+            "Cannot extract PDF layout",
+            timeout=45,
+            limit=32 << 20,
+        )
+        return _extract(stdout, premise, conclusion, operation)
+    except (OSError, ValueError, IndexError, KeyError):
         pass
     return None
 

@@ -8,9 +8,9 @@ import subprocess
 import sys
 from time import monotonic
 
-from ..._storage import require
+from ..._storage import read_regular, require
 from ..files import decode, digest
-from ..._publish import json_bytes, publish_bytes
+from ..._publish import PostPublishSyncError, json_bytes, publish_bytes
 from ..receipt_transport import TAILNET_NETWORK, new_route
 from .observations import decode_session
 
@@ -178,12 +178,22 @@ class _Receipt(BaseHTTPRequestHandler):
             if self._expired():
                 raise TimeoutError
 
+        payload_bytes = json_bytes(session)
         try:
-            publish_bytes(self.server.target, json_bytes(session), before_publish=check_deadline)
+            publish_bytes(self.server.target, payload_bytes, before_publish=check_deadline)
         except TimeoutError:
             return self.reply(408)
-        except OSError:
+        except FileExistsError:
             return self.reply(409)
+        except PostPublishSyncError:
+            try:
+                published = read_regular(self.server.target, len(payload_bytes))[0] == payload_bytes
+            except (OSError, ValueError):
+                published = False
+            if not published:
+                return self.reply(500)
+        except OSError:
+            return self.reply(500)
         self.server.saved={"status":"saved","exposed":count,"id":digest(session)[:12]}
         self.reply(200,json_bytes(self.server.saved))
 

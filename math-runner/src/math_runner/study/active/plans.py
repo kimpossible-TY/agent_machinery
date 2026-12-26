@@ -4,18 +4,16 @@ from __future__ import annotations
 from copy import deepcopy
 from math import ceil
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import json
 import re
 
 from .._compat import active_protocol
-from .._publish import publish_new
 from ... import _storage as storage
 from .. import corpus, paths
 from ..corpus.syntax import local_file
 from ..._storage import require
 from ..files import decode, digest, read
-from ..._publish import json_bytes, write
+from ..._publish import json_bytes, publish_file_map, write
 from ..paths import article, events
 from . import local, model
 
@@ -50,16 +48,12 @@ def sibling(root, name):
     return storage.sibling(root, name, corpus.VALIDATION)
 
 def publish(dest,files):
-    dest = corpus._directory(dest)
-    require(not dest.exists(),"Already exists")
-    dest.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
-    with TemporaryDirectory(dir=dest.parent,prefix=".active-") as tmp:
-        stage = Path(tmp)
-        for name,data in files.items():
-            require(Path(name).name==name and name not in (".","..",""),"Invalid artifact")
-            write(stage/name,data)
-        require(not dest.exists() and not dest.is_symlink(),"Destination changed")
-        publish_new(stage,dest,"Destination changed")
+    publish_file_map(
+        corpus._directory(dest),
+        files,
+        prefix=".active-",
+        conflict_message="Destination changed",
+    )
 
 
 def evidence(path):

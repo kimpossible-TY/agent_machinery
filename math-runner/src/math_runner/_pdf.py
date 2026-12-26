@@ -49,7 +49,7 @@ def pdf_document(data):
     """Use the same bytes for the digest, the page summary and optional anchor lookup."""
     if not data.startswith(b"%PDF-"):
         raise ValueError("Expected a PDF")
-    xml = run(["pdftotext", "-bbox", "-", "-"], data, "Cannot extract PDF boxes with pdftotext")
+    xml = run(["pdftotext", "-bbox", "-", "-"], data, "Cannot extract PDF boxes with pdftotext", limit=32 << 20)
     pages, layout = parse_pdf_boxes(xml)
     return ({"sha256": digest(data), "page_count": len(pages), "pages": pages,
              "source_correspondence_verified": False}, layout)

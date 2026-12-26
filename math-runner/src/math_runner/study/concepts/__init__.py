@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .. import corpus
-from .._publish import publish_indexed
+from .._publish import publish_indexed, restore_indexed
 from ..corpus.syntax import local_file
 from ..._storage import require
 from ..corpus.verify import verify
@@ -56,15 +56,15 @@ def restore(path, expected):
     from . import study
 
     path = corpus._directory(path)
-    index = decode(local_file(path, "index.json"))
-    require(index["format"] == FORMAT and index["protocol"] == study.protocol() and
-            set(index["artifacts"]) == FILES and expected == index["fingerprint"] ==
-            digest({k: v for k, v in index.items() if k != "fingerprint"}), "Stale or unexpected concept run")
-    content = {}
-    for name, stamp in index["artifacts"].items():
-        raw = local_file(path, name, 128 << 20)
-        require(digest(raw) == stamp, "Modified concept artifact "+name)
-        content[name] = decode(raw)
+    index, content = restore_indexed(
+        path,
+        expected_format=FORMAT,
+        expected_files=FILES,
+        expected_fingerprint=expected,
+        expected_protocol=study.protocol(),
+        mismatch_message="Stale or unexpected concept run",
+        artifact_message="Modified concept artifact ",
+    )
     model = content["checkpoint.json"]
     require(model["corpus"] == index["corpus"] and model["protocol"] == index["protocol"] and
             model["format"] == study.CHECKPOINT, "Incompatible concept checkpoint")

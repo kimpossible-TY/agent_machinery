@@ -181,7 +181,13 @@ def run(args, config):
         result = experiment.evaluate(args, config)
     if args.output:
         if not getattr(args, "live", False):
-            with publish_file(args.output, encoding="utf-8") as stream:
+            dest = (
+                Path(summary["output"])
+                if args.study_command in search.COMMANDS and isinstance(summary, dict) and summary.get("output")
+                else Path(args.output)
+            )
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with publish_file(dest, encoding="utf-8") as stream:
                 json.dump(result, stream, ensure_ascii=False, allow_nan=False, indent=2)
                 stream.write("\n")
         if args.study_command in search.COMMANDS:

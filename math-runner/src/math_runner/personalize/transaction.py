@@ -38,7 +38,9 @@ def bind(config, run_id, decision, pin, target, repo, lines, subsection, section
             "Choose a manuscript outside the run journal")
     result = {k: data[k] for k in ("choice", "why", "selected_sha256", "plan_sha256", "review_sha256")}
     result.update(path=str(path), decision_sha256=pin, model_choice=data["model"]["choice"],
-                  project_render=data["project_render"], reviewed_visual=data["reviewed_visual"],
+                  project_render=data["project_render"],
+                  book_dependencies=data.get("book_dependencies"),
+                  reviewed_visual=data["reviewed_visual"],
                   model_reason=data["model"]["reason"], binding=binding, rollback="not_needed")
     return result
 
@@ -51,6 +53,7 @@ def _check_decision(config, run, info):
             and run["repo_root"] == b["repo"] and run["base_sha256"] == b["base"]
             and run["context"]["scope_args"] == b["scope_args"]
             and decision["project_render"] == info["project_render"]
+            and decision.get("book_dependencies") == info.get("book_dependencies")
             and decision["reviewed_visual"] == info["reviewed_visual"]
             and digest(selected) == info["selected_sha256"], "Decision no longer matches this run")
     return selected
@@ -425,6 +428,20 @@ def _check_gate(report, info, pdfs, snapshot):
     require(len(set(stamps.values())) == 2, "Same output in both themes")
     require(render.visible_pair(actual) and actual == info["reviewed_visual"],
             "Final pages differ from the two reviewed renderings")
+    if info["project_render"]:
+        gate_deps = doc.get("compiled_inputs")
+        require(
+            isinstance(gate_deps, dict)
+            and "main.typ" in gate_deps
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in gate_deps.items()),
+            "Final book verification did not report compiled input dependencies",
+        )
+        expected_deps = info.get("book_dependencies")
+        require(
+            isinstance(expected_deps, dict) and dict(sorted(gate_deps.items())) == dict(sorted(expected_deps.items())),
+            "Final book dependencies differ from reviewed proposal",
+        )
+        bundle.verify_book_dependencies(binding, True, gate_deps)
     return stamps
 
 
@@ -606,6 +623,8 @@ def step(conn, config, run, now_fn):
                 record = _publication(paths.journal, info, paths.fds[paths.journal])
                 require(record and _matches_publication(paths, paths.target, record), "Target changed at commit")
                 require(paths.snapshot(paths.target)[0] == sha, "Target changed at commit")
+                bundle.verify_book_dependencies(b, info["project_render"], info.get("book_dependencies"))
+                bundle.recheck_inputs(info["path"], info["decision_sha256"])
                 paths.check_route()
 
             finish = int(now_fn())

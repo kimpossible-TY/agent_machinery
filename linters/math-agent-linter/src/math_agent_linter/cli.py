@@ -930,6 +930,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "output_dark_pdf": (
                         str(artifact.dark_pdf_path) if artifact.dark_pdf_path else None
                     ),
+                    **(
+                        {"compiled_inputs": artifact.compiled_inputs}
+                        if artifact.compiled_inputs is not None
+                        else {}
+                    ),
                 }
         except RenderError as exc:
             if args.as_json and isinstance(exc, CandidateCompileError):
@@ -1270,6 +1275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = _attach_cache_stats(report, dry_stats)
             if args.as_json:
                 out_data = report.model_dump(mode="json")
+                if rendered is not None and rendered.compiled_inputs is not None:
+                    out_data["compiled_inputs"] = rendered.compiled_inputs
                 out_data["cache_stats"] = dry_stats
                 out_data["api_called"] = False
                 out_data["dry_run"] = True
@@ -1321,6 +1328,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = _attach_cache_stats(report, cache_stats)
         if args.as_json:
             out_data = report.model_dump(mode="json")
+            if rendered is not None and rendered.compiled_inputs is not None:
+                out_data["compiled_inputs"] = rendered.compiled_inputs
             out_data["cache_stats"] = cache_stats
             print(json.dumps(out_data, indent=2, ensure_ascii=False))
         else:

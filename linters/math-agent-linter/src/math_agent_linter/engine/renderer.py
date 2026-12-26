@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import re
@@ -140,6 +141,7 @@ def compile_typst_to_pdf(
     typst_bin: str = "typst",
     required_input: Path | None = None,
     creation_timestamp: int | None = None,
+    dependencies_out: list[Path] | None = None,
 ) -> Path:
     """Compile a `.typ` file to a PDF using `typst compile`."""
     raw_target = Path(target_path)
@@ -179,7 +181,10 @@ def compile_typst_to_pdf(
             dependencies = json.loads(proc.stdout)["inputs"]
         except (ValueError, TypeError, KeyError) as exc:
             raise RenderError("Typst did not return its input dependency list.") from exc
-        if not any(Path(dep).resolve() == required_input.resolve() for dep in dependencies):
+        resolved_deps = [Path(dep).resolve() for dep in dependencies]
+        if dependencies_out is not None:
+            dependencies_out.extend(resolved_deps)
+        if required_input.resolve() not in resolved_deps:
             raise RenderError(f"Compiled entry did not include the target: {required_input}")
 
     return out_pdf
@@ -795,6 +800,7 @@ class RenderedArtifact:
     section_heading: str | None = None
     theme: Literal["light", "dark", "both"] | None = None
     compile_mode_used: Literal["section", "book"] | None = None
+    compiled_inputs: dict[str, str] | None = None
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
         default=None, repr=False
     )
@@ -2242,7 +2248,12 @@ def slice_pdf_pages(
     return out_pdf
 
 
-def _mark_target_includes(fork: Path, mounted: Path) -> str:
+def _mark_target_includes(
+    fork: Path,
+    mounted: Path,
+    *,
+    original_hashes: dict[Path, str] | None = None,
+) -> str:
     """Mark the candidate's literal markup include without changing its source bytes."""
     marker = "math-excerpt-" + uuid4().hex
     # Skip comments, code strings and raw examples, including ones that contain a
@@ -2254,7 +2265,8 @@ def _mark_target_includes(fork: Path, mounted: Path) -> str:
         if path == mounted or path.suffix.lower() != ".typ" or not path.is_file():
             continue
 
-        source = path.read_bytes().decode("utf-8", errors="surrogateescape")
+        raw_bytes = path.read_bytes()
+        source = raw_bytes.decode("utf-8", errors="surrogateescape")
         edits = []
         cursor = 0
         for match in include_line.finditer(source):
@@ -2288,10 +2300,59 @@ def _mark_target_includes(fork: Path, mounted: Path) -> str:
         for start, end, replacement in reversed(edits):
             marked = marked[:start] + replacement + marked[end:]
         if marked != source:
+            if original_hashes is not None:
+                original_hashes[path.resolve()] = hashlib.sha256(raw_bytes).hexdigest()
             # Replace only the fork copy. A copied source can retain read-only permissions.
             path.unlink()
             path.write_bytes(marked.encode("utf-8", errors="surrogateescape"))
     return marker
+
+
+def _verify_single_rendered_inclusion(
+    entry: Path,
+    fork: Path,
+    mounted: Path,
+    marker: str,
+    *,
+    themes_inputs: Sequence[Mapping[str, str] | None],
+    font_paths: Sequence[str | Path],
+    typst_bin: str,
+    timestamp: int | None,
+) -> None:
+    """Confirm the mounted target is rendered exactly once and only inside the marked excerpt."""
+    original_bytes = mounted.read_bytes()
+    probe = f"\n#context [#metadata(here().page()) <{marker}-body>]\n".encode("utf-8")
+    mounted.unlink()
+    mounted.write_bytes(original_bytes + probe)
+    expected_labels = [f"<{marker}-start>", f"<{marker}-body>", f"<{marker}-end>"]
+    selector = f"selector(<{marker}-start>).or(<{marker}-end>).or(<{marker}-body>)"
+    try:
+        for sys_inputs in themes_inputs:
+            cmd = [
+                typst_bin,
+                "query",
+                *_typst_layout_args(entry, fork, font_paths, sys_inputs, timestamp),
+                str(entry),
+                selector,
+            ]
+            try:
+                query = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+                items = json.loads(query.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise RenderError("Cannot verify single inclusion of the candidate across all Typst forms.") from exc
+            if (
+                not isinstance(items, list)
+                or len(items) != 3
+                or [item.get("label") if isinstance(item, dict) else None for item in items] != expected_labels
+                or any(type(item.get("value")) is not int for item in items)
+                or not (items[0]["value"] <= items[1]["value"] <= items[2]["value"])
+            ):
+                raise RenderError(
+                    "Compiled entry rendered the target outside or beyond the single verified excerpt include."
+                )
+    finally:
+        mounted.unlink()
+        mounted.write_bytes(original_bytes)
 
 
 def _verified_page_range(
@@ -2445,6 +2506,7 @@ def render_section_excerpt(
             resolved_range: tuple[int, int] | None = None
             total_book_pages: int | None = None
             compile_mode_used: Literal["section", "book"] = "book"
+            compiled_inputs: dict[str, str] | None = {} if verify_input else None
 
             def _compile_and_slice(
                 compile_entry: Path,
@@ -2458,19 +2520,25 @@ def render_section_excerpt(
                     compile_entry.unlink()
                     shutil.copy2(src_entry, compile_entry)
 
+                original_hashes: dict[Path, str] = {}
                 marker = None
                 if cover_file and mounted_target != compile_entry:
-                    marker = _mark_target_includes(fork_root, mounted_target)
+                    marker = _mark_target_includes(
+                        fork_root, mounted_target, original_hashes=original_hashes
+                    )
                 prefix = "section" if is_section_mode else "book"
                 slice_next_headings: Sequence[str] = () if is_section_mode else next_headings
                 local_range: tuple[int, int] | None = None
                 local_total: int | None = None
+                fork_resolved = fork_root.resolve()
+                mounted_resolved = mounted_target.resolve()
 
                 def _compile_theme(
                     theme_tag: Literal["light", "dark"],
                     dest_pdf: Path,
                     sys_inputs: Mapping[str, str] | None,
-                ) -> tuple[int, int, int]:
+                ) -> tuple[int, int, int, dict[str, str]]:
+                    deps: list[Path] = []
                     full_pdf = compile_typst_to_pdf(
                         compile_entry,
                         work_root / f"{prefix}_{theme_tag}.pdf",
@@ -2478,9 +2546,24 @@ def render_section_excerpt(
                         font_paths=font_paths,
                         sys_inputs=sys_inputs,
                         typst_bin=typst_bin,
-                        **({"required_input": mounted_target} if verify_input else {}),
+                        **({"required_input": mounted_target, "dependencies_out": deps} if verify_input else {}),
                         **({"creation_timestamp": timestamp} if cover_file else {}),
                     )
+                    theme_deps: dict[str, str] = {}
+                    if verify_input:
+                        for dep in deps:
+                            if dep == mounted_resolved:
+                                continue
+                            try:
+                                rel = dep.relative_to(fork_resolved).as_posix()
+                            except ValueError:
+                                if cover_file:
+                                    raise RenderError(f"Compiled dependency escapes project root: {dep}")
+                                continue
+                            if dep in original_hashes:
+                                theme_deps[rel] = original_hashes[dep]
+                            else:
+                                theme_deps[rel] = hashlib.sha256(dep.read_bytes()).hexdigest()
                     if cover_file:
                         sp, ep, tp = _verified_page_range(
                             compile_entry, fork_root, marker, full_pdf, sys_inputs=sys_inputs,
@@ -2502,29 +2585,43 @@ def render_section_excerpt(
                         ep,
                         qpdf_bin=qpdf_bin,
                     )
-                    return sp, ep, tp
+                    return sp, ep, tp, theme_deps
 
+                def _merge_deps(theme_deps: dict[str, str]) -> None:
+                    if compiled_inputs is None:
+                        return
+                    for rel, sha in theme_deps.items():
+                        prev = compiled_inputs.get(rel)
+                        if prev is not None and prev != sha:
+                            raise RenderError(f"Compiled dependency changed across themes: {rel}")
+                        compiled_inputs[rel] = sha
+
+                compiled_theme_inputs: list[Mapping[str, str] | None] = []
                 if light_out is not None and dark_out is not None:
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         f_light = pool.submit(_compile_theme, "light", light_out, None)
                         f_dark = pool.submit(_compile_theme, "dark", dark_out, {"theme": "dark"})
                         light_exc: Exception | None = None
                         dark_exc: Exception | None = None
-                        light_res: tuple[int, int, int] | None = None
+                        light_res: tuple[int, int, int, dict[str, str]] | None = None
+                        dark_res: tuple[int, int, int, dict[str, str]] | None = None
                         try:
                             light_res = f_light.result()
                         except Exception as exc:
                             light_exc = exc
                         try:
-                            f_dark.result()
+                            dark_res = f_dark.result()
                         except Exception as exc:
                             dark_exc = exc
                         if light_exc is not None:
                             raise light_exc
                         if dark_exc is not None:
                             raise dark_exc
-                    assert light_res is not None
-                    start_p, end_p, total_p = light_res
+                    assert light_res is not None and dark_res is not None
+                    start_p, end_p, total_p, light_deps = light_res
+                    _merge_deps(light_deps)
+                    _merge_deps(dark_res[3])
+                    compiled_theme_inputs = [None, {"theme": "dark"}]
                     if is_section_mode:
                         local_range = (1, end_p - start_p + 1)
                         local_total = None
@@ -2532,7 +2629,9 @@ def render_section_excerpt(
                         local_range = (start_p, end_p)
                         local_total = total_p
                 elif light_out is not None:
-                    start_p, end_p, total_p = _compile_theme("light", light_out, None)
+                    start_p, end_p, total_p, light_deps = _compile_theme("light", light_out, None)
+                    _merge_deps(light_deps)
+                    compiled_theme_inputs = [None]
                     if is_section_mode:
                         local_range = (1, end_p - start_p + 1)
                         local_total = None
@@ -2540,13 +2639,27 @@ def render_section_excerpt(
                         local_range = (start_p, end_p)
                         local_total = total_p
                 elif dark_out is not None:
-                    d_start, d_end, d_total = _compile_theme("dark", dark_out, {"theme": "dark"})
+                    d_start, d_end, d_total, dark_deps = _compile_theme("dark", dark_out, {"theme": "dark"})
+                    _merge_deps(dark_deps)
+                    compiled_theme_inputs = [{"theme": "dark"}]
                     if is_section_mode:
                         local_range = (1, d_end - d_start + 1)
                         local_total = None
                     else:
                         local_range = (d_start, d_end)
                         local_total = d_total
+
+                if cover_file and marker is not None:
+                    _verify_single_rendered_inclusion(
+                        compile_entry,
+                        fork_root,
+                        mounted_target,
+                        marker,
+                        themes_inputs=compiled_theme_inputs,
+                        font_paths=font_paths,
+                        typst_bin=typst_bin,
+                        timestamp=timestamp,
+                    )
 
                 return local_range, local_total
 
@@ -2670,6 +2783,7 @@ def render_section_excerpt(
             section_heading=target_heading,
             theme=theme,
             compile_mode_used=compile_mode_used,
+            compiled_inputs=dict(sorted(compiled_inputs.items())) if compiled_inputs is not None else None,
             _temp_dir=artifact_temp_dir,
         )
     except Exception:

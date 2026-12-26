@@ -138,6 +138,109 @@ class PublicationRace(unittest.TestCase):
                                 operation(dest)
                         self.assertEqual(list(dest.iterdir()), [])
 
+    def test_post_rename_fsync_failure_raises_post_publish_sync_error_and_collector_handles_status(self):
+        """Regression for publication-outcome: distinguish FileExistsError, pre-rename I/O error, and post-rename fsync."""
+        from math_runner.study.behavior import collector
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            src = base / "stage.json"
+            dest = base / "published.json"
+            src.write_bytes(b'{"ok":true}\n')
+            with patch.object(_publish.os, "fsync", side_effect=OSError("dir fsync failed")):
+                with self.assertRaises(_publish.PostPublishSyncError):
+                    _publish.rename_exclusive(src, dest)
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), b'{"ok":true}\n')
+
+        # Verify collector distinguishes 409 (FileExistsError), 500 (pre-rename OSError), and 200 (published despite post-fsync error).
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / "receipt.json"
+            session = {"origin": "reader", "events": []}
+            payload = _publish.json_bytes(session)
+
+            def invoke(publish_side_effect):
+                from email.message import Message
+
+                replies = []
+                handler = object.__new__(collector._Receipt)
+                handler.path = "/receipt"
+                headers = Message()
+                headers["Host"] = "127.0.0.1:8000"
+                headers["Origin"] = "http://127.0.0.1:8000"
+                headers["Content-Type"] = "application/json"
+                headers["Content-length"] = str(len(payload))
+                handler.headers = headers
+                handler.rfile = SimpleNamespace(read=lambda n: payload)
+                handler._expired = lambda: False
+                handler.reply = lambda code, body=b"": replies.append((code, body))
+                handler.server = SimpleNamespace(
+                    route="/receipt",
+                    host="127.0.0.1:8000",
+                    origin="reader",
+                    target=target,
+                    plan={},
+                    saved=None,
+                    check_session=lambda _plan, _sess: 1,
+                )
+                with patch.object(collector, "publish_bytes", side_effect=publish_side_effect):
+                    handler.do_POST()
+                return replies, handler.server.saved
+
+            replies_409, saved_409 = invoke(FileExistsError("exists"))
+            self.assertEqual(replies_409[0][0], 409)
+            self.assertIsNone(saved_409)
+
+            replies_500, saved_500 = invoke(OSError("disk full"))
+            self.assertEqual(replies_500[0][0], 500)
+            self.assertIsNone(saved_500)
+
+            def publish_then_fsync_fail(dest, data, **_kw):
+                Path(dest).write_bytes(data)
+                raise _publish.PostPublishSyncError("post-rename fsync failed")
+
+            replies_200, saved_200 = invoke(publish_then_fsync_fail)
+            self.assertEqual(replies_200[0][0], 200)
+            self.assertIsNotNone(saved_200)
+            self.assertEqual(saved_200["status"], "saved")
+
+    def test_search_and_personalize_create_private_parent_dirs_and_compat_has_no_dead_hashes(self):
+        """Regressions for publish-policy-inconsistency, subprocess-policy-duplication, and dead-compat-hashes."""
+        from math_runner import _subprocess
+        from math_runner.personalize import storage as pstorage
+        from math_runner.study import _compat
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dest = root / "fresh-exp" / "state" / "decision.json"
+            with patch.object(pstorage, "VALIDATION", root):
+                pstorage.publish_json(dest, {"ok": True})
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.parent.stat().st_mode & 0o777, 0o700)
+
+            search_dest = root / "fresh-search" / "state" / "report.json"
+            args = SimpleNamespace(study_command="search-compare", output=search_dest)
+            with patch.object(search, "command", return_value=({"k": 1}, {"status": "ok", "output": str(search_dest)})):
+                out = study.run(args, None)
+            self.assertEqual(out["status"], "ok")
+            self.assertTrue(search_dest.is_file())
+            self.assertEqual(search_dest.parent.stat().st_mode & 0o777, 0o700)
+
+        # Bounded subprocess helper enforces stdout limit.
+        with patch.object(
+            _subprocess.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=0, stdout=b"x" * 20, stderr=b""),
+        ):
+            with self.assertRaises(ValueError):
+                _subprocess.run(["echo"], b"", "too large", limit=10)
+
+        # Every _compat hash must be live (zero dead intermediate PR constants).
+        self.assertFalse(hasattr(_compat, "ADAPTED"))
+        self.assertFalse(hasattr(_compat, "DEADLINE_ADAPTED"))
+        self.assertFalse(hasattr(_compat, "PUBLICATION_ADAPTED"))
+        self.assertEqual(len(_compat._PRESERVED_CODE), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

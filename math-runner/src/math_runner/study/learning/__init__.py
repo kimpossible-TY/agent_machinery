@@ -3,13 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..._publish import json_bytes, publish_bytes
+from ..._publish import json_bytes, publish_json
 from .. import corpus
-from .._publish import publish_indexed
-from ..corpus.syntax import local_file
+from .._publish import publish_indexed, restore_indexed
 from ..._storage import require
 from ..corpus.verify import verify
-from ..files import decode, digest
+from ..files import digest
 
 COMMANDS = {
     "graph-fit": "Fit and freeze balanced R-GCNs, baselines and training-only topic deletions.",
@@ -39,18 +38,18 @@ def _commit(dest, reports, fingerprint, protocol):
 
 
 def _restore(folder, fingerprint, protocol, expected):
-    index = decode(local_file(folder, "index.json"))
-    require(index["format"] == FORMAT and index["corpus"] == fingerprint and index["protocol"] == protocol
-            and set(index["artifacts"]) == FILES and index["fingerprint"] == digest(
-                {k: v for k, v in index.items() if k != "fingerprint"}), "Frozen graph run mismatch")
-    require(index["fingerprint"] == expected, "Unexpected graph run fingerprint")
-    frozen = None
-    for name, sha in index["artifacts"].items():
-        data = local_file(folder, name, 128 << 20)
-        require(digest(data) == sha, "Frozen evidence changed at "+name)
-        if name == "checkpoint.json":
-            frozen = decode(data)
-    return index["fingerprint"], frozen
+    index, content = restore_indexed(
+        folder,
+        expected_format=FORMAT,
+        expected_files=FILES,
+        expected_fingerprint=expected,
+        expected_protocol=protocol,
+        expected_corpus=fingerprint,
+        mismatch_message="Frozen graph run mismatch",
+        artifact_message="Frozen evidence changed at ",
+        only={"checkpoint.json"},
+    )
+    return index["fingerprint"], content["checkpoint.json"]
 
 
 def command(args, config):
@@ -90,7 +89,7 @@ def command(args, config):
         report = {"format": "math-graph-test-v1", "run_sha256": stamp, "corpus": fp,
                   "training_updates": 0, **study.META, **result}
         fp_out = digest(report)
-        publish_bytes(output, json_bytes({**report, "fingerprint": fp_out}))
+        publish_json(output, {**report, "fingerprint": fp_out})
         return {"status": "evaluated", "fingerprint": fp_out, "run_sha256": stamp, **study.META,
                 "training_updates": 0, "test": study.compact(result)}
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:

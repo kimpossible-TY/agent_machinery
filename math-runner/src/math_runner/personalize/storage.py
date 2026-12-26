@@ -1,11 +1,17 @@
 """Local storage for personalization proposals, decisions and journals."""
 from __future__ import annotations
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
 from .. import _storage as local
-from .._publish import json_bytes, publish_bytes, publish_directory, rename_exclusive, sync_directory, write
+from .._publish import (
+    json_bytes,
+    publish_bytes,
+    publish_directory,
+    publish_file_map,
+    publish_json as _publish_json,
+    rename_exclusive,
+    sync_directory,
+    write,
+)
 from .._storage import decode, read_regular
 
 VALIDATION = local.VALIDATION
@@ -36,19 +42,13 @@ def load_json(path, limit=MAX_JSON):
 
 
 def publish(dest, files):
-    dest = state_path(dest)
-    if dest.exists():
-        raise ValueError("Choose an unused personalization artifact directory")
-    dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with TemporaryDirectory(dir=dest.parent, prefix=".personalize-") as tmp:
-        stage = Path(tmp)
-        for name, data in files.items():
-            if Path(name).name != name or name in ("", ".", ".."):
-                raise ValueError("Invalid personalization artifact name")
-            write(stage / name, data)
-        publish_directory(stage, dest)
+    publish_file_map(
+        state_path(dest),
+        files,
+        prefix=".personalize-",
+        conflict_message="Choose an unused personalization artifact directory",
+    )
 
 
 def publish_json(dest, value):
-    dest = state_path(dest)
-    publish_bytes(dest, json_bytes(value))
+    _publish_json(state_path(dest), value)

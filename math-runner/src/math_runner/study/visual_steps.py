@@ -19,7 +19,8 @@ ID=re.compile(r"[\w.-]{1,64}")
 
 def _page(data,number):
     ppm=run(["pdftoppm","-f",str(number),"-l",str(number),"-singlefile",
-              "-scale-to",str(RESOLUTION),"-"],data,"Cannot rasterize this PDF page")
+              "-scale-to",str(RESOLUTION),"-"],data,"Cannot rasterize this PDF page",
+              limit=(RESOLUTION+1)*(RESOLUTION+1)*3+128)
     header=re.match(rb"P6\s+(\d{1,5})\s+(\d{1,5})\s+255\n",ppm)
     if not header:
         raise ValueError("Expected a binary RGB page from pdftoppm")

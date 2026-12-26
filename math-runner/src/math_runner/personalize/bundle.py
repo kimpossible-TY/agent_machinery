@@ -36,6 +36,49 @@ def _entrypoint(binding, project):
     return digest(local_file(root, "main.typ", 4 << 20)) if book else None
 
 
+def _extract_book_dependencies(proofs, project):
+    if not project:
+        return None
+    merged = {}
+    for pair in proofs.values():
+        for record in pair.values():
+            if record.get("status") != "compiled":
+                continue
+            deps = record.get("dependencies")
+            require(
+                isinstance(deps, dict)
+                and "main.typ" in deps
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in deps.items()),
+                "Missing compiled book dependency hashes",
+            )
+            for rel, sha in deps.items():
+                prev = merged.get(rel)
+                require(prev is None or prev == sha, "Book dependency changed across previews")
+                merged[rel] = sha
+    require("main.typ" in merged, "Missing compiled book dependency hashes")
+    return dict(sorted(merged.items()))
+
+
+def verify_book_dependencies(binding, project, expected_deps):
+    entrypoint = _entrypoint(binding, project)
+    if not project:
+        require(expected_deps is None, "Unexpected book dependencies for standalone preview")
+        return None
+    require(
+        isinstance(expected_deps, dict)
+        and expected_deps.get("main.typ") == entrypoint
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in expected_deps.items()),
+        "Book entry or dependency manifest changed",
+    )
+    root = Path(binding["repo"])
+    for rel, expected_sha in expected_deps.items():
+        require(
+            digest(local_file(root, rel, 16 << 20)) == expected_sha,
+            f"Book dependency changed: {rel}",
+        )
+    return entrypoint
+
+
 def _derive(config, binding, spec, observations, project):
     """Re-evaluate the native source and every declared observation, even on apply."""
     fresh, raw, scope = source.binding(binding["target"], binding["draft"], binding["repo"],
@@ -68,7 +111,8 @@ def _seal(body, files, proofs):
     require(set(proofs) == set(body["candidates"]), "Incomplete proof set")
     for key, row in scores.designs(files["original.typ"], body["spec"], proofs).items():
         body["candidates"][key]["design"] = row
-    return plans.seal(dict(body, renderings=proofs))
+    book_deps = _extract_book_dependencies(proofs, body["project_render"])
+    return plans.seal(dict(body, book_dependencies=book_deps, renderings=proofs))
 
 
 def _template(plan):
@@ -90,8 +134,10 @@ def create(config, target, draft, repo, scope_args, spec, observations, project,
         for theme, content in pdfs.items():
             files[name + "-" + theme + ".pdf"] = content
     require(sum(map(len, files.values())) <= 128 << 20, "Choose a smaller section for proofing")
+    book_deps = _extract_book_dependencies(proofs, project)
     require(source.binding(target, draft, repo, scope_args)[0] == binding
             and _entrypoint(binding, project) == body["entrypoint_sha256"], "Changed during proofing")
+    verify_book_dependencies(binding, project, book_deps)
     plan = _seal(body, files, proofs)
     files["plan.json"] = storage.json_bytes(plan)
     files["review-template.json"] = storage.json_bytes(_template(plan))
@@ -112,6 +158,7 @@ def restore(config, folder, expected):
     proofs = plan["renderings"]
     require(storage.json_bytes(plan) == storage.json_bytes(_seal(body, files, proofs)),
             "Changed proposal, toolchain, proof or study")
+    verify_book_dependencies(plan["binding"], plan["project_render"], plan.get("book_dependencies"))
     for filename, expected_data in files.items():
         require(local_file(folder, filename, storage.MAX_JSON) == expected_data, "Changed Typst source or diff")
     for name, pair in proofs.items():
@@ -172,6 +219,7 @@ def _decision(config, folder, pin, review_path, explicit, rationale):
         "format": DECISION, "status": status, "why": reason, "choice": pick,
         "original_sha256": plan["binding"]["original"], "binding": plan["binding"],
         "project_render": plan["project_render"],
+        "book_dependencies": plan.get("book_dependencies"),
         "reviewed_visual": {t: v["visual"] for t, v in plan["renderings"][pick].items()} if pick else None,
         "plan": folder.name, "plan_sha256": pin, "review": review_path.name, "review_sha256": digest(review),
         "editor_choice": explicit, "editor_reason": rationale, "model": recommendation,
@@ -234,6 +282,7 @@ def recheck_inputs(path, pin):
                         "Changed PDF during verification")
     b = plan["binding"]
     require(_entrypoint(b, plan["project_render"]) == plan["entrypoint_sha256"], "Book entry changed")
+    verify_book_dependencies(b, plan["project_render"], plan.get("book_dependencies"))
     if b["draft"]:
         require(source.snapshot(Path(b["draft"]))[0] == b["original"], "Starting draft changed")
     _, evidence = scores.transport(plan["evidence"]["observations"], plan["spec"]["family"])

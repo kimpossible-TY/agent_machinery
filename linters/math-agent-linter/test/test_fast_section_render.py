@@ -452,3 +452,48 @@ def test_cli_compile_mode_flag_on_render_excerpt_and_document_check(
     sent_input = mock_genai.decisions.calls[0]["input"]
     img_blocks = [p for p in sent_input if isinstance(p, dict) and p.get("type") == "image"]
     assert len(img_blocks) == 4  # 2 pages * 2 themes
+
+
+def test_verify_input_rejects_duplicate_nonliteral_includes_and_reports_compiled_inputs(tmp_path: Path):
+    """BLOCKER regressions: excerpt-coverage (all Typst include forms) and stale-book-dependencies."""
+    repo = tmp_path / "book_dup"
+    repo.mkdir()
+    (repo / "macros.typ").write_text("#let tag = [verified]\n", encoding="utf-8")
+    (repo / "wrap.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")
+    target = repo / "chapter.typ"
+    target.write_text('#import "macros.typ": tag\n= Chapter One\n\nBody #tag.\n', encoding="utf-8")
+    (repo / "main.typ").write_text('#include "wrap.typ"\n', encoding="utf-8")
+
+    # 1. Valid single inclusion via intermediate wrapper reports full compiled_inputs (main, wrap, macros).
+    out_ok = tmp_path / "ok.pdf"
+    with render_section_excerpt(
+        target,
+        repo,
+        output_pdf=out_ok,
+        theme="both",
+        compile_mode="book",
+        verify_input=True,
+        include_page_images=False,
+    ) as art:
+        assert art.compiled_inputs is not None
+        assert set(art.compiled_inputs) == {"main.typ", "wrap.typ", "macros.typ"}
+
+    # 2. Duplicate inclusion via ANY non-line-level Typst form must fail closed under --verify-input.
+    duplicate_forms = [
+        '#(include "chapter.typ")',
+        '#include("chapter.typ")',
+        '#if true { include "chapter.typ" }',
+        '#box[#include "chapter.typ"]',
+    ]
+    for idx, dup in enumerate(duplicate_forms):
+        (repo / "main.typ").write_text(f'#include "wrap.typ"\n{dup}\n', encoding="utf-8")
+        with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+            render_section_excerpt(
+                target,
+                repo,
+                output_pdf=tmp_path / f"dup_{idx}.pdf",
+                theme="light",
+                compile_mode="book",
+                verify_input=True,
+                include_page_images=False,
+            )

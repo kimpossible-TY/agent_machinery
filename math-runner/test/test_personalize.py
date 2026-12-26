@@ -45,8 +45,19 @@ def synthetic_visual(pdf):
 
 def synthetic_preview(config, binding, raw, project, parent, *, sheet=False):
     files = {t: b"%PDF-fixture-" + t.encode() + digest(raw).encode() for t in render.THEMES}
-    return {t: dict(sha256=digest(data), status="compiled", visual=synthetic_visual(data))
-            for t, data in files.items()}, files
+    deps = None
+    if project and not sheet:
+        repo = Path(binding["repo"])
+        deps = {"main.typ": digest(read(repo / "main.typ"))}
+    return {
+        t: dict(
+            sha256=digest(data),
+            status="compiled",
+            visual=synthetic_visual(data),
+            **({"dependencies": dict(deps)} if deps is not None else {}),
+        )
+        for t, data in files.items()
+    }, files
 
 
 def synthetic_gate(config, target, **kw):
@@ -58,10 +69,14 @@ def synthetic_gate(config, target, **kw):
         assert not Path(path).exists()
         Path(path).write_bytes(b"%PDF-" + theme.encode())
     passed = dict(status="passed", passed=True, tier1_math_gate_passed=True)
+    doc_res = dict(passed)
+    if kw.get("replace_in_repo"):
+        repo = Path(kw["repo_root_arg"])
+        doc_res["compiled_inputs"] = {"main.typ": digest(read(repo / "main.typ"))}
     return dict(passed=True, dry_run=False, target_file=str(target), scope=scope, source_snapshot=str(candidate),
                 repo_root=str(kw["repo_root_arg"]), command="gate", gemini_api_called=True, failed_stage=None,
                 semantic_cache_policy="disabled", semantic_cache={"hits": 0, "misses": 1, "total": 1},
-                defects=[], output_pdfs=paths, document_result=dict(passed),
+                defects=[], output_pdfs=paths, document_result=doc_res,
                 compile_check=dict(passed=True, target_sha256=digest(read(candidate))),
                 subsection_results=[dict(subsection_id=sid, passed=True, stages={
                     k: dict(passed) for k in ("typst_lint", "section_check", "reader_check")
@@ -1249,14 +1264,18 @@ $ M = r w h $
                             continue
                         raw.append(argv[i])
                         i += 1
-                    rc, _, _, err = original_command(raw, **kwargs)
+                    rc, excerpt_payload, _, err = original_command(raw, **kwargs)
                     self.assertEqual(rc, 0, err)
+                else:
+                    excerpt_payload = None
                 response = dict(mode=mode, overall_score=.94, passed=True, tier1_math_gate_passed=True,
                                 subsection_scores={"S01": .94}, defects=[], raw_answers={"Q": {"noul": .94}},
                                 quantitative_signals={}, reader_paragraphs=[
                                     dict(block_id="P", parent_block_id="B", subsection_id="S01",
                                          line_start=10, line_end=11, passed=True, score=.94)
                                 ] if mode == "reader-check" else [])
+                if isinstance(excerpt_payload, dict) and "compiled_inputs" in excerpt_payload:
+                    response["compiled_inputs"] = excerpt_payload["compiled_inputs"]
                 return 0, response, _bytes(response).decode(), ""
             with patch.object(storage, "VALIDATION", root), \
                  patch.object(gate, "_run_json_command", side_effect=isolated):
@@ -1394,6 +1413,71 @@ class Proofing(Example):
         main.write_text("// new context")
         with self.assertRaises(ValueError):
             bundle.restore(self.config, self.path, planned["plan_sha256"])
+
+    def test_intermediate_book_dependency_change_blocks_restore_recheck_and_commit(self):
+        """Regression for stale-book-dependencies: all compiled book deps are verified through commit."""
+        main = self.repo / "main.typ"
+        wrapper = self.repo / "wrapper.typ"
+        macros = self.repo / "macros.typ"
+        main.write_text('#include "wrapper.typ"\n')
+        wrapper.write_text('#include "test.typ"\n')
+        macros.write_text("#let k = 1\n")
+
+        def book_preview(config, binding, raw, project, parent, *, sheet=False):
+            reports, files = synthetic_preview(config, binding, raw, project, parent, sheet=sheet)
+            if project and not sheet:
+                deps = {
+                    "main.typ": digest(read(main)),
+                    "wrapper.typ": digest(read(wrapper)),
+                    "macros.typ": digest(read(macros)),
+                }
+                for rec in reports.values():
+                    rec["dependencies"] = dict(deps)
+            return reports, files
+
+        def book_gate(config, target, **kw):
+            res = synthetic_gate(config, target, **kw)
+            res["document_result"]["compiled_inputs"] = {
+                "main.typ": digest(read(main)),
+                "wrapper.typ": digest(read(wrapper)),
+                "macros.typ": digest(read(macros)),
+            }
+            return res
+
+        with patch.object(render, "compile_pair", side_effect=book_preview), \
+             patch.object(gate, "run_gate", side_effect=book_gate):
+            planned = bundle.create(self.config, self.target, None, self.repo, SCOPE, SPEC, [], True, self.path)
+            form = decode(read(self.path / "review-template.json"))
+            for check in form["checks"].values():
+                check.update(note="Book fixture", results=dict.fromkeys(bundle.CHECKS, True))
+            self.review.write_bytes(_bytes(form))
+            dec = bundle.decide(self.config, self.path, planned["plan_sha256"], self.review, "bridge", "ok", self.decision)
+
+            # Mutating an intermediate wrapper must fail restore and recheck_inputs.
+            wrapper.write_text("// wrapper dropped target\n")
+            with self.assertRaisesRegex(ValueError, "Book dependency changed: wrapper.typ"):
+                bundle.restore(self.config, self.path, planned["plan_sha256"])
+            with self.assertRaisesRegex(ValueError, "Book dependency changed: wrapper.typ"):
+                bundle.recheck_inputs(self.decision, dec["decision_sha256"])
+
+            # Restore wrapper, then mutate macros.typ AFTER recheck_inputs right before verify_commit.
+            wrapper.write_text('#include "test.typ"\n')
+            orig_recheck = bundle.recheck_inputs
+            calls = {"n": 0}
+
+            def mutate_after_first_recheck(path, pin):
+                calls["n"] += 1
+                res = orig_recheck(path, pin)
+                if calls["n"] == 1:
+                    macros.write_text("#let k = 999\n")
+                return res
+
+            with patch.object(bundle, "recheck_inputs", side_effect=mutate_after_first_recheck), self.connect() as conn:
+                self.sc = SCOPE
+                self.pin = dec["decision_sha256"]
+                run = self.start(conn, name="book-toctou")
+                self.assertEqual(run["state"], "BLOCKED")
+                self.assertEqual(read(self.target), self.orig)
 
 
 class PDFGeometry(unittest.TestCase):

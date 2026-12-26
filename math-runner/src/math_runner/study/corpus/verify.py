@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter,defaultdict
-import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from ..._publish import json_bytes
 from ..._storage import require
 from ..files import decode,digest,read
 from . import FORMAT, META, build
@@ -138,8 +138,7 @@ def _replay_kind(index, fresh_dir):
     # artifacts must match byte for byte, including ordered source and parser stamps.
     fresh=decode(local_file(fresh_dir,"manifest.json",128<<20))
     require(fresh["version"]==new,"Inconsistent replay version")
-    data=(json.dumps({**fresh,"version":old},ensure_ascii=False,sort_keys=True,
-                     separators=(",",":"),allow_nan=False,indent=2)+"\n").encode()
+    data=json_bytes({**fresh,"version":old},indent=2)
     artifacts={**current["artifacts"],"manifest.json":digest(data)}
     expected={"format":current["format"],"artifacts":artifacts,"version":old}
     require(index=={**expected,"fingerprint":digest(expected)},"Independent extraction mismatch")

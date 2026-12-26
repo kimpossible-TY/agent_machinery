@@ -60,6 +60,10 @@ def write(path, data, mode=0o600, *, dir_fd=None):
         fh.write(data)
 
 
+class PostPublishSyncError(OSError):
+    """Raised when directory fsync fails after an exclusive rename has already published dest."""
+
+
 def rename_exclusive(src, dest, *, src_dir_fd=None, dst_dir_fd=None):
     """Move the inode atomically, failing if dest is occupied."""
     with ExitStack() as stack:
@@ -79,9 +83,12 @@ def rename_exclusive(src, dest, *, src_dir_fd=None, dst_dir_fd=None):
         if result:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), str(dest))
-        os.fsync(dst_dir_fd)
-        if src_dir_fd != dst_dir_fd:
-            os.fsync(src_dir_fd)
+        try:
+            os.fsync(dst_dir_fd)
+            if src_dir_fd != dst_dir_fd:
+                os.fsync(src_dir_fd)
+        except OSError as exc:
+            raise PostPublishSyncError(exc.errno, exc.strerror or str(exc), str(dest)) from exc
 
 
 @contextmanager
@@ -102,9 +109,16 @@ def json_bytes(value, *, indent=None):
                        separators=(",", ":"), indent=indent) + "\n").encode()
 
 
-def publish_bytes(dest, data, *, before_publish=None):
+def publish_bytes(dest, data, *, before_publish=None, create_parent=False):
+    dest = Path(dest)
+    if create_parent:
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with publish_file(dest, before_publish=before_publish) as stream:
         stream.write(data)
+
+
+def publish_json(dest, value, *, indent=None, create_parent=True):
+    publish_bytes(dest, json_bytes(value, indent=indent), create_parent=create_parent)
 
 
 def publish_directory(stage, dest):
@@ -115,3 +129,23 @@ def publish_directory(stage, dest):
     for directory, _, _ in os.walk(stage, topdown=False, onerror=fail):
         sync_directory(directory)
     rename_exclusive(stage, dest)
+
+
+def publish_file_map(dest, files, *, prefix=".stage-", conflict_message="Destination already exists"):
+    """Stage a flat mapping of filename -> bytes and publish it exclusively as one directory."""
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(conflict_message)
+    dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent, prefix=prefix) as tmp:
+        stage = Path(tmp)
+        for name, data in files.items():
+            if Path(name).name != name or name in ("", ".", ".."):
+                raise ValueError("Invalid artifact name")
+            write(stage / name, data)
+        if dest.exists() or dest.is_symlink():
+            raise ValueError(conflict_message)
+        try:
+            publish_directory(stage, dest)
+        except FileExistsError as exc:
+            raise ValueError(conflict_message) from exc

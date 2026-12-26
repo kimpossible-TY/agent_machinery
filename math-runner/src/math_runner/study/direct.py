@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import concepts, corpus
+from ._publish import restore_indexed
 from .corpus.syntax import local_file
 from .._storage import require
 from .corpus.verify import verify
@@ -24,15 +25,16 @@ def restore(run, expected):
     if index["protocol"]["runner"] != "0.13.0":
         return concepts.restore(run,expected)
     plan = {**study.protocol(), "runner":"0.13.0"}
-    require(plan["code_sha256"] == LEGACY and index["protocol"]==plan and
-            index["format"]==concepts.FORMAT and set(index["artifacts"])==concepts.FILES and
-            expected==index["fingerprint"]==digest({k:v for k,v in index.items() if k!="fingerprint"}),
-            "Unsupported historical concept checkpoint")
-    files = {}
-    for name, sha in index["artifacts"].items():
-        raw = local_file(run,name,128<<20)
-        require(digest(raw)==sha, "Modified historical concept file")
-        files[name]=decode(raw)
+    index, files = restore_indexed(
+        run,
+        expected_format=concepts.FORMAT,
+        expected_files=concepts.FILES,
+        expected_fingerprint=expected,
+        expected_protocol=plan,
+        protocol_check=lambda _: plan["code_sha256"] == LEGACY,
+        mismatch_message="Unsupported historical concept checkpoint",
+        artifact_message="Modified historical concept file: ",
+    )
     model=files["checkpoint.json"]
     require(model["corpus"]==index["corpus"] and model["format"]==study.CHECKPOINT and
             model["protocol"]==plan, "Incompatible frozen model")

@@ -110,6 +110,8 @@ def _render_summary(side):
 
 def command(args, config):
     output = corpus._directory(args.output) if args.output else None
+    if output is not None:
+        require(not output.exists() and not output.is_symlink(), "Use a new output. Earlier evidence is immutable")
     try:
         if args.study_command == "search-audit":
             result = audit(args.root, Path(config.typst_lint_bin).resolve().parent,
@@ -131,5 +133,5 @@ def command(args, config):
     summary = {**rendered.META, **{k: result[k] for k in ("format", "status", "fingerprint")}, **counts}
     if output:
         # The common writer is create-only and uses 0600. Keep all occurrence IDs off stdout.
-        return result, {**summary, "output": str(args.output)}
+        return result, {**summary, "output": str(output)}
     return result, summary

@@ -1555,6 +1555,11 @@ def run_stage4_document_check(
         "quantitative_signals": payload.get("quantitative_signals") or {},
         "api_called": api_called,
         "cache_stats": _cache_stats(payload),
+        **(
+            {"compiled_inputs": payload["compiled_inputs"]}
+            if isinstance(payload.get("compiled_inputs"), dict)
+            else {}
+        ),
         "raw": payload,
     }
     return summary, defects, {"light": light_str, "dark": dark_str}, api_called
