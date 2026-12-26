@@ -32,9 +32,28 @@ REQUIRED_LIVE_CASE_COUNT = 7
 CANONICAL_CASES_REL = "examples/live-validation-v2/cases.json"
 
 
+def _json_text(value: object, *, indent=None, sort_keys: bool = False,
+               allow_nan: bool = True) -> str:
+    """Surrogate-safe JSON text mirroring catalog_schema.json_text.
+
+    This runner is standalone (it imports the target's model_selector only
+    after pinning), so it cannot import the shared helper. Valid text keeps
+    the historical ensure_ascii=False form byte-for-byte; surrogate-carrying
+    values fall back to ASCII \\uXXXX escaping, which json.loads restores
+    exactly and which strict UTF-8 readers accept.
+    """
+    kwargs = {"indent": indent, "sort_keys": sort_keys, "allow_nan": allow_nan}
+    text = json.dumps(value, ensure_ascii=False, **kwargs)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(value, ensure_ascii=True, **kwargs)
+    return text
+
+
 def canonical_json_bytes(value: object) -> bytes:
     """Serialize value with deterministic canonical JSON rules (allow_nan=False)."""
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return _json_text(value, sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 def canonical_sha256(value: object) -> str:
@@ -1539,7 +1558,7 @@ def write_report(report: dict[str, object], dest: ValidatedOutputTarget | Path |
     """Write report JSON atomically via verified directory descriptor without following symlinks or hard links."""
     if dest is None:
         return None
-    payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    payload = _json_text(report, indent=2) + "\n"
 
     if isinstance(dest, ValidatedOutputTarget):
         if dest.anchor_fd < 0:
@@ -1668,7 +1687,7 @@ def main(argv: list[str] | None = None) -> int:
             live=args.live,
             block_reason=output_error,
         )
-        print(json.dumps(blocked_report, indent=2, ensure_ascii=False))
+        print(_json_text(blocked_report, indent=2))
         return 2
 
     try:
@@ -1695,7 +1714,7 @@ def main(argv: list[str] | None = None) -> int:
                     write_report(err_report, output_target)
                 except OSError:
                     err_report["report_write_error"] = "report_write_failed"
-            print(json.dumps(err_report, indent=2, ensure_ascii=False))
+            print(_json_text(err_report, indent=2))
             return 2
 
         block_reason = report.get("block_reason")
@@ -1707,7 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
                 report["report_write_error"] = "report_write_failed"
                 if exit_code == 0:
                     exit_code = 2
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(_json_text(report, indent=2))
         return exit_code
     finally:
         if output_target is not None:

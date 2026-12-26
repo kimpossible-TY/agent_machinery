@@ -1009,10 +1009,111 @@ class SurrogateStdoutAndFetchOrderTests(unittest.TestCase):
                                       "--cache", str(cache_path)]))
             self.assertEqual(rc, 0)
             fetch.assert_called_once()
-            self.assertTrue(cache_path.exists())
+            # macOS APFS/HFS+ reject non-UTF-8 filenames (OSError EILSEQ in
+            # write_bytes_atomic, swallowed by load_or_refresh_pricing), so
+            # the cache file may legitimately never appear there. Probe this
+            # filesystem's support before asserting persistence; the rc,
+            # fetch, and strict-UTF-8 stdout round-trip assertions above and
+            # below are unconditional on every platform.
+            probe_path = root / os.fsdecode(b"pricing-probe-\xff.json")
+            try:
+                probe_path.write_bytes(b"probe")
+            except OSError:
+                supports_non_utf8_names = False
+            else:
+                supports_non_utf8_names = True
+                probe_path.unlink()
+            if supports_non_utf8_names:
+                self.assertTrue(cache_path.exists())
+                self.assertEqual(
+                    json.loads(cache_path.read_text(encoding="utf-8"))["models"],
+                    snapshot["models"])
+            else:
+                self.assertFalse(cache_path.exists())
             result = json.loads(text)
             self.assertEqual(result["cache_path"], str(cache_path))
             self.assertEqual(result["ranking"][0]["profile_id"], "profile-\ud800")
+
+    def test_sync_opengateway_pricing_persists_cache_with_utf8_name(self):
+        # Companion to the non-UTF-8-name test above: cache persistence is
+        # asserted unconditionally with a UTF-8 filename (supported on every
+        # filesystem, including macOS APFS/HFS+).
+        self.catalog["profiles"][0] = dict(
+            self.catalog["profiles"][0], id="profile-\ud800",
+            quota_group="opengateway", model="opengateway/model-a")
+        snapshot = {"schema_version": 1, "source_url": "https://example.invalid/models",
+                    "fetched_at": int(time.time()), "ttl_sec": 900,
+                    "models": {"model-a": {"prompt_per_1m": 1.0, "completion_per_1m": 2.0}}}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = self._write_json(root / "catalog.json", self.catalog)
+            cache_path = root / "pricing.json"
+            with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing",
+                       return_value=snapshot) as fetch:
+                rc, text = _run_strict_stdout(
+                    lambda: cli.main(["sync-opengateway-pricing",
+                                      "--catalog", str(catalog_path),
+                                      "--cache", str(cache_path)]))
+            self.assertEqual(rc, 0)
+            fetch.assert_called_once()
+            self.assertTrue(cache_path.exists())
+            self.assertEqual(
+                json.loads(cache_path.read_text(encoding="utf-8"))["models"],
+                snapshot["models"])
+            result = json.loads(text)
+            self.assertEqual(result["cache_path"], str(cache_path))
+            self.assertEqual(result["ranking"][0]["profile_id"], "profile-\ud800")
+
+    def test_decision_request_body_and_send_request_escape_surrogates(self):
+        from model_selector import decision
+
+        task = {"goal": "goal-\ud800", "acceptance": ["accept-\udcff"],
+                "required_tools": ["tool"], "secret": "must-not-leak"}
+        body = decision.request_body(task)
+        # Input must be strict-UTF-8 encodable and round-trip the surrogates.
+        body["input"].encode("utf-8")
+        self.assertEqual(json.loads(body["input"])["goal"], "goal-\ud800")
+        self.assertEqual(json.loads(body["input"])["acceptance"], ["accept-\udcff"])
+        self.assertNotIn("must-not-leak", body["input"])
+
+        captured = {}
+
+        class _Response:
+            def read(self, _size):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                captured["data"] = req.data
+                captured["timeout"] = timeout
+                return _Response()
+
+        with patch("model_selector.decision.urllib.request.build_opener",
+                   return_value=_Opener()):
+            result = decision.send_request(body, "test-key", timeout=5)
+        self.assertEqual(result, {"ok": True})
+        # Wire bytes must be strict UTF-8 and round-trip the surrogates.
+        self.assertEqual(json.loads(captured["data"].decode("utf-8"))["input"],
+                         body["input"])
+
+    def test_inventory_main_stdout_escapes_surrogate_profile_id(self):
+        from model_selector import inventory
+
+        result = {"observed_at": "2026-01-01T00:00:00+00:00", "executors": {},
+                  "catalog_checks": [{"profile_id": "profile-\ud800",
+                                       "registry_status": "model_not_observed",
+                                       "availability": "unknown"}]}
+        with patch.object(inventory, "collect", return_value=result), \
+                patch.object(sys, "argv", ["inventory.py"]):
+            rc, text = _run_strict_stdout(inventory.main)
+        self.assertEqual(
+            json.loads(text)["catalog_checks"][0]["profile_id"], "profile-\ud800")
 
     def test_sync_opengateway_pricing_validates_before_fetch_or_cache_write(self):
         with TemporaryDirectory() as tmp:

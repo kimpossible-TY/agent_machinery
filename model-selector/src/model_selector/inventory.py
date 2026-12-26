@@ -9,6 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from .catalog_schema import json_text
+
 
 def parse_models(executor, output):
     models = []
@@ -79,7 +81,7 @@ def main():
     result = collect()
     if args.catalog:
         result["catalog_checks"] = check_catalog(json.loads(Path(args.catalog).read_text()), result)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json_text(result, indent=2))
 
 
 if __name__ == "__main__":
