@@ -40,6 +40,7 @@ with events.open("a", encoding="utf-8") as f:
 time.sleep(0.15)
 with events.open("a", encoding="utf-8") as f:
     f.write(f"END {{time.time():.6f}} {{tag}}\\n")
+print(json.dumps({{"type": "step_start", "sessionID": "ses_q"}}))
 print(json.dumps({{
     "type": "text",
     "sessionID": "ses_q",
@@ -52,6 +53,7 @@ print(json.dumps({{
         "question": None,
     }})}}
 }}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses_q", "part": {{"reason": "stop"}}}}))
 PY
 """,
         )
