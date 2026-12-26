@@ -1683,6 +1683,164 @@ class JsonDepthAndSymlinkDotDotRegressionTests(unittest.TestCase):
                              quota_group="g", blocked_until=9999999999)
         self.assertFalse((d / "missing3").exists())
 
+    def test_utf16_utf32_depth_scan_and_decoder_agree(self):
+        import codecs
+        from model_selector.catalog_schema import InvalidInput, check_json_depth, json_loads_bounded
+        deep = {"a": '"', "b": []}
+        cur = deep["b"]
+        for _ in range(150):
+            nxt = []
+            cur.append(nxt)
+            cur = nxt
+        deep_text = json.dumps(deep, separators=(",", ":"))
+        deep_variants = [
+            ("utf-16-le", deep_text.encode("utf-16-le")),
+            ("utf-16-be", deep_text.encode("utf-16-be")),
+            ("utf-16-le-bom", codecs.BOM_UTF16_LE + deep_text.encode("utf-16-le")),
+            ("utf-16-be-bom", codecs.BOM_UTF16_BE + deep_text.encode("utf-16-be")),
+            ("utf-32-le", deep_text.encode("utf-32-le")),
+            ("utf-32-be", deep_text.encode("utf-32-be")),
+            ("utf-32-le-bom", codecs.BOM_UTF32_LE + deep_text.encode("utf-32-le")),
+            ("utf-32-be-bom", codecs.BOM_UTF32_BE + deep_text.encode("utf-32-be")),
+        ]
+        for label, raw in deep_variants:
+            with self.subTest(encoding=label):
+                with self.assertRaises(InvalidInput):
+                    check_json_depth(raw)
+                with self.assertRaises(InvalidInput):
+                    json_loads_bounded(raw)
+        shallow = {"s": "\u2200" + "\u7b00" * 105, "q": '"{{{'}
+        shallow_text = json.dumps(shallow, separators=(",", ":"))
+        for label, raw in [
+            ("utf-16-le", shallow_text.encode("utf-16-le")),
+            ("utf-16-be", shallow_text.encode("utf-16-be")),
+            ("utf-32-le", shallow_text.encode("utf-32-le")),
+            ("utf-32-be", shallow_text.encode("utf-32-be")),
+        ]:
+            with self.subTest(shallow=label):
+                self.assertEqual(json_loads_bounded(raw), shallow)
+        with self.assertRaises(InvalidInput):
+            check_json_depth(codecs.BOM_UTF8 + b'{"s": 1}')
+        with self.assertRaises(InvalidInput):
+            json_loads_bounded(codecs.BOM_UTF8 + b'{"s": 1}')
+
+    def test_decision_and_advisory_reject_deep_utf16_json(self):
+        from model_selector import advisory, decision
+        deep = {"a": '"', "b": []}
+        cur = deep["b"]
+        for _ in range(150):
+            nxt = []
+            cur.append(nxt)
+            cur = nxt
+        raw_deep = json.dumps(deep, separators=(",", ":")).encode("utf-16-le")
+
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _size):
+                return raw_deep
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Response()
+
+        with patch("model_selector.decision.urllib.request.build_opener",
+                   return_value=_Opener()):
+            with self.assertRaises(ValueError):
+                decision.send_request({"input": "x"}, "k", timeout=1)
+
+        nested = "x"
+        for _ in range(150):
+            nested = [nested]
+        packet = {
+            "request": {"input": "x", "questions": {
+                "plan_0": {"type": "choice", "instructions": "pick",
+                           "criteria": {"a": "A", "b": "B"}}}},
+            "fixture": {
+                "answers": {"plan_0": {"type": "choice", "choice": "a",
+                                       "confidence": 1.0,
+                                       "probabilities": {"a": 1.0, "b": 0.0}}},
+                "usage": {"quote": '"', "deep": nested},
+            },
+        }
+        raw_packet = json.dumps(packet, separators=(",", ":")).encode("utf-16-le")
+        with patch("sys.stdin") as stdin, patch("sys.stdout", new_callable=io.StringIO) as out:
+            stdin.buffer.read.return_value = raw_packet
+            self.assertEqual(advisory.main(["--fixture"]), 1)
+            self.assertEqual(json.loads(out.getvalue())["status"], "unavailable")
+
+    def test_missing_dotdot_before_circular_directory_fails_closed_everywhere(self):
+        from model_selector.catalog_schema import (
+            InvalidInput, paths_conflict, reject_symlink_loops_in_family,
+            reject_symlink_path, safe_resolve_path, write_bytes_atomic,
+        )
+        from model_selector.opengateway.pricing import load_or_refresh_pricing
+        from model_selector.review_queue import review_queue
+        d = self.root / "trailing_dotdot"
+        d.mkdir()
+        (d / "loop").symlink_to("loop")
+        bad = d / "missing" / ".." / "loop" / ".." / "out.json"
+        for check in (safe_resolve_path, reject_symlink_path,
+                      reject_symlink_loops_in_family):
+            with self.subTest(check=check.__name__):
+                with self.assertRaises(InvalidInput):
+                    check(bad)
+        with self.assertRaises(InvalidInput):
+            paths_conflict(bad, [])
+        with self.assertRaises(InvalidInput):
+            write_bytes_atomic(bad, b"{}")
+        self.assertFalse((d / "missing").exists())
+
+        pricing_path = d / "missing_price" / ".." / "loop" / ".." / "pricing.json"
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            with self.assertRaises(InvalidInput):
+                load_or_refresh_pricing(pricing_path, force_refresh=True)
+            fetch.assert_not_called()
+        self.assertFalse((d / "missing_price").exists())
+        self.assertFalse((d / "pricing.json").exists())
+
+        readiness_path = d / "missing_ready" / ".." / "loop" / ".." / "readiness.json"
+        with self.assertRaises(InvalidInput):
+            update_readiness(readiness_path, event="quota_429", quota_group="g",
+                             blocked_until=9999999999)
+        self.assertFalse((d / "missing_ready").exists())
+        self.assertFalse((d / "readiness.json").exists())
+
+        queue_path = d / "missing_queue" / ".." / "loop" / ".." / "assignments.sqlite3"
+        with self.assertRaises(InvalidInput):
+            review_queue(queue_path, limit=1)
+        self.assertFalse((d / "missing_queue").exists())
+        self.assertFalse((d / "assignments.sqlite3").exists())
+
+        task, catalog, response = _examples()
+        state = d / "missing_state" / ".." / "loop" / ".." / "state.sqlite3"
+        resolved = d / "resolved.json"
+        with self.assertRaises(InvalidInput):
+            cli.recommend(task, catalog, response, state, now=1000,
+                          resolved_output=resolved)
+        self.assertFalse((d / "missing_state").exists())
+        self.assertFalse(resolved.exists())
+
+    def test_paths_conflict_rejects_missing_dotdot_hardlink_alias(self):
+        from model_selector.catalog_schema import InvalidInput, paths_conflict
+        d = self.root / "hardlink_alias"
+        d.mkdir()
+        state = d / "state.sqlite3"
+        state.write_text("protected-state", encoding="utf-8")
+        os.link(state, d / "alias.sqlite3")
+        candidate = d / "missing" / ".." / "alias.sqlite3"
+        self.assertTrue(paths_conflict(candidate, [state]))
+        task, catalog, response = _examples()
+        with self.assertRaises(InvalidInput):
+            cli.recommend(task, catalog, response, state, now=1000,
+                          resolved_output=candidate)
+        self.assertFalse((d / "missing").exists())
+        self.assertEqual(state.read_text(encoding="utf-8"), "protected-state")
+
 
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):

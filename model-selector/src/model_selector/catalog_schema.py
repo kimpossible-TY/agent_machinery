@@ -1,4 +1,5 @@
 """Catalog validation and shared helpers for model-selector."""
+import codecs
 import errno
 import hashlib
 import json
@@ -184,6 +185,24 @@ def json_digest(value, **kwargs) -> str:
 MAX_JSON_DEPTH = 100
 
 
+def _normalize_json_text(data):
+    """Decode bytes once with the same encoding detection as json.loads.
+
+    A UTF-8 BOM is rejected (matching the str loader, which refuses it)
+    rather than silently stripped. The decoded str is used for both the
+    depth scan and parsing so the scanner and decoder always agree on
+    character boundaries across UTF-8/16/32 inputs.
+    """
+    if isinstance(data, str):
+        return data
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+        if raw.startswith(codecs.BOM_UTF8):
+            raise InvalidInput("invalid_json_encoding")
+        return raw.decode(json.detect_encoding(raw), "surrogatepass")
+    raise TypeError("json depth scan requires str or bytes")
+
+
 def check_json_depth(data, max_depth=MAX_JSON_DEPTH) -> None:
     """Iteratively bound {} / [] nesting depth in raw JSON text.
 
@@ -194,33 +213,11 @@ def check_json_depth(data, max_depth=MAX_JSON_DEPTH) -> None:
     """
     if type(max_depth) is not int or max_depth < 1:
         raise InvalidInput("invalid_json_depth_limit")
+    text = _normalize_json_text(data)
     depth = 0
     in_string = False
     escaped = False
-    if isinstance(data, (bytes, bytearray)):
-        text = bytes(data)
-        for byte in text:
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif byte == 0x5C:  # backslash
-                    escaped = True
-                elif byte == 0x22:  # "
-                    in_string = False
-                continue
-            if byte == 0x22:
-                in_string = True
-            elif byte in (0x7B, 0x5B):  # { [
-                depth += 1
-                if depth > max_depth:
-                    raise InvalidInput("json_too_deeply_nested")
-            elif byte in (0x7D, 0x5D):  # } ]
-                if depth:
-                    depth -= 1
-        return
-    if not isinstance(data, str):
-        raise TypeError("json depth scan requires str or bytes")
-    for ch in data:
+    for ch in text:
         if in_string:
             if escaped:
                 escaped = False
@@ -243,13 +240,14 @@ def check_json_depth(data, max_depth=MAX_JSON_DEPTH) -> None:
 def json_loads_bounded(data, *, object_pairs_hook=None, parse_constant=None,
                        max_depth=MAX_JSON_DEPTH):
     """Single-owner depth-bounded JSON loader for model_selector."""
-    check_json_depth(data, max_depth=max_depth)
+    text = _normalize_json_text(data)
+    check_json_depth(text, max_depth=max_depth)
     kwargs = {}
     if object_pairs_hook is not None:
         kwargs["object_pairs_hook"] = object_pairs_hook
     if parse_constant is not None:
         kwargs["parse_constant"] = parse_constant
-    return json.loads(data, **kwargs)
+    return json.loads(text, **kwargs)
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -273,12 +271,13 @@ def _reject_symlink_loop(path: Path) -> None:
 def _normalized_target(path: Path) -> Path:
     """Lexically-normalized final target without following its last component.
 
-    os.path.realpath(path.parent) collapses a nonexistent ``missing/..``
-    segment (strict=False) the same way the filesystem will once the
-    missing directory is created, so ``d/missing/../link.json`` maps to
-    ``d/link.json`` for symlink/loop checks even though lstat/stat on the
-    raw path return ENOENT. The final name is appended unresolved so a
-    symlink final component is visible to lstat.
+    The safe component resolver collapses a nonexistent ``missing/..``
+    segment the same way the filesystem will once the missing directory
+    is created, so ``d/missing/../link.json`` maps to ``d/link.json`` for
+    symlink/loop checks even though lstat/stat on the raw path return
+    ENOENT, while still rejecting any symlink cycle encountered on the
+    way before the later ``..`` can erase it. The final name is appended
+    unresolved so a symlink final component is visible to lstat.
     """
     path = Path(path)
     if path.name in ("", ".", ".."):
@@ -308,30 +307,91 @@ def reject_symlink_path(path: Path, reason: str = "refusing_symlink_target") -> 
     _reject_symlink_loop(safe_resolve_path(path))
     if _lstat_is_symlink(normalized):
         raise InvalidInput(reason)
-    try:
-        info = os.lstat(path)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise InvalidInput("symlink_loop_rejected") from None
-        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
-            return
-        raise
-    if stat.S_ISLNK(info.st_mode):
+    if _lstat_is_symlink(path):
         raise InvalidInput(reason)
+
+
+def _join_safe_realpath(path, rest, seen, expansions):
+    """Resolve *rest* from *path*, rejecting cycles as soon as re-entered.
+
+    This mirrors filesystem component resolution (including missing
+    components and ``..``) instead of relying on os.path.realpath's
+    strict=False fallback, which can return a partially resolved path and
+    let a later ``..`` lexically erase an unresolved symlink loop.
+    """
+    sep = os.sep
+    if os.altsep and os.altsep != sep:
+        rest = rest.replace(os.altsep, sep)
+    if os.path.isabs(rest):
+        drive, tail = os.path.splitdrive(rest)
+        rest = tail.lstrip(sep)
+        path = (drive + sep) if drive else sep
+    while rest:
+        name, _, rest = rest.partition(sep)
+        if not name or name == os.curdir:
+            continue
+        if name == os.pardir:
+            if path:
+                parent, base = os.path.split(path)
+                if base == os.pardir:
+                    path = os.path.join(path, os.pardir, os.pardir)
+                else:
+                    path = parent or path
+            else:
+                path = os.pardir
+            continue
+        newpath = os.path.join(path, name)
+        try:
+            info = os.lstat(newpath)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InvalidInput("symlink_loop_rejected") from None
+            is_link = False
+        else:
+            is_link = stat.S_ISLNK(info.st_mode)
+        if not is_link:
+            path = newpath
+            continue
+        if newpath in seen:
+            cached = seen[newpath]
+            if cached is None:
+                raise InvalidInput("symlink_loop_rejected")
+            path = cached
+            continue
+        expansions[0] += 1
+        if expansions[0] > 40:
+            raise InvalidInput("symlink_loop_rejected")
+        seen[newpath] = None
+        try:
+            target = os.readlink(newpath)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InvalidInput("symlink_loop_rejected") from None
+            raise
+        path = _join_safe_realpath(path, target, seen, expansions)
+        seen[newpath] = path
+    return path
+
+
+def _safe_realpath(path):
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raw = os.fsdecode(raw)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    resolved = _join_safe_realpath(raw[:0], raw, {}, [0])
+    return Path(resolved or os.sep)
 
 
 def safe_resolve_path(path: Path) -> Path:
     """Resolve a path without crashing on or silently accepting symlink loops."""
     path = Path(path)
-    _reject_symlink_loop(path)
     try:
-        resolved = Path(os.path.realpath(path))
+        return _safe_realpath(path)
+    except InvalidInput:
+        raise
     except (OSError, RuntimeError):
         raise InvalidInput("symlink_loop_rejected") from None
-    # realpath(strict=False) lexically collapses missing/../loop.json to
-    # loop.json without stat-ing the raw path, so re-check the result.
-    _reject_symlink_loop(resolved)
-    return resolved
 
 
 def write_bytes_atomic(path: Path, encoded: bytes) -> None:
@@ -406,7 +466,9 @@ def paths_conflict(candidate, sources) -> bool:
         for member in protected_path_family(source_path):
             member_resolved = safe_resolve_path(member)
             for item, item_resolved in candidates:
-                if item_resolved == member_resolved or _samefile(item, member):
+                if (item_resolved == member_resolved
+                        or _samefile(item_resolved, member_resolved)
+                        or _samefile(item, member)):
                     return True
     return False
 
