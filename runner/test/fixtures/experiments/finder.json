@@ -1,0 +1,40 @@
+{
+  "source": "PR14 archived, independent final review databases",
+  "method": "mode=ro&immutable=1, no non-empty WAL or rollback journal",
+  "rounds": [
+    {
+      "head": "7431ec2",
+      "status": "complete",
+      "snapshot_matched": 1,
+      "report_state": "disabled",
+      "measurement_error": "tokenizer_unavailable",
+      "previous_id": null,
+      "plans_in_db": 0,
+      "failures_in_db": 0,
+      "mandatory_files": 181
+    },
+    {
+      "head": "794ab0f",
+      "status": "complete",
+      "snapshot_matched": 1,
+      "report_state": "disabled",
+      "measurement_error": "tokenizer_unavailable",
+      "previous_id": null,
+      "plans_in_db": 0,
+      "failures_in_db": 0,
+      "mandatory_files": 181
+    },
+    {
+      "head": "e899d65",
+      "status": "complete",
+      "snapshot_matched": 1,
+      "report_state": "disabled",
+      "measurement_error": "tokenizer_unavailable",
+      "previous_id": null,
+      "plans_in_db": 0,
+      "failures_in_db": 0,
+      "mandatory_files": 181
+    }
+  ],
+  "comparable_transitions": 0
+}
