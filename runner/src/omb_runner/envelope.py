@@ -6,6 +6,8 @@ stream helpers (and vice versa).
 """
 from __future__ import annotations
 
+import json
+
 from .utf8_safe import sanitize_utf8_value
 
 SESSION_ID_KEYS = ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId")
@@ -37,3 +39,43 @@ def extract_session_id_from_obj(obj) -> str | None:
             if sid:
                 return sid
     return None
+
+
+def extract_json_objects(text) -> list[dict] | None:
+    """Decode top-level JSON objects from prose in order, failing closed.
+
+    Truncated/malformed JSON-structured input, top-level JSON arrays, and
+    decoder recursion limits return ``None`` so callers never recover nested
+    payloads from an error envelope or resurrect a superseded result. Plain
+    prose braces such as ``{foo}`` or ``[note]`` are skipped.
+    """
+    if not isinstance(text, str):
+        return None
+    decoder = json.JSONDecoder()
+    objects: list[dict] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace = text.find("{", pos)
+        bracket = text.find("[", pos)
+        starts = [index for index in (brace, bracket) if index >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            # A brace/bracket immediately followed by a quote or another
+            # structured opener -- or by nothing -- is truncated JSON, not
+            # prose. Skipping it would unwrap nested/stale objects.
+            rest = text[start + 1:].lstrip()
+            if not rest or rest[0] in ('"', "{", "["):
+                return None
+            pos = start + 1
+            continue
+        if isinstance(value, list):
+            return None
+        if isinstance(value, dict):
+            objects.append(value)
+        pos = end
+    return objects

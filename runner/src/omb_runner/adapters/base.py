@@ -4,7 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
-from ..envelope import extract_session_id_from_obj, is_error_envelope
+from ..envelope import extract_json_objects, extract_session_id_from_obj, is_error_envelope
 from ..utf8_safe import sanitize_utf8_value
 
 __all__ = [
@@ -36,7 +36,6 @@ class CliRequest:
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
-    require_final_report: bool = False
 
 
 @dataclass(frozen=True)
@@ -99,25 +98,15 @@ def extract_last_expected_result(value, result_kind: str = "worker") -> dict | N
         return sanitize_utf8_value(value) if looks_like_expected_result(value, result_kind) else None
     if not isinstance(value, str) or not value:
         return None
-    decoder = json.JSONDecoder()
+    objects = extract_json_objects(value)
+    if objects is None:
+        return None
     last_match: dict | None = None
-    pos = 0
-    length = len(value)
-    while pos < length:
-        brace = value.find("{", pos)
-        if brace < 0:
-            break
-        try:
-            obj, end = decoder.raw_decode(value, brace)
-        except ValueError:
-            pos = brace + 1
-            continue
-        if isinstance(obj, dict):
-            if is_error_envelope(obj):
-                last_match = None
-            elif looks_like_expected_result(obj, result_kind):
-                last_match = obj
-        pos = end
+    for obj in objects:
+        if is_error_envelope(obj):
+            last_match = None
+        elif looks_like_expected_result(obj, result_kind):
+            last_match = obj
     return sanitize_utf8_value(last_match) if last_match is not None else None
 
 
@@ -132,7 +121,10 @@ def extract_expected_from_envelope(
     if looks_like_expected_result(obj, result_kind):
         return sanitize_utf8_value(obj)
     for key in keys:
-        candidate = extract_last_expected_result(obj.get(key), result_kind)
+        val = obj.get(key)
+        if is_error_envelope(val):
+            return None
+        candidate = extract_last_expected_result(val, result_kind)
         if candidate is not None:
             return candidate
     return None
@@ -165,7 +157,7 @@ def parse_terminal_json_output(
     structured = None
     try:
         whole = json.loads(stdout_tail.strip())
-    except ValueError:
+    except (ValueError, RecursionError):
         whole = None
     if isinstance(whole, dict):
         session_id = extract_session_id_from_obj(whole)
@@ -183,7 +175,7 @@ def parse_terminal_json_output(
             continue
         try:
             obj = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             structured = None
             continue
         if not isinstance(obj, dict):

@@ -17,8 +17,8 @@ import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
-from .opencode_stream import INCOMPLETE_LOG, TAIL_BYTES, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
+from .opencode_stream import INCOMPLETE_LOG, TAIL_BYTES, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail, worker_output
 from .utf8_safe import sanitize_utf8_value, utf8_bytes
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
@@ -578,12 +578,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None
-    # Every OpenCode verifier (not only require_final_report callers) is
-    # bound to the bounded parent-session snapshot; the legacy 16 MiB
-    # tail parse must never re-derive session/report from child events
-    # on timeout/deadline paths.
-    final_review = req.executor == "opencode" and req.result_kind == "verifier"
-    if watch_egm or final_review:
+    # Every OpenCode verifier is bound to the bounded parent-session
+    # snapshot; the legacy 16 MiB tail parse must never re-derive
+    # session/report from child events on timeout/deadline paths.
+    if req.executor == "opencode" and req.result_kind == "verifier":
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None

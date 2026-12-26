@@ -442,3 +442,7 @@ class RunnerTestIsolationContractTests(IsolatedRunnerTestCase):
             cli_runner, "_linux_memory_pressure_level", return_value=4,
         ):
             self.assertEqual(cli_runner._host_memory_pressure_level(3072), 1)
+
+    def test_agent_machinery_root_is_isolated_to_checkout(self):
+        expected_root = Path(__file__).resolve().parents[2]
+        self.assertEqual(Path(os.environ["AGENT_MACHINERY_ROOT"]).resolve(), expected_root)

@@ -29,7 +29,9 @@ class CliRunnerTests(IsolatedRunnerTestCase):
             path.write_text(json.dumps({"type": "step_start", "sessionID": "parent"}) + "\n")
             with path.open("a") as stream:
                 stream.write('{"type":')
-            self.assertIsNone(read_review_progress(path, final=True).session_id)
+            # Invalid/truncated lines keep the established parent attribution
+            # so child-session diagnostics remain filterable downstream.
+            self.assertEqual(read_review_progress(path, final=True).session_id, "parent")
             with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 8):
                 self.assertIsNone(read_review_progress(path).session_id)
 
@@ -54,7 +56,7 @@ class CliRunnerTests(IsolatedRunnerTestCase):
         with tempfile.TemporaryDirectory() as root, patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
             path = Path(root) / "log"
             path.write_text(json.dumps({"type": "error", "sessionID": "child", "message": "429"}))
-            self.assertIsNone(read_review_progress(path, final=True).provider_error)
+            self.assertIn("429", read_review_progress(path, final=True).provider_error)
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "log"
             path.write_text(json.dumps({"type": "error", "sessionID": "child", "error": {"message": "429"}}))
@@ -83,22 +85,23 @@ class CliRunnerTests(IsolatedRunnerTestCase):
                 stream.write('{"type":')
             progress = read_review_progress(path, final=True)
             self.assertIn("429", progress.provider_error)
-            self.assertIsNone(progress.session_id)
+            self.assertEqual(progress.session_id, "parent")
             self.assertIsNone(progress.report)
             path.write_text("banner\n" + path.read_text())
             progress = read_review_progress(path, final=True)
             self.assertIn("429", progress.provider_error)
-            self.assertIsNone(progress.session_id)
+            self.assertEqual(progress.session_id, "parent")
             self.assertIsNone(progress.report)
             for limit in ("EGM_LOG_LIMIT", "EGM_RECORD_LIMIT"):
                 with patch("omb_runner.adapters.opencode." + limit, 1):
                     progress = read_review_progress(path, final=True)
                     self.assertIn("429", progress.provider_error)
-                    self.assertIsNone(progress.session_id)
+                    self.assertEqual(progress.session_id, "parent")
                     self.assertIsNone(progress.report)
 
     def test_review_requires_matching_top_level_message_and_parent(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
         report = {"verdict": "pass"}
         start = {"type": "step_start", "sessionID": "parent"}
         text = dict(start, type="text", messageID="m", part={"text": json.dumps(report)})
@@ -115,7 +118,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
                 self.assertIsNone(read_review_progress(path, final=True).report)
 
     def test_non_response_events_cannot_supply_a_completed_worker_result(self):
-        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress, worker_output
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         example = {"status": "completed", "changed_files": [], "commit_sha": None,
                    "test_summary": "example", "remaining_issues": [], "question": None}
@@ -146,7 +150,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
     def test_opencode_error_envelopes_fail_closed_on_every_path(self):
         """Regression [opencode-error-envelope]: is_error/status=error envelopes
         must never be unwrapped, in single, trailing, or diagnostic paths."""
-        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress, worker_output
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.opencode_stream import worker_output
         from omb_runner.opencode_stream import plain_diagnostics
         from omb_runner.provider_diagnostics import provider_failure
 
@@ -195,7 +200,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
         """Regression [opencode-terminal-reset]/[opencode-step-protocol]:
         malformed text, post-stop reasoning, and bare step_finish behave
         identically across worker, verifier-progress, and envelope parsers."""
-        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress, worker_output
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         worker = {"status": "completed", "changed_files": [], "commit_sha": None,
                   "test_summary": "done", "remaining_issues": [], "question": None}
@@ -263,7 +269,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
         """Regression [surrogate-sanitization-split]: every returned
         session/progress field is sanitized, and both extractors agree."""
         from omb_runner.adapters.base import extract_session_id_from_obj as base_extract
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
         from omb_runner.opencode_stream import extract_session_id_from_obj as stream_extract
 
         lone = "ses-\ud800"
@@ -323,7 +330,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
             terminate.assert_called_once()
 
     def test_parent_diagnostics_survive_new_steps_until_a_completed_retry(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         start = {"type": "step_start", "sessionID": "parent"}
         retry = dict(start, type="retry", message="HTTP 429")
@@ -358,7 +366,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
                             self.assertIsNone(failure)
 
     def test_review_and_worker_recover_framing_only_at_a_parent_step_boundary(self):
-        from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress, worker_output
+        from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress
+        from omb_runner.opencode_stream import worker_output
         report = {"verdict": "pass", "findings": []}
         events = [
             {"type": "step_start"},
@@ -731,7 +740,8 @@ print(json.dumps({{
             self.assertTrue(calls[1][calls[1].index("--print-timeout") + 1].endswith("s"))
 
     def test_worker_session_and_error_are_bound_to_parent(self):
-        from omb_runner.adapters.opencode import OpencodeAdapter, worker_output
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        from omb_runner.opencode_stream import worker_output
         result = {"status": "completed", "changed_files": [], "commit_sha": None,
                   "test_summary": "parent", "remaining_issues": [], "question": None}
         finish = {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}
@@ -804,7 +814,8 @@ print(json.dumps({{
                 self.assertIn("429", worker_output(path, failed=True)[2])
 
     def test_single_text_envelope_and_startup_diagnostics_are_not_completed(self):
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
@@ -838,7 +849,8 @@ print(json.dumps({{
             self.assertIsNone(read_review_progress(path, final=True).provider_error)
 
     def test_review_stream_blank_lines_and_single_envelope_classification(self):
-        from omb_runner.adapters.opencode import classify_single_envelope, read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import classify_single_envelope, worker_output
         verdict = {"role": "code-reviewer", "verdict": "pass", "findings": [],
                    "checked_sha": "abc", "evidence": [], "unverified_items": [], "next_action": None}
         events = [{"type": "step_start", "sessionID": "parent"},
@@ -879,7 +891,7 @@ print(json.dumps({{
             self.assertTrue(failure)
 
     def test_worker_single_envelope_typed_events_share_classifier_rules(self):
-        from omb_runner.adapters.opencode import worker_output
+        from omb_runner.opencode_stream import worker_output
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
             # Any lone stream-typed event without its step_finish is
@@ -1023,10 +1035,9 @@ time.sleep(60)
                     break
             self.assertFalse(alive, f"child process {child_pid} survived killpg")
 
-    def test_opencode_bare_step_finish_rejected_with_require_final_report(self):
+    def test_opencode_bare_step_finish_rejected_end_to_end(self):
         """Regression [opencode-step-protocol]: a bare step_finish must be
-        rejected end-to-end when require_final_report=True, just as it is
-        without it (no legacy-finish synthesis)."""
+        rejected end-to-end for verifier streams (no legacy-finish synthesis)."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             report = {"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": "a" * 40,
@@ -1039,15 +1050,12 @@ time.sleep(60)
             stream = "\n".join(json.dumps(e) for e in events)
             binary = _write_exec(root / "mock-opencode", f"print({stream!r})\n")
             cfg = RunnerConfig(state_dir=root / "state", db_path=root / "r.sqlite3", opencode_bin=binary)
-            for require in (True, False):
-                with self.subTest(require_final_report=require):
-                    result = run_cli(CliRequest(
-                        run_id="bare-finish", step_name="verify:code-reviewer:synth", repo_root=str(root),
-                        executor="opencode", model="opencode/test", effort="default",
-                        prompt="review", read_only=True, result_kind="verifier",
-                        require_final_report=require), cfg)
-                    self.assertEqual(result.status, "invalid_output", result)
-                    self.assertIsNone(result.structured_output)
+            result = run_cli(CliRequest(
+                run_id="bare-finish", step_name="verify:code-reviewer:synth", repo_root=str(root),
+                executor="opencode", model="opencode/test", effort="default",
+                prompt="review", read_only=True, result_kind="verifier"), cfg)
+            self.assertEqual(result.status, "invalid_output", result)
+            self.assertIsNone(result.structured_output)
 
     def test_opencode_single_json_verifier_errors_preserve_retry_class(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1059,7 +1067,7 @@ time.sleep(60)
                 result = run_cli(CliRequest(
                     run_id="error", step_name="verify:code-reviewer:synth", repo_root=str(root),
                     executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
-                    prompt="review", read_only=True, result_kind="verifier", require_final_report=True), cfg)
+                    prompt="review", read_only=True, result_kind="verifier"), cfg)
                 self.assertEqual(result.status, expected, result)
                 self.assertIsNone(result.structured_output)
 
@@ -1087,8 +1095,7 @@ time.sleep(60)
                 result = run_cli(CliRequest(
                     run_id="final-report", step_name="verify:code-reviewer:synth", repo_root=str(root),
                     executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
-                    prompt="review", read_only=True, attempt=attempt, result_kind="verifier",
-                    require_final_report=True), cfg)
+                    prompt="review", read_only=True, attempt=attempt, result_kind="verifier"), cfg)
                 self.assertEqual(result.status == "ok", attempt == 1, result)
                 self.assertEqual(result.structured_output, report if attempt == 1 else None)
 
@@ -1121,7 +1128,7 @@ print(json.dumps({{"type": "step_finish", "sessionID": "ses_real_1", "part": {{"
                 CliRequest(
                     run_id="r-oc-ndjson", step_name="verify:code-reviewer", repo_root=str(root),
                     executor="opencode", model="opencode/deepseek-v4.1-flash-free", effort="default",
-                    prompt="review", read_only=True, attempt=1, result_kind="verifier", require_final_report=True,
+                    prompt="review", read_only=True, attempt=1, result_kind="verifier",
                 ),
                 cfg,
             )
@@ -1803,7 +1810,8 @@ sys.exit(1)
         """BLOCKER [surrogate-session-mismatch]: a corrupted parent line
         whose session id contains a lone surrogate (any session key)
         must invalidate worker/progress output, not be treated as child."""
-        from omb_runner.adapters.opencode import read_review_progress, worker_output
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.opencode_stream import worker_output
         verdict = {"verdict": "pass"}
         lone = "ses-\ud800"
         for key in ("sessionID", "sessionId", "thread_id"):
@@ -1853,7 +1861,8 @@ sys.exit(1)
     def test_regression_worker_step_finish_and_trailing_garbage_parity(self):
         """SHOULD_FIX [worker-step-protocol-parity]: trailing garbage,
         non-stop finishes, textless stops, and post-stop same-mid text."""
-        from omb_runner.adapters.opencode import OpencodeAdapter, worker_output
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        from omb_runner.opencode_stream import worker_output
         worker = {"status": "completed", "changed_files": [], "commit_sha": None,
                   "test_summary": "done", "remaining_issues": [], "question": None}
         req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
@@ -1945,6 +1954,334 @@ sys.exit(1)
                     with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
                         progress = read_review_progress(path, final=True)
                     self.assertIn("429", progress.provider_error or "")
+
+
+    def test_regression_structured_output_precedence_worker_and_verifier(self):
+        """BLOCKER [structured-output-precedence]: structured_output/structuredOutput
+        blocked/fail outranks plain text/result/data on both parser paths."""
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        from dataclasses import replace
+        worker_ok = {"status": "completed", "changed_files": [], "commit_sha": None,
+                     "test_summary": "plain", "remaining_issues": [], "question": None}
+        worker_blocked = dict(worker_ok, status="blocked", test_summary="structured")
+        verdict_pass = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                        "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        verdict_fail = dict(verdict_pass, verdict="fail", findings=["blocked"])
+        adapter = OpencodeAdapter()
+        worker_req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
+                                model="opencode/test", effort="default", prompt="t")
+        verifier_req = replace(worker_req, step_name="verify", result_kind="verifier")
+        # Worker envelope with structured_output blocked + lower-priority text/result completed.
+        for key in ("structured_output", "structuredOutput"):
+            for other in ("text", "result", "data"):
+                envelope = json.dumps({key: worker_blocked, other: worker_ok})
+                with self.subTest(worker_key=key, other=other):
+                    self.assertEqual(adapter.parse_output(worker_req, envelope, None)[1], worker_blocked)
+                single = json.dumps({key: worker_blocked, "text": json.dumps(worker_ok)})
+                self.assertEqual(adapter.parse_output(worker_req, single, None)[1], worker_blocked)
+        # Verifier legacy envelope: structured_output fail outranks prose part.text pass.
+        for key in ("structured_output", "structuredOutput", "data"):
+            payload = {
+                "sessionID": "s1", key: verdict_fail,
+                "part": {"messageID": "m1", "text": json.dumps(verdict_pass)},
+            }
+            if key != "data":
+                payload["text"] = json.dumps(verdict_pass)
+            envelope = json.dumps(payload)
+            with self.subTest(verifier_key=key):
+                self.assertEqual(adapter.parse_output(verifier_req, envelope, None)[1], verdict_fail)
+
+        # Error envelope in structured_output fails closed instead of falling through to text.
+        from omb_runner.adapters.base import extract_expected_from_envelope
+        err_worker = {"structured_output": {"is_error": True, "message": "failed"}, "text": json.dumps(worker_ok)}
+        self.assertIsNone(extract_expected_from_envelope(err_worker, ("structured_output", "text"), "worker"))
+        self.assertIsNone(adapter.parse_output(worker_req, json.dumps(err_worker), None)[1])
+        err_verifier = {"structured_output": {"status": "error", "detail": "failed"}, "text": json.dumps(verdict_pass)}
+        self.assertIsNone(extract_expected_from_envelope(err_verifier, ("structured_output", "text"), "verifier"))
+        self.assertIsNone(adapter.parse_output(verifier_req, json.dumps(err_verifier), None)[1])
+
+    def test_regression_unhashable_event_types_never_crash(self):
+        """BLOCKER [unhashable-event-type]: non-string JSON type values fail
+        closed across classifier, worker, progress, overflow, and envelope paths."""
+        from unittest.mock import patch
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.opencode_stream import classify_single_envelope, worker_output
+        for value in ([], {}, ["text"]):
+            self.assertEqual(classify_single_envelope({"type": value}), "incomplete")
+        worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "done", "remaining_issues": [], "question": None}
+        req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
+                         model="opencode/test", effort="default", prompt="t")
+        adapter = OpencodeAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            for value in ([], {}, ["x"]):
+                with self.subTest(event_type=value):
+                    path.write_text(json.dumps({"type": value}))
+                    parent, output, failure = worker_output(path)
+                    self.assertTrue(failure)
+                    self.assertIsNone(adapter.parse_output(req, output, None)[1])
+                    events = [
+                        {"type": "step_start", "sessionID": "parent"},
+                        {"type": "text", "sessionID": "parent",
+                         "part": {"messageID": "m", "text": json.dumps(worker)}},
+                        {"type": "step_finish", "sessionID": "parent",
+                         "part": {"messageID": "m", "reason": "stop"}},
+                        {"type": value, "sessionID": "parent"},
+                    ]
+                    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+                    progress = read_review_progress(path, final=True)
+                    self.assertFalse(progress.report_is_current)
+                    self.assertIsNone(adapter.parse_output(req, path.read_text(), None)[1])
+                    with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                        progress = read_review_progress(path, final=True)
+                    self.assertEqual(progress.session_id, "parent")
+                    self.assertFalse(progress.report_is_current)
+
+    def test_regression_session_attribution_survives_invalid_and_overflow(self):
+        """BLOCKER [session-attribution]: invalid/overflow snapshots keep the
+        parent session so child error envelopes cannot trigger parent blocks."""
+        from unittest.mock import patch
+        from omb_runner.adapters.opencode import read_review_progress
+        from omb_runner.cli_runner import run_cli
+        from omb_runner.config import RunnerConfig
+        start = json.dumps({"type": "step_start", "sessionID": "parent"})
+        child_error = json.dumps({"sessionID": "child", "is_error": True,
+                                  "result": "HTTP 429 Retry-After: 3600"})
+        child_auth = json.dumps({"sessionID": "child2", "status": "error", "detail": "unauthorized"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "log"
+            path.write_text(start + "\n" + child_error + "\n" + child_auth + '\n{"type":')
+            progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIsNone(progress.provider_error)
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIsNone(progress.provider_error)
+            # E2E: verifier invalid stream after parent start must not classify
+            # the child's error envelope as a parent quota/auth failure.
+            stream = "\n".join([
+                start, child_error, child_auth, '{"type": "text"',
+            ]) + "\n"
+            mock = _write_exec(root / "mock-opencode", f"print({stream!r})\n")
+            cfg = RunnerConfig(state_dir=root / "state", opencode_bin=mock,
+                               block_on_critical_memory_pressure=False)
+            res = run_cli(CliRequest(
+                run_id="r-attr", step_name="verify:code-reviewer:x", repo_root=str(root),
+                executor="opencode", model="opencode/test", effort=None, prompt="verify",
+                read_only=True, result_kind="verifier"), cfg)
+            self.assertNotEqual(res.status, "quota_429")
+            self.assertNotEqual(res.status, "auth_error")
+            self.assertEqual(res.session_id, "parent")
+
+    def test_regression_shared_json_extraction_fails_closed_everywhere(self):
+        """BLOCKER [truncated-json-extraction]: shared scanner rejects truncated
+        error envelopes, stale trailing objects, JSON arrays, and recursion."""
+        from omb_runner.adapters.base import extract_last_expected_result
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        from omb_runner.opencode_stream import extract_single_json_object
+        worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "done", "remaining_issues": [], "question": None}
+        verdict = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                   "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        for kind, result in (("worker", worker), ("verifier", verdict)):
+            raw = json.dumps(result)
+            for text in (
+                '{"is_error": true, "result": ' + raw + ', "tail": "trun',
+                raw + '\n{"role": "code-reviewer", "verdict": "fail", "findings": ["cut',
+                '[' + raw + ']',
+                '[' + raw + ', {"verdict": "fail',
+            ):
+                with self.subTest(kind=kind, text=text[:30]):
+                    self.assertIsNone(extract_last_expected_result(text, kind))
+            self.assertIsNone(extract_single_json_object('[' + raw + ']'))
+            from unittest.mock import patch
+            class _RecursingDecoder:
+                def raw_decode(self, *_args, **_kwargs):
+                    raise RecursionError("deep")
+            with patch("omb_runner.envelope.json.JSONDecoder", _RecursingDecoder):
+                self.assertIsNone(extract_last_expected_result('{"x": 1}', kind))
+                self.assertIsNone(extract_single_json_object('{"x": 1}'))
+            req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
+                             model="opencode/test", effort="default", prompt="t", result_kind=kind)
+            adapter = OpencodeAdapter()
+            self.assertIsNone(adapter.parse_output(
+                req, '{"is_error": true, "result": ' + raw + ', "tail": "trun', None)[1])
+            self.assertIsNone(adapter.parse_output(req, '[' + raw + ']', None)[1])
+            self.assertIsNone(adapter.parse_output(
+                req, '{"text": ' + json.dumps(raw + '\n{"verdict": "cut'), None)[1])
+
+    def test_regression_parse_envelope_stale_text_cannot_resurrect_result(self):
+        """SHOULD_FIX [parse-envelope-stale-text]: assigning structured state
+        clears stale text buffers/keys; a later finish for another message id
+        must not discard a valid structured payload."""
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "first", "remaining_issues": [], "question": None}
+        second = dict(worker, status="blocked", test_summary="second")
+        worker_req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
+                                model="opencode/test", effort="default", prompt="t")
+        verifier = {"role": "code-reviewer", "verdict": "fail", "findings": ["x"],
+                    "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        verifier_req = CliRequest(run_id="r", step_name="verify", repo_root=".", executor="opencode",
+                                  model="opencode/test", effort="default", prompt="t", result_kind="verifier")
+        adapter = OpencodeAdapter()
+        events = [
+            {"type": "step_start", "sessionID": "s1"},
+            {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "id": "p1", "text": json.dumps(worker)}},
+            {"type": "text", "sessionID": "s1", "structured_output": second},
+            {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "id": "p1", "text": "plain prose"}},
+            {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+        ]
+        self.assertIsNone(adapter.parse_output(worker_req, "\n".join(json.dumps(e) for e in events), None)[1])
+        events = [
+            {"type": "step_start", "sessionID": "s1"},
+            {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": json.dumps(worker)}},
+            {"type": "text", "sessionID": "s1", "structured_output": verifier},
+            {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m2", "reason": "stop"}},
+        ]
+        self.assertEqual(adapter.parse_output(verifier_req, "\n".join(json.dumps(e) for e in events), None)[1], verifier)
+
+    def test_regression_shared_verifier_framing_parity(self):
+        """SHOULD_FIX [opencode-parser-duplication]: verifier uses shared framing:
+        stale message entries clear, sessionless reset events apply, resume id
+        is honored, arrays/truncation fail closed, response_message_id falls back."""
+        from dataclasses import replace
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        pass_obj = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                    "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        base_req = CliRequest(run_id="r", step_name="verify", repo_root=".", executor="opencode",
+                              model="opencode/test", effort="default", prompt="t", result_kind="verifier")
+        adapter = OpencodeAdapter()
+        def stream(events):
+            return "\n".join(json.dumps(e) for e in events)
+        start = {"type": "step_start", "sessionID": "s1"}
+        text_pass = {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": json.dumps(pass_obj)}}
+        finish = {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}
+        stale = [start, text_pass,
+                 {"type": "text", "sessionID": "s1", "part": {"messageID": "m2", "text": "still working"}},
+                 {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}]
+        self.assertIsNone(adapter.parse_output(base_req, stream(stale), None)[1])
+        for trailing in ({"type": "turn.failed"}, {"error": {"message": "aborted"}}, {"is_error": True}):
+            with self.subTest(sessionless_reset=trailing):
+                self.assertIsNone(adapter.parse_output(base_req, stream([start, text_pass, finish, trailing]), None)[1])
+        # req.resume_session_id is honored for sessionless events.
+        resumed = replace(base_req, resume_session_id="parent")
+        sessionless = [
+            {"type": "text", "sessionID": "parent", "part": {"messageID": "m1", "text": json.dumps(pass_obj)}},
+            {"type": "step_finish", "sessionID": "parent", "part": {"messageID": "m1", "reason": "stop"}},
+        ]
+        self.assertEqual(adapter.parse_output(resumed, stream(sessionless), None), ("parent", pass_obj))
+        # Top-level/truncated arrays and deep recursion fail closed.
+        self.assertIsNone(adapter.parse_output(base_req, json.dumps([pass_obj]), None)[1])
+        self.assertIsNone(adapter.parse_output(base_req, "[" + json.dumps(pass_obj) + ', {"verdict": "fa', None)[1])
+        # Empty part.messageID falls back to top-level messageID via shared helper.
+        events = [
+            start,
+            {"type": "text", "sessionID": "s1", "messageID": "m1",
+             "part": {"messageID": "", "text": json.dumps(pass_obj)}},
+            {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}},
+        ]
+        self.assertEqual(adapter.parse_output(base_req, stream(events), None)[1], pass_obj)
+
+    def test_regression_malformed_step_finish_clears_review_chunks(self):
+        """SHOULD_FIX [read-review-progress-malformed-step-finish]: non-dict
+        step_finish part clears buffered chunks before any later finish and
+        never certifies via top-level reason."""
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+        from omb_runner.opencode_stream import worker_output
+        report = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                  "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        start = {"type": "step_start", "sessionID": "s1"}
+        text_ev = {"type": "text", "sessionID": "s1", "part": {"messageID": "m1", "text": json.dumps(report)}}
+        good_finish = {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m1", "reason": "stop"}}
+        req = CliRequest(run_id="r", step_name="verify", repo_root=".", executor="opencode",
+                         model="opencode/test", effort="default", prompt="t", result_kind="verifier")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            for bad_finish in (
+                {"type": "step_finish", "sessionID": "s1", "part": []},
+                {"type": "step_finish", "sessionID": "s1", "messageID": "m1", "reason": "stop", "part": []},
+            ):
+                events = [start, text_ev, bad_finish, good_finish]
+                raw = "".join(json.dumps(e) + "\n" for e in events)
+                path.write_text(raw)
+                progress = read_review_progress(path, final=True)
+                self.assertIsNone(progress.report)
+                self.assertFalse(progress.report_is_current)
+                self.assertIsNotNone(worker_output(path)[2])
+                self.assertIsNone(OpencodeAdapter().parse_output(req, raw, None)[1])
+
+    def test_regression_overflow_progress_parity(self):
+        """SHOULD_FIX [overflow-progress-parity]: prior non-retry diagnostics
+        and retry_only state survive overflow; opening scan keeps no-newline
+        lines and avoids duplicate startup errors; corrupt lines reset state."""
+        from unittest.mock import patch
+        from omb_runner.adapters.opencode import read_review_progress
+        start = {"type": "step_start", "sessionID": "parent"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            # (1) earlier non-retry parent error >256 KiB before the tail window.
+            padding = {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "p", "text": "x" * 120000}}
+            events = [
+                start,
+                {"type": "error", "sessionID": "parent", "message": "HTTP 401 unauthorized"},
+                padding, padding, padding,
+                {"type": "text", "sessionID": "parent",
+                 "part": {"messageID": "m", "text": json.dumps({"verdict": "pass"})}},
+                {"type": "step_finish", "sessionID": "parent",
+                 "part": {"messageID": "m", "reason": "stop"}},
+            ]
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", 4):
+                progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIn("401", progress.provider_error or "")
+            self.assertIsNone(progress.report)
+            # (2) opening scan processes unterminated final line and does not
+            # duplicate a pre-start diagnostic when the file fits in one window.
+            startup = {"type": "error", "sessionID": "parent", "message": "startup 429"}
+            path.write_text(json.dumps(startup) + "\n" + json.dumps(start))
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertEqual((progress.provider_error or "").count("startup 429"), 1)
+            # (3) corrupt/non-JSON line resets response tracking so a later stop
+            # cannot clear the preceding retry diagnostic.
+            events = [
+                start,
+                {"type": "retry", "sessionID": "parent", "message": "HTTP 429 rate limit"},
+                {"type": "text", "sessionID": "parent",
+                 "part": {"messageID": "m", "text": "working"}},
+                "not-json-garbage",
+                {"type": "step_finish", "sessionID": "parent",
+                 "part": {"messageID": "m", "reason": "stop"}},
+            ]
+            path.write_text("".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in events))
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIn("429", progress.provider_error or "")
+            # (4) Overflow after a completed step and a subsequent unrecovered
+            # retry must not re-scan the earlier step_finish and erase the retry.
+            events = [
+                start,
+                {"type": "text", "sessionID": "parent",
+                 "part": {"messageID": "m1", "text": "first step"}},
+                {"type": "step_finish", "sessionID": "parent",
+                 "part": {"messageID": "m1", "reason": "stop"}},
+                {"type": "retry", "sessionID": "parent", "message": "HTTP 429 after finish"},
+                {"type": "text", "sessionID": "parent",
+                 "part": {"messageID": "m2", "text": "still working"}},
+            ]
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", 4):
+                progress = read_review_progress(path, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIn("HTTP 429 after finish", progress.provider_error or "")
 
 
 if __name__ == "__main__":
