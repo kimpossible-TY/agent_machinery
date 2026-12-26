@@ -4,12 +4,13 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner.config import RunnerConfig
 from omb_runner.egm_search import write_reference_report
 
 
-class EgmSearchTest(unittest.TestCase):
+class EgmSearchTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

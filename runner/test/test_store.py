@@ -4,11 +4,12 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import store
 
 
-class StoreTests(unittest.TestCase):
+class StoreTests(IsolatedRunnerTestCase):
     def test_db_permissions_and_atomic_transitions(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "state" / "runner.sqlite3"

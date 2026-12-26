@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner.adapters import CliRequest
@@ -20,7 +21,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-class CliRunnerTests(unittest.TestCase):
+class CliRunnerTests(IsolatedRunnerTestCase):
     def test_egm_deadline_requires_a_current_wait_and_bounds_grace(self):
         def event(kind, **data):
             return {"type": kind, "sessionID": "parent", **data}
@@ -566,6 +567,407 @@ sys.exit(1)
             )
             self.assertEqual(res.status, "auth_error")
             self.assertEqual(res.error_detail, "authentication_error_detected")
+
+    def test_linux_memory_pressure_level_thresholds_and_guards(self):
+        from omb_runner.cli_runner import _linux_memory_pressure_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:   12000000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 1)
+
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    4096000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 2)
+
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    2048000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 4)
+
+            meminfo.write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
+            self.assertIsNone(_linux_memory_pressure_level(3072, meminfo))
+
+            self.assertIsNone(_linux_memory_pressure_level(3072, root / "missing"))
+
+            sym = root / "meminfo_link"
+            sym.symlink_to(meminfo)
+            self.assertIsNone(_linux_memory_pressure_level(3072, sym))
+
+    def test_run_cli_defers_on_linux_critical_memory_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "spawned.txt"
+            mock_codex = _write_exec(
+                root / "mock-codex",
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+            )
+            cfg = RunnerConfig(
+                state_dir=root / "state",
+                db_path=root / "state" / "r.sqlite3",
+                codex_bin=mock_codex,
+                block_on_critical_memory_pressure=True,
+                linux_critical_mem_available_mb=3072,
+            )
+            with patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=4) as mock_pressure:
+                res = run_cli(
+                    CliRequest(
+                        run_id="r-mem-linux",
+                        step_name="exec",
+                        repo_root=str(root),
+                        executor="codex",
+                        model="gpt-6.2-sol",
+                        effort="high",
+                        prompt="hi",
+                    ),
+                    cfg,
+                )
+            mock_pressure.assert_called_once_with(3072)
+            self.assertEqual(res.status, "transient_error")
+            self.assertEqual(res.error_detail, "host_memory_pressure_critical")
+            self.assertEqual(res.retry_after_sec, 60)
+            self.assertFalse(marker.exists())
+            self.assertIn(
+                "[omb-runner] deferring spawn: host memory pressure critical (level=4)",
+                Path(res.stderr_log_path).read_text(encoding="utf-8"),
+            )
+
+    def test_cli_deadline_is_positive_and_independent_of_gate_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = root / "host.env"
+            host.write_text("OMB_RUNNER_CLI_TIMEOUT_SEC=1800\nOMB_RUNNER_GATE_TIMEOUT_SEC=1200\n")
+            with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(host)}, clear=True):
+                cfg = RunnerConfig.from_env(state_dir=root)
+                self.assertEqual((cfg.default_cli_timeout_sec, cfg.default_gate_timeout_sec), (1800, 1200))
+                os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"] = "2400"
+                self.assertEqual(RunnerConfig.from_env(state_dir=root).default_cli_timeout_sec, 2400)
+                for invalid in ("0", "-1", "broken"):
+                    os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"] = invalid
+                    with self.subTest(value=invalid), self.assertRaises(ValueError):
+                        RunnerConfig.from_env(state_dir=root)
+                del os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"]
+                os.environ["OMB_IGNORE_HOST_ENV"] = "1"
+                self.assertEqual(RunnerConfig.from_env(state_dir=root).default_cli_timeout_sec, 900)
+
+    def test_host_env_defaults_and_override_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text(
+                "# 32GB VM profile\n"
+                "export OMB_MAX_CONCURRENT_RUNS=3\n"
+                "OMB_MAX_PARALLEL_VERIFIERS=4\n"
+                "OMB_MAX_SUBPROCESS_RSS_MB='8192'\n"
+                "OMB_SUBPROCESS_NICE=0\n"
+                "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB=4096\n",
+                encoding="utf-8",
+            )
+            clean_keys = {
+                "OMB_HOST_ENV_FILE": str(host_env),
+                "OMB_IGNORE_HOST_ENV": "0",
+            }
+            with patch.dict(os.environ, clean_keys, clear=False):
+                for key in (
+                    "OMB_MAX_CONCURRENT_RUNS",
+                    "OMB_MAX_PARALLEL_VERIFIERS",
+                    "OMB_MAX_SUBPROCESS_RSS_MB",
+                    "OMB_SUBPROCESS_NICE",
+                    "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+                ):
+                    os.environ.pop(key, None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 3)
+                self.assertEqual(cfg.max_parallel_verifiers, 4)
+                self.assertEqual(cfg.max_subprocess_rss_mb, 8192)
+                self.assertEqual(cfg.subprocess_nice, 0)
+                self.assertEqual(cfg.linux_critical_mem_available_mb, 4096)
+
+                # Explicit os.environ overrides host.env
+                os.environ["OMB_MAX_PARALLEL_VERIFIERS"] = "2"
+                cfg_override = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg_override.max_parallel_verifiers, 2)
+                self.assertEqual(cfg_override.max_concurrent_runs, 3)
+
+            # Symlink host.env is rejected
+            sym = root / "host_link.env"
+            sym.symlink_to(host_env)
+            with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(sym), "OMB_IGNORE_HOST_ENV": "0"}, clear=False):
+                with self.assertRaises(OSError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+            # Missing host.env preserves 8GB macOS defaults
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(root / "missing.env"), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                for key in (
+                    "OMB_MAX_CONCURRENT_RUNS",
+                    "OMB_MAX_PARALLEL_VERIFIERS",
+                    "OMB_MAX_SUBPROCESS_RSS_MB",
+                    "OMB_SUBPROCESS_NICE",
+                    "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+                ):
+                    os.environ.pop(key, None)
+                cfg_default = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg_default.max_concurrent_runs, 1)
+                self.assertEqual(cfg_default.max_parallel_verifiers, 1)
+                self.assertEqual(cfg_default.max_subprocess_rss_mb, 2560)
+                self.assertEqual(cfg_default.subprocess_nice, 10)
+                self.assertEqual(cfg_default.linux_critical_mem_available_mb, 3072)
+
+    def test_host_env_allowlist_ignores_path_and_binary_keys(self):
+        from omb_runner.config import HOST_ENV_KEYS, _load_host_env_defaults
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text(
+                "OMB_MAX_CONCURRENT_RUNS=3\n"
+                "OMB_RUNNER_STATE_DIR=/tmp/evil-state\n"
+                "OMB_RUNNER_DB=/tmp/evil.db\n"
+                "OMB_CODEX_BIN=/tmp/evil-codex\n"
+                "OMB_PYTHON_BIN=/tmp/evil-python\n"
+                "OMB_EGM_PLUGIN_ROOT=/tmp/evil-egm\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                for key in ("OMB_MAX_CONCURRENT_RUNS", "OMB_RUNNER_STATE_DIR", "OMB_RUNNER_DB",
+                            "OMB_CODEX_BIN", "OMB_PYTHON_BIN", "OMB_EGM_PLUGIN_ROOT"):
+                    os.environ.pop(key, None)
+                loaded = _load_host_env_defaults()
+                self.assertEqual(loaded, {"OMB_MAX_CONCURRENT_RUNS": "3"})
+                self.assertTrue(set(loaded) <= HOST_ENV_KEYS)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 3)
+                self.assertEqual(cfg.state_dir, root / "state")
+                self.assertNotEqual(cfg.codex_bin, "/tmp/evil-codex")
+                self.assertNotEqual(cfg.python_bin, "/tmp/evil-python")
+                self.assertNotEqual(str(cfg.egm_plugin_root), "/tmp/evil-egm")
+
+    def test_host_env_read_is_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            padding = "".join(f"# padding line {i}\n" for i in range(4000))
+            self.assertGreater(len(padding), 65536)
+            host_env.write_text(padding + "OMB_MAX_CONCURRENT_RUNS=9\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 1)
+
+    def test_host_env_boundary_straddle_never_parses_sliced_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            # The setting starts at byte 65508, so the 64 KiB cap slices it to
+            # "OMB_RUNNER_CLI_TIMEOUT_SEC=1"; that partial line must be dropped.
+            host_env.write_bytes(b"#" * 65507 + b"\n" + b"OMB_RUNNER_CLI_TIMEOUT_SEC=1800\n")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_RUNNER_CLI_TIMEOUT_SEC", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.default_cli_timeout_sec, 900)
+
+    def test_host_env_cap_counts_utf8_bytes_not_characters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            # 30k Korean characters are < 64 Ki characters but > 64 KiB bytes.
+            padding = ("#" + "가" * 30000 + "\n").encode("utf-8")
+            self.assertLess(len(padding.decode("utf-8")), 65536)
+            self.assertGreater(len(padding), 65536)
+            host_env.write_bytes(padding + b"OMB_RUNNER_CLI_TIMEOUT_SEC=1800\n")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_RUNNER_CLI_TIMEOUT_SEC", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.default_cli_timeout_sec, 900)
+
+    def test_block_on_critical_memory_pressure_boolean_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for raw, expected in (
+                ("1", True), ("true", True), ("YES", True), ("on", True),
+                ("0", False), ("false", False), ("No", False), ("off", False),
+            ):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": raw},
+                    clear=False,
+                ):
+                    self.assertIs(
+                        RunnerConfig.from_env(state_dir=root / "state").block_on_critical_memory_pressure,
+                        expected,
+                    )
+            for raw in ("flase", "maybe", "2", "y"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+            host_env = root / "host.env"
+            host_env.write_text("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE=flase\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", None)
+                with self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+    def test_ignore_host_env_boolean_validation(self):
+        # OMB_IGNORE_HOST_ENV must go through the same _bool_env policy as
+        # every other boolean knob: misspellings raise ValueError instead of
+        # silently evaluating to False and loading host.env.
+        from omb_runner.config import _load_host_env_defaults
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text("OMB_MAX_CONCURRENT_RUNS=5\n", encoding="utf-8")
+            for raw in ("1", "true", "YES", "on"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ):
+                    os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                    self.assertEqual(_load_host_env_defaults(), {})
+                    self.assertEqual(
+                        RunnerConfig.from_env(state_dir=root / "state").max_concurrent_runs, 1
+                    )
+            for raw in ("0", "false", "No", "off"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ):
+                    os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                    self.assertEqual(
+                        _load_host_env_defaults(), {"OMB_MAX_CONCURRENT_RUNS": "5"}
+                    )
+            for raw in ("ture", "flase", "maybe", "2"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    _load_host_env_defaults()
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+    def test_direct_config_construction_validates_timeouts_and_rss_cap(self):
+        for kwargs in (
+            {"default_cli_timeout_sec": 0},
+            {"default_cli_timeout_sec": -1},
+            {"default_cli_timeout_sec": True},
+            {"default_gui_timeout_sec": 0},
+            {"default_gate_timeout_sec": -5},
+            {"max_subprocess_rss_mb": -1},
+            {"max_subprocess_rss_mb": 1024 * 1024 + 1},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                RunnerConfig(**kwargs)
+        cfg = RunnerConfig(default_cli_timeout_sec=1, default_gui_timeout_sec=1,
+                           default_gate_timeout_sec=1, max_subprocess_rss_mb=1024 * 1024)
+        self.assertEqual(cfg.max_subprocess_rss_mb, 1024 * 1024)
+
+    def test_host_env_fifo_is_rejected_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fifo = root / "host.env"
+            os.mkfifo(fifo)
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(fifo), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                with self.assertRaises(OSError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+    def test_linux_memory_pressure_fifo_returns_none_without_blocking(self):
+        from omb_runner.cli_runner import _linux_memory_pressure_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory) / "meminfo"
+            os.mkfifo(fifo)
+            self.assertIsNone(_linux_memory_pressure_level(meminfo_path=fifo))
+
+    def test_run_cli_terminates_process_group_on_wait_keyboard_interrupt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pid_file = root / "child.pid"
+            bin_path = _write_exec(root / "mock-opencode", (
+                "import os, time\n"
+                f"path = {str(pid_file)!r}\n"
+                "tmp = path + '.tmp'\n"
+                "with open(tmp, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "os.replace(tmp, path)\n"
+                "time.sleep(30)\n"
+            ))
+            cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path,
+                               block_on_critical_memory_pressure=False)
+            req = CliRequest(
+                run_id="ki-test", step_name="exec", repo_root=str(root),
+                executor="opencode", model="test/model", effort=None, prompt="hi",
+                timeout_sec=30,
+            )
+            def interrupted_wait(*args, **kwargs):
+                proc = args[0] if args else None
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        if pid_file.is_file():
+                            int(pid_file.read_text(encoding="utf-8").strip())
+                            break
+                    except (OSError, ValueError):
+                        pass
+                    if proc is not None and proc.poll() is not None:
+                        raise AssertionError(f"child exited early ({proc.returncode}) before writing pid file")
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("child did not write pid file before interrupt")
+                raise KeyboardInterrupt
+
+            with patch("omb_runner.cli_runner._wait_with_memory_guard",
+                       side_effect=interrupted_wait):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cli(req, cfg)
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.killpg(pid, 9)
+                self.fail("spawned process group leaked after KeyboardInterrupt")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pid, 0)
 
 
 if __name__ == "__main__":

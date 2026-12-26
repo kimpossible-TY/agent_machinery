@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli as runner_cli
@@ -62,7 +63,7 @@ def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
     return rpath
 
 
-class BranchReviewAndHardeningTests(unittest.TestCase):
+class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

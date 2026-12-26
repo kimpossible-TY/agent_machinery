@@ -4,13 +4,14 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli, integrations, state_machine, store
 from test_branch_review_and_hardening import _commit_file, _git, _init_git_repo
 
 
-class WorkItemEntryPointTests(unittest.TestCase):
+class WorkItemEntryPointTests(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

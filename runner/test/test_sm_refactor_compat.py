@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import MagicMock, patch
 
 from omb_runner import prompts, push_gate, state_machine, store
@@ -21,7 +22,7 @@ SAMPLE_TASK = {
 }
 
 
-class TestStateMachineRefactorCompat(unittest.TestCase):
+class TestStateMachineRefactorCompat(IsolatedRunnerTestCase):
     def test_prompts_reexports_identity(self):
         self.assertIs(state_machine.FIX_RETRY_GUIDANCE, prompts.FIX_RETRY_GUIDANCE)
         self.assertIs(state_machine._build_worker_prompt, prompts._build_worker_prompt)
@@ -87,7 +88,7 @@ class TestStateMachineRefactorCompat(unittest.TestCase):
             fake_store.list_runs_for_canonical_repo.assert_called_once()
 
 
-class TestDriveOwnerHeartbeatLifecycle(unittest.TestCase):
+class TestDriveOwnerHeartbeatLifecycle(IsolatedRunnerTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

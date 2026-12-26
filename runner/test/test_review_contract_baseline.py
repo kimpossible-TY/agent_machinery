@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import integrations, store, verifiers
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = json.loads((Path(__file__).parent / "fixtures/review_contracts/baseline.json").read_text())
 
 
-class ReviewControls(unittest.TestCase):
+class ReviewControls(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -115,7 +116,7 @@ class ReviewControls(unittest.TestCase):
         self.assertTrue(interrupted["unverified_items"])
 
 
-class PilotInputs(unittest.TestCase):
+class PilotInputs(IsolatedRunnerTestCase):
     def test_log_controls(self):
         keys = set(product((False, True), (False, True), (False, True), CASES["report_kinds"]))
         self.assertEqual(len(keys), 64)
