@@ -1366,6 +1366,51 @@ sys.exit(1)
                 with self.assertRaises(ValueError):
                     RunnerConfig.from_env(state_dir=root / "state")
 
+    def test_ignore_host_env_boolean_validation(self):
+        # OMB_IGNORE_HOST_ENV must go through the same _bool_env policy as
+        # every other boolean knob: misspellings raise ValueError instead of
+        # silently evaluating to False and loading host.env.
+        from omb_runner.config import _load_host_env_defaults
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text("OMB_MAX_CONCURRENT_RUNS=5\n", encoding="utf-8")
+            for raw in ("1", "true", "YES", "on"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ):
+                    os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                    self.assertEqual(_load_host_env_defaults(), {})
+                    self.assertEqual(
+                        RunnerConfig.from_env(state_dir=root / "state").max_concurrent_runs, 1
+                    )
+            for raw in ("0", "false", "No", "off"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ):
+                    os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                    self.assertEqual(
+                        _load_host_env_defaults(), {"OMB_MAX_CONCURRENT_RUNS": "5"}
+                    )
+            for raw in ("ture", "flase", "maybe", "2"):
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    _load_host_env_defaults()
+                with self.subTest(raw=raw), patch.dict(
+                    os.environ,
+                    {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": raw},
+                    clear=False,
+                ), self.assertRaises(ValueError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
     def test_direct_config_construction_validates_timeouts_and_rss_cap(self):
         for kwargs in (
             {"default_cli_timeout_sec": 0},

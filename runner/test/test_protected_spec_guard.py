@@ -1,6 +1,5 @@
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile

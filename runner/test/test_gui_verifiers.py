@@ -9,9 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from runner_test_case import IsolatedRunnerTestCase
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import cli, config as cfg_mod, gui_backends, repo_profile, state_machine as sm, store
 
