@@ -289,7 +289,11 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                         text_since_failure = False
                     try:
                         text = "".join(chunks).strip()
-                        report = json.loads(text)
+                        # Allow prose or fences around one object, never an array or multiple reports.
+                        start, end = text.find("{"), text.rfind("}") + 1
+                        report = None
+                        if start >= 0 and "[" not in text[:start] and "]" not in text[end:]:
+                            report = json.loads(text[start:end])
                         if is_error_envelope(report):
                             report = None
                     except (ValueError, RecursionError):
