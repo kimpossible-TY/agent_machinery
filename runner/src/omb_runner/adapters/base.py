@@ -4,7 +4,15 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
+from ..opencode_stream import extract_session_id_from_obj, is_error_envelope
 from ..utf8_safe import sanitize_utf8_value
+
+__all__ = [
+    "AdapterCommand", "BaseAdapter", "CliRequest", "CliResult",
+    "extract_expected_from_envelope", "extract_last_expected_result",
+    "extract_session_id_from_obj", "is_error_envelope",
+    "looks_like_expected_result", "parse_terminal_json_output",
+]
 
 
 @dataclass(frozen=True)
@@ -24,7 +32,7 @@ class CliRequest:
     attempt: int = 1
     result_kind: str = "worker"  # "worker" | "verifier"
     quota_group: str | None = None
-    env_overrides: tuple[tuple[str, str], ...] = ()
+    env_overrides: tuple[tuple[str, str | None], ...] = ()
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
@@ -49,7 +57,7 @@ class AdapterCommand:
     cwd: str
     stdin_text: str | None = None
     last_message_path: str | None = None
-    env_overrides: tuple[tuple[str, str], ...] = ()
+    env_overrides: tuple[tuple[str, str | None], ...] = ()
 
 
 class BaseAdapter(Protocol):
@@ -81,11 +89,6 @@ def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
     if result_kind == "verifier":
         return looks_like_verifier_result(obj)
     return looks_like_worker_result(obj)
-
-
-def is_error_envelope(obj) -> bool:
-    """Return True when a parsed JSON object explicitly signals an adapter/CLI error."""
-    return isinstance(obj, dict) and (obj.get("is_error") is True or obj.get("status") == "error")
 
 
 def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
@@ -197,17 +200,5 @@ def parse_terminal_json_output(
     return session_id, structured
 
 
-def extract_session_id_from_obj(obj) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return sanitize_utf8_value(val.strip())
-    for nested_key in ("thread", "session", "conversation", "metadata"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            sid = extract_session_id_from_obj(nested)
-            if sid:
-                return sid
-    return None
+# extract_session_id_from_obj is defined once in omb_runner.opencode_stream
+# (sanitized) and re-exported above; do not fork a second copy here.

@@ -17,8 +17,9 @@ import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
-from .adapters.opencode import OpenCodeReviewProgress, classify_single_envelope, completed_review_jobs, read_review_progress, worker_output
-from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, plain_diagnostics, read_tail as _read_tail
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
+from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail
+from .utf8_safe import sanitize_utf8_value
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
@@ -257,15 +258,19 @@ def _export_completed_jobs(progress, config, cmd, env):
                 cwd=cmd.cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
                 stderr=subprocess.DEVNULL, start_new_session=True,
             ) as proc:
-                code, reason, _ = _wait_with_memory_guard(
-                    proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
-                    report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
-                )
-                if reason:
+                try:
+                    code, reason, _ = _wait_with_memory_guard(
+                        proc, 15, config.max_subprocess_rss_mb, poll_sec=0.1,
+                        report_ready=lambda: os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT,
+                    )
+                    if reason:
+                        _terminate_process_group(proc)
+                        return set()
+                    if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
+                        return set()
+                except BaseException:
                     _terminate_process_group(proc)
-                    return set()
-                if code or os.fstat(output.fileno()).st_size > EGM_EXPORT_LIMIT:
-                    return set()
+                    raise
             output.seek(0)
             data = output.read(EGM_EXPORT_LIMIT + 1)
             if len(data) <= EGM_EXPORT_LIMIT:
@@ -577,41 +582,34 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
     if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
         # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path, final=True, legacy_finish=not (watch_egm or req.egm_required_jobs), failed=exit_code != 0)
+        progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
         if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
             stdout_tail = _read_tail(stdout_path, 1024 * 1024)
             # Non-streaming OpenCode versions return a single JSON envelope.
-            try:
-                envelope = json.loads(stdout_tail)
-            except (ValueError, RecursionError):
-                envelope = None
+            # Shared classification (parse_single_envelope) applies the same
+            # diagnostic/completion rules as the JSONL worker path.
+            kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
+            if kind == "invalid":
                 if exit_code != 0:
                     plain = plain_diagnostics(stdout_tail)
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
-            if isinstance(envelope, dict):
-                # Same diagnostic/completion rules as the JSONL path:
-                # a truthy-error envelope is a provider failure, a lone
-                # stream-typed event is incomplete, and only a typeless
-                # single-object response takes the legacy parse path.
-                # ("error": null on a verdict is not a diagnostic.)
-                kind = classify_single_envelope(envelope, failed=exit_code != 0)
-                if kind == "diagnostic":
-                    progress.provider_error = json.dumps(envelope, ensure_ascii=False)
-                elif kind == "incomplete":
-                    progress.provider_error = (
-                        (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
-                elif exit_code == 0 and not req.egm_required_jobs:
-                    session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+            elif kind == "diagnostic":
+                progress.provider_error = json.dumps(envelope, ensure_ascii=False)
+            elif kind == "incomplete":
+                progress.provider_error = (
+                    (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
+            elif exit_code == 0 and not req.egm_required_jobs:
+                session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":
         parent, output, failure = (
             (req.resume_session_id, "", None) if timed_out else
             worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
-        session_id = parent or session_id
+        session_id = sanitize_utf8_value(parent or session_id)
         plain = _diagnostic_tail(stdout_path)
         # An incomplete-log marker must not mask plain-text provider
         # diagnostics (e.g. a bare HTTP 429 line) on stdout.

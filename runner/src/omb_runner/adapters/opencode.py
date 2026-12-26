@@ -6,11 +6,13 @@ from pathlib import Path
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
+    RESET_EVENT_TYPES as _RESET_EVENT_TYPES,
     _child_prefix,
     _is_diagnostic_event,
     _object,
     classify_single_envelope,
     decode_event_line,
+    extract_single_json_object,
     finishes_response,
     has_response_text,
     extract_session_id_from_obj as raw_session_id,
@@ -31,9 +33,6 @@ from .base import (
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
 _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
-_RESET_EVENT_TYPES = frozenset(
-    {"step_start", "tool_use", "tool_call", "tool_result", "tool", "retry", "error", "turn.failed"}
-)
 
 
 def _event_kind(obj: dict) -> str | None:
@@ -70,6 +69,26 @@ class OpenCodeReviewProgress:
     provider_error: str | None = None
 
 
+def _sanitize_progress(progress: OpenCodeReviewProgress) -> OpenCodeReviewProgress:
+    """Sanitize every returned field uniformly at the boundary."""
+    progress.session_id = sanitize_utf8_value(progress.session_id)
+    progress.waiting_jobs = sanitize_utf8_value(progress.waiting_jobs)
+    progress.launched_jobs = sanitize_utf8_value(progress.launched_jobs)
+    progress.pending_at_report = {sanitize_utf8_value(v) for v in progress.pending_at_report}
+    progress.report = sanitize_utf8_value(progress.report)
+    progress.report_message_id = sanitize_utf8_value(progress.report_message_id)
+    progress.provider_error = sanitize_utf8_value(progress.provider_error)
+    return progress
+
+
+def _extract_progress_report(raw_text: str) -> dict | None:
+    """Parse the sole top-level JSON object in a finished report text."""
+    report = extract_single_json_object(raw_text)
+    if isinstance(report, dict) and not is_error_envelope(report):
+        return sanitize_utf8_value(report)
+    return None
+
+
 EGM_EVENT_LIMIT = 8 * 1024 * 1024
 EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
@@ -78,11 +97,13 @@ EGM_RECORD_LIMIT = 100_000
 def _overflow_progress(stream, size, parent, final, failed=False):
     """Recover only provider diagnostics from bounded complete JSONL records."""
     result = OpenCodeReviewProgress()
+    parent = sanitize_utf8_value(parent) if parent else None
     if not final:
         return result
     window = 256 * 1024
     retry_only = True
     response_id = None
+    response_part_id = None
     stream.seek(0)
     if not parent:
         pre_start = []
@@ -109,7 +130,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
         # once a parent is known; here none was ever established.
         if pre_start:
             result.provider_error = "\n".join(text for _, text, _ in pre_start)[-65536:]
-        return result
+        return _sanitize_progress(result)
     start = max(0, size - window)
     stream.seek(start)
     for line in stream.read(size - start).split(b"\n")[int(bool(start)):]:
@@ -125,23 +146,31 @@ def _overflow_progress(stream, size, parent, final, failed=False):
             if event.get("type") != "retry":
                 retry_only = False
             response_id = None
+            response_part_id = None
             result.provider_error = ((result.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
-        elif event.get("type") in ("step_start", "tool_use"):
+        elif event.get("type") in _RESET_EVENT_TYPES:
             response_id = None
+            response_part_id = None
         elif event.get("type") == "text":
             part = _object(event.get("part"))
-            mid = response_message_id(event, part)
-            if response_id != mid:
+            if event.get("part") is None or not isinstance(part.get("text"), str):
                 response_id = None
-            if has_response_text(part.get("text")):
-                response_id = mid
+                response_part_id = None
+            else:
+                mid = response_message_id(event, part)
+                pid = part.get("id") if isinstance(part.get("id"), str) else None
+                if pid != response_part_id or response_id != mid:
+                    response_id = None
+                    response_part_id = pid
+                if has_response_text(part.get("text")):
+                    response_id = mid
         elif event.get("type") == "step_finish":
             if response_id and retry_only and finishes_response(event, response_id):
                 result.provider_error = None
-    return result
+    return _sanitize_progress(result)
 
 
-def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed=False) -> OpenCodeReviewProgress:
+def read_review_progress(path: Path, *, final=False, failed=False) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress()
     invalid_stream = False
@@ -180,7 +209,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                     message_id = None
                 continue
             kind, sid = _event_kind(event), raw_session_id(event)
-            diagnostic = _is_diagnostic_event(event, failed=failed) or is_error_envelope(event)
+            diagnostic = _is_diagnostic_event(event, failed=failed)
             established = bool(progress.session_id)
             if not established and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
@@ -230,11 +259,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 continue
             progress.waiting_jobs.clear()
             part = event.get("part")
-            legacy = (legacy_finish and kind == "step_finish" and part is None and bool(message_id)
-                      and "reason" not in event and "messageID" not in event)
-            if legacy:
-                part = {"messageID": message_id, "reason": "stop"}
-            elif kind == "step_finish" and part is None:
+            if kind == "step_finish" and part is None:
                 part = event
             if kind in _RESET_EVENT_TYPES or kind not in ("text", "step_finish", "reasoning", "thinking"):
                 chunks.clear()
@@ -243,6 +268,13 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 progress.report_is_current = False
             if kind == "step_finish" or (kind in ("thinking", "reasoning") and not message_id):
                 progress.report_is_current = False
+            if kind == "text" and not (isinstance(part, dict) and isinstance(part.get("text"), str)):
+                # Malformed text invalidates any prior report/message.
+                chunks.clear()
+                message_id = None
+                part_id = None
+                progress.report_is_current = False
+                continue
             if not isinstance(part, dict):
                 continue
             if kind == "tool_use" and part.get("tool") == "subagent":
@@ -274,24 +306,14 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                     return _overflow_progress(stream, size, progress.session_id, final, failed)
                 chunks.append(part["text"])
             if kind == "step_finish" and message_id:
-                if legacy or (isinstance(message_id, str) and finishes_response(event, message_id)):
+                if isinstance(message_id, str) and finishes_response(event, message_id):
                     if provider_retry_only and text_since_failure and any(map(has_response_text, chunks)):
                         # Recovered retry: text was emitted after it and
                         # the step completed, so it must not poison quota
                         # classification even if the text is not valid JSON.
                         progress.provider_error = None
                         text_since_failure = False
-                    try:
-                        text = "".join(chunks).strip()
-                        # Allow prose or fences around one object, never an array or multiple reports.
-                        start, end = text.find("{"), text.rfind("}") + 1
-                        report = None
-                        if start >= 0 and "[" not in text[:start] and "]" not in text[end:]:
-                            report = json.loads(text[start:end])
-                        if is_error_envelope(report):
-                            report = None
-                    except (ValueError, RecursionError):
-                        report = None
+                    report = _extract_progress_report("".join(chunks))
                     if isinstance(report, dict):
                         progress.pending_at_report.clear()
                         progress.report_message_id = message_id
@@ -311,12 +333,8 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
         if pre_parent_errors:
             progress.provider_error = "\n".join(text for _, text, _ in pre_parent_errors)[-65536:]
     if invalid_stream:
-        return OpenCodeReviewProgress(provider_error=progress.provider_error)
-    progress.session_id = sanitize_utf8_value(progress.session_id)
-    progress.waiting_jobs = sanitize_utf8_value(progress.waiting_jobs)
-    progress.launched_jobs = sanitize_utf8_value(progress.launched_jobs)
-    progress.report = sanitize_utf8_value(progress.report)
-    return progress
+        return _sanitize_progress(OpenCodeReviewProgress(provider_error=progress.provider_error))
+    return _sanitize_progress(progress)
 
 
 def completed_review_jobs(progress, transcript):

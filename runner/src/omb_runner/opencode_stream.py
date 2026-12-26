@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .utf8_safe import sanitize_utf8_value
+
 TAIL_BYTES = 65536
 INCOMPLETE_LOG = "OpenCode log incomplete or over limit"
 
@@ -33,13 +35,24 @@ def finishes_response(event, message_id):
     return finish.get("reason") == "stop" and response_message_id(event, finish) == message_id
 
 
+def is_error_envelope(obj) -> bool:
+    """Return True when a parsed JSON object explicitly signals an error.
+
+    Single shared fail-closed contract for every adapter parser: an outer
+    ``is_error: true`` / ``status: "error"`` envelope must never be unwrapped
+    for its payload keys.
+    """
+    return isinstance(obj, dict) and (obj.get("is_error") is True or obj.get("status") == "error")
+
+
 def extract_session_id_from_obj(obj) -> str | None:
+    """Sanitized session-id extraction (single owner for all adapters)."""
     if not isinstance(obj, dict):
         return None
     for key in ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return sanitize_utf8_value(val.strip())
     for nested_key in ("thread", "session", "conversation", "metadata"):
         nested = obj.get(nested_key)
         if isinstance(nested, dict):
@@ -49,8 +62,21 @@ def extract_session_id_from_obj(obj) -> str | None:
     return None
 
 
+# Event kinds that start a new step/turn or otherwise invalidate any prior
+# response text. Shared by every OpenCode parser so the terminal-reset rule
+# cannot diverge between the worker, verifier-progress, and envelope paths.
+RESET_EVENT_TYPES = frozenset(
+    {"step_start", "tool_use", "tool_call", "tool_result", "tool",
+     "retry", "error", "turn.failed", "turn.started", "assistant"}
+)
+
+
 def _is_diagnostic_event(event, *, failed=False) -> bool:
-    """Treat message-only notices as errors only on failure."""
+    """Treat message-only notices and explicit error envelopes as diagnostics."""
+    if not isinstance(event, dict):
+        return False
+    if is_error_envelope(event):
+        return True
     kind = event.get("type")
     return kind in ("error", "retry") or (
         not kind and (event.get("error") or (failed and event.get("message")))
@@ -59,11 +85,62 @@ def _is_diagnostic_event(event, *, failed=False) -> bool:
 
 def classify_single_envelope(envelope, *, failed=False) -> str:
     """Typed single events cannot establish completion."""
+    if not isinstance(envelope, dict):
+        return "incomplete"
     if _is_diagnostic_event(envelope, failed=failed):
         return "diagnostic"
     if envelope.get("type"):
         return "incomplete"
     return "legacy"
+
+
+def parse_single_envelope(text, *, failed=False) -> tuple[str, dict | None]:
+    """Parse a whole-output single JSON envelope and classify it once.
+
+    Shared by the worker path and the verifier fallback in cli_runner so a
+    lone event stream, a diagnostic envelope, and a legacy typeless object
+    are judged identically everywhere.
+    """
+    try:
+        envelope = json.loads(text)
+    except (ValueError, RecursionError):
+        return "invalid", None
+    if not isinstance(envelope, dict):
+        return "invalid", None
+    return classify_single_envelope(envelope, failed=failed), envelope
+
+
+def extract_single_json_object(text) -> dict | None:
+    """Return the sole top-level JSON object in prose, or None.
+
+    Prose (including brackets/braces that are not valid JSON) around the
+    object is ignored. A decoded JSON array, or more than one decoded
+    top-level object, is rejected by structure rather than by scanning the
+    surrounding prose for bracket characters.
+    """
+    if not isinstance(text, str):
+        return None
+    decoder = json.JSONDecoder()
+    found: dict | None = None
+    pos = 0
+    while pos < len(text):
+        starts = [i for i in (text.find("{", pos), text.find("[", pos)) if i >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            pos = start + 1
+            continue
+        if isinstance(value, list):
+            return None
+        if isinstance(value, dict):
+            if found is not None:
+                return None
+            found = value
+        pos = end
+    return found
 
 
 ENVELOPE_KEYS = ("structured_output", "structuredOutput", "text", "content", "message", "result", "data")
@@ -96,24 +173,53 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
         session_id = parent
     text_by_msg: dict[tuple, list[str]] = {}
     last_text_key = None
+    finished = False
+
+    def _reset():
+        nonlocal structured, last_text_key, finished
+        text_by_msg.clear()
+        last_text_key = None
+        structured = None
+        finished = False
+
     for obj in objs:
-        if obj.get("type") in ("step_start", "tool_use", "retry", "error"):
-            text_by_msg.clear()
-            last_text_key = None
-            structured = None
+        kind = obj.get("type")
+        # Fail closed on an explicit error envelope before any unwrapping
+        # of payload keys (result/structured_output/...).
+        if is_error_envelope(obj) or kind in RESET_EVENT_TYPES:
+            _reset()
             continue
-        if obj.get("type") not in (None, "text"):
+        if kind == "step_finish":
+            part0 = obj.get("part")
+            finish = part0 if isinstance(part0, dict) else obj
+            if finish.get("reason") == "stop":
+                finished = True
+            else:
+                _reset()
+            continue
+        if kind in ("thinking", "reasoning"):
+            # In-step reasoning may interleave with text fragments, but a
+            # reasoning event after a stop finish invalidates that finish.
+            if finished:
+                _reset()
+            continue
+        if kind not in (None, "text"):
+            _reset()
             continue
         sid = extract_session_id(obj)
         if sid:
             session_id = sid
-        if matches(obj):
+        if matches(obj) and not is_error_envelope(obj):
             structured = obj
+            finished = False
             continue
         part = obj.get("part")
+        payload_found = False
         if isinstance(part, dict):
             ptext = part.get("text")
             if isinstance(ptext, str):
+                payload_found = True
+                finished = False
                 mid = str(part.get("messageID") or obj.get("messageID") or "_default")
                 # Only fragments of the same part join; validate the
                 # last part instead of merging distinct parts.
@@ -125,12 +231,19 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
                 last_text_key = key
                 text_by_msg.setdefault(key, []).append(ptext)
             candidate = try_decode(ptext) if not isinstance(ptext, str) else None
-            if candidate and matches(candidate):
+            if candidate and not is_error_envelope(candidate) and matches(candidate):
                 structured = candidate
+                payload_found = True
         for key in ENVELOPE_KEYS:
             candidate = try_decode(obj.get(key))
-            if candidate and matches(candidate):
+            if candidate and not is_error_envelope(candidate) and matches(candidate):
                 structured = candidate
+                payload_found = True
+        if kind == "text" and not payload_found:
+            # A malformed text event (missing/non-dict part or missing/
+            # non-string text, with no decodable payload) invalidates any
+            # prior response instead of leaving it current.
+            _reset()
     if structured is None and last_text_key in text_by_msg:
         candidate = _last_response("".join(text_by_msg[last_text_key]))
         if candidate and matches(candidate):
@@ -196,7 +309,7 @@ def worker_output(path, resume_id=None, *, failed=False):
 
     deadline = time.monotonic() + 5
     limit = 1024 * 1024
-    parent, failure = resume_id, None
+    parent, failure = (sanitize_utf8_value(resume_id) if resume_id else None), None
     retained = deque()
     size = 0
     with path.open("rb") as stream:
@@ -328,12 +441,29 @@ def worker_output(path, resume_id=None, *, failed=False):
             # with it, but examples in non-response events must never
             # stand in for a result or clear a provider retry.
             if kind in ("thinking", "reasoning"):
+                if finished:
+                    # A post-stop reasoning/thinking event reopens the
+                    # step: the earlier finish no longer certifies the
+                    # retained output.
+                    retained.clear()
+                    size = 0
+                    finished = False
+                    text_since_failure = False
+                    current_mid = current_pid = None
                 continue
             if kind != "text":
                 retained.clear()
                 text_since_failure = finished = False
                 current_mid = current_pid = None
                 size = 0
+                continue
+            if not (isinstance(part, dict) and isinstance(part.get("text"), str)):
+                # Malformed text invalidates any prior retained response.
+                retained.clear()
+                size = 0
+                finished = False
+                text_since_failure = False
+                current_mid = current_pid = None
                 continue
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 finished = False
@@ -364,7 +494,21 @@ def worker_output(path, resume_id=None, *, failed=False):
 def plain_diagnostics(text: str) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("{", "[{")))
+    # Explicit error envelopes are the exception: their payload may carry
+    # the quota/auth detail needed for classification, so keep those lines.
+    kept = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("{", "[{")):
+            try:
+                obj = json.loads(stripped)
+            except (ValueError, RecursionError):
+                continue
+            if is_error_envelope(obj):
+                kept.append(line)
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
