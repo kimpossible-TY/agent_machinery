@@ -51,6 +51,52 @@ class RunnerError(RuntimeError):
     """Input, usage, or invalid lifecycle operation error (exit code 2)."""
 
 
+def _refresh_deferred_candidates(ctx: dict, now: int) -> None:
+    """Promote deferred (cooling) peers that have recovered back into
+    ``candidates`` at their ``candidate_order`` position, re-evaluated
+    immediately before dispatch.  Still-cooling peers stay deferred and
+    their resume times stay in ``quota_resets``."""
+    deferred = [c for c in (ctx.get("deferred_fallbacks") or []) if isinstance(c, dict)]
+    if not deferred:
+        # Still honour a stored candidate_order for the active list.
+        order = [p for p in (ctx.get("candidate_order") or []) if isinstance(p, str)]
+        if order:
+            start = int(ctx.get("active_candidate_idx") or 0)
+            remaining = list(ctx.get("candidates", [])[start:])
+            by_id = {c["id"]: c for c in remaining}
+            ranked = [by_id[p] for p in order if p in by_id]
+            if ranked:
+                head = list(ctx.get("candidates", [])[:start])
+                tail = ranked + [c for c in remaining if c["id"] not in {r["id"] for r in ranked}]
+                ctx["candidates"] = head + tail
+        return
+    resets = ctx.get("deferred_fallback_resets") if isinstance(ctx.get("deferred_fallback_resets"), dict) else {}
+    recovered, still = [], []
+    for cand in deferred:
+        until = resets.get(cand["id"])
+        if type(until) is int and until > now:
+            still.append(cand)
+        else:
+            recovered.append(cand)
+    ctx["deferred_fallbacks"] = still
+    if still:
+        qr = list(ctx.get("quota_resets") or [])
+        for cand in still:
+            until = resets.get(cand["id"])
+            if type(until) is int and until > now and until not in qr:
+                qr.append(until)
+        ctx["quota_resets"] = qr
+    if not recovered:
+        return
+    order = [p for p in (ctx.get("candidate_order") or []) if isinstance(p, str)]
+    rank = {pid: i for i, pid in enumerate(order)}
+    start = int(ctx.get("active_candidate_idx") or 0)
+    head = list(ctx.get("candidates", [])[:start])
+    tail = list(ctx.get("candidates", [])[start:])
+    merged = sorted(tail + recovered, key=lambda c: rank.get(c["id"], len(rank)))
+    ctx["candidates"] = head + merged
+
+
 def _run_dir(config: MathRunnerConfig, run_id: str) -> Path:
     d = config.state_dir / "runs" / run_id
     (d / "logs").mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -575,6 +621,9 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     if r_status == "assigned":
         ctx["routing_mode"] = routing["routing_mode"]
         ctx["candidates"] = routing["candidates"]
+        ctx["candidate_order"] = routing.get("candidate_order") or [c["id"] for c in routing["candidates"]]
+        ctx["deferred_fallbacks"] = routing.get("deferred_fallbacks") or []
+        ctx["deferred_fallback_resets"] = routing.get("deferred_fallback_resets") or {}
         ctx["active_candidate_idx"] = 0
         # Merge active cooldowns from readiness file so _pick_next_candidate skips cooling quota_groups
         bg = list(ctx.get("blocked_quota_groups") or [])
@@ -769,6 +818,7 @@ def _execute_cli_with_boundary(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
+    _refresh_deferred_candidates(ctx, now)
     idx, cand = _pick_next_candidate(ctx)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
@@ -1109,6 +1159,7 @@ def _execute_aci_repair_step(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
+    _refresh_deferred_candidates(ctx, now)
     idx, cand = _pick_next_candidate(ctx)
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]

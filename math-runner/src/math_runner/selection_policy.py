@@ -121,7 +121,14 @@ def review_candidates(catalog, task, blocked, disabled):
 def math_candidates(catalog, pin, blocked, disabled):
     if not isinstance(catalog, dict):
         raise ValueError("catalog must be an object")
+    if type(catalog.get("require_verified_math_profiles", False)) is not bool:
+        raise ValueError("require_verified_math_profiles must be a boolean")
     pool = local_pool(catalog, tools=MATH_TOOLS, blocked=blocked, disabled=disabled)
+    # Same single-owner rule as model_selector.core.eligible: when the
+    # catalog requires verified math profiles, only profiles stamped by
+    # a validated readiness snapshot (verified_by + verified_at) qualify.
+    if catalog.get("require_verified_math_profiles", False):
+        pool = [p for p in pool if p.get("verified_availability") is True]
     if pin:
         if any(type(p.get("capability_tier")) is not int or p["capability_tier"] < 0 for p in pool):
             raise ValueError("pin requires capability tiers")

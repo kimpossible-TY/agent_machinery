@@ -448,6 +448,36 @@ def _samefile(first: Path, second: Path) -> bool:
         return False
 
 
+def _volume_case_insensitive(path: Path) -> bool:
+    """Probe an existing ancestor with a case-varied name.
+
+    On a case-insensitive volume a differently-cased spelling of an
+    existing directory still resolves; on a case-sensitive volume it
+    does not.  Only the first existing ancestor is probed, so this
+    never creates files.
+    """
+    ancestor = path
+    while not ancestor.exists():
+        if ancestor.parent == ancestor:
+            return False
+        ancestor = ancestor.parent
+    varied = ancestor.parent / ancestor.name.swapcase()
+    if varied == ancestor:
+        return False
+    try:
+        return os.path.lexists(varied)
+    except OSError:
+        return False
+
+
+def _case_alias(first: Path, second: Path) -> bool:
+    """True when two (possibly not yet existing) paths alias solely by case
+    on a case-insensitive volume, e.g. ``Out.json`` vs ``out.json``."""
+    if str(first).casefold() != str(second).casefold():
+        return False
+    return _volume_case_insensitive(first) or _volume_case_insensitive(second)
+
+
 def paths_conflict(candidate, sources) -> bool:
     """True when candidate, its sidecars, or its lock alias any source family.
 
@@ -468,7 +498,8 @@ def paths_conflict(candidate, sources) -> bool:
             for item, item_resolved in candidates:
                 if (item_resolved == member_resolved
                         or _samefile(item_resolved, member_resolved)
-                        or _samefile(item, member)):
+                        or _samefile(item, member)
+                        or _case_alias(item_resolved, member_resolved)):
                     return True
     return False
 

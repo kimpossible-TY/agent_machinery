@@ -78,8 +78,21 @@ def requires_cloud(task):
 
 def eligible(task, catalog):
     cloud = requires_cloud(task)
+    # ``require_verified_math_profiles`` is enforced here (single owner):
+    # for math-intent tasks a profile is eligible only when the resolved
+    # snapshot stamped it with verified readiness evidence.  Static
+    # ``available`` in the raw catalog is not verification, and a
+    # missing/non-bool flag fails closed via validate_catalog callers /
+    # task_intent's bool rule rather than silently disabling the gate.
+    if type(catalog.get("require_verified_math_profiles", False)) is not bool:
+        raise InvalidInput("require_verified_math_profiles must be a boolean")
+    require_verified_math = (
+        catalog.get("require_verified_math_profiles", False)
+        and task_intent(task, catalog) == "math"
+    )
     return [p for p in catalog["profiles"]
             if (not cloud or p["environment"] == "cloud")
+            and (not require_verified_math or p.get("verified_availability") is True)
             and eligible_profile(p, environment=task.get("environment"), tools=task.get("required_tools", []),
                                  blocked=task.get("blocked_quota_groups", []))]
 

@@ -1,7 +1,6 @@
 {
   "version": "local-candidates-2026-12-15-v9",
   "infer_intent": true,
-  "require_verified_math_profiles": true,
   "readiness_note": "Registry IDs do not establish execution readiness. Verify each route separately in the local overlay. Eco is a rolling alias. OpenCode Sol on openai-api is fallback-only.",
   "routing_preferences": {
     "routine": [

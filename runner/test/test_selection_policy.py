@@ -17,10 +17,12 @@ with patch.object(sys, "path", [str(ROOT / "model-selector/src"), str(ROOT / "ma
 
 
 def profile(pid, **overrides):
+    # Fixtures carry verified-readiness evidence, matching the catalog
+    # flag ``require_verified_math_profiles`` exercised below.
     return dict({"id": pid, "executor": "codex", "model": "fixture", "effort": "high",
                  "environment": "local", "quota_group": pid, "tools": ["repository", "shell"],
                  "capability_tier": 3, "availability": "available", "priority": 1, "usage_rank": 1,
-                 "latency_rank": 1}, **overrides)
+                 "latency_rank": 1, "verified_availability": True}, **overrides)
 
 
 class SelectionPolicyTest(IsolatedRunnerTestCase):

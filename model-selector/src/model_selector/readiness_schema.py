@@ -209,6 +209,17 @@ def apply_readiness(resolved, readiness, current_now):
         p_until = pr.get("blocked_until") if pr is not None else None
         qg_entry = r_groups.get(profile["quota_group"])
         qg_until = qg_entry.get("blocked_until") if qg_entry is not None else None
+        # Verified-availability evidence for catalogs that set
+        # ``require_verified_math_profiles``: a profile counts as verified
+        # only when this snapshot carries an explicit operator/live-probe
+        # promotion (``verified_by`` + ``verified_at``) to ``available``.
+        # Static catalog availability alone is never verification.
+        profile["verified_availability"] = bool(
+            pr is not None
+            and pr.get("availability") == "available"
+            and pr.get("verified_by") in VALID_VERIFIERS
+            and type(pr.get("verified_at")) is int
+        )
         if (type(p_until) is int and p_until > current_now) or (type(qg_until) is int and qg_until > current_now):
             eff = "unavailable"
         profile["availability"] = eff

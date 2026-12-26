@@ -156,14 +156,18 @@ path before activating a profile. Offline fixtures use separate catalogs.
 These flags are the shared contract between the standalone runners and this CLI; keep
 this section in sync when their meaning changes.
 
-- `math-readiness [--catalog CATALOG --output PATH] --now EPOCH [--readiness PATH]`:
+- `math-readiness [--catalog CATALOG --output PATH] [--effective-output PATH] --now EPOCH [--readiness PATH]`:
   resolves active profile/quota timers and `disabled` (profiles whose readiness
   availability is `unavailable`) from one validated readiness snapshot and prints
-  JSON. `--catalog` and `--output` must be supplied together; when given, `--output`
-  receives the catalog resolved at the latest active timer (the first moment every
-  temporary cooldown has expired). `--now` must be a nonnegative integer. The
-  `disabled` list contains every profile whose readiness availability is
-  `unavailable` in that snapshot, as-is.
+  JSON. `--output` requires `--catalog`; when given, `--output` receives the
+  catalog resolved at the latest active timer (the first moment every temporary
+  cooldown has expired) and `--effective-output` receives the catalog effective
+  at `--now`, both derived from that same snapshot so timers and availability
+  cannot disagree. `--now` must be a nonnegative integer. The `disabled` list
+  contains every profile whose readiness availability is `unavailable` in that
+  snapshot, as-is. `require_verified_math_profiles: true` additionally limits
+  math-intent eligibility to profiles whose readiness snapshot carries verified
+  evidence (`verified_by` operator/live_probe plus `verified_at`).
 - `resolve-catalog --planning-output PATH`: in addition to `--output` (the catalog
   effective at `--now`), writes a separate feasibility snapshot resolved at the
   latest active cooldown deadline. Planning sees which routes would be eligible

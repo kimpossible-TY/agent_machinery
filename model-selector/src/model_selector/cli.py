@@ -517,6 +517,9 @@ def main(argv=None):
     snapshot.add_argument("--now", required=True, type=int)
     snapshot.add_argument("--catalog", help="Catalog to resolve (requires --output)")
     snapshot.add_argument("--output", help="Resolved snapshot path (requires --catalog)")
+    snapshot.add_argument("--effective-output",
+                          help="Also write the catalog effective at --now from the same snapshot "
+                               "(requires --catalog; must not alias --output)")
 
     verify = sub.add_parser("verifier-candidates", help="Select available verifiers within allowed tiers")
     verify.add_argument("--role", required=True)
@@ -578,8 +581,12 @@ def main(argv=None):
     upd.add_argument("--now", type=int, help="Optional Unix epoch timestamp")
 
     args = parser.parse_args(argv)
-    if args.command == "math-readiness" and bool(args.catalog) != bool(args.output):
+    if args.command == "math-readiness" and args.output and not args.catalog:
         snapshot.error("--catalog and --output must be supplied together")
+    if args.command == "math-readiness" and args.effective_output and not args.catalog:
+        snapshot.error("--effective-output requires --catalog")
+    if args.command == "math-readiness" and args.catalog and not args.output and not args.effective_output:
+        snapshot.error("--catalog requires --output or --effective-output")
     try:
         if args.command == "review-queue":
             result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
@@ -587,7 +594,12 @@ def main(argv=None):
             return 0
         if args.command == "math-readiness":
             _require_nonneg_int(args.now, "now")
-            _check_resolved_output(args.output, args.catalog, args.readiness)
+            _check_resolved_output(args.output, args.catalog, args.readiness, args.effective_output)
+            _check_resolved_output(args.effective_output, args.catalog, args.readiness, args.output)
+            # One validated readiness snapshot drives timers, disabled
+            # list, the effective catalog and the recovered catalog, so
+            # a cooldown expiring mid-run cannot make the timer view and
+            # the availability view disagree.
             state = (load_readiness(Path(args.readiness)) if args.readiness else
                      {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
             timers = {section: {key: row["blocked_until"] for key, row in state[section].items()
@@ -595,9 +607,13 @@ def main(argv=None):
                       for section in ("profiles", "quota_groups")}
             if args.catalog:
                 raw = load(args.catalog)
+                validate_catalog(raw)
                 after = max([args.now, *timers["profiles"].values(), *timers["quota_groups"].values()])
-                recovered = resolve_catalog(raw, state, now=after)
-                write_json_atomic(Path(args.output), recovered)
+                if args.effective_output:
+                    write_json_atomic(Path(args.effective_output), resolve_catalog(raw, state, now=args.now))
+                if args.output:
+                    recovered = resolve_catalog(raw, state, now=after)
+                    write_json_atomic(Path(args.output), recovered)
             timers["disabled"] = [pid for pid, row in state["profiles"].items()
                                   if row.get("availability") == "unavailable"]
             print(json.dumps(timers))

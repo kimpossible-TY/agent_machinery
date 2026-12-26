@@ -1133,6 +1133,20 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             )
         candidates = [sel_out["selection"], *sel_out.get("fallbacks", [])]
         ctx["assessment"] = sel_out.get("assessment", {})
+        # Preserve the selector's dispatch order and cooling peers: the
+        # execution recheck must be able to promote a recovered regular
+        # candidate over a paid fallback instead of re-deriving order.
+        order = sel_out.get("candidate_order") if isinstance(sel_out.get("candidate_order"), list) else []
+        order = [pid for pid in order if isinstance(pid, str)]
+        if order:
+            by_id = {c["id"]: c for c in candidates}
+            ranked = [by_id[pid] for pid in order if pid in by_id]
+            candidates = ranked + [c for c in candidates if c["id"] not in {r["id"] for r in ranked}]
+            ctx["candidate_order"] = order
+        deferred = sel_out.get("deferred_fallbacks") if isinstance(sel_out.get("deferred_fallbacks"), list) else []
+        ctx["deferred_fallbacks"] = [c for c in deferred if isinstance(c, dict)]
+        resets = sel_out.get("quota_resets") if isinstance(sel_out.get("quota_resets"), list) else []
+        ctx["quota_resets"] = [r for r in resets if type(r) is int]
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
         return store.commit_step(
@@ -1500,15 +1514,40 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if isinstance(orig_tier, int)
             else fix_tier_override
         )
-    packet_path.write_text(json.dumps({"task": dispatch_task, "candidates": ctx["candidates"],
-                                       "assessment": dispatch_assessment}), encoding="utf-8")
+    deferred = [c for c in (ctx.get("deferred_fallbacks") or []) if isinstance(c, dict)]
+    packet_candidates = list(ctx["candidates"]) + [c for c in deferred
+                                                   if c.get("id") not in {x.get("id") for x in ctx["candidates"]}]
+    packet_path.write_text(json.dumps({
+        "task": dispatch_task,
+        "candidates": packet_candidates,
+        "assessment": dispatch_assessment,
+        # Approved fallbacks (incl. deferred/peers) must survive the
+        # recheck even when a pinned primary is unavailable.
+        "assigned_fallback_ids": [c["id"] for c in packet_candidates],
+        "assigned_workers": packet_candidates,
+        "disabled_profiles": list(ctx.get("disabled_profiles") or []),
+        "include_quota_resets": True,
+    }), encoding="utf-8")
     rc, current, _ = integrations.check_candidates(
         config, packet_path, ctx["catalog_path"], ctx.get("readiness_path"), now)
     if rc or not isinstance(current, dict) or not isinstance(current.get("candidates"), list):
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="candidate_recheck_failed",
                                  context=ctx, now=now)
-    # These worker adapters launch local processes. Cloud jobs need a cloud executor.
-    eligible_ids = {p["id"] for p in current["candidates"] if p["environment"] == "local"}
+    # Preserve the recheck's order (not a set): a recovered regular
+    # candidate rechecked first must win over a previously primary paid
+    # route.  Already-consumed prefix candidates stay consumed.
+    rechecked = [p for p in current["candidates"] if isinstance(p, dict) and p.get("environment") == "local"]
+    if isinstance(current.get("quota_resets"), list):
+        ctx["quota_resets"] = [r for r in current["quota_resets"] if type(r) is int]
+    consumed = list(ctx["candidates"][: int(ctx.get("active_candidate_idx") or 0)])
+    consumed_ids = {c.get("id") for c in consumed}
+    rechecked = [p for p in rechecked if p.get("id") not in consumed_ids]
+    reordered = rechecked + [c for c in packet_candidates
+                             if c.get("id") not in {p.get("id") for p in rechecked} and c.get("id") not in consumed_ids]
+    ctx["candidates"] = consumed + reordered
+    ctx["active_candidate_idx"] = len(consumed)
+    ctx["candidate_order"] = [p["id"] for p in rechecked]
+    eligible_ids = {p["id"] for p in rechecked}
     idx, cand = _pick_next_candidate(ctx, eligible_ids)
     if cand is None:
         resets = [r for r in ctx.get("quota_resets", []) if type(r) is int and r > now]
@@ -1861,7 +1900,16 @@ def _pick_verifier_candidate(ctx: dict, spec: dict) -> dict | None:
     disabled_profiles = set(ctx.get("disabled_profiles", []))
     if "selection" in spec:
         response = ctx.get("verifier_selections", {}).get(spec["role"], {})
-        for cand in response.get("candidates", []):
+        by_id = {c["id"]: c for c in response.get("candidates", []) if isinstance(c, dict)}
+        # Substep specialists (finders, lenses, synth) have their own
+        # selector ordering; honour it instead of reusing the plain list.
+        substep_ids = (response.get("substeps") or {}).get(spec.get("substep") or "")
+        ordered = [by_id[pid] for pid in substep_ids if pid in by_id] if isinstance(substep_ids, list) else []
+        if spec.get("substep") and isinstance(substep_ids, list):
+            pool = ordered
+        else:
+            pool = list(response.get("candidates", []))
+        for cand in pool:
             if cand["id"] not in disabled_profiles and cand["quota_group"] not in blocked_groups:
                 return cand
         return None
@@ -2361,6 +2409,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
+            if isinstance(response.get("substeps"), dict):
+                substeps_map = dict(ctx.get("verifier_substeps") or {})
+                role_sub = dict(substeps_map.get(spec["role"]) or {})
+                role_sub.update(response["substeps"])
+                substeps_map[spec["role"]] = role_sub
+                ctx["verifier_substeps"] = substeps_map
 
     parallel_specs = [
         s for s in pending
