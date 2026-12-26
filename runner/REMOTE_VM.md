@@ -31,7 +31,7 @@ inputs live under `~/.cache/omb-staged` for resumption.
 `pull-mirror` copies a private SQLite backup and GUI evidence to
 `~/.local/state/omb-vm/mirror` without starting a stopped VM. Protect this
 directory like the original state. The mirror is bound to its GCP project, zone,
-and instance. After switching targets, automatic dispatch uses the new mirror
+instance, SSH user, and remote state dir (`remote_machinery_root`). After switching targets, automatic dispatch uses the new mirror
 once a snapshot has been pulled successfully. Imports are limited to 2 GiB
 of compressed input, 2 GiB of file contents, and 100,000 archive entries.
 An automatically routed `status` request reads the same immutable SQLite snapshot used

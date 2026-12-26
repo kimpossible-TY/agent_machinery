@@ -2094,31 +2094,8 @@ def _run_plan_commands(config, run, ctx, commands, log_prefix, *, base_sha=None,
 
 
 def _policy_snapshot(repo: str, head: str) -> str | None:
-    """Bind preflight evidence to tracked changes and untracked input bytes."""
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "--no-optional-locks", "-C", repo, *args],
-            env=repo_profile.clean_git_env(), timeout=30,
-        )
-
-    try:
-        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
-            return None
-        digest = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"))
-        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
-            if not raw_path:
-                continue
-            path = Path(repo) / os.fsdecode(raw_path)
-            if path.is_symlink():
-                content = os.fsencode(os.readlink(path))
-            elif path.is_file():
-                content = integrations.sha256_file(path).encode("ascii")
-            else:
-                return None
-            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
-        return digest.hexdigest()
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """Single policy-snapshot owner: delegate to integrations.policy_snapshot."""
+    return integrations.policy_snapshot(repo, head)
 
 
 def _run_invariant_commands(config, run, profile, matched_invariants, base_sha, log_prefix, *, env_overrides=None):
@@ -3339,8 +3316,10 @@ HANDLERS = {
 
 
 def _vm_state_dir(config):
-    # Same installation path as the root-owned vm-idle-autostop service.
-    # HOME and --state-dir can both be private to an individual publisher.
+    # Gate strictly on VM autostop configuration so ordinary Linux hosts and
+    # explicit --state-dir isolation never leak locks outside the chosen
+    # state dir, and alternate/test checkouts never shadow the installed
+    # service's state dir.
     if not Path("/proc/sys/kernel/random/boot_id").is_file():
         return None
     root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
@@ -3348,12 +3327,17 @@ def _vm_state_dir(config):
         if not Path(root).is_absolute() or ".." in Path(root).parts:
             raise RunnerError("invalid_vm_machinery_root")
         return Path(root) / "runner/state"
-    if Path("/usr/local/sbin/omb-idle-autostop").is_file():
-        return config.runner_root / "state"
-    user = pwd.getpwuid(os.getuid()).pw_name
-    runner = Path("/home") / user / "Developer/agent_machinery/runner"
-    if runner.is_dir():
-        return runner / "state"
+    autostop = Path("/usr/local/sbin/omb-idle-autostop")
+    if autostop.is_file() and not autostop.is_symlink():
+        # Installed service watches <home>/Developer/agent_machinery/runner/state
+        # (see setup-agent-vm.sh default machinery_root), not this checkout.
+        try:
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            return None
+        if not pw_dir:
+            return None
+        return Path(pw_dir) / "Developer/agent_machinery/runner/state"
     return None
 
 
@@ -3367,12 +3351,20 @@ def _run_admission(config: RunnerConfig):
         yield
 
 
-@contextmanager
-def _admission_lock(state_dir):
-    locks = state_dir / "locks"
+def _ensure_locks_dir(state_dir) -> Path:
+    """Single symlink-safe locks-dir helper (check before mkdir)."""
+    locks = Path(state_dir) / "locks"
+    if locks.is_symlink():
+        raise OSError(f"refusing symlink locks directory: {locks}")
     locks.mkdir(parents=True, exist_ok=True, mode=0o700)
     if locks.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks}")
+    return locks
+
+
+@contextmanager
+def _admission_lock(state_dir):
+    locks = _ensure_locks_dir(state_dir)
     fd = os.open(locks / "admission.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
@@ -3399,10 +3391,7 @@ def _acquire_run_slot_lock(config: RunnerConfig):
     slots = config.max_concurrent_runs
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
-    locks_dir = config.state_dir / "locks"
-    if locks_dir.is_symlink():
-        raise OSError(f"refusing symlink locks directory: {locks_dir}")
-    locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    locks_dir = _ensure_locks_dir(config.state_dir)
 
     if slots == 1:
         lock_fd = _open_run_slot_lock(locks_dir, 0)

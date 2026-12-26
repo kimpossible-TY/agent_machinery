@@ -7,6 +7,13 @@ Powers off the VM ONLY when ALL of the following hold:
 3. No non-terminal active run (INIT..FIX_LOOP) was updated within idle_minutes.
 4. No PAUSED_QUOTA run has resume_after within the next 60 minutes.
 5. No interactive PTY (/dev/pts/*) was modified within idle_minutes.
+
+Privilege model: the systemd unit runs as root only so it can call
+/sbin/poweroff. Effective privileges are dropped to --user (via seteuid,
+keeping saved-uid 0) BEFORE any access to the user-owned state dir, locks,
+or runner.sqlite3, and regained only for the poweroff call. Opening the
+WAL-mode DB as root would create root-owned -shm/-wal sidecars that
+permanently break non-root runner access, so root never touches them.
 """
 from __future__ import annotations
 
@@ -18,7 +25,6 @@ import pwd
 import sqlite3
 import stat
 import subprocess
-import sys
 import time
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
@@ -31,13 +37,50 @@ def _uptime_sec() -> float:
         return 0.0
 
 
-def _any_run_slot_locked(locks_dir: Path) -> bool:
-    if not locks_dir.is_dir():
+def _drop_privileges(pw) -> bool:
+    """Drop euid to the service user (root kept as saved-uid). Returns True if dropped."""
+    if os.geteuid() != 0:
         return False
-    for p in locks_dir.glob("run-slot-*.lock"):
+    try:
+        os.initgroups(pw.pw_name, pw.pw_gid)
+    except (PermissionError, OSError, KeyError):
+        os.setgroups([pw.pw_gid])
+    os.setgid(pw.pw_gid)
+    os.seteuid(pw.pw_uid)
+    return True
+
+
+def _restore_root() -> None:
+    if os.getuid() == 0:
+        os.seteuid(0)
+
+
+def _is_owned_regular(path: Path, uid: int) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == uid
+        and info.st_nlink == 1
+        and not path.is_symlink()
+    )
+
+
+def _any_run_slot_locked(locks_dir: Path, uid: int | None = None) -> bool:
+    # Fail safe (treat as locked / do not power off) on any anomaly.
+    if locks_dir.is_symlink() or not locks_dir.is_dir():
+        return locks_dir.exists() or locks_dir.is_symlink()
+    for p in sorted(locks_dir.glob("run-slot-*.lock")):
+        if uid is not None and not _is_owned_regular(p, uid):
+            return True
         if p.is_symlink() or not p.is_file():
-            continue
-        fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            return True
+        try:
+            fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return True
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -49,14 +92,19 @@ def _any_run_slot_locked(locks_dir: Path) -> bool:
     return False
 
 
-def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int) -> bool:
-    if not db_path.is_file() or db_path.is_symlink():
+def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int, uid: int | None = None) -> bool:
+    if db_path.is_symlink() or not db_path.is_file():
+        return True
+    if uid is not None and not _is_owned_regular(db_path, uid):
         return True
     try:
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        # absolute() (not resolve()): no symlink-resolution TOCTOU walk.
+        conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=2.0)
         try:
+            placeholders = ",".join("?" for _ in TERMINAL_STATES)
             rows = conn.execute(
-                "SELECT state, updated_at, resume_after FROM runs WHERE state NOT IN ('DONE','BLOCKED','FAILED','CANCELLED')"
+                f"SELECT state, updated_at, resume_after FROM runs WHERE state NOT IN ({placeholders})",
+                tuple(sorted(TERMINAL_STATES)),
             ).fetchall()
         finally:
             conn.close()
@@ -97,40 +145,69 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
+    try:
+        pw = pwd.getpwnam(args.user)
+    except KeyError:
+        return 2
     idle_sec = max(args.idle_minutes, 10) * 60
     now = int(time.time())
     state_dir = args.state_dir or Path(f"/home/{args.user}/Developer/agent_machinery/runner/state")
+    if not state_dir.is_absolute():
+        return 2
 
-    if _uptime_sec() < idle_sec:
-        return 0
-    locks = state_dir / "locks"
+    # Drop privileges BEFORE touching state_dir/locks/DB as the service user.
+    dropped = _drop_privileges(pw)
     try:
-        fd = os.open(locks / "admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return 0
-    with os.fdopen(fd, "r+b") as admission:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam(args.user).pw_uid or info.st_nlink != 1:
+        if _uptime_sec() < idle_sec:
+            return 0
+        locks = state_dir / "locks"
+        if locks.is_symlink() or state_dir.is_symlink():
             return 0
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            fd = os.open(locks / "admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
             return 0
-        if (_any_run_slot_locked(locks) or _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec)
-                or _recent_pty_activity(float(now), idle_sec)):
-            return 0
-        if args.dry_run:
-            print(f"[omb-idle-autostop] DRY-RUN would poweroff at {now}")
-            return 0
-        # poweroff queues shutdown; fence new runs until the next boot.
-        admission.write(Path("/proc/sys/kernel/random/boot_id").read_bytes())
-        admission.truncate()
-        admission.flush()
-        try:
-            subprocess.run(["/sbin/poweroff"], check=True)
-        except (OSError, subprocess.SubprocessError):
-            admission.truncate(0)
-            raise
+        with os.fdopen(fd, "r+b") as admission:
+            if not _is_owned_regular(locks / "admission.lock", pw.pw_uid):
+                return 0
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return 0
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            if (_any_run_slot_locked(locks, pw.pw_uid)
+                    or _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec, pw.pw_uid)
+                    or _recent_pty_activity(float(now), idle_sec)):
+                return 0
+            if args.dry_run:
+                print(f"[omb-idle-autostop] DRY-RUN would poweroff at {now}")
+                return 0
+            # poweroff queues shutdown; fence new runs until the next boot.
+            admission.write(Path("/proc/sys/kernel/random/boot_id").read_bytes())
+            admission.truncate()
+            admission.flush()
+            os.fsync(fd)
+            try:
+                if dropped:
+                    _restore_root()
+                try:
+                    subprocess.run(["/sbin/poweroff"], check=True)
+                finally:
+                    if dropped:
+                        _drop_privileges(pw)
+            except (OSError, subprocess.SubprocessError):
+                admission.truncate(0)
+                admission.flush()
+                raise
+    finally:
+        if dropped and os.geteuid() == 0 and os.getuid() == 0:
+            # Never exit still-rooted after a dropped/restore cycle error.
+            try:
+                _drop_privileges(pw)
+            except OSError:
+                pass
     return 0
 
 

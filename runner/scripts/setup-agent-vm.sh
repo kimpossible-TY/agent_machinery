@@ -2,7 +2,10 @@
 # Idempotent bootstrap for dedicated Seoul 32 GB omb-runner GCP VM (`agent-runner-icn`).
 # NOTE: Zero `rm` commands — uses `find ... -delete` only.
 set -euo pipefail
-umask 077
+# Default umask 022 so sudo installs/system files stay world-readable under
+# Ubuntu's default sudoers (no umask_override). mktemp dirs are 0700 and
+# private config below re-tightens with a subshell umask 077 where needed.
+umask 022
 scratch="$(mktemp -d)"
 trap 'find "$scratch" -depth -delete' EXIT
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -130,7 +133,7 @@ if ! grep -q 'HOME/.local/bin' "$HOME/.bashrc" 2>/dev/null; then
   echo 'export PATH="$HOME/.local/bin:/usr/local/bin:/snap/bin:$PATH"' >> "$HOME/.bashrc"
 fi
 if [ ! -e "$HOME/.config/omb-runner/host.env" ]; then
-cat <<'EOF' > "$HOME/.config/omb-runner/host.env"
+( umask 077; cat <<'EOF' > "$HOME/.config/omb-runner/host.env"
 # Selective 32 GB Linux VM profile for omb-runner (keeps 8 GB macOS defaults intact in code)
 OMB_MAX_CONCURRENT_RUNS=3
 OMB_MAX_PARALLEL_VERIFIERS=4
@@ -139,6 +142,7 @@ OMB_SUBPROCESS_NICE=0
 OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE=1
 OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB=3072
 EOF
+)
 chmod 600 "$HOME/.config/omb-runner/host.env"
 fi
 

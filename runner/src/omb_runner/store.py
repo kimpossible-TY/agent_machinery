@@ -260,6 +260,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
 
 def connect_snapshot(db_path: Path) -> sqlite3.Connection:
     """Open an exported, atomically replaced snapshot without a journal or sidecars."""
+    if db_path.is_symlink():
+        raise StoreError("refusing symlink database path")
     conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
     conn.row_factory = sqlite3.Row
     return conn

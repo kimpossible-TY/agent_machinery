@@ -213,7 +213,30 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
         with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
             self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
             del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
-            self.assertEqual(state_machine._vm_state_dir(cfg), cfg.runner_root / "state")
+            # Installed autostop watches the home-default machinery state,
+            # never an alternate/test checkout's runner/state.
+            import pwd as _pwd
+            expected = Path(_pwd.getpwuid(os.getuid()).pw_dir) / "Developer/agent_machinery/runner/state"
+            self.assertEqual(state_machine._vm_state_dir(cfg), expected)
+
+    def test_vm_state_dir_gated_and_unmapped_uid_safe(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        boot_only = lambda self: str(self).endswith("boot_id")  # noqa: E731
+        with patch.object(Path, "is_file", boot_only), patch.dict(os.environ, {}, clear=True):
+            # Ordinary Linux host (no autostop installed, no env): no escape.
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+        with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine.pwd, "getpwuid", side_effect=KeyError("unmapped")):
+            self.assertIsNone(state_machine._vm_state_dir(cfg))
+
+    def test_ensure_locks_dir_refuses_symlink_without_creating_inside(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "locks").symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            state_machine._ensure_locks_dir(self.state_dir)
+        self.assertFalse((target / "admission.lock").exists())
 
     def test_publisher_and_custom_state_share_vm_shutdown_fence(self):
         vm = self.state_dir / "vm"

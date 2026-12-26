@@ -1,14 +1,33 @@
-#!/usr/bin/env bash
-set -euo pipefail
-PY_BIN="${OMB_PYTHON_BIN:-}"
-if [ -z "${PY_BIN}" ]; then
-  if [ -x /opt/homebrew/bin/python3 ]; then
-    PY_BIN=/opt/homebrew/bin/python3
-  else
-    PY_BIN="$(command -v python3)"
-  fi
-fi
-SCRIPT_PATH="$("${PY_BIN}" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
-RUNNER_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
-export PYTHONPATH="${RUNNER_ROOT}/src:${PYTHONPATH:-}"
-exec "${PY_BIN}" -B -m omb_runner.remote_vm "$@"
+#!/usr/bin/env python3
+"""Entrypoint for omb-vm (isolated: CWD is never placed on sys.path)."""
+import os
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+
+# Honor OMB_PYTHON_BIN by re-execing under that interpreter in isolated mode
+# (-I implies -P/-s/-E: no CWD/script-dir pollution, PYTHONPATH ignored).
+_py_bin = os.environ.get("OMB_PYTHON_BIN") or ""
+if _py_bin and Path(_py_bin) != Path(sys.executable) and os.access(_py_bin, os.X_OK):
+    os.execv(_py_bin, [_py_bin, "-I", "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+# Never leak a CWD-poisoned PYTHONPATH (empty segment counts as CWD) to
+# this process's children (omb-runner exec, SSH, repo scripts).
+_cwd = str(Path.cwd())
+_parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+          if p and p not in (".", _cwd)]
+if _parts:
+    os.environ["PYTHONPATH"] = os.pathsep.join(_parts)
+else:
+    os.environ.pop("PYTHONPATH", None)
+
+from omb_runner.remote_vm import main
+
+if __name__ == "__main__":
+    sys.exit(main())

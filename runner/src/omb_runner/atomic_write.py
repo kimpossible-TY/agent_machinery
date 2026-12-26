@@ -1,12 +1,8 @@
-"""Atomic state writes and SQLite sidecar paths for Runner snapshots."""
+"""Atomic, private (0600, fsynced) JSON/bytes writes for Runner state files."""
 import json
 import os
 from pathlib import Path
 import tempfile
-
-
-class InvalidInput(ValueError):
-    pass
 
 
 def json_text(value, *, indent=None) -> str:
@@ -31,7 +27,7 @@ def write_json_atomic(path: Path, payload: dict) -> None:
 
 def write_bytes_atomic(path: Path, encoded: bytes) -> None:
     if path.is_symlink():
-        raise InvalidInput("refusing_symlink_target")
+        raise ValueError("refusing_symlink_target")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
@@ -47,12 +43,3 @@ def write_bytes_atomic(path: Path, encoded: bytes) -> None:
         except OSError:
             pass
         raise
-
-
-SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
-
-
-def sqlite_family(path):
-    """A path plus its SQLite WAL/SHM/journal sidecars (no lock sibling)."""
-    path = Path(path)
-    return [path, *(Path(str(path) + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES)]

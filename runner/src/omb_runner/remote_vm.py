@@ -26,7 +26,7 @@ from typing import Any
 
 from . import integrations, repo_profile, store
 from .archive import extract_gzip_tar, receive_archive
-from .catalog_schema import write_json_atomic
+from .atomic_write import write_json_atomic
 
 DEFAULT_PROJECT = ""
 DEFAULT_ZONE = "asia-northeast3-b"
@@ -68,7 +68,6 @@ _LOCAL_ONLY_COMMANDS = frozenset({
     "check",
     "recover",
     "egm-search",
-    "evolve",
 })
 
 _RUN_ID_COMMANDS = frozenset({"status", "watch", "approve", "resume", "cancel", "revoke-spec-successors"})
@@ -160,6 +159,12 @@ def _write_instance_cache(payload: dict[str, Any], cache_path: Path = LOCAL_INST
     write_json_atomic(cache_path, payload)
 
 
+def _cache_payload(cfg: RemoteVmConfig, status: str, nat_ip: str = "", **extra: Any) -> dict[str, Any]:
+    """Single cache-payload owner: always binds the full VM target."""
+    return {"target": cfg.target, "status": status, "nat_ip": nat_ip,
+            "checked_at": int(time.time()), **extra}
+
+
 def _describe_instance(cfg: RemoteVmConfig, *, timeout: float = 8.0) -> dict[str, Any]:
     cfg.require_target()
     cmd = [
@@ -188,14 +193,11 @@ def _describe_instance(cfg: RemoteVmConfig, *, timeout: float = 8.0) -> dict[str
     access = nic0.get("accessConfigs") or [{}]
     nat_ip = (access[0].get("natIP") if isinstance(access, list) and access and isinstance(access[0], dict) else "") or ""
     internal_ip = nic0.get("networkIP") or ""
-    info = {
-        "target": cfg.target,
-        "status": str(raw.get("status") or "UNKNOWN"),
-        "nat_ip": str(nat_ip),
-        "internal_ip": str(internal_ip),
-        "machine_type": Path(str(raw.get("machineType") or "")).name,
-        "checked_at": now,
-    }
+    info = _cache_payload(
+        cfg, str(raw.get("status") or "UNKNOWN"), str(nat_ip),
+        internal_ip=str(internal_ip),
+        machine_type=Path(str(raw.get("machineType") or "")).name,
+    )
     _write_instance_cache(info)
     return info
 
@@ -256,33 +258,44 @@ def _ssh_exec(
 
 
 def ensure_vm_running(cfg: RemoteVmConfig, *, wait_sec: int = 90) -> str:
-    info = _describe_instance(cfg)
-    if info.get("status") == "UNKNOWN":
-        raise RuntimeError("cannot determine VM state")
-    if info.get("status") in {"TERMINATED", "SUSPENDED"}:
-        print(f"[omb-vm] Starting {cfg.instance} ({cfg.zone})...", file=sys.stderr, flush=True)
-        subprocess.run(
-            [
-                "gcloud",
-                "compute",
-                "instances",
-                "resume" if info["status"] == "SUSPENDED" else "start",
-                cfg.instance,
-                f"--project={cfg.project}",
-                f"--zone={cfg.zone}",
-                "--quiet",
-            ],
-            check=True,
-        )
     deadline = time.monotonic() + wait_sec
-    ip = info.get("nat_ip") or ""
-    while time.monotonic() < deadline:
+    ip = ""
+    last_status = ""
+    acted_status = ""
+    while True:
         info = _describe_instance(cfg)
+        status = str(info.get("status") or "UNKNOWN")
+        if status == "UNKNOWN":
+            raise RuntimeError("cannot determine VM state")
         ip = info.get("nat_ip") or ""
-        if info.get("status") == "RUNNING" and ip:
+        if status != last_status:
+            acted_status = ""
+            last_status = status
+        if status == "RUNNING" and ip:
             probe = _ssh_exec(cfg, ip, "true", timeout=8, connect_timeout=5)
             if probe.returncode == 0:
                 return ip
+        elif status in {"TERMINATED", "SUSPENDED"} and acted_status != status:
+            # Also handles a VM that finishes STOPPING/SUSPENDING mid-wait:
+            # it transitions to TERMINATED inside the loop and is started here.
+            acted_status = status
+            print(f"[omb-vm] Starting {cfg.instance} ({cfg.zone})...", file=sys.stderr, flush=True)
+            subprocess.run(
+                [
+                    "gcloud",
+                    "compute",
+                    "instances",
+                    "resume" if status == "SUSPENDED" else "start",
+                    cfg.instance,
+                    f"--project={cfg.project}",
+                    f"--zone={cfg.zone}",
+                    "--quiet",
+                ],
+                check=True,
+            )
+        # STOPPING/SUSPENDING/PROVISIONING etc.: wait for the transition.
+        if time.monotonic() >= deadline:
+            break
         time.sleep(3)
     raise RuntimeError(f"Timed out waiting for SSH on {cfg.instance} ({ip})")
 
@@ -309,19 +322,38 @@ def _receive_mirror(cfg, ip, command, stream):
     receive_archive(argv, stream, timeout=10)
 
 
-def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int = 15) -> int:
-    """Non-waking atomic pull of VM runner.sqlite3, reports_index.json, readiness, and merge-gui."""
+def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int = 15,
+                blocking: bool | None = None) -> int:
+    """Non-waking atomic pull of VM runner.sqlite3, reports_index.json, readiness, and merge-gui.
+
+    Lock waiting is decoupled from ``quiet`` output: ``blocking=True`` waits
+    (bounded) for the pull lock even when quiet, so a final post-run refresh
+    does not silently no-op behind the background mirror loop. When
+    ``blocking`` is None it defaults to ``not quiet`` for compatibility.
+    """
     cfg.require_target()
     _ensure_private_dir(LOCAL_STATE_ROOT)
     _ensure_private_dir(LOCAL_MIRROR_DIR)
 
+    if blocking is None:
+        blocking = not quiet
     lock_fd = os.open(LOCAL_PULL_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if quiet else 0)
-        try:
-            fcntl.flock(lock_fd, flags)
-        except BlockingIOError:
-            return 0
+        if blocking:
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for mirror pull lock")
+                    time.sleep(0.1)
+        else:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
 
         now = int(time.time())
         cached = _read_instance_cache()
@@ -395,7 +427,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
                 if exc.returncode == 42:
                     return 0
                 if exc.returncode == 255:
-                    _write_instance_cache({"status": "UNKNOWN", "nat_ip": "", "checked_at": 0})
+                    _write_instance_cache(_cache_payload(cfg, "UNKNOWN", "", checked_at=0))
                 if not quiet:
                     detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
                     print(f"[omb-vm] pull-mirror failed (rc={exc.returncode}): {detail}", file=sys.stderr)
@@ -428,9 +460,7 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
                     shutil.rmtree(old_mg, ignore_errors=True)
             meta = {"synced_at": int(time.time()), "snapshot_ns": time.time_ns(),
                     "target": cfg.target, "instance": cfg.instance, "nat_ip": ip}
-            meta_tmp = staging / "mirror_meta.json"
-            meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            os.replace(meta_tmp, meta_path)
+            write_json_atomic(meta_path, meta)
         return 0
     finally:
         try:
@@ -511,10 +541,22 @@ def _plan_requires_macos(plan_path: str | None, task_id: str | None) -> bool:
             continue
         paths = list(task.get("write_paths") or []) + list(task.get("verification") or [])
         for entry in paths:
-            s = str(entry)
-            if "apps/macos" in s or "swiftc" in s or "flow:test" in s or "flow-app.py" in s:
+            if _looks_macos_specific(str(entry)):
                 return True
     return False
+
+
+def _looks_macos_specific(text: str) -> bool:
+    """Single macOS-only heuristic shared by plan and --test-cmd routing."""
+    return "apps/macos" in text or "swiftc" in text or "flow:test" in text
+
+
+_ORIGIN_RE = re.compile(r"(?:https://|ssh://git@|git@)[A-Za-z0-9.-]+[/:][A-Za-z0-9._/-]+")
+
+
+def _valid_git_origin(origin: str | None) -> bool:
+    """Strict credential-free HTTPS/Git-SSH origin (single owner)."""
+    return bool(origin) and re.fullmatch(_ORIGIN_RE, origin.strip()) is not None
 
 
 def _repo_has_git_remote(repo_path: str | None) -> bool:
@@ -523,14 +565,18 @@ def _repo_has_git_remote(repo_path: str | None) -> bool:
     p = Path(repo_path).expanduser()
     if not p.is_dir():
         return False
-    proc = subprocess.run(
-        ["git", "-C", str(p), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    return proc.returncode == 0 and bool(proc.stdout.strip())
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(p), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=repo_profile.clean_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and _valid_git_origin(proc.stdout.strip())
 
 
 def decide_dispatch(
@@ -593,18 +639,14 @@ def decide_dispatch(
                     return "vm", cleaned
         return "local", cleaned
 
-    if subcmd in ("start", "review", "deliver"):
-        if subcmd == "deliver":
-            origin_override = _extract_opt_value(cleaned, "--origin-url") or ""
-            if origin_override and not origin_override.startswith(("http://", "https://", "git@", "ssh://")):
-                return "local", cleaned
+    if subcmd in ("start", "review"):
         if "--verify-gui-live" in cleaned:
             return "local", cleaned
         artifact = _extract_opt_value(cleaned, "--gui-artifact-path") or ""
         if artifact.endswith(".app") or artifact.startswith(("/Applications", str(Path.home() / "Applications"))):
             return "local", cleaned
         for tc in _extract_all_opt_values(cleaned, "--test-cmd"):
-            if "swiftc" in tc or "flow:test" in tc:
+            if _looks_macos_specific(tc):
                 return "local", cleaned
         if _plan_requires_macos(_extract_opt_value(cleaned, "--plan"), _extract_opt_value(cleaned, "--task-id")):
             return "local", cleaned
@@ -653,7 +695,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
         raise ValueError("sync requires the repository root")
     origin = git("remote", "get-url", "origin").decode().strip()
-    if not re.fullmatch(r"(?:https://|ssh://git@|git@)[A-Za-z0-9.-]+[/:][A-Za-z0-9._/-]+", origin):
+    if not _valid_git_origin(origin):
         raise ValueError("expected a credential-free HTTPS or Git SSH origin")
     head = git("rev-parse", "--verify", "HEAD").decode().strip()
     snapshot = integrations.policy_snapshot(str(local_dir), head)
@@ -661,7 +703,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
         raise ValueError("cannot fingerprint local checkout")
     with integrations.review_git_env(local_dir) as env:
         command = [*integrations.review_git_command(local_dir), "diff", *integrations.REVIEW_DIFF_OPTIONS,
-                   "--binary", "--no-renames"]
+                   "--binary"]
         env = integrations.review_patch_env(env)
         staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
         working = subprocess.check_output([*command, "--"], env=env, timeout=30)
@@ -670,9 +712,14 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
     key = hashlib.sha256(origin.encode()).hexdigest()[:16]
     base = cfg.remote_worktrees_root
     mirror = f"{base}/omb-{key}"
+    mirror_lock = f"{base}/.omb-{key}.lock"
+    # Serialize shared-mirror clone/fetch/worktree-add across concurrent
+    # dispatches (OMB_MAX_CONCURRENT_RUNS>1). Each flock-guarded remote
+    # invocation re-checks its preconditions while holding the lock.
+    def locked(body: str) -> str:
+        return f"set -eu; umask 077; mkdir -p {base}; exec 9>{mirror_lock}; flock 9; {body}"
     # Never overwrite the installed runner, an existing task or a developer's checkout.
-    _remote_checked(cfg, ip, (
-        f"set -eu; umask 077; mkdir -p {base}; "
+    _remote_checked(cfg, ip, locked(
         f"if [ ! -d {mirror}/.git ]; then git clone --no-checkout -- {shlex.quote(origin)} {mirror}; "
         f"else test \"$(git -C {mirror} remote get-url origin)\" = {shlex.quote(origin)}; "
         f"git -C {mirror} fetch origin; fi"
@@ -681,15 +728,15 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str) -> str:
         with tempfile.TemporaryDirectory(prefix="omb-vm-bundle-") as tmp:
             bundle = Path(tmp) / "head.bundle"
             git("bundle", "create", str(bundle), "HEAD", "--not", "--remotes=origin")
-            _remote_checked(cfg, ip, (
-                f"set -eu; umask 077; b=$(mktemp {base}/bundle.XXXXXXXX); "
+            _remote_checked(cfg, ip, locked(
+                f"b=$(mktemp {base}/bundle.XXXXXXXX); "
                 "trap 'unlink \"$b\"' EXIT; cat >\"$b\"; "
                 f"git -C {mirror} fetch \"$b\" HEAD"
             ), bundle.read_bytes())
     target = _remote_checked(cfg, ip, f"mktemp -d {base}/task-{key}.XXXXXXXX")
     if not re.fullmatch(re.escape(f"{base}/task-{key}.") + r"[a-zA-Z0-9]{8}", target):
         raise ValueError("unexpected VM worktree path")
-    _remote_checked(cfg, ip, f"git -C {mirror} worktree add --quiet --detach {target} {head}")
+    _remote_checked(cfg, ip, locked(f"git -C {mirror} worktree add --quiet --detach {target} {head}"))
     if staged:
         _remote_checked(cfg, ip, f"git -C {target} apply --index --whitespace=nowarn -", staged)
     if working:
@@ -774,17 +821,52 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
     return [entry for i, entry in enumerate(entries) if latest.get(entry[0], i) == i]
 
 
+def _validate_local_inputs(args: list[str], inputs: list[tuple[str, str, list[str]]]) -> str | None:
+    """Validate every local precondition *before* starting (and billing) the VM.
+
+    Returns the effective --repo value (from the superseded-aware upload
+    parse) or None. Raises ValueError/FileNotFoundError for invalid origins,
+    non-root repos, sensitive/symlink untracked files, or symlinked staged
+    inputs -- the same checks sync_repo_to_vm enforces remotely.
+    """
+    local_repo: str | None = None
+    for flag, val, _original in inputs:
+        if flag == "--repo":
+            local_repo = val
+        elif flag in _STAGED_FILE_FLAGS:
+            lp = Path(val).expanduser()
+            if lp.is_symlink():
+                raise ValueError("refusing symlink staged input")
+    if local_repo:
+        local_dir = Path(local_repo).expanduser().resolve()
+        if not local_dir.is_dir():
+            raise FileNotFoundError(f"Repository path not found: {local_dir}")
+
+        def git(*a):
+            return subprocess.check_output(["git", "--no-optional-locks", "-C", str(local_dir), *a],
+                                           timeout=120, env=repo_profile.clean_git_env())
+        if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve() != local_dir:
+            raise ValueError("sync requires the repository root")
+        if not _valid_git_origin(git("remote", "get-url", "origin").decode().strip()):
+            raise ValueError("expected a credential-free HTTPS or Git SSH origin")
+        others = git("ls-files", "--others", "--exclude-standard", "-z")
+        if others:
+            _untracked_archive(local_dir, others)  # raise on sensitive/symlink inputs
+    return local_repo
+
+
 def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     if any(tok.split("=", 1)[0] == "--selector-state" for tok in args):
         raise ValueError("use VM default selector state or run locally")
     inputs = _upload_arguments(args)
+    local_repo = _validate_local_inputs(args, inputs)
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
     path_map = {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
                 str(LOCAL_MACHINERY_ROOT.parent): cfg.remote_workspaces_root}
 
     # First pass: sync --repo if present so path_map knows exact remote worktree path.
-    local_repo = _extract_opt_value(args, "--repo")
+    # (local_repo already derived from the upload parse above -- no re-parse.)
     remote_repo: str | None = None
     if local_repo and Path(local_repo).expanduser().is_dir():
         remote_repo = sync_repo_to_vm(cfg, ip, local_repo)
@@ -843,7 +925,7 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
             stop_event.set()
             mirror_thread.join(timeout=2.0)
             try:
-                pull_mirror(cfg, quiet=True, cache_ttl_sec=0)
+                pull_mirror(cfg, quiet=True, cache_ttl_sec=0, blocking=True)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"[omb-vm] final mirror refresh failed: {exc}", file=sys.stderr)
     finally:
@@ -878,7 +960,21 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
         }[subdir]
         if subdir == "runner":
             from .bootstrap import BUILTIN_CHECKS
-            files.extend(os.fsencode("scripts/" + name) for name in sorted(BUILTIN_CHECKS.values()))
+            check_names = sorted(set(BUILTIN_CHECKS.values()))
+            files.extend(os.fsencode("scripts/" + name) for name in check_names)
+            # Shared helpers imported by builtin scripts (e.g. reader_paths,
+            # imported unconditionally by check-task-evidence/check-workflows)
+            # must travel with them or the checks die with ModuleNotFoundError.
+            scripts_dir = src / "scripts"
+            helpers: set[str] = set()
+            for name in check_names:
+                text = (scripts_dir / name).read_text(encoding="utf-8", errors="replace")
+                for mod in re.findall(r"^(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                    if (scripts_dir / f"{mod}.py").is_file():
+                        helpers.add(f"{mod}.py")
+            if (scripts_dir / "reader_paths.py").is_file():
+                helpers.add("reader_paths.py")
+            files.extend(os.fsencode("scripts/" + name) for name in sorted(helpers))
         for name in files:
             source = src / os.fsdecode(name)
             if source.resolve() != source or not source.is_file():
@@ -988,7 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{cfg.instance} is RUNNING and SSH-ready ({ip}).")
         return 0
     if cmd == "stop":
-        pull_mirror(cfg, quiet=True, cache_ttl_sec=0)
+        pull_mirror(cfg, quiet=True, cache_ttl_sec=0, blocking=True)
         subprocess.run(
             [
                 "gcloud",
@@ -1002,7 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
             ],
             check=True,
         )
-        _write_instance_cache({"status": "TERMINATED", "nat_ip": "", "checked_at": int(time.time())})
+        _write_instance_cache(_cache_payload(cfg, "TERMINATED", ""))
         print(f"{cfg.instance} STOPPED ($0/hr compute).")
         return 0
     if cmd == "ssh":

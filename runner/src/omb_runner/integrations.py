@@ -11,8 +11,6 @@ import subprocess
 import selectors
 import time
 
-from .catalog_schema import sqlite_family
-
 from .config import RunnerConfig
 from .process_groups import terminate_process_group, wait_group
 from . import repo_profile
@@ -22,26 +20,17 @@ class IntegrationError(RuntimeError):
     pass
 
 
-def generated_review_path(path, run_dir, db_path):
-    # Resolve parent aliases, preserving the identity of leaf symlinks.
-    absolute = path.parent.resolve() / path.name
-    database = db_path.parent.resolve() / db_path.name
-    return (absolute.is_relative_to(run_dir.resolve()) or
-            (absolute.parent == database.parent and
-             absolute.name in {member.name for member in sqlite_family(database)}))
-
-
 # Share rendering rules across review diffs. Only patch commands request context:
 # --unified also enables patch output, and --no-patch can suppress metadata on older Git.
-REVIEW_DIFF_METADATA_OPTIONS = (
+# The verifier and its offline observer must hash the same delete/add patch.
+# Rename relationships are separately collected from the metadata stream.
+REVIEW_DIFF_OPTIONS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
     "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
     "--indent-heuristic", "--inter-hunk-context=0",
     "--find-renames=50%", "-l1000", "--ignore-submodules=none",
+    "--unified=3", "--no-renames",
 )
-# The verifier and its offline observer must hash the same delete/add patch.
-# Rename relationships are separately collected from the metadata stream.
-REVIEW_DIFF_OPTIONS = (*REVIEW_DIFF_METADATA_OPTIONS, "--unified=3", "--no-renames")
 
 
 def review_patch_env(env=None):
@@ -125,7 +114,7 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
             raise
 
 
-def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
+def policy_snapshot(repo: str, head: str) -> str | None:
     """Bind preflight evidence to tracked changes and untracked input bytes."""
     def git(*args):
         return subprocess.check_output(
@@ -150,24 +139,19 @@ def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
             if staged.digest() != hashlib.sha256(b"").digest():
                 digest.update(b"index\0" + staged.digest())
             stream_command_stdout(
-                [*diff, *REVIEW_DIFF_OPTIONS, "--full-index" if generated else "--binary", head, "--"],
+                [*diff, *REVIEW_DIFF_OPTIONS, "--binary", head, "--"],
                 digest.update, env=env,
             )
         for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
             if not raw_path:
                 continue
             path = Path(repo) / os.fsdecode(raw_path)
-            if generated and generated_review_path(path, *generated):
-                continue
             if path.is_symlink():
                 content = os.fsencode(os.readlink(path))
             elif path.is_file():
                 content = sha256_file(path).encode("ascii")
             else:
                 return None
-            if generated:
-                mode = "120000" if path.is_symlink() else ("100755" if path.stat().st_mode & 0o100 else "100644")
-                digest.update(mode.encode("ascii") + b"\0")
             digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
         return digest.hexdigest()
     except (OSError, subprocess.SubprocessError):

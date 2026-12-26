@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from runner_test_case import IsolatedRunnerTestCase
+
 from omb_runner import archive, cli, remote_vm as vm, store
 from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
 
@@ -23,7 +25,7 @@ def _make_db(path: Path, run_ids: list[str]) -> None:
     conn.close()
 
 
-class RemoteVmDispatchTests(unittest.TestCase):
+class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def setUp(self) -> None:
         self.cfg = RemoteVmConfig(enabled=True)
 
@@ -55,10 +57,12 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 if "--files-from=-" in args:
                     for item in call.kwargs["input"].split(b"\0"):
                         sent.add(item)
-                        self.assertTrue(item in checks or item in (b"", b"common_tools.py", b"catalog.json") or
+                        self.assertTrue(item in checks or item == b"scripts/reader_paths.py" or
+                                        item in (b"", b"common_tools.py", b"catalog.json") or
                                         item.startswith((b"src/", b"bin/", b"config/")))
                 self.assertNotIn("auth.json", str(call))
             self.assertTrue(checks <= sent)
+            self.assertIn(b"scripts/reader_paths.py", sent)
             self.assertIn(b"common_tools.py", sent)
             self.assertNotIn("auth login", str(remote.call_args_list))
 
@@ -332,14 +336,30 @@ class RemoteVmDispatchTests(unittest.TestCase):
             for repo in (old, current):
                 repo.mkdir()
                 (repo / "route.json").write_text(repo.name)
+            # Prestart validation requires the effective repo to be a real
+            # git checkout with a strict origin (superseded old repo exempt).
+            def _git(*a):
+                return subprocess.check_output(["git", "-C", str(current), *a],
+                                               env=vm.repo_profile.clean_git_env())
+            _git("init", "-q", "-b", "main")
+            _git("config", "user.email", "test@example.org")
+            _git("config", "user.name", "Test")
+            _git("remote", "add", "origin", "https://example.invalid/team/project.git")
+            _git("add", "route.json")
+            _git("commit", "-qm", "base")
             args = ["review", "--test-cmd", "one", "--test-cmd=two", "--repo", str(old), "--readiness=" + str(old / "route.json"),
                     "--repo=" + str(current), "--readiness", str(current / "route.json")]
+            _real_run = subprocess.run
+            def _fake_run(argv, **kwargs):
+                if argv and argv[0] == "ssh":
+                    return subprocess.CompletedProcess([], 0)
+                return _real_run(argv, **kwargs)
             with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
                   patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
                   patch.object(vm, "_remote_checked") as uploads,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
                   patch.object(vm, "pull_mirror"),
-                  patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as ssh):
+                  patch.object(vm.subprocess, "run", side_effect=_fake_run) as ssh):
                 self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
             sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current))
             self.assertEqual([c.args[3] for c in uploads.call_args_list if len(c.args) > 3], [b"current"])
@@ -358,7 +378,7 @@ class RemoteVmDispatchTests(unittest.TestCase):
             files = [root / f"{flag[2:]}.json" for flag in flags]
             for index, path in enumerate(files):
                 path.write_text(json.dumps({"value": index}))
-            args = ["deliver", flags[0], str(files[0]), f"{flags[1]}={files[1]}", flags[2], str(files[2])]
+            args = ["start", flags[0], str(files[0]), f"{flags[1]}={files[1]}", flags[2], str(files[2])]
             with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
                   patch.object(vm, "_remote_checked") as uploads,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
@@ -382,7 +402,7 @@ class RemoteVmDispatchTests(unittest.TestCase):
                   patch.object(vm, "pull_mirror", side_effect=TimeoutExpired("gcloud", 5)) as mirror,
                   redirect_stderr(io.StringIO()) as stderr):
                 self.assertEqual(vm.run_remote_omb(self.cfg, ["resume", "--due"]), exit_code)
-                mirror.assert_called_once_with(self.cfg, quiet=True, cache_ttl_sec=0)
+                mirror.assert_called_once_with(self.cfg, quiet=True, cache_ttl_sec=0, blocking=True)
                 self.assertIn("final mirror refresh failed", stderr.getvalue())
 
     def test_mirror_snapshot_binds_the_database_to_the_exporting_vm(self):
@@ -414,6 +434,8 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 self.assertEqual(vm.pull_mirror(cfg), 0)
                 meta = json.loads((mirror / "mirror_meta.json").read_text())
                 self.assertEqual(meta["target"], cfg.target)
+                import stat as _stat
+                self.assertEqual(_stat.S_IMODE((mirror / "mirror_meta.json").stat().st_mode), 0o600)
                 self.assertTrue(vm._run_id_in_sqlite(db, "remote-run"))
                 describe.return_value = stopped
                 for project, available in (("first-project", True), ("second-project", False)):
@@ -453,8 +475,11 @@ class RemoteVmDispatchTests(unittest.TestCase):
                 meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 2}))
                 return main(*args, **kwargs)
             out = io.StringIO()
+            import os
             with (patch.object(vm, "load_remote_config", return_value=self.cfg),
                   patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "LOCAL_RUNNER_DB", root / "local.sqlite3"),
+                  patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=True),
                   patch.object(vm, "LOCAL_MIRROR_DB", db),
                   patch.object(cli, "main", side_effect=refresh_before_status),
                   patch.object(store, "connect", side_effect=AssertionError("writable SQLite open")),
@@ -502,6 +527,117 @@ class RemoteVmDispatchTests(unittest.TestCase):
             self.assertEqual(plan["tasks"][0]["goal"], task["goal"])
             self.assertEqual(plan["tasks"][0]["verification"],
                 ['test -d "/home/test/worktrees/lg-branch/test" && test -d "/home/test/Developer/app sibling"'])
+
+    def test_phantom_deliver_and_evolve_stay_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "l.sqlite3"
+            _make_db(db, [])
+            for sub in ("deliver", "evolve"):
+                t, _ = decide_dispatch([sub, "--repo", "/workspace/app"], remote_cfg=self.cfg,
+                                       local_db=db, mirror_db=db, env={},
+                                       repo_has_remote_fn=lambda _: True)
+                self.assertEqual(t, "local", sub)
+
+    def test_origin_helper_rejects_local_and_credentialed_urls(self):
+        for bad in ("/local/path", "file:///tmp/x", "http://example.com/x",
+                    "https://user:pass@example.com/x.git", ""):
+            self.assertFalse(vm._valid_git_origin(bad), bad)
+        for good in ("https://example.com/team/project.git", "git@github.com:team/project.git",
+                     "ssh://git@example.com/team/project.git"):
+            self.assertTrue(vm._valid_git_origin(good), good)
+
+    def test_prestart_rejects_invalid_origin_and_symlink_input_before_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*a):
+                return subprocess.check_output(["git", "-C", str(repo), *a],
+                                               env=vm.repo_profile.clean_git_env())
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "test@example.org")
+            git("config", "user.name", "Test")
+            (repo / "a").write_text("x")
+            git("add", "a")
+            git("commit", "-qm", "base")
+            git("remote", "add", "origin", "/local/path")
+            with patch.object(vm, "ensure_vm_running") as start:
+                with self.assertRaises(ValueError):
+                    vm.run_remote_omb(self.cfg, ["start", "--repo", str(repo)])
+                start.assert_not_called()
+            # Symlinked staged input rejected pre-start even with no repo.
+            link = root / "plan-link.json"
+            target = root / "plan.json"
+            target.write_text("{}")
+            link.symlink_to(target)
+            with patch.object(vm, "ensure_vm_running") as start:
+                with self.assertRaises(ValueError):
+                    vm.run_remote_omb(self.cfg, ["start", "--plan", str(link)])
+                start.assert_not_called()
+
+    def test_ensure_vm_running_starts_vm_that_finishes_stopping(self):
+        from subprocess import CompletedProcess
+        seq = [
+            {"status": "STOPPING", "nat_ip": "192.0.2.1"},
+            {"status": "TERMINATED", "nat_ip": ""},
+            {"status": "RUNNING", "nat_ip": "192.0.2.1"},
+        ]
+        with (patch.object(vm, "_describe_instance", side_effect=seq),
+              patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)) as gcloud,
+              patch.object(vm, "_ssh_exec", return_value=CompletedProcess([], 0)),
+              patch("time.sleep", lambda *_a, **_k: None)):
+            self.assertEqual(vm.ensure_vm_running(self.cfg, wait_sec=30), "192.0.2.1")
+        argv = gcloud.call_args.args[0]
+        self.assertIn("start", argv)
+
+    def test_stop_cache_binds_full_target(self):
+        from dataclasses import replace
+        from subprocess import CompletedProcess
+        cfg = replace(self.cfg, project="test-project")
+        with (patch.object(vm, "load_remote_config", return_value=cfg),
+              patch.object(vm, "pull_mirror") as pull,
+              patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)),
+              patch.object(vm, "_write_instance_cache") as write):
+            self.assertEqual(vm.main(["stop"]), 0)
+        self.assertEqual(write.call_args.args[0]["target"], cfg.target)
+        self.assertEqual(write.call_args.args[0]["status"], "TERMINATED")
+        self.assertTrue(pull.call_args.kwargs.get("blocking"))
+
+    def test_pull_mirror_blocking_waits_for_lock_but_quiet_does_not(self):
+        import fcntl as _fcntl
+        import threading
+        import time as _time
+        from dataclasses import replace as _replace
+        cfg = _replace(self.cfg, project="test-project")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "pull.lock"
+            fd = lock.open("w+b")
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            def release():
+                _time.sleep(0.6)
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+                fd.close()
+            with (patch.object(vm, "LOCAL_STATE_ROOT", root),
+                  patch.object(vm, "LOCAL_MIRROR_DIR", root / "mirror"),
+                  patch.object(vm, "LOCAL_PULL_LOCK", lock),
+                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "_describe_instance",
+                               return_value={"status": "TERMINATED", "nat_ip": ""})):
+                threading.Thread(target=release, daemon=True).start()
+                t0 = _time.monotonic()
+                self.assertEqual(vm.pull_mirror(cfg, quiet=True, cache_ttl_sec=0, blocking=True), 0)
+                self.assertGreaterEqual(_time.monotonic() - t0, 0.5)
+
+    def test_omb_vm_entrypoint_ignores_cwd_poisoning(self):
+        entry = Path(vm.__file__).resolve().parents[2] / "bin" / "omb-vm"
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "omb_runner.py").write_text('raise RuntimeError("HIJACKED")\n')
+            proc = subprocess.run([str(entry), "--help"], cwd=tmp,
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("HIJACKED", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":
