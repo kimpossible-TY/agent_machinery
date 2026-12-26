@@ -626,6 +626,67 @@ class DirectApiValidationTests(unittest.TestCase):
         self.assertEqual(updated["quota_groups"]["g"]["blocked_until"], 2000)
 
 
+class SymmetricMalformedIntentAndCooldownTests(unittest.TestCase):
+    """Same defect class as the assessment-intent fix, on sibling paths
+    that never ran validate() first: task_intent/requires_cloud,
+    selection_policy.sort_candidates (all copies share this source),
+    and with_cooldowns group pairs."""
+
+    MALFORMED = (["math"], {"math": 1}, 123, True, "   ", "math\x00", "", False, 0)
+
+    def test_task_intent_rejects_malformed_routing_intent(self):
+        for value in self.MALFORMED:
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                core.task_intent({"routing_intent": value, "goal": "prove convergence"},
+                                 {"infer_intent": True})
+        # Valid/omitted/None behaviour is unchanged.
+        self.assertEqual(core.task_intent({"routing_intent": "math"}, {"infer_intent": True}), "math")
+        self.assertIsNone(core.task_intent({"goal": "x"}, {"infer_intent": False}))
+        self.assertEqual(core.task_intent({"goal": "prove convergence"}, {"infer_intent": True}), "math")
+
+    def test_task_intent_rejects_non_string_goal_when_inferring(self):
+        with self.assertRaises(core.InvalidInput):
+            core.task_intent({"goal": 123}, {"infer_intent": True})
+        with self.assertRaises(core.InvalidInput):
+            core.task_intent({"goal": "x"}, None)
+        with self.assertRaises(core.InvalidInput):
+            core.task_intent(None, {"infer_intent": True})
+
+    def test_requires_cloud_rejects_malformed_routing_intent(self):
+        for value in self.MALFORMED:
+            with self.subTest(value=value), self.assertRaises(core.InvalidInput):
+                core.requires_cloud({"routing_intent": value, "goal": "x"})
+        self.assertTrue(core.requires_cloud({"routing_intent": "ci_execution", "goal": "x"}))
+        self.assertFalse(core.requires_cloud({"routing_intent": "math", "goal": "write docs"}))
+
+    def test_sort_candidates_rejects_malformed_routing_intent(self):
+        def pool():
+            return [_profile("a"), _profile("b")]
+        catalog = {"routing_preferences": {"math": ["a"]}}
+        for value in self.MALFORMED:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                sort_candidates(pool(), {"routing_intent": value}, catalog)
+        with self.assertRaises(ValueError):
+            sort_candidates(pool(), None, catalog)
+        # Valid intent still orders by the intent preference list.
+        ordered = pool()
+        sort_candidates(ordered, {"routing_intent": "math"}, catalog)
+        self.assertEqual([p["id"] for p in ordered], ["a", "b"])
+
+    def test_with_cooldowns_rejects_malformed_groups_as_invalid_input(self):
+        from model_selector.readiness_schema import with_cooldowns
+        for groups in (None, 3, "g", [("g",)], [("g", 1, 2)], [123], [None]):
+            with self.subTest(groups=groups), self.assertRaises(core.InvalidInput):
+                with_cooldowns(None, groups, 1000)
+        # A bad later pair must not partially apply earlier pairs to the
+        # caller's snapshot.
+        readiness = {"schema_version": 1, "updated_at": 1000, "profiles": {},
+                     "quota_groups": {"g": {"blocked_until": 1200}}}
+        with self.assertRaises(core.InvalidInput):
+            with_cooldowns(readiness, [("g", 2000), ("h",)], 1000)
+        self.assertEqual(readiness["quota_groups"]["g"]["blocked_until"], 1200)
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))

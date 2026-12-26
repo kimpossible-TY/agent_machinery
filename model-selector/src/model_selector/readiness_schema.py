@@ -159,11 +159,26 @@ def with_cooldowns(readiness, groups, now):
         for section in ("profiles", "quota_groups"):
             if not isinstance(readiness.get(section), dict):
                 readiness[section] = {}
-    for group, until in groups:
+    # Validate every (group, until) pair before applying any of them so
+    # a malformed container/entry fails closed as InvalidInput instead
+    # of leaking TypeError/ValueError from unpacking/iteration.
+    if isinstance(groups, (str, bytes)):
+        raise InvalidInput("quota_groups_must_be_pairs")
+    try:
+        pairs = list(groups)
+    except TypeError:
+        raise InvalidInput("quota_groups_must_be_pairs") from None
+    validated = []
+    for item in pairs:
+        try:
+            group, until = item
+        except (TypeError, ValueError):
+            raise InvalidInput("quota_groups_must_be_pairs") from None
         _require_nonempty_str(group, "quota_group")
         if isinstance(until, str) and until.isascii() and until.isdecimal():
             until = int(until)
-        _require_nonneg_int(until, "blocked_until")
+        validated.append((group, _require_nonneg_int(until, "blocked_until")))
+    for group, until in validated:
         if readiness is None:
             readiness = {"schema_version": 1, "updated_at": now, "profiles": {}, "quota_groups": {}}
         entry = readiness["quota_groups"].setdefault(group, {})

@@ -57,7 +57,16 @@ def _validated_preference_list(value, name):
 
 def sort_candidates(candidates, task, catalog, *, review_only=False):
     """Preserve the generic review queue's soft Tier 2 preference after explicit intent."""
-    intent = task.get("routing_intent") or ("review" if review_only else None)
+    if not isinstance(task, dict):
+        raise ValueError("task must be an object")
+    raw_intent = task.get("routing_intent")
+    # Malformed intents (unhashable, non-string, falsy "") must fail
+    # closed, not crash on ``intent in preferences`` or silently fall
+    # back to review/default ordering.
+    if raw_intent is not None and not (isinstance(raw_intent, str) and raw_intent.strip()
+                                       and "\x00" not in raw_intent):
+        raise ValueError("invalid routing_intent")
+    intent = raw_intent or ("review" if review_only else None)
     preferences = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
     if preferences is None:
         preferred = []

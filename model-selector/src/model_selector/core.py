@@ -65,7 +65,12 @@ RUST_BUILD = re.compile(
 
 
 def requires_cloud(task):
-    return task.get("routing_intent") in CLOUD_INTENTS or any(
+    if not isinstance(task, dict):
+        raise InvalidInput("task must be a JSON object")
+    intent = task.get("routing_intent")
+    if intent is not None and not is_valid_identifier(intent):
+        raise InvalidInput("routing_intent must be a nonempty string")
+    return intent in CLOUD_INTENTS or any(
         RUST_BUILD.search(line) for line in [task["goal"], *task.get("acceptance", []), *task.get("verification", [])]
     )
 
@@ -179,11 +184,23 @@ _INTENT_HINTS = (
 
 
 def task_intent(task, catalog):
+    if not isinstance(task, dict):
+        raise InvalidInput("task must be a JSON object")
+    if not isinstance(catalog, dict):
+        raise InvalidInput("catalog must be a JSON object")
     intent = task.get("routing_intent")
-    if intent or not catalog.get("infer_intent"):
+    # A malformed intent (including falsy ""/0/False) must fail closed
+    # here too, not fall through to inference or leak as a bogus label:
+    # direct sort/eligible callers may not have run validate() first.
+    if intent is not None and not is_valid_identifier(intent):
+        raise InvalidInput("routing_intent must be a nonempty string")
+    if intent is not None or not catalog.get("infer_intent"):
         return intent
+    goal = task.get("goal", "")
+    if not isinstance(goal, str):
+        raise InvalidInput("goal is required")
     for name, pattern in _INTENT_HINTS:
-        if re.search(pattern, task.get("goal", ""), re.I):
+        if re.search(pattern, goal, re.I):
             return name
     return "implementation"
 
