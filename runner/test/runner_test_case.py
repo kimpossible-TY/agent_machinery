@@ -1,17 +1,23 @@
 """Shared test-case base that isolates Runner suites from host tuning.
 
 Host tests must not depend on the developer's ``~/.config/omb-runner/host.env``,
-ambient ``OMB_*`` tuning variables, or the current machine's Linux memory
-pressure.  Inheriting from ``IsolatedRunnerTestCase`` applies those guards once
-for every test class, including suites that only invoke ``cli.main()`` or spawn
-``omb-runner``.
+ambient ``OMB_*`` tuning variables, an external ``AGENT_MACHINERY_ROOT`` hub
+checkout, or the current machine's Linux memory pressure.  Inheriting from
+``IsolatedRunnerTestCase`` applies those guards once for every test class,
+including suites that only invoke ``cli.main()`` or spawn ``omb-runner``.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import unittest
 from unittest import mock
+
+# Tests must exercise the checkout's bundled model-selector catalog rather than
+# an ambient external hub checkout with a different catalog revision.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
 
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
@@ -27,7 +33,9 @@ def _isolation_env_keys() -> frozenset[str]:
     if _ISOLATION_ENV_KEYS is None:
         from omb_runner.config import HOST_ENV_KEYS
 
-        _ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV"})
+        _ISOLATION_ENV_KEYS = frozenset(
+            HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "AGENT_MACHINERY_ROOT"}
+        )
     return _ISOLATION_ENV_KEYS
 
 
@@ -43,6 +51,7 @@ def _isolated_host_tuning():
     # in-process tests additionally patch the pressure probe below.
     os.environ["OMB_IGNORE_HOST_ENV"] = "1"
     os.environ["OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"] = "1"
+    os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
     try:
         with mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1):
             yield
