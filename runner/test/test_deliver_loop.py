@@ -253,36 +253,25 @@ if is_finder or is_synth:
         print("HTTP 429 rate limit exceeded, retry after 5s", file=sys.stderr)
         sys.exit(1)
     app_text = Path("app.py").read_text(encoding="utf-8")
+    payload = {{
+        "role": "code-reviewer", "verdict": "pass", "findings": [],
+        "checked_sha": sha,
+        "evidence": [
+            "app.py: inspected the return expression in value()",
+            "test_app.py: checked assertions on the return value",
+            ".omb-runner.json: compared candidate verification policy",
+        ],
+        "unverified_items": [], "next_action": None,
+    }}
+    if Path(".gitignore").is_file():
+        payload["evidence"].append(".gitignore: checked build output exclusions")
     if cfg.get("contradictory_review"):
-        payload = {{
-            "role": "code-reviewer",
-            "verdict": "pass",
-            "findings": ["1. SHOULD-FIX [return-value]: app.py:2 incorrect value"],
-            "checked_sha": sha,
-            "evidence": ["app.py: inspected the return expression in value()"],
-            "unverified_items": [],
-            "next_action": None,
-        }}
+        payload["findings"] = ["1. SHOULD-FIX [return-value]: app.py:2 incorrect value"]
     elif cfg.get("fail_until_fixed") and "return 42" not in app_text:
-        payload = {{
-            "role": "code-reviewer",
-            "verdict": "fail",
-            "findings": ["BLOCKER [schema-contract-mismatch]: app.py:2 value() must return 42"],
-            "checked_sha": sha,
-            "evidence": ["app.py: inspected the return expression in value()"],
-            "unverified_items": [],
-            "next_action": "return 42 in app.py",
-        }}
-    else:
-        payload = {{
-            "role": "code-reviewer",
-            "verdict": "pass",
-            "findings": [],
-            "checked_sha": sha,
-            "evidence": ["app.py: inspected the return expression in value()"],
-            "unverified_items": [],
-            "next_action": None,
-        }}
+        payload.update(
+            verdict="fail", next_action="return 42 in app.py",
+            findings=["BLOCKER [schema-contract-mismatch]: app.py:2 value() must return 42"],
+        )
 else:
     # Worker executing in branch-rw
     if cfg.get("touch_control_plane"):
@@ -291,15 +280,12 @@ else:
         data["require_branch_review_on_push"] = False
         data["comment"] = "edited"
         p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
-        Path("app.py").write_text("def value():\\n    return 42\\n", encoding="utf-8")
-        subprocess.run(["git", "add", ".omb-runner.json", "app.py"], check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "fix app and config"], check=True)
         changed = [".omb-runner.json", "app.py"]
     else:
-        Path("app.py").write_text("def value():\\n    return 42\\n", encoding="utf-8")
-        subprocess.run(["git", "add", "app.py"], check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "fix value to 42"], check=True)
         changed = ["app.py"]
+    Path("app.py").write_text("def value():\\n    return 42\\n", encoding="utf-8")
+    subprocess.run(["git", "add", *changed], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "fix value to 42"], check=True)
     new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     payload = {{
         "status": "completed",
@@ -672,7 +658,7 @@ class DeliverLoopTests(unittest.TestCase):
         code, paused = self._run_cli([*self.args, "--no-fix", "--authorize"])
         self.assertEqual(code, 11, paused)
         log_dir = self.db.parent / "runs" / paused["run_id"] / "logs"
-        snapshot, = log_dir.glob("code-review-diff-*.patch")
+        snapshot, = log_dir.glob("merge-review-diff-*.patch")
         original_calls = self.calls.read_bytes()
         snapshot.write_bytes(b"not reviewed")
         self.api.side_effect = gh.fake_github_api
@@ -696,7 +682,7 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(out["gate_summary"]["passed"])
         self.assertEqual(out["verification_plan"]["verification_specs"][0]["profile"], "codex-sol-62")
-        self.assertEqual(len(json.loads(self.calls.read_text())), 2)
+        self.assertEqual(len(json.loads(self.calls.read_text())), 3)  # Both finders and synthesis
         self.assertIsNone(out["deliver_publication"]["github_status"])
         self.assertFalse(gh.statuses or gh.merged_calls)
 
@@ -1055,43 +1041,20 @@ class DeliverLoopTests(unittest.TestCase):
             ))
 
     def test_deliver_pauses_before_push_on_unapproved_control_plane_edit(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            gh = FakeGitHubFixture(root)
-            initial_head = gh.head_sha()
-            cat, readiness = _write_catalog(root / "catalog.json")
-            mode_file = root / "mode.json"
-            mode_file.write_text(json.dumps({"fail_until_fixed": True, "touch_control_plane": True}), encoding="utf-8")
-            env_dump = root / "env.json"
-            mock_codex = _write_exec(root / "mock-codex", _mock_codex_script(mode_file, env_dump))
-            state_dir = root / "state"
-            db_path = state_dir / "runner.sqlite3"
+        gh = self._fixture(fail_until_fixed=True, touch_control_plane=True)
+        initial_head = gh.head_sha()
+        code, out = self._run_cli([*self.args, "--authorize"])
+        self.assertEqual(code, 11, out)
+        self.assertEqual(out["state"], "PAUSED_APPROVAL")
+        self.assertEqual(out["pause_reason"], "control_plane_change_requires_approval")
+        self.assertEqual(gh.head_sha(), initial_head)
 
-            with patch.object(deliver, "github_api", side_effect=gh.fake_github_api), \
-                 patch.dict(os.environ, {"OMB_CODEX_BIN": mock_codex}):
-                code, out = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(state_dir),
-                    "deliver", "--pr", "14",
-                    "--github-repo", gh.repository,
-                    "--origin-url", str(gh.bare),
-                    "--catalog", str(cat),
-                    "--readiness", str(readiness),
-                    "--authorize",
-                ])
-                self.assertEqual(code, 11, out)
-                self.assertEqual(out["state"], "PAUSED_APPROVAL")
-                self.assertEqual(out["pause_reason"], "control_plane_change_requires_approval")
-                # Remote PR branch MUST NOT have been pushed before approval
-                self.assertEqual(gh.head_sha(), initial_head)
-
-                # Approve and resume -> pushes, re-verifies against trusted main policy, and finishes DONE
-                code2, out2 = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(state_dir),
-                    "approve", "--run-id", out["run_id"], "--note", "approved config edit", "--run-now",
-                ])
-                self.assertEqual(code2, 0, out2)
-                self.assertEqual(out2["state"], "DONE")
-                self.assertNotEqual(gh.head_sha(), initial_head)
+        code2, out2 = self._run_cli([
+            *self.opts, "approve", "--run-id", out["run_id"], "--note", "approved config edit", "--run-now",
+        ])
+        self.assertEqual(code2, 0, out2)
+        self.assertEqual(out2["state"], "DONE")
+        self.assertNotEqual(gh.head_sha(), initial_head)
 
     def test_deliver_auto_merges_advanced_main_without_consuming_fix_retry(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1162,45 +1125,22 @@ class DeliverLoopTests(unittest.TestCase):
                 self.assertEqual(out2["state"], "DONE")
 
     def test_deliver_scrubs_runner_env_in_prepush_and_preserves_unpushed_fix_commit(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            gh = FakeGitHubFixture(root)
-            # Make test_app.py assert OMB_RUNNER_GATE_TIMEOUT_SEC is unset AND value() == 42
-            _git(gh.seed, "checkout", "-q", "feature/pr14")
-            (gh.seed / "test_app.py").write_text(
-                "import os, unittest\nfrom app import value\n\nclass AppTests(unittest.TestCase):\n"
-                "    def test_env_clean(self):\n        self.assertIsNone(os.environ.get('OMB_RUNNER_GATE_TIMEOUT_SEC'))\n"
-                "    def test_value(self):\n        self.assertGreaterEqual(value(), 1)\n",
-                encoding="utf-8",
-            )
-            _git(gh.seed, "add", "test_app.py")
-            _git(gh.seed, "commit", "-q", "-m", "check env isolation")
-            _git(gh.seed, "push", "-q", "origin", "feature/pr14:refs/heads/feature/pr14")
+        gh = self._fixture(fail_until_fixed=True)
+        (gh.seed / "test_app.py").write_text(
+            "import os, unittest\nfrom app import value\n\nclass AppTests(unittest.TestCase):\n"
+            "    def test_env_clean(self):\n        self.assertIsNone(os.environ.get('OMB_RUNNER_GATE_TIMEOUT_SEC'))\n"
+            "    def test_value(self):\n        self.assertGreaterEqual(value(), 1)\n",
+            encoding="utf-8",
+        )
+        _git(gh.seed, "add", "test_app.py")
+        _git(gh.seed, "commit", "-q", "-m", "check env isolation")
+        _git(gh.seed, "push", "-q", "origin", "feature/pr14:refs/heads/feature/pr14")
 
-            cat, readiness = _write_catalog(root / "catalog.json")
-            mode_file = root / "mode.json"
-            mode_file.write_text(json.dumps({"fail_until_fixed": True}), encoding="utf-8")
-            env_dump = root / "env.json"
-            mock_codex = _write_exec(root / "mock-codex", _mock_codex_script(mode_file, env_dump))
-            state_dir = root / "state"
-            db_path = state_dir / "runner.sqlite3"
-
-            with patch.object(deliver, "github_api", side_effect=gh.fake_github_api), \
-                 patch.dict(os.environ, {"OMB_CODEX_BIN": mock_codex, "OMB_RUNNER_GATE_TIMEOUT_SEC": "1800"}):
-                code, out = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(state_dir),
-                    "deliver", "--pr", "14",
-                    "--github-repo", gh.repository,
-                    "--origin-url", str(gh.bare),
-                    "--catalog", str(cat),
-                    "--readiness", str(readiness),
-                    "--max-retries", "2",
-                    "--authorize",
-                ])
-
-            self.assertEqual(code, 0, out)
-            self.assertEqual(out["state"], "DONE")
-            self.assertEqual(out["retry_count"], 1)
+        with patch.dict(os.environ, {"OMB_RUNNER_GATE_TIMEOUT_SEC": "1800"}):
+            code, out = self._run_cli([*self.args, "--max-retries", "2", "--authorize"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["state"], "DONE")
+        self.assertEqual(out["retry_count"], 1)
 
     def test_sync_candidate_survives_github_pr_api_lag_after_push(self):
         with tempfile.TemporaryDirectory() as td:

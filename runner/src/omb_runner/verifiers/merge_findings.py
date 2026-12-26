@@ -33,7 +33,7 @@ _NESTED_LEVEL = re.compile(
     rf"\[\s*{_LEVEL}\s*\]|\b{_LEVEL}\s*(?:[:：]|\[|\([^)\n]{{1,64}}\)\s*[:：])|\b{_LEVEL}\s+[-—]|^\s*(?-i:{_LEVEL})(?=\s|$)",
     re.I,
 )
-_BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
+_BLOCKING_PREFIX = re.compile(r"^\s*(?:[0-9]+[.)]\s+)?(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:

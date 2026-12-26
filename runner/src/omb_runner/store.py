@@ -22,8 +22,13 @@ def _safe_json(value) -> str:
 
 
 def _safe_context(context: dict) -> dict:
-    """Preserve surrogateescaped Git bytes in legacy review identities only."""
+    """Preserve byte-exact review identities and GUI evidence covered by the gate digest."""
     safe = sanitize_utf8_value(context)
+    if "merge_gui" in context:
+        safe["merge_gui"] = context["merge_gui"]
+    checks = (context.get("gate_summary") or {}).get("checks") or {}
+    if "merge_gui" in checks:
+        safe["gate_summary"]["checks"]["merge_gui"] = checks["merge_gui"]
     steps = context.get("verifier_substeps")
     if isinstance(steps, dict):
         for role, step in steps.items():
