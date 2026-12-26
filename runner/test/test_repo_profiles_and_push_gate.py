@@ -128,6 +128,10 @@ def _record_run(
 
 
 class RepoProfilesAndPushGateTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

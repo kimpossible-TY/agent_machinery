@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -154,12 +155,22 @@ def _linux_memory_pressure_level(
 ) -> int | None:
     """Return Linux memory pressure level (1=normal, 2=warn, 4=critical) from /proc/meminfo."""
     try:
-        if meminfo_path.is_symlink() or not meminfo_path.is_file():
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(meminfo_path, flags)
+    except OSError:
+        return None
+    try:
+        # procfs reports st_size == 0; only the mode is authoritative here.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        with meminfo_path.open("rb") as fh:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             raw = fh.read(16384).decode("utf-8", errors="replace")
     except OSError:
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     for line in raw.splitlines():
         if line.startswith("MemAvailable:"):
             parts = line.split()
@@ -497,72 +508,76 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     retry_after_sec=None,
                 )
 
-            if cmd.stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-            watch_egm = (
-                req.egm_checked_sha and req.result_kind == "verifier"
-                and req.executor == "opencode" and req.read_only and not req.resume_session_id
-            )
+            try:
+                if cmd.stdin_text is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                watch_egm = (
+                    req.egm_checked_sha and req.result_kind == "verifier"
+                    and req.executor == "opencode" and req.read_only and not req.resume_session_id
+                )
 
-            def capture_egm_failure() -> bool:
-                nonlocal review_deadline_report
-                review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
-                return review_deadline_report is not None
+                def capture_egm_failure() -> bool:
+                    nonlocal review_deadline_report
+                    review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
+                    return review_deadline_report is not None
 
-            started = time.monotonic()
-            deadline = started + req.timeout_sec
-            midpoint_logged = False
+                started = time.monotonic()
+                deadline = started + req.timeout_sec
+                midpoint_logged = False
 
-            def observe_review() -> bool:
-                nonlocal midpoint_logged
-                elapsed = time.monotonic() - started
-                if not midpoint_logged and elapsed >= req.egm_observe_after_sec:
-                    midpoint_logged = True
-                    verdict = None
-                    if watch_egm:
-                        progress = read_review_progress(stdout_path)
-                        report = _checked_egm_report(req, progress)
-                        if report and progress.report_is_current:
-                            verdict = report["verdict"]
-                    _log_review_deadline(err_f, "egm_midpoint", elapsed_sec=round(elapsed, 1), verdict=verdict)
-                return False
+                def observe_review() -> bool:
+                    nonlocal midpoint_logged
+                    elapsed = time.monotonic() - started
+                    if not midpoint_logged and elapsed >= req.egm_observe_after_sec:
+                        midpoint_logged = True
+                        verdict = None
+                        if watch_egm:
+                            progress = read_review_progress(stdout_path)
+                            report = _checked_egm_report(req, progress)
+                            if report and progress.report_is_current:
+                                verdict = report["verdict"]
+                        _log_review_deadline(err_f, "egm_midpoint", elapsed_sec=round(elapsed, 1), verdict=verdict)
+                    return False
 
-            poll_review = None
-            if req.egm_observe_after_sec is not None:
-                poll_review = observe_review
-            elif watch_egm and not req.egm_required_jobs:
-                poll_review = capture_egm_failure
-            exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
-                proc,
-                req.timeout_sec,
-                config.max_subprocess_rss_mb,
-                report_ready=poll_review,
-            )
-            if kill_reason == EGM_REPORT_READY:
-                review_deadline_detail = EGM_REPORT_READY
-            elif kill_reason == "timeout" and watch_egm:
-                try:
-                    exit_code, kill_reason, rss_exceeded_mb, review_deadline_report, review_deadline_detail = (
-                        _review_deadline(req, config, proc, stdout_path, err_f, deadline)
-                    )
-                except OSError:
-                    review_deadline_detail = EGM_DEADLINE_UNVERIFIED
-            if kill_reason is not None:
-                timed_out = True
-                if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
-                    err_f.write(
-                        f"\n[omb-runner] terminating process group: RSS {rss_exceeded_mb:.0f}MB exceeded limit {config.max_subprocess_rss_mb}MB\n".encode(
-                            "utf-8", errors="replace"
+                poll_review = None
+                if req.egm_observe_after_sec is not None:
+                    poll_review = observe_review
+                elif watch_egm and not req.egm_required_jobs:
+                    poll_review = capture_egm_failure
+                exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
+                    proc,
+                    req.timeout_sec,
+                    config.max_subprocess_rss_mb,
+                    report_ready=poll_review,
+                )
+                if kill_reason == EGM_REPORT_READY:
+                    review_deadline_detail = EGM_REPORT_READY
+                elif kill_reason == "timeout" and watch_egm:
+                    try:
+                        exit_code, kill_reason, rss_exceeded_mb, review_deadline_report, review_deadline_detail = (
+                            _review_deadline(req, config, proc, stdout_path, err_f, deadline)
                         )
-                    )
+                    except OSError:
+                        review_deadline_detail = EGM_DEADLINE_UNVERIFIED
+                if kill_reason is not None:
+                    timed_out = True
+                    if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
+                        err_f.write(
+                            f"\n[omb-runner] terminating process group: RSS {rss_exceeded_mb:.0f}MB exceeded limit {config.max_subprocess_rss_mb}MB\n".encode(
+                                "utf-8", errors="replace"
+                            )
+                        )
+                    _terminate_process_group(proc)
+                    exit_code = proc.returncode
+                    if review_deadline_detail:
+                        _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
+            except BaseException:
                 _terminate_process_group(proc)
-                exit_code = proc.returncode
-                if review_deadline_detail:
-                    _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
+                raise
 
     stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
     stdout_tail = (

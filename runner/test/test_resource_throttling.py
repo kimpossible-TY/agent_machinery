@@ -128,6 +128,8 @@ def _verifier_cli_ok(role: str, checked_sha: str | None = None) -> CliResult:
 
 class ResourceThrottlingConfigTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -208,6 +210,8 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
 
 class GlobalRunSlotThrottlingTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -453,6 +457,8 @@ class GlobalRunSlotThrottlingTests(unittest.TestCase):
 
 class InternalVerifierParallelismCapTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -690,6 +696,8 @@ class InternalVerifierParallelismCapTests(unittest.TestCase):
 
 class SubprocessNicePriorityTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)

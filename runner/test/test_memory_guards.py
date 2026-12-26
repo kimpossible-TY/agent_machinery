@@ -100,6 +100,10 @@ class OpencodePluginIsolationTests(unittest.TestCase):
 
 
 class MemoryGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+
     def test_config_defaults_include_opengateway_serialization_and_memory_guards(self):
         cfg = RunnerConfig()
         self.assertIn("aws-bedrock", cfg.serialized_quota_groups)

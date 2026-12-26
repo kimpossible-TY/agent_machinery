@@ -719,6 +719,114 @@ sys.exit(1)
                 self.assertEqual(cfg_default.subprocess_nice, 10)
                 self.assertEqual(cfg_default.linux_critical_mem_available_mb, 3072)
 
+    def test_host_env_allowlist_ignores_path_and_binary_keys(self):
+        from omb_runner.config import HOST_ENV_KEYS, _load_host_env_defaults
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text(
+                "OMB_MAX_CONCURRENT_RUNS=3\n"
+                "OMB_RUNNER_STATE_DIR=/tmp/evil-state\n"
+                "OMB_RUNNER_DB=/tmp/evil.db\n"
+                "OMB_CODEX_BIN=/tmp/evil-codex\n"
+                "OMB_PYTHON_BIN=/tmp/evil-python\n"
+                "OMB_EGM_PLUGIN_ROOT=/tmp/evil-egm\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                for key in ("OMB_MAX_CONCURRENT_RUNS", "OMB_RUNNER_STATE_DIR", "OMB_RUNNER_DB",
+                            "OMB_CODEX_BIN", "OMB_PYTHON_BIN", "OMB_EGM_PLUGIN_ROOT"):
+                    os.environ.pop(key, None)
+                loaded = _load_host_env_defaults()
+                self.assertEqual(loaded, {"OMB_MAX_CONCURRENT_RUNS": "3"})
+                self.assertTrue(set(loaded) <= HOST_ENV_KEYS)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 3)
+                self.assertEqual(cfg.state_dir, root / "state")
+                self.assertNotEqual(cfg.codex_bin, "/tmp/evil-codex")
+                self.assertNotEqual(cfg.python_bin, "/tmp/evil-python")
+                self.assertNotEqual(str(cfg.egm_plugin_root), "/tmp/evil-egm")
+
+    def test_host_env_read_is_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            padding = "".join(f"# padding line {i}\n" for i in range(4000))
+            self.assertGreater(len(padding), 65536)
+            host_env.write_text(padding + "OMB_MAX_CONCURRENT_RUNS=9\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(host_env), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                os.environ.pop("OMB_MAX_CONCURRENT_RUNS", None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 1)
+
+    def test_host_env_fifo_is_rejected_without_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fifo = root / "host.env"
+            os.mkfifo(fifo)
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(fifo), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                with self.assertRaises(OSError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+    def test_linux_memory_pressure_fifo_returns_none_without_blocking(self):
+        from omb_runner.cli_runner import _linux_memory_pressure_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory) / "meminfo"
+            os.mkfifo(fifo)
+            self.assertIsNone(_linux_memory_pressure_level(meminfo_path=fifo))
+
+    def test_run_cli_terminates_process_group_on_wait_keyboard_interrupt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pid_file = root / "child.pid"
+            bin_path = _write_exec(root / "mock-opencode", (
+                "import os, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            ))
+            cfg = RunnerConfig(state_dir=root / "state", opencode_bin=bin_path,
+                               block_on_critical_memory_pressure=False)
+            req = CliRequest(
+                run_id="ki-test", step_name="exec", repo_root=str(root),
+                executor="opencode", model="test/model", effort=None, prompt="hi",
+                timeout_sec=30,
+            )
+            def interrupted_wait(*args, **kwargs):
+                time.sleep(0.5)
+                raise KeyboardInterrupt
+
+            with patch("omb_runner.cli_runner._wait_with_memory_guard",
+                       side_effect=interrupted_wait):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cli(req, cfg)
+            pid = int(pid_file.read_text())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.killpg(pid, 9)
+                self.fail("spawned process group leaked after KeyboardInterrupt")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
