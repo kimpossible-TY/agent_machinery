@@ -1,0 +1,23 @@
+# Lean으로 검증하는 병합 조건과 수리 한도
+
+Lean 4.24.0과 표준 라이브러리를 사용한다. [Python 판정](../src/omb_runner/review_decision.py)은 Lean을 설치하지 않고 실행할 수 있다. [판정의 입력과 한계](../REVIEW_DECISION.md)와 함께 읽는다.
+
+| 명세 | 정리 | Python 대조 |
+|---|---|---|
+| [GATE-01](Specs/Eligibility.lean) | [세 정리](Proofs/Eligibility.lean)가 여덟 조건의 동치, 기존 게이트로의 함의, 정상 통과 사례를 보인다. | [256개 행](oracle/eligibility.csv)에서 모든 조건 조합이 정확히 한 번씩 나온다. |
+| [RETRY-01](Specs/RepairBudget.lean) | [여덟 정리](Proofs/RepairBudget.lean)가 잔량 비증가, 0에서의 차감 금지, 한 단계와 전체 합 보존, 차감의 필요충분조건, 수리 횟수 상한, 마지막 성공·실패를 보인다. | [3,124개 이력](oracle/repair_traces.jsonl)은 초기 예산 0~3과 다섯 사건의 길이 0~4를 모두 포함한다. |
+
+`repair` 사건은 승인되고 중복이 제거된 새 요청 한 건이다. `clean`과 `unverified`는 각각 게시 전 확인과 차단으로 끝난다. `resume`과 `drift`는 잔량을 바꾸지 않는다. 한도 재승인은 새 예산 구간을 시작한다. 한 구간에서 **사용량 + 잔량이 일정**하다는 정리는 임의의 유한 이력에 적용된다. 실제 CLI 대기 시간, 모델의 정확성, 영속 원장의 무결성, 리뷰의 최종 통과를 보증하지 않는다.
+
+## 재현
+
+저장소 루트에서 다음 두 검사를 따로 실행한다. `lean`이 PATH에서 고정 버전으로 실행되어야 한다. 기존 로그 검증용 LOG-01 파일과 검사 명령을 그대로 유지할 수 있도록 진입점을 분리했다.
+
+```sh
+python3 -I -B runner/verification/check_review.py
+(cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_decision test_review_decision_oracle)
+```
+
+[검사기](check_review.py)는 빈 임시 디렉터리에서 Specs, Model, Proofs를 차례로 컴파일한다. [정리별 타입](review-theorems.json)을 확인하고 `#print axioms`에서 `propext`, `Classical.choice`, `Quot.sound` 외 의존성을 거부한다. [생성기](GenerateReview.lean)를 실행해 참조표를 바이트 단위로 대조한다. Python은 각 입력을 한 번씩 읽어 판정, 잔량, 사용량, 마지막 상태를 비교한다.
+
+명제·검사기·컴파일러 변경은 별도 검토 대상이다. `--source`에 후보의 verification 디렉터리를 지정하면 검사기를 실행한 쪽의 정리 목록과 도구 고정값을 기준으로 검사한다. 이 기능은 소스를 컴파일하고 생성기를 실행하므로 신뢰한 코드 또는 격리한 검증 환경에서 사용한다. 참조표만 바꾸어 검사 실패를 없애지 않는다.
