@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "mode": "proposal",
+  "manager": "Experiment Manager",
+  "execution_authorized": false,
+  "auto_promote": false,
+  "auto_extend": false,
+  "auto_rollback": false,
+  "auto_ack": false,
+  "review": {
+    "initial_triage_calendar_days": 7,
+    "review_after_calendar_days": 14,
+    "trigger_on_target_reached": true,
+    "decision_business_days": 3,
+    "require_project_calendar_before_activation": true,
+    "max_explicit_extensions": 1,
+    "require_followup_for_hold": true,
+    "require_owner_and_decider": true,
+    "require_trusted_current_evidence": true,
+    "require_separate_change_for_application": true
+  },
+  "review_control_only": {
+    "id": "review-control",
+    "minimum_distinct_consecutive_prs": 10,
+    "minimum_repaired_and_rechecked_prs": 3,
+    "minimum_prior_obligation_coverage_when_applicable": 1,
+    "maximum_unsafe_events": 0,
+    "maximum_extra_model_calls": 0,
+    "maximum_observation_side_effects": 0,
+    "processing_p95_target_ms": 1000,
+    "recovery_drill_required": true,
+    "approval_required": true
+  },
+  "notifications": {
+    "enabled": false,
+    "allowed_bindings": [],
+    "event": "runner.experiment_recheck",
+    "first_supported_project": "agent_machinery",
+    "precedence": [
+      "rollback_needed",
+      "safety_violation",
+      "decision_overdue",
+      "measurement_blocked",
+      "review_due"
+    ],
+    "max_subscription_seconds": 86400,
+    "max_event_age_seconds": 1800,
+    "max_body_bytes": 4096,
+    "max_attempts": 4,
+    "initial_backoff_seconds": [
+      10,
+      60,
+      300
+    ],
+    "replay_pre_enrollment": false,
+    "grant_decision_rights": false
+  }
+}

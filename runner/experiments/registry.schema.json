@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "entries",
+    "manager",
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "manager": {
+      "const": "Experiment Manager"
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": [
+          "baseline",
+          "category",
+          "decision_role_proposed",
+          "entry_points",
+          "id",
+          "metric",
+          "next_action",
+          "origin",
+          "owner_role_proposed",
+          "project",
+          "review",
+          "revision",
+          "rollback",
+          "source",
+          "stop_condition",
+          "title",
+          "track",
+          "unit"
+        ],
+        "properties": {
+          "baseline": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "named",
+              "planned",
+              "related",
+              "support",
+              "warn"
+            ]
+          },
+          "decision_role_proposed": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+          },
+          "metric": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "next_action": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "external",
+              "main",
+              "planned",
+              "pr14",
+              "pr19",
+              "research"
+            ]
+          },
+          "owner_role_proposed": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,62}$"
+          },
+          "review": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "rollback": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "stop_condition": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "track": {
+            "type": "string",
+            "enum": [
+              "advisory",
+              "candidate",
+              "future",
+              "offline",
+              "research",
+              "support",
+              "unconfirmed"
+            ]
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "entry_points": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 768,
+              "pattern": "^\\S(?:.*\\S)?$"
+            }
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 768,
+            "pattern": "^\\S(?:.*\\S)?$"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
