@@ -1254,7 +1254,7 @@ def test_verified_document_covers_entire_mounted_file(
         "document-check", str(replacement), "--render-root", str(repo), *semantic_args,
         "--replace-in-repo", "chapters/sec2.typ", "--output-pdf", str(light),
         "--output-dark-pdf", str(dark), "--theme", "both", "--compile-mode", "book",
-        "--verify-input", "--no-cache", "--json",
+        "--verify-input", "--verify-single-include", "--no-cache", "--json",
     ]) == 0
     assert json.loads(capsys.readouterr().out)["passed"]
     assert target.read_bytes() == original
@@ -1317,7 +1317,8 @@ def test_verified_book_keeps_deferred_figures_with_the_candidate(tmp_path):
         '#figure(rect(width: 140pt, height: 65pt), caption: [Deferred witness], placement: top)\n'
     )
     with render_section_excerpt(target, tmp_path, theme="both", compile_mode="book",
-                                verify_input=True, include_page_images=False) as result:
+                                verify_input=True, verify_single_include=True,
+                                include_page_images=False) as result:
         for pdf in (result.pdf_path, result.dark_pdf_path):
             assert "Deferred witness" in subprocess.check_output(
                 ["pdftotext", str(pdf), "-"], text=True,

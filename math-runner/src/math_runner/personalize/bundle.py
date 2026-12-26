@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from difflib import unified_diff
+import os
 from pathlib import Path
 
 from .. import __version__
+from .._publish import open_directory
 from ..study.active import model, plans
-from .._storage import digest, local_file, read, require
+from .._storage import digest, local_file, read, read_regular, require
 from . import render, scores, source, storage
 
 PLAN = "math-personalize-plan-v1"
@@ -36,27 +38,88 @@ def _entrypoint(binding, project):
     return digest(local_file(root, "main.typ", 4 << 20)) if book else None
 
 
+def _typst_package_roots(prefix):
+    candidates = []
+    if prefix == "@package-cache":
+        env = os.environ.get("TYPST_PACKAGE_CACHE_PATH", "").strip()
+        if env:
+            candidates.append(Path(env))
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        if xdg:
+            candidates.append(Path(xdg) / "typst" / "packages")
+        candidates.append(Path.home() / "Library" / "Caches" / "typst" / "packages")
+        candidates.append(Path.home() / ".cache" / "typst" / "packages")
+    elif prefix == "@package-local":
+        env = os.environ.get("TYPST_PACKAGE_PATH", "").strip()
+        if env:
+            candidates.append(Path(env))
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg:
+            candidates.append(Path(xdg) / "typst" / "packages")
+        candidates.append(Path.home() / "Library" / "Application Support" / "typst" / "packages")
+        candidates.append(Path.home() / ".local" / "share" / "typst" / "packages")
+    roots, seen = [], set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def _read_dependency(root, rel):
+    for prefix in ("@package-cache/", "@package-local/"):
+        if rel.startswith(prefix):
+            inner = Path(rel[len(prefix):])
+            require(
+                not inner.is_absolute() and len(inner.parts) >= 4 and ".." not in inner.parts,
+                f"Invalid package dependency path: {rel}",
+            )
+            for pkg_root in _typst_package_roots(prefix[:-1]):
+                target = pkg_root / inner
+                if not target.exists():
+                    continue
+                with open_directory(target.parent, canonical=True) as directory:
+                    return read_regular(target.name, 16 << 20, dir_fd=directory)[0]
+            raise ValueError(f"Missing Typst package dependency: {rel}")
+    return local_file(root, rel, 16 << 20)
+
+
+def _merge_compiled_deps(records, *, require_present=True):
+    merged = {}
+    for record in records:
+        if record.get("status") != "compiled":
+            continue
+        deps = record.get("dependencies")
+        require(
+            isinstance(deps, dict)
+            and "main.typ" in deps
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in deps.items()),
+            "Missing compiled book dependency hashes",
+        )
+        for rel, sha in deps.items():
+            prev = merged.get(rel)
+            require(prev is None or prev == sha, "Book dependency changed across previews")
+            merged[rel] = sha
+    if require_present:
+        require("main.typ" in merged, "Missing compiled book dependency hashes")
+    return dict(sorted(merged.items()))
+
+
 def _extract_book_dependencies(proofs, project):
     if not project:
         return None
-    merged = {}
-    for pair in proofs.values():
-        for record in pair.values():
-            if record.get("status") != "compiled":
-                continue
-            deps = record.get("dependencies")
-            require(
-                isinstance(deps, dict)
-                and "main.typ" in deps
-                and all(isinstance(k, str) and isinstance(v, str) for k, v in deps.items()),
-                "Missing compiled book dependency hashes",
-            )
-            for rel, sha in deps.items():
-                prev = merged.get(rel)
-                require(prev is None or prev == sha, "Book dependency changed across previews")
-                merged[rel] = sha
-    require("main.typ" in merged, "Missing compiled book dependency hashes")
-    return dict(sorted(merged.items()))
+    records = [record for pair in proofs.values() for record in pair.values()]
+    return _merge_compiled_deps(records, require_present=True)
+
+
+def _candidate_book_dependencies(proofs, candidate_name, project):
+    if not project or not candidate_name or candidate_name not in proofs:
+        return None
+    return _merge_compiled_deps(proofs[candidate_name].values(), require_present=True)
 
 
 def verify_book_dependencies(binding, project, expected_deps):
@@ -73,7 +136,7 @@ def verify_book_dependencies(binding, project, expected_deps):
     root = Path(binding["repo"])
     for rel, expected_sha in expected_deps.items():
         require(
-            digest(local_file(root, rel, 16 << 20)) == expected_sha,
+            digest(_read_dependency(root, rel)) == expected_sha,
             f"Book dependency changed: {rel}",
         )
     return entrypoint
@@ -220,6 +283,9 @@ def _decision(config, folder, pin, review_path, explicit, rationale):
         "original_sha256": plan["binding"]["original"], "binding": plan["binding"],
         "project_render": plan["project_render"],
         "book_dependencies": plan.get("book_dependencies"),
+        "selected_book_dependencies": _candidate_book_dependencies(
+            plan["renderings"], pick, plan["project_render"]
+        ) if pick else None,
         "reviewed_visual": {t: v["visual"] for t, v in plan["renderings"][pick].items()} if pick else None,
         "plan": folder.name, "plan_sha256": pin, "review": review_path.name, "review_sha256": digest(review),
         "editor_choice": explicit, "editor_reason": rationale, "model": recommendation,

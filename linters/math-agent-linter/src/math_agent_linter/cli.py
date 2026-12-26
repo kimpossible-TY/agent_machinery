@@ -537,6 +537,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Require each compiled book theme to include the mounted file.",
     )
     doc.add_argument(
+        "--verify-single-include", action="store_true",
+        help="Require exact single literal markup inclusion and full excerpt coverage in book mode.",
+    )
+    doc.add_argument(
         "--lexicon",
         default=None,
         help="Optional path to project lexicon.yaml (auto-discovers <repo_root>/rules/lexicon.yaml if omitted).",
@@ -613,6 +617,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     exc.add_argument("--verify-input", action="store_true", help="Require the compiled entry to include the target file.")
+    exc.add_argument(
+        "--verify-single-include",
+        action="store_true",
+        help="Require exact single literal markup inclusion and full excerpt coverage in book mode.",
+    )
     exc.add_argument("file", help="Path to target .typ file.")
     exc.add_argument(
         "--repo-root",
@@ -895,6 +904,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if mode == "render-excerpt":
         assert repo_root is not None
+        if args.verify_single_include and args.compile_mode != "book":
+            return _emit_render_failure(
+                "Error: --verify-single-include requires --compile-mode book.",
+                target_path=target_path,
+                as_json=args.as_json,
+            )
         try:
             with render_section_excerpt(
                 target_path,
@@ -906,6 +921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compile_mode=args.compile_mode,
                 font_paths=args.font_path,
                 verify_input=args.verify_input,
+                verify_single_include=args.verify_single_include,
                 include_page_images=False,
                 include_pdf_base64=False,
             ) as artifact:
@@ -1119,9 +1135,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
         )
-        if args.verify_input and (args.pdf is not None or not use_excerpt_pipeline):
+        if args.verify_single_include and args.compile_mode != "book":
             return _emit_render_failure(
-                "Error: --verify-input requires compilation of a book excerpt.",
+                "Error: --verify-single-include requires --compile-mode book.",
+                target_path=target_path,
+                as_json=args.as_json,
+            )
+        if (args.verify_input or args.verify_single_include) and (
+            args.pdf is not None or args.dry_run or not use_excerpt_pipeline
+        ):
+            return _emit_render_failure(
+                "Error: --verify-input/--verify-single-include requires live compilation of a book excerpt.",
                 target_path=target_path,
                 as_json=args.as_json,
             )
@@ -1169,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         compile_mode=args.compile_mode,
                         font_paths=args.font_path,
                         verify_input=args.verify_input,
+                        verify_single_include=args.verify_single_include,
                     )
                     total_imgs = len(rendered.page_images_base64) + len(
                         rendered.dark_page_images_base64

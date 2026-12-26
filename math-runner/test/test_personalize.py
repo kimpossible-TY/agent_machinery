@@ -1249,6 +1249,7 @@ $ M = r w h $
                     self.assertEqual(argv[argv.index("--theme")+1], "both")
                     self.assertIn("--no-cache", argv)
                     self.assertIn("--verify-input", argv)
+                    self.assertIn("--verify-single-include", argv)
                     # Use the linter's real book fork and two-theme render. No model here.
                     raw, i = [argv[0], "render-excerpt"], 2
                     while i < len(argv):
@@ -1479,6 +1480,63 @@ class Proofing(Example):
                 self.assertEqual(run["state"], "BLOCKED")
                 self.assertEqual(read(self.target), self.orig)
 
+    def test_selected_candidate_dependencies_not_blocked_by_other_candidate_deps_and_package_deps_verified(self):
+        """Regressions for per-candidate book_dependencies and @package-cache verification."""
+        with TemporaryDirectory() as pkg_tmp:
+            pkg_root = Path(pkg_tmp).resolve()
+            pkg_file = pkg_root / "preview" / "mannot" / "0.1.0" / "lib.typ"
+            pkg_file.parent.mkdir(parents=True)
+            pkg_file.write_text("#let mark(x) = x\n")
+            pkg_sha = digest(pkg_file.read_bytes())
+
+            (self.repo / "main.typ").write_text('#include "test.typ"\n')
+            helper_a = self.repo / "helper_a.typ"
+            helper_b = self.repo / "helper_b.typ"
+            helper_a.write_text("#let a = 1\n")
+            helper_b.write_text("#let b = 2\n")
+            main_sha = digest((self.repo / "main.typ").read_bytes())
+            a_sha = digest(helper_a.read_bytes())
+            b_sha = digest(helper_b.read_bytes())
+
+            orig_deps = {"main.typ": main_sha, "helper_a.typ": a_sha}
+            bridge_deps = {
+                "main.typ": main_sha,
+                "helper_b.typ": b_sha,
+                "@package-cache/preview/mannot/0.1.0/lib.typ": pkg_sha,
+            }
+
+            def per_candidate_preview(config, binding, raw, project, parent, *, sheet=False):
+                reports, pdfs = synthetic_preview(config, binding, raw, project, parent, sheet=sheet)
+                deps = orig_deps if raw == self.orig else bridge_deps
+                for rec in reports.values():
+                    rec["dependencies"] = dict(deps)
+                return reports, pdfs
+
+            def bridge_only_gate(config, target, *args, **kwargs):
+                res = synthetic_gate(config, target, *args, **kwargs)
+                res["document_result"]["compiled_inputs"] = dict(bridge_deps)
+                return res
+
+            with patch.dict(os.environ, {"TYPST_PACKAGE_CACHE_PATH": str(pkg_root)}), \
+                 patch.object(render, "compile_pair", side_effect=per_candidate_preview), \
+                 patch.object(gate, "run_gate", side_effect=bridge_only_gate):
+                planned = bundle.create(self.config, self.target, None, self.repo, SCOPE, SPEC, [], True, self.path)
+                form = decode(read(self.path / "review-template.json"))
+                for check in form["checks"].values():
+                    check.update(note="Different candidate deps", results=dict.fromkeys(bundle.CHECKS, True))
+                self.review.write_bytes(_bytes(form))
+                dec = bundle.decide(self.config, self.path, planned["plan_sha256"], self.review, "bridge", "ok", self.decision)
+                with self.connect() as conn:
+                    self.sc = SCOPE
+                    self.pin = dec["decision_sha256"]
+                    run = self.start(conn, name="per-candidate-deps")
+                    self.assertEqual(run["state"], "DONE")
+
+                # Tampering with cached package file must fail verify_book_dependencies.
+                pkg_file.write_text("#let mark(x) = [tampered]\n")
+                with self.assertRaisesRegex(ValueError, "Book dependency changed: @package-cache/preview/mannot/0.1.0/lib.typ"):
+                    bundle.verify_book_dependencies({"repo": str(self.repo), "target": str(self.target)}, True, bridge_deps)
+
 
 class PDFGeometry(unittest.TestCase):
     """Layout evidence never supplies a reader label."""
@@ -1499,9 +1557,7 @@ class PDFGeometry(unittest.TestCase):
 
     def measure(self, xml, op="original"):
         from math_runner.personalize import geometry
-        import subprocess
-        result = subprocess.CompletedProcess(["pdftotext"], 0, xml, b"")
-        with patch.object(subprocess, "run", return_value=result):
+        with patch.object(geometry, "run_bounded", return_value=xml):
             return geometry.locate(b"pdf", "F = -U'", "v = -mu U'", op)
 
     def test_measures_equation_anchor_and_width(self):
@@ -1538,12 +1594,11 @@ class PDFGeometry(unittest.TestCase):
             path.write_bytes(b"%PDF-1.4\n")
             for page in pages:
                 xml = ("<doc>" + page + "</doc>").encode()
-                def fake(cmd, **kwargs):
+                def fake(cmd, *_a, **_kw):
                     if cmd[0] == "pdftotext":
-                        return subprocess.CompletedProcess(cmd, 0, xml, b"")
-                    raster = b"P5 1 1 255 0 " if "-gray" in cmd else b"P6 1 1 255 0 0 0 0 0 0 "
-                    return subprocess.CompletedProcess(cmd, 0, raster, b"")
-                with self.subTest(page=page), patch("subprocess.run", side_effect=fake):
+                        return xml
+                    return b"P5 1 1 255 0 " if "-gray" in cmd else b"P6 1 1 255 0 0 0 0 0 0 "
+                with self.subTest(page=page), patch.object(render, "run_bounded", side_effect=fake):
                     with self.assertRaises(ValueError):
                         render.inspect_pdf(path.read_bytes())
 
@@ -1551,17 +1606,17 @@ class PDFGeometry(unittest.TestCase):
         pdf = b"%PDF-1.4\n"
         page = '<page width="100" height="100"><word xMin="0" xMax="1" yMin="0" yMax="1">A</word></page>'
         xml = ("<doc>" + page * 13 + "</doc>").encode()
-        with patch("subprocess.run", side_effect=[
-                subprocess.CompletedProcess([], 0, xml),
-                subprocess.CompletedProcess([], 0, b"P6 rgb-batch"),
-                subprocess.CompletedProcess([], 0, b"P6 rgb-page")]) as command:
+        with patch.object(render, "run_bounded", side_effect=[
+                xml,
+                b"P6 rgb-batch",
+                b"P6 rgb-page"]) as command:
             self.assertEqual(render.inspect_pdf(pdf)["pages"], 13)
         self.assertEqual([call.args[0] for call in command.call_args_list], [
             ("pdftotext", "-bbox", "-", "-"),
             ("pdftoppm", "-scale-to", "480", "-f", "1", "-l", "12", "-"),
             ("pdftoppm", "-scale-to", "480", "-f", "13", "-l", "13", "-"),
         ])
-        self.assertTrue(all(call.kwargs["input"] == pdf for call in command.call_args_list))
+        self.assertTrue(all(call.args[1] == pdf for call in command.call_args_list))
 
     def test_poppler_rejects_oversized_text_and_raster(self):
         pdf = b"%PDF-1.4\n"
@@ -1569,8 +1624,13 @@ class PDFGeometry(unittest.TestCase):
         for oversized, outputs in (
                 ("text", (xml + b" " * (32 << 20), b"P6 rgb-page")),
                 ("raster", (xml, b"P6" + b"x" * (480 * 480 * 3 + 128)))):
-            with self.subTest(oversized=oversized), patch("subprocess.run", side_effect=[
-                    subprocess.CompletedProcess([], 0, raw) for raw in outputs]):
+            it = iter(outputs)
+            def bounded_fake(_cmd, _data, message, *, limit=None, **_kw):
+                raw = next(it)
+                if limit is not None and len(raw) > limit:
+                    raise ValueError(message)
+                return raw
+            with self.subTest(oversized=oversized), patch.object(render, "run_bounded", side_effect=bounded_fake):
                 with self.assertRaises(ValueError):
                     render.inspect_pdf(pdf)
 

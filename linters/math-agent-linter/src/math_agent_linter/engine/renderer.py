@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
 
-from math_agent_linter.parser.blocks import skip_block_comment, skip_raw_text, skip_string
+from math_agent_linter.parser.blocks import (
+    skip_block_comment,
+    skip_line_comment,
+    skip_raw_text,
+    skip_string,
+)
 
 EXCERPT_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
     {".typ", ".bib", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".svg"}
@@ -1246,6 +1251,13 @@ def fork_typst_sources(
             if ext not in EXCERPT_SOURCE_EXTENSIONS:
                 continue
             src_file = cur_dir / fname
+            if src_file.is_symlink():
+                try:
+                    resolved_src = src_file.resolve(strict=True)
+                except OSError:
+                    continue
+                if not resolved_src.is_relative_to(src_root):
+                    continue
             if not src_file.is_file():
                 continue
             dst_file = fork_root / rel_dir / fname
@@ -2248,6 +2260,224 @@ def slice_pdf_pages(
     return out_pdf
 
 
+def _typst_package_roots() -> list[tuple[str, Path]]:
+    """Return Typst's package cache and local package roots in resolution priority order."""
+    roots: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+
+    def _add(prefix: str, candidate: Path) -> None:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            return
+        if resolved in seen or not resolved.is_dir():
+            return
+        seen.add(resolved)
+        roots.append((prefix, resolved))
+
+    env_cache = os.environ.get("TYPST_PACKAGE_CACHE_PATH", "").strip()
+    if env_cache:
+        _add("@package-cache", Path(env_cache))
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        _add("@package-cache", Path(xdg_cache) / "typst" / "packages")
+    _add("@package-cache", Path.home() / "Library" / "Caches" / "typst" / "packages")
+    _add("@package-cache", Path.home() / ".cache" / "typst" / "packages")
+
+    env_local = os.environ.get("TYPST_PACKAGE_PATH", "").strip()
+    if env_local:
+        _add("@package-local", Path(env_local))
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        _add("@package-local", Path(xdg_data) / "typst" / "packages")
+    _add("@package-local", Path.home() / "Library" / "Application Support" / "typst" / "packages")
+    _add("@package-local", Path.home() / ".local" / "share" / "typst" / "packages")
+    return roots
+
+
+def _classify_compiled_dependency(
+    dep: Path,
+    *,
+    fork_resolved: Path,
+    repo_resolved: Path,
+    package_roots: Sequence[tuple[str, Path]],
+    strict: bool,
+) -> str | None:
+    """Map a Typst --deps path to a verified project-relative or package-relative key."""
+    try:
+        rel = dep.relative_to(fork_resolved)
+    except ValueError:
+        rel = None
+    if rel is not None:
+        orig = repo_resolved / rel
+        if orig.exists() or orig.is_symlink():
+            try:
+                orig_resolved = orig.resolve(strict=True)
+            except OSError as exc:
+                raise RenderError(f"Compiled dependency is unreadable: {rel.as_posix()}") from exc
+            if not orig_resolved.is_relative_to(repo_resolved):
+                raise RenderError(f"Compiled dependency escapes project root via symlink: {rel.as_posix()}")
+        return rel.as_posix()
+
+    try:
+        rel_repo = dep.relative_to(repo_resolved)
+    except ValueError:
+        rel_repo = None
+    if rel_repo is not None:
+        return rel_repo.as_posix()
+
+    for prefix, pkg_root in package_roots:
+        try:
+            rel_pkg = dep.relative_to(pkg_root)
+        except ValueError:
+            continue
+        if len(rel_pkg.parts) >= 4 and ".." not in rel_pkg.parts:
+            return f"{prefix}/{rel_pkg.as_posix()}"
+
+    if strict:
+        raise RenderError(f"Compiled dependency escapes project root: {dep}")
+    return None
+
+
+def _publish_pdf_atomic(staged_pdf: Path, dest_pdf: Path) -> None:
+    """Atomically publish a verified staged PDF to dest_pdf without leaving partial outputs."""
+    dest_pdf.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_pdf.name}.", suffix=".tmp", dir=str(dest_pdf.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        shutil.copyfile(staged_pdf, tmp_path)
+        os.replace(tmp_path, dest_pdf)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+_TYPST_CODE_KEYWORDS = frozenset(
+    {"let", "set", "show", "import", "include", "if", "for", "while", "return", "break", "continue"}
+)
+
+
+def _skip_typst_markup_block(source: str, pos: int) -> int:
+    """Skip a bracketed Typst markup block `[...]` where `"` is a smart quote, not a code string."""
+    n = len(source)
+    if pos >= n or source[pos] != "[":
+        return pos
+    i = pos + 1
+    depth = 1
+    while i < n and depth > 0:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+        elif source.startswith("/*", i):
+            i = skip_block_comment(source, i)
+        elif source.startswith("//", i):
+            i = skip_line_comment(source, i)
+        elif ch == "`":
+            i = skip_raw_text(source, i)
+        elif ch == "[":
+            depth += 1
+            i += 1
+        elif ch == "]":
+            depth -= 1
+            i += 1
+        elif ch == "#":
+            i = _skip_typst_code_expr(source, i)
+        else:
+            i += 1
+    return i
+
+
+def _skip_typst_code_delimited(source: str, pos: int) -> int:
+    """Skip a balanced `(...)` or `{...}` Typst code group, respecting strings, comments, raw, and `[...]`."""
+    n = len(source)
+    if pos >= n or source[pos] not in ("(", "{"):
+        return pos
+    close_ch = ")" if source[pos] == "(" else "}"
+    i = pos + 1
+    while i < n:
+        ch = source[i]
+        if source.startswith("/*", i):
+            i = skip_block_comment(source, i)
+        elif source.startswith("//", i):
+            i = skip_line_comment(source, i)
+        elif ch == "`":
+            i = skip_raw_text(source, i)
+        elif ch == '"':
+            i = skip_string(source, i)
+        elif ch == "[":
+            i = _skip_typst_markup_block(source, i)
+        elif ch in ("(", "{"):
+            i = _skip_typst_code_delimited(source, i)
+        elif ch == close_ch:
+            return i + 1
+        else:
+            i += 1
+    return n
+
+
+def _skip_typst_code_expr(source: str, pos: int) -> int:
+    """Skip a `#...` Typst code expression starting at `pos`."""
+    n = len(source)
+    if pos >= n or source[pos] != "#":
+        return pos
+    i = pos + 1
+    if i >= n:
+        return i
+    if source[i] in ("(", "{"):
+        return _skip_typst_code_delimited(source, i)
+    if source[i] == "[":
+        return _skip_typst_markup_block(source, i)
+
+    ident_match = re.match(r"[A-Za-z_][A-Za-z0-9_-]*", source[i:])
+    if ident_match is None:
+        return i + 1
+    word = ident_match.group(0)
+    i += len(word)
+
+    if word in _TYPST_CODE_KEYWORDS:
+        while i < n:
+            ch = source[i]
+            if source.startswith("/*", i):
+                i = skip_block_comment(source, i)
+            elif source.startswith("//", i):
+                i = skip_line_comment(source, i)
+            elif ch == "`":
+                i = skip_raw_text(source, i)
+            elif ch == '"':
+                i = skip_string(source, i)
+            elif ch == "[":
+                i = _skip_typst_markup_block(source, i)
+            elif ch in ("(", "{"):
+                i = _skip_typst_code_delimited(source, i)
+            elif ch == ";":
+                return i + 1
+            elif ch == "\n":
+                return i + 1
+            else:
+                i += 1
+        return n
+
+    # Function call or field access chain: #foo.bar(...)[...]
+    while i < n:
+        ch = source[i]
+        if ch == ".":
+            m = re.match(r"\.[A-Za-z_][A-Za-z0-9_-]*", source[i:])
+            if m is None:
+                break
+            i += len(m.group(0))
+        elif ch in ("(", "{"):
+            i = _skip_typst_code_delimited(source, i)
+        elif ch == "[":
+            i = _skip_typst_markup_block(source, i)
+        else:
+            break
+    return i
+
+
 def _mark_target_includes(
     fork: Path,
     mounted: Path,
@@ -2256,9 +2486,6 @@ def _mark_target_includes(
 ) -> str:
     """Mark the candidate's literal markup include without changing its source bytes."""
     marker = "math-excerpt-" + uuid4().hex
-    # Skip comments, code strings and raw examples, including ones that contain a
-    # literal-looking include line. Use the parser's delimiter and escape handling.
-    excluded = re.compile(r'/\*|//[^\n]*|`|"|\\[^\n]')
     include_line = re.compile(r'^([ \t]*)#include[ \t]+"([^"\r\n]+)"([ \t]*(?://[^\r\n]*)?\r?)$', re.M)
 
     for path in fork.rglob("*"):
@@ -2268,33 +2495,55 @@ def _mark_target_includes(
         raw_bytes = path.read_bytes()
         source = raw_bytes.decode("utf-8", errors="surrogateescape")
         edits = []
-        cursor = 0
-        for match in include_line.finditer(source):
-            while cursor <= match.start():
-                skipped = excluded.search(source, cursor, match.start())
-                if skipped is None:
-                    break
-                token = skipped[0]
-                if token == "/*":
-                    cursor = skip_block_comment(source, skipped.start())
-                elif token == "`":
-                    cursor = skip_raw_text(source, skipped.start())
-                elif token == '"':
-                    cursor = skip_string(source, skipped.start())
-                else:
-                    cursor = skipped.end()
-            if cursor > match.start():
-                continue
-            cursor = match.end()
-            indent, name, suffix = match.groups()
-            included = fork / name.lstrip("/") if name.startswith("/") else path.parent / name
-            if _logical_path(included) != mounted:
-                continue
-
-            start = f'(context [#metadata(here().page()) <{marker}-start>])'
-            end = f'(context [#metadata(here().page()) <{marker}-end>])'
-            edits.append((match.start(), match.end(),
-                          f'{indent}#({start} + (include "{name}") + place.flush() + {end}){suffix}'))
+        n = len(source)
+        i = 0
+        line_start = True
+        while i < n:
+            ch = source[i]
+            if ch == "\\":
+                line_start = False
+                i += 2
+            elif source.startswith("/*", i):
+                end_c = skip_block_comment(source, i)
+                if "\n" in source[i:end_c]:
+                    line_start = False
+                i = end_c
+            elif source.startswith("//", i):
+                i = skip_line_comment(source, i)
+                line_start = True
+            elif ch == "`":
+                i = skip_raw_text(source, i)
+                line_start = False
+            elif ch == "\n":
+                i += 1
+                line_start = True
+            elif ch in (" ", "\t", "\r"):
+                i += 1
+            elif ch == "#":
+                if line_start:
+                    # Back up to start of line to capture leading indentation.
+                    bol = source.rfind("\n", 0, i) + 1
+                    m = include_line.match(source, bol)
+                    if m is not None and m.start() == bol:
+                        indent, name, suffix = m.groups()
+                        included = fork / name.lstrip("/") if name.startswith("/") else path.parent / name
+                        if _logical_path(included) == mounted:
+                            start = f'(context [#metadata(here().page()) <{marker}-start>])'
+                            end = f'(context [#metadata(here().page()) <{marker}-end>])'
+                            edits.append((
+                                m.start(),
+                                m.end(),
+                                f'{indent}#({start} + (include "{name}") + place.flush() + {end}){suffix}',
+                            ))
+                        i = m.end()
+                        line_start = False
+                        continue
+                i = _skip_typst_code_expr(source, i)
+                line_start = (i > 0 and source[i - 1] == "\n")
+            else:
+                # In Typst markup mode, `"` is a smart quote, never a code string delimiter.
+                line_start = False
+                i += 1
 
         marked = source
         for start, end, replacement in reversed(edits):
@@ -2393,6 +2642,7 @@ def render_section_excerpt(
     font_paths: Sequence[str | Path] = (),
     dpi: int = 150,
     verify_input: bool = False,
+    verify_single_include: bool = False,
     include_page_images: bool = True,
     include_pdf_base64: bool = False,
     max_pages: int | None = None,
@@ -2415,6 +2665,8 @@ def render_section_excerpt(
         raise RenderError(
             f"Unsupported compile_mode {compile_mode!r}; expected 'auto', 'section', or 'book'."
         )
+    if verify_single_include and compile_mode != "book":
+        raise RenderError("verify_single_include requires compile_mode='book'.")
 
     target = Path(target_path).resolve()
     repo = Path(repo_root).resolve()
@@ -2422,8 +2674,10 @@ def render_section_excerpt(
         raise RenderError(f"Entry Typst file not found in repo_root: {repo / entry_file}")
 
     target_level, target_heading = extract_section_heading(target)
-    cover_file = verify_input and compile_mode == "book"
+    verify_deps = verify_input or verify_single_include
+    cover_file = verify_single_include
     timestamp = int(time.time()) if cover_file else None
+    package_roots = _typst_package_roots() if verify_deps else ()
 
     need_artifact_temp = include_page_images or (
         output_pdf is None and (theme != "dark" or output_dark_pdf is None)
@@ -2506,7 +2760,7 @@ def render_section_excerpt(
             resolved_range: tuple[int, int] | None = None
             total_book_pages: int | None = None
             compile_mode_used: Literal["section", "book"] = "book"
-            compiled_inputs: dict[str, str] | None = {} if verify_input else None
+            compiled_inputs: dict[str, str] | None = {} if verify_deps else None
 
             def _compile_and_slice(
                 compile_entry: Path,
@@ -2535,7 +2789,7 @@ def render_section_excerpt(
 
                 def _compile_theme(
                     theme_tag: Literal["light", "dark"],
-                    dest_pdf: Path,
+                    staged_pdf: Path,
                     sys_inputs: Mapping[str, str] | None,
                 ) -> tuple[int, int, int, dict[str, str]]:
                     deps: list[Path] = []
@@ -2546,19 +2800,22 @@ def render_section_excerpt(
                         font_paths=font_paths,
                         sys_inputs=sys_inputs,
                         typst_bin=typst_bin,
-                        **({"required_input": mounted_target, "dependencies_out": deps} if verify_input else {}),
+                        **({"required_input": mounted_target, "dependencies_out": deps} if verify_deps else {}),
                         **({"creation_timestamp": timestamp} if cover_file else {}),
                     )
                     theme_deps: dict[str, str] = {}
-                    if verify_input:
+                    if verify_deps:
                         for dep in deps:
                             if dep == mounted_resolved:
                                 continue
-                            try:
-                                rel = dep.relative_to(fork_resolved).as_posix()
-                            except ValueError:
-                                if cover_file:
-                                    raise RenderError(f"Compiled dependency escapes project root: {dep}")
+                            rel = _classify_compiled_dependency(
+                                dep,
+                                fork_resolved=fork_resolved,
+                                repo_resolved=repo,
+                                package_roots=package_roots,
+                                strict=cover_file,
+                            )
+                            if rel is None:
                                 continue
                             if dep in original_hashes:
                                 theme_deps[rel] = original_hashes[dep]
@@ -2580,7 +2837,7 @@ def render_section_excerpt(
                         )
                     slice_pdf_pages(
                         full_pdf,
-                        dest_pdf,
+                        staged_pdf,
                         sp,
                         ep,
                         qpdf_bin=qpdf_bin,
@@ -2597,10 +2854,13 @@ def render_section_excerpt(
                         compiled_inputs[rel] = sha
 
                 compiled_theme_inputs: list[Mapping[str, str] | None] = []
+                staged_outputs: list[tuple[Path, Path]] = []
                 if light_out is not None and dark_out is not None:
+                    staged_light = work_root / f"{prefix}_excerpt_light.pdf"
+                    staged_dark = work_root / f"{prefix}_excerpt_dark.pdf"
                     with ThreadPoolExecutor(max_workers=2) as pool:
-                        f_light = pool.submit(_compile_theme, "light", light_out, None)
-                        f_dark = pool.submit(_compile_theme, "dark", dark_out, {"theme": "dark"})
+                        f_light = pool.submit(_compile_theme, "light", staged_light, None)
+                        f_dark = pool.submit(_compile_theme, "dark", staged_dark, {"theme": "dark"})
                         light_exc: Exception | None = None
                         dark_exc: Exception | None = None
                         light_res: tuple[int, int, int, dict[str, str]] | None = None
@@ -2622,6 +2882,7 @@ def render_section_excerpt(
                     _merge_deps(light_deps)
                     _merge_deps(dark_res[3])
                     compiled_theme_inputs = [None, {"theme": "dark"}]
+                    staged_outputs = [(staged_light, light_out), (staged_dark, dark_out)]
                     if is_section_mode:
                         local_range = (1, end_p - start_p + 1)
                         local_total = None
@@ -2629,9 +2890,11 @@ def render_section_excerpt(
                         local_range = (start_p, end_p)
                         local_total = total_p
                 elif light_out is not None:
-                    start_p, end_p, total_p, light_deps = _compile_theme("light", light_out, None)
+                    staged_light = work_root / f"{prefix}_excerpt_light.pdf"
+                    start_p, end_p, total_p, light_deps = _compile_theme("light", staged_light, None)
                     _merge_deps(light_deps)
                     compiled_theme_inputs = [None]
+                    staged_outputs = [(staged_light, light_out)]
                     if is_section_mode:
                         local_range = (1, end_p - start_p + 1)
                         local_total = None
@@ -2639,9 +2902,11 @@ def render_section_excerpt(
                         local_range = (start_p, end_p)
                         local_total = total_p
                 elif dark_out is not None:
-                    d_start, d_end, d_total, dark_deps = _compile_theme("dark", dark_out, {"theme": "dark"})
+                    staged_dark = work_root / f"{prefix}_excerpt_dark.pdf"
+                    d_start, d_end, d_total, dark_deps = _compile_theme("dark", staged_dark, {"theme": "dark"})
                     _merge_deps(dark_deps)
                     compiled_theme_inputs = [{"theme": "dark"}]
+                    staged_outputs = [(staged_dark, dark_out)]
                     if is_section_mode:
                         local_range = (1, d_end - d_start + 1)
                         local_total = None
@@ -2660,6 +2925,9 @@ def render_section_excerpt(
                         typst_bin=typst_bin,
                         timestamp=timestamp,
                     )
+
+                for staged_pdf, dest_pdf in staged_outputs:
+                    _publish_pdf_atomic(staged_pdf, dest_pdf)
 
                 return local_range, local_total
 

@@ -161,6 +161,7 @@ class GateAndEndToEndRunTests(unittest.TestCase):
                     sp.add_argument("--output-dark-pdf", default=None)
                     sp.add_argument("--theme", default="light")
                     sp.add_argument("--verify-input", action="store_true")
+                    sp.add_argument("--verify-single-include", action="store_true")
                     sp.add_argument("--dry-run", action="store_true")
                     sp.add_argument("--json", action="store_true")
                 args = p.parse_args()

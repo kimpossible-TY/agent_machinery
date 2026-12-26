@@ -10,7 +10,7 @@ from time import monotonic
 
 from ..._storage import read_regular, require
 from ..files import decode, digest
-from ..._publish import PostPublishSyncError, json_bytes, publish_bytes
+from ..._publish import PostPublishSyncError, json_bytes, publish_bytes, sync_directory
 from ..receipt_transport import TAILNET_NETWORK, new_route
 from .observations import decode_session
 
@@ -56,6 +56,7 @@ class Collector(HTTPServer):
         self.target=target
         self.origin="rehearsal" if rehearsal else "reader"
         self.saved=None
+        self._pending_sync_sha=None
         self.deadline=None
         self.route=new_route()
         host,peer=tailnet() if iphone else ("127.0.0.1","127.0.0.1")
@@ -179,19 +180,28 @@ class _Receipt(BaseHTTPRequestHandler):
                 raise TimeoutError
 
         payload_bytes = json_bytes(session)
+        payload_sha = digest(payload_bytes)
         try:
             publish_bytes(self.server.target, payload_bytes, before_publish=check_deadline)
         except TimeoutError:
             return self.reply(408)
         except FileExistsError:
-            return self.reply(409)
-        except PostPublishSyncError:
+            if getattr(self.server, "_pending_sync_sha", None) != payload_sha:
+                return self.reply(409)
             try:
-                published = read_regular(self.server.target, len(payload_bytes))[0] == payload_bytes
+                if read_regular(self.server.target, len(payload_bytes))[0] != payload_bytes:
+                    return self.reply(409)
+                check_deadline()
+                sync_directory(self.server.target.parent)
+                check_deadline()
+            except TimeoutError:
+                return self.reply(408)
             except (OSError, ValueError):
-                published = False
-            if not published:
                 return self.reply(500)
+            self.server._pending_sync_sha = None
+        except PostPublishSyncError:
+            self.server._pending_sync_sha = payload_sha
+            return self.reply(500)
         except OSError:
             return self.reply(500)
         self.server.saved={"status":"saved","exposed":count,"id":digest(session)[:12]}

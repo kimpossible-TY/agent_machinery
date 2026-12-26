@@ -110,7 +110,8 @@ def compile_pair(config, binding, raw, project, parent, *, sheet=False):
             status, payload = _command([config.math_agent_linter_bin, "render-excerpt", str(source),
                                "--repo-root", str(root), *mount,
                                "--output-pdf", str(paths["light"]), "--output-dark-pdf", str(paths["dark"]),
-                               "--theme", "both", "--compile-mode", "book", "--verify-input", "--json"],
+                               "--theme", "both", "--compile-mode", "book", "--verify-input",
+                               "--verify-single-include", "--json"],
                               root, config.default_gate_timeout_sec, capture_json=True)
             compiled_deps = (payload or {}).get("compiled_inputs") if isinstance(payload, dict) else None
             if status == "compiled" and project:

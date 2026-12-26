@@ -39,12 +39,13 @@ def graph(text):
 
 class SharedSyntaxAndStorage(unittest.TestCase):
     def test_graph_discourse_reuses_the_parsed_source(self):
+        from math_runner import _typst_syntax
         src = "== Test\n\nSince $a = b$, we obtain $a + 1 = b + 1$.\n"
-        run = subprocess.run
-        with patch.object(subprocess, "run", wraps=run) as calls:
+        run = _typst_syntax.run
+        with patch.object(_typst_syntax, "run", wraps=run) as calls:
             result = graph(src)
         self.assertEqual(len([call for call in calls.call_args_list
-                              if call.kwargs.get("input") == src.encode()]), 1)
+                              if len(call.args) >= 2 and call.args[1] == src.encode()]), 1)
         self.assertEqual(result.legacy["graph_sha256"],
                          measure(src, SYNTAX, structure=True)["structure"]["graph_sha256"])
 

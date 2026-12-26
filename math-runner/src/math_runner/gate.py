@@ -1343,6 +1343,7 @@ def run_stage4_document_check(
     render_root: Path | None = None,
     no_cache: bool = False,
     verify_input: bool = False,
+    verify_single_include: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str | None], bool]:
     """Run Engine 2 Stage 2 (`math-agent-linter document-check --theme both`)."""
     if output_pdf is not None:
@@ -1377,6 +1378,8 @@ def run_stage4_document_check(
         argv.append("--no-cache")
     if verify_input:
         argv.append("--verify-input")
+    if verify_single_include:
+        argv.append("--verify-single-include")
     if dry_run:
         argv.append("--dry-run")
     argv.append("--json")
@@ -2307,6 +2310,7 @@ def run_gate(
                     logical_target=logical_target if source_snapshot is not None else None,
                     no_cache=no_cache,
                     verify_input=verify_book_input,
+                    verify_single_include=verify_book_input,
                 )
             gemini_api_called = gemini_api_called or s4_api
             if reports_dir is not None:

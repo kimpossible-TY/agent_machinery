@@ -40,6 +40,7 @@ def bind(config, run_id, decision, pin, target, repo, lines, subsection, section
     result.update(path=str(path), decision_sha256=pin, model_choice=data["model"]["choice"],
                   project_render=data["project_render"],
                   book_dependencies=data.get("book_dependencies"),
+                  selected_book_dependencies=data.get("selected_book_dependencies"),
                   reviewed_visual=data["reviewed_visual"],
                   model_reason=data["model"]["reason"], binding=binding, rollback="not_needed")
     return result
@@ -54,6 +55,7 @@ def _check_decision(config, run, info):
             and run["context"]["scope_args"] == b["scope_args"]
             and decision["project_render"] == info["project_render"]
             and decision.get("book_dependencies") == info.get("book_dependencies")
+            and decision.get("selected_book_dependencies") == info.get("selected_book_dependencies")
             and decision["reviewed_visual"] == info["reviewed_visual"]
             and digest(selected) == info["selected_sha256"], "Decision no longer matches this run")
     return selected
@@ -436,7 +438,9 @@ def _check_gate(report, info, pdfs, snapshot):
             and all(isinstance(k, str) and isinstance(v, str) for k, v in gate_deps.items()),
             "Final book verification did not report compiled input dependencies",
         )
-        expected_deps = info.get("book_dependencies")
+        expected_deps = info.get("selected_book_dependencies")
+        if expected_deps is None:
+            expected_deps = info.get("book_dependencies")
         require(
             isinstance(expected_deps, dict) and dict(sorted(gate_deps.items())) == dict(sorted(expected_deps.items())),
             "Final book dependencies differ from reviewed proposal",
@@ -623,7 +627,11 @@ def step(conn, config, run, now_fn):
                 record = _publication(paths.journal, info, paths.fds[paths.journal])
                 require(record and _matches_publication(paths, paths.target, record), "Target changed at commit")
                 require(paths.snapshot(paths.target)[0] == sha, "Target changed at commit")
-                bundle.verify_book_dependencies(b, info["project_render"], info.get("book_dependencies"))
+                bundle.verify_book_dependencies(
+                    b,
+                    info["project_render"],
+                    info.get("selected_book_dependencies") if info.get("selected_book_dependencies") is not None else info.get("book_dependencies"),
+                )
                 bundle.recheck_inputs(info["path"], info["decision_sha256"])
                 paths.check_route()
 

@@ -153,13 +153,30 @@ class PublicationRace(unittest.TestCase):
             self.assertTrue(dest.is_file())
             self.assertEqual(dest.read_bytes(), b'{"ok":true}\n')
 
-        # Verify collector distinguishes 409 (FileExistsError), 500 (pre-rename OSError), and 200 (published despite post-fsync error).
+        # Verify collector durability contract:
+        # - 409 on pre-existing FileExistsError
+        # - 500 on pre-rename OSError
+        # - 500 on PostPublishSyncError (never confirm 200 before dir fsync succeeds!)
+        # - Retry of the exact same payload after PostPublishSyncError re-syncs dir -> 200 on success, 500 if sync still fails
+        # - Retry with a DIFFERENT payload after PostPublishSyncError -> 409
         with TemporaryDirectory() as tmp:
             target = Path(tmp).resolve() / "receipt.json"
             session = {"origin": "reader", "events": []}
+            other_session = {"origin": "reader", "events": ["other"]}
             payload = _publish.json_bytes(session)
+            other_payload = _publish.json_bytes(other_session)
+            server = SimpleNamespace(
+                route="/receipt",
+                host="127.0.0.1:8000",
+                origin="reader",
+                target=target,
+                plan={},
+                saved=None,
+                _pending_sync_sha=None,
+                check_session=lambda _plan, _sess: 1,
+            )
 
-            def invoke(publish_side_effect):
+            def invoke(publish_side_effect, body=payload, sync_side_effect=None):
                 from email.message import Message
 
                 replies = []
@@ -169,23 +186,16 @@ class PublicationRace(unittest.TestCase):
                 headers["Host"] = "127.0.0.1:8000"
                 headers["Origin"] = "http://127.0.0.1:8000"
                 headers["Content-Type"] = "application/json"
-                headers["Content-length"] = str(len(payload))
+                headers["Content-length"] = str(len(body))
                 handler.headers = headers
-                handler.rfile = SimpleNamespace(read=lambda n: payload)
+                handler.rfile = SimpleNamespace(read=lambda n: body)
                 handler._expired = lambda: False
-                handler.reply = lambda code, body=b"": replies.append((code, body))
-                handler.server = SimpleNamespace(
-                    route="/receipt",
-                    host="127.0.0.1:8000",
-                    origin="reader",
-                    target=target,
-                    plan={},
-                    saved=None,
-                    check_session=lambda _plan, _sess: 1,
-                )
-                with patch.object(collector, "publish_bytes", side_effect=publish_side_effect):
+                handler.reply = lambda code, resp=b"": replies.append((code, resp))
+                handler.server = server
+                with patch.object(collector, "publish_bytes", side_effect=publish_side_effect), \
+                     patch.object(collector, "sync_directory", side_effect=sync_side_effect):
                     handler.do_POST()
-                return replies, handler.server.saved
+                return replies, server.saved
 
             replies_409, saved_409 = invoke(FileExistsError("exists"))
             self.assertEqual(replies_409[0][0], 409)
@@ -199,13 +209,32 @@ class PublicationRace(unittest.TestCase):
                 Path(dest).write_bytes(data)
                 raise _publish.PostPublishSyncError("post-rename fsync failed")
 
-            replies_200, saved_200 = invoke(publish_then_fsync_fail)
+            # First attempt: rename succeeded, dir fsync failed -> MUST return 500 and NOT mark saved!
+            replies_sync_fail, saved_sync_fail = invoke(publish_then_fsync_fail)
+            self.assertEqual(replies_sync_fail[0][0], 500)
+            self.assertIsNone(saved_sync_fail)
+
+            # Retry with different payload -> 409 conflict.
+            replies_diff, saved_diff = invoke(FileExistsError("exists"), body=other_payload)
+            self.assertEqual(replies_diff[0][0], 409)
+            self.assertIsNone(saved_diff)
+
+            # Retry with same payload while sync still fails -> 500, still not saved.
+            replies_retry_fail, saved_retry_fail = invoke(
+                FileExistsError("exists"), body=payload, sync_side_effect=OSError("still failing")
+            )
+            self.assertEqual(replies_retry_fail[0][0], 500)
+            self.assertIsNone(saved_retry_fail)
+
+            # Retry with same payload once dir sync succeeds -> 200 saved!
+            replies_200, saved_200 = invoke(FileExistsError("exists"), body=payload)
             self.assertEqual(replies_200[0][0], 200)
             self.assertIsNotNone(saved_200)
             self.assertEqual(saved_200["status"], "saved")
 
     def test_search_and_personalize_create_private_parent_dirs_and_compat_has_no_dead_hashes(self):
-        """Regressions for publish-policy-inconsistency, subprocess-policy-duplication, and dead-compat-hashes."""
+        """Regressions for publish-policy-inconsistency, streaming _subprocess caps, and dead-compat-hashes."""
+        import sys
         from math_runner import _subprocess
         from math_runner.personalize import storage as pstorage
         from math_runner.study import _compat
@@ -226,14 +255,24 @@ class PublicationRace(unittest.TestCase):
             self.assertTrue(search_dest.is_file())
             self.assertEqual(search_dest.parent.stat().st_mode & 0o777, 0o700)
 
-        # Bounded subprocess helper enforces stdout limit.
-        with patch.object(
-            _subprocess.subprocess,
-            "run",
-            return_value=SimpleNamespace(returncode=0, stdout=b"x" * 20, stderr=b""),
-        ):
-            with self.assertRaises(ValueError):
-                _subprocess.run(["echo"], b"", "too large", limit=10)
+        # Streaming bounded subprocess kills & reaps children exceeding stdout or stderr caps incrementally.
+        with self.assertRaises(ValueError):
+            _subprocess.run(
+                [sys.executable, "-c", "import sys\nwhile True:\n sys.stdout.buffer.write(b'x'*4096); sys.stdout.buffer.flush()"],
+                b"",
+                "stdout too large",
+                timeout=5,
+                limit=8192,
+            )
+        with self.assertRaises(ValueError):
+            _subprocess.run(
+                [sys.executable, "-c", "import sys\nwhile True:\n sys.stderr.buffer.write(b'e'*4096); sys.stderr.buffer.flush()"],
+                b"",
+                "stderr too large",
+                timeout=5,
+                limit=8192,
+                stderr_limit=8192,
+            )
 
         # Every _compat hash must be live (zero dead intermediate PR constants).
         self.assertFalse(hasattr(_compat, "ADAPTED"))
