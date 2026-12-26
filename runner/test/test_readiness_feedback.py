@@ -8,6 +8,7 @@ import tempfile
 import sys
 import unittest
 
+from test_state_machine import stub_selector
 from omb_runner.cli import main as runner_main
 from omb_runner.config import HUB_ROOT
 
@@ -63,15 +64,7 @@ class ReadinessFeedbackTests(unittest.TestCase):
             # Catalog has codex-sol-62, codex-sol-62-deep (both chatgpt-primary) and agy-neon-high (google-primary).
             rpath = _seed_readiness(root, ["codex-sol-62", "codex-sol-62-deep", "agy-neon-high", "agy-neon-xhigh"], now=1000)
 
-            decision_path = root / "decision.json"
-            decision_path.write_text(json.dumps({
-                "answers": {
-                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
-                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-                    "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
-                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
-                }
-            }), encoding="utf-8")
+            stub_selector(self)
 
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps({
@@ -163,7 +156,7 @@ print(json.dumps({{
                     "--db", str(db_path), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(sel_state),
-                    "--decision-file", str(decision_path), "--dry-run", "--run-id", "run-t1",
+                    "--dry-run", "--run-id", "run-t1",
                 ], now_val=1000)
                 self.assertEqual(c1, 11)
                 # Another run invalidates the leading Google fallback after this snapshot.
@@ -192,7 +185,7 @@ print(json.dumps({{
                     "--db", str(db_path), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t2", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(sel_state),
-                    "--decision-file", str(decision_path), "--dry-run", "--run-id", "run-t2",
+                    "--dry-run", "--run-id", "run-t2",
                 ], now_val=1200)
                 self.assertEqual(c2, 11)
                 c2_exec, r2_exec = self._run_cli([
@@ -362,15 +355,7 @@ print(json.dumps({{
             _init_git_repo(repo)
             rpath = _seed_readiness(root, ["codex-sol-62", "opencode-openai-sol"], now=1000)
 
-            decision_path = root / "decision.json"
-            decision_path.write_text(json.dumps({
-                "answers": {
-                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
-                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-                    "complexity": {"type": "score", "score": 3.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 0.0, "3": 1.0}, "confidence": 0.95},
-                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.95},
-                }
-            }), encoding="utf-8")
+            stub_selector(self, complexity=3)
 
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps({
@@ -445,7 +430,6 @@ print(json.dumps({{"type": "step_finish", "sessionID": "ses-openai-api", "part":
                     "--db", str(db_path), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(sel_state),
-                    "--decision-file", str(decision_path),
                     "--dry-run", "--run-id", "run-opencode-api-fb",
                 ], now_val=1000)
                 self.assertEqual(c_dry, 11, msg=r_dry)

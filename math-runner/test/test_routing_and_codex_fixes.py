@@ -357,12 +357,27 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         ctx = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
                                          has_authoring_prompt=False, catalog_path=str(path), now=1000)
         ctx["routing_request"] = {"catalog_path": str(path)}
+        ctx["selection_simulated"] = False
         sample["profiles"][0]["model"] = "replacement"
         path.write_text(json.dumps(sample))
         run = {"state": "PAUSED_QUOTA", "context": ctx, "target_file": "main.typ"}
         with mock.patch.object(state_machine.store, "load_run", return_value=run):
             with self.assertRaisesRegex(state_machine.RunnerError, "identity changed"):
                 state_machine.resume_run(None, cfg, "paused")
+
+    def test_legacy_decision_cannot_authorize_or_resume_a_worker(self):
+        from math_runner import state_machine as sm
+        ctx = {"routing_request": {"decision_file": "offline.json"}, "routing_mode": "selector",
+               "candidates": [{"id": "fixture"}], "dry_run": True}
+        for state, action in (("PAUSED_APPROVAL", sm.approve_run), ("PAUSED_QUOTA", sm.resume_run)):
+            run = {"state": state, "run_id": "legacy", "context": ctx}
+            with self.subTest(state=state), mock.patch.object(sm.store, "load_run", return_value=run), \
+                    mock.patch.object(sm.store, "commit_step") as update, mock.patch.object(sm, "drive") as execute:
+                with self.assertRaisesRegex(sm.RunnerError, "simulation_assignment"):
+                    action(None, None, "legacy")
+                update.assert_not_called()
+                execute.assert_not_called()
+                self.assertTrue(ctx["dry_run"])
 
     def test_resume_cannot_mix_saved_decision_with_live_selector(self):
         from math_runner import state_machine

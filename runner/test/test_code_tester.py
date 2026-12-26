@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
+from test_state_machine import stub_selector
 from omb_runner import cli as runner_cli
 from omb_runner.verifiers import (
     DEFAULT_TEST_PATHS,
@@ -764,15 +765,7 @@ print(json.dumps({"conversation_id": "conv-skip", "structured_output": out}))
             _init_git_repo(repo)
             rpath = _seed_readiness(root, ["codex-sol-62", "agy-neon-high"], now=1000)
 
-            decision_path = root / "decision.json"
-            decision_path.write_text(json.dumps({
-                "answers": {
-                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
-                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-                    "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
-                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
-                }
-            }), encoding="utf-8")
+            stub_selector(self)
 
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps({
@@ -840,7 +833,7 @@ sys.exit(1)
                     "--db", str(db_path), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                    "--decision-file", str(decision_path), "--verify-code-test", "--dry-run", "--run-id", "run-ct-429",
+                    "--verify-code-test", "--dry-run", "--run-id", "run-ct-429",
                 ], now_val=1000)
                 self.assertEqual(c0, 11)
                 c1, r1 = self._run_cli([

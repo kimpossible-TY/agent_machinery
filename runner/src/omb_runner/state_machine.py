@@ -59,7 +59,9 @@ from .catalog_schema import (
     validate_catalog,
     write_json_atomic,
 )
-from .route_binding import _candidate_route, _reusable_resume_session, _retain_matching_sessions
+from .route_binding import (
+    _candidate_route, _reusable_resume_session, _retain_matching_sessions, _simulation, _simulation_pending,
+)
 from .review_locations import finding_label
 from .verifiers.egm_docs import pending_egm_steps
 from .verifiers.code_review import preserve_exhausted_deep_reviews
@@ -1394,6 +1396,7 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             )
         selected = candidates[0]
         _retain_matching_sessions(ctx, ctx.get("candidates") or [], candidates)
+        ctx["selection_simulated"] = False
         ctx["candidates"] = candidates
         ctx["active_candidate_idx"] = 0
         if ctx.get("deliver_mode") and not ctx.get("review_only"):
@@ -1455,7 +1458,8 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
 
     sel_status = sel_out.get("status")
     if sel_status == "assigned":
-        if sel_out.get("simulation") is True and not ctx.get("dry_run"):
+        ctx["selection_simulated"] = _simulation(sel_out) or bool(ctx.get("decision_file"))
+        if ctx["selection_simulated"] and not ctx.get("dry_run"):
             return store.commit_step(
                 conn,
                 run_id,
@@ -4569,6 +4573,12 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                 if run["owner_pid"] != pid:
                     raise RunnerError("run_owner_changed")
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                ctx = run["context"]
+                preview = run["state"] == "MODEL_SELECTED" and ctx.get("dry_run") and not ctx.get("review_only")
+                if not preview and _simulation_pending(conn, run):
+                    store.commit_step(conn, run_id, next_state="BLOCKED", context=ctx,
+                                      reason="simulation_assignment_not_allowed_for_execution", now=int(now_fn()))
+                    continue
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
@@ -4585,6 +4595,8 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
     if run["state"] == "PAUSED_QUOTA":
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
+        if _simulation_pending(conn, run):
+            raise RunnerError("simulation_assignment: start a new run without --decision-file")
         ctx = dict(run["context"])
         task = ctx["task_snapshot"]
         from .readiness_schema import restore_verified_profiles
@@ -4661,6 +4673,8 @@ def approve_run(
     run = store.load_run(conn, run_id)
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
     ctx = dict(run["context"])
     if note:
         ctx["human_note"] = note

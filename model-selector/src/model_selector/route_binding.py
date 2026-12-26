@@ -4,6 +4,29 @@ Edit model-selector/src/model_selector/route_binding.py and copy it unchanged
 to the standalone packages. A repository test checks these vendored copies.
 """
 
+import json
+
+
+def _simulation(result):
+    return bool(result.get("simulation") or result.get("decision_source") == "fixture")
+
+
+def _simulation_pending(conn, run):
+    """Recover provenance for pre-upgrade runs."""
+    ctx = run["context"]
+    if "selection_simulated" in ctx:
+        return ctx["selection_simulated"] is not False
+    if not ctx.get("candidates"):
+        return False
+    if (ctx.get("routing_request") or ctx).get("decision_file") and ctx.get("routing_mode") != "cli":
+        return True
+    # Cached fixtures may lack a decision file.
+    row = conn.execute(
+        "SELECT result_json FROM step_attempts WHERE run_id=? AND step_name='model_select' "
+        "AND status='ok' ORDER BY id DESC LIMIT 1", (run["run_id"],)
+    ).fetchone()
+    return bool(row and row[0] and _simulation(json.loads(row[0])))
+
 
 def _candidate_route(cand):
     return {"executor": cand.get("executor"), "model": cand.get("model"), "effort": cand.get("effort")}

@@ -56,15 +56,33 @@ def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path
     return rpath
 
 
-def _make_decision() -> dict:
+def _make_decision(complexity=2) -> dict:
+    confidence = 0.95 if complexity == 3 else 0.9
     return {
         "answers": {
             "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
             "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-            "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
-            "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
+            "complexity": {"type": "score", "score": float(complexity), "confidence": confidence,
+                           "probabilities": {str(i): float(i == complexity) for i in range(4)}},
+            "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": confidence},
         }
     }
+
+
+def stub_selector(case, *, complexity=2):
+    """Use the real routing policy with test inputs and no provider or fixture assignment."""
+    with patch.object(sys, "path", [str(MODEL_SELECTOR_ROOT / "src"), *sys.path]):
+        from model_selector.core import route
+        from model_selector.readiness import resolve_catalog
+
+    def recommend(config, *, task_path, catalog_path, readiness_path, now, **options):
+        case.assertFalse(options["decision_file"] or options["live"])
+        task = json.loads(Path(task_path).read_text())
+        catalog = json.loads(Path(catalog_path).read_text())
+        readiness = json.loads(Path(readiness_path).read_text())
+        return 0, route(task, resolve_catalog(catalog, readiness, now=now), _make_decision(complexity)), ""
+
+    case.enterContext(patch("omb_runner.integrations.recommend_model", side_effect=recommend))
 
 
 class StateMachineIntegrationTests(unittest.TestCase):
@@ -261,11 +279,32 @@ print(json.dumps({"type": "thread.started", "thread_id": "thr-1"}))
                 self.assertEqual(res_dry["state"], "PAUSED_APPROVAL")
                 self.assertEqual(res_dry["pause_reason"], "dry_run_ready")
 
-                # 3. Approve and run now -> worker fixes src/app.py, commits, omb-common gates pass -> DONE!
-                code_done, res_done = self._run_cli([
-                    "--db", str(db_path), "--state-dir", str(sdir),
-                    "approve", "--run-id", "run-dry-1", "--run-now",
-                ])
+                # Approval cannot convert a simulation into a worker assignment.
+                opts = ["--db", str(db_path), "--state-dir", str(sdir)]
+                with patch.object(state_machine, "run_cli", side_effect=AssertionError("unexpected worker")):
+                    for extra in ([], ["--run-now"]):
+                        code, result = self._run_cli([*opts, "approve", "--run-id", "run-dry-1", *extra])
+                        self.assertEqual(code, 2, result)
+                        self.assertIn("simulation_assignment", result["error"])
+                with closing(store.connect(db_path)) as conn:
+                    paused = store.load_run(conn, "run-dry-1")
+                    self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+                    self.assertFalse(paused["authorized"])
+                    self.assertTrue(paused["context"]["selection_simulated"])
+                    self.assertFalse(any(a["step_name"] == "exec" for a in store.list_step_attempts(conn, "run-dry-1")))
+                    self.assertFalse(conn.execute("SELECT 1 FROM resource_leases").fetchone())
+                    # A cached fixture on an older run may only be identifiable from its attempt.
+                    del paused["context"]["selection_simulated"], paused["context"]["decision_file"]
+                    self.assertTrue(state_machine._simulation_pending(conn, paused))
+                # A new explicit assignment can still be approved normally.
+                plan = json.loads(plan_path.read_text())
+                plan["tasks"][0]["requested_profile"] = "codex-sol-62"
+                plan_path.write_text(json.dumps(plan))
+                code, fresh = self._run_cli([*opts, "start", "--plan", str(plan_path), "--task-id", "fix-add",
+                    "--repo", str(repo), "--readiness", str(rpath), "--selector-state", str(sel_state),
+                    "--dry-run", "--run-id", "run-real"])
+                self.assertEqual(code, 11, fresh)
+                code_done, res_done = self._run_cli([*opts, "approve", "--run-id", "run-real", "--run-now"])
                 self.assertEqual(code_done, 0, msg=res_done)
                 self.assertEqual(res_done["state"], "DONE")
                 self.assertTrue(res_done["gate_summary"]["passed"])

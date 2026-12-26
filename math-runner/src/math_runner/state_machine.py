@@ -10,7 +10,9 @@ import time
 from typing import Any
 
 from .readiness_schema import note_auth_failure, record_readiness_event
-from .route_binding import _candidate_route, _reusable_resume_session, _retain_matching_sessions
+from .route_binding import (
+    _candidate_route, _reusable_resume_session, _retain_matching_sessions, _simulation, _simulation_pending,
+)
 from . import __version__
 from . import aci
 from .adapters import CliRequest
@@ -700,8 +702,14 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     )
 
     ctx.pop("resolved_catalog_sha", None)
+    if routing.get("status") == "assigned" and (
+        _simulation(routing.get("selector_raw") or {}) or
+        (rreq.get("decision_file") and routing.get("routing_mode") != "cli")
+    ):
+        routing = {"status": "error", "error": "simulation_assignment_not_executable"}
     r_status = routing.get("status")
     if r_status == "assigned":
+        ctx["selection_simulated"] = False
         _retain_matching_sessions(
             ctx,
             list(ctx.get("candidates") or []) + list(ctx.get("deferred_candidates") or []),
@@ -2513,7 +2521,10 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
         st = run["state"]
         if st in store.TERMINAL_OR_PAUSED:
             return build_summary(conn, config, run_id)
-        if st == "INIT":
+        if st not in ("INIT", "SCOPE_VALIDATED") and _simulation_pending(conn, run):
+            store.commit_step(conn, run_id, next_state="BLOCKED", context=run["context"],
+                              reason="simulation_assignment_not_allowed_for_execution", now=int(now_fn()))
+        elif st == "INIT":
             _handle_init(conn, config, run, now_fn)
         elif st == "SCOPE_VALIDATED":
             _handle_scope_validated(conn, config, run, now_fn)
@@ -2545,6 +2556,8 @@ def approve_run(
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run {run_id} is in state {run['state']}, expected PAUSED_APPROVAL")
 
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
     ctx = dict(run["context"])
     ctx["dry_run"] = False
     if note is not None:
@@ -2611,6 +2624,8 @@ def resume_run(
         rreq["readiness_path"] = str(Path(readiness_path).absolute())
     if (live_selector or rreq.get("live_selector")) and rreq.get("decision_file"):
         raise RunnerError("--live-selector conflicts with the saved --decision-file")
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
     if live_selector:
         rreq["live_selector"] = True
         rreq["cli"] = None
