@@ -2,6 +2,7 @@ name: runner-test
 
 on:
   push:
+    branches: [main]
     paths:
       - "runner/**"
       - "common-tools/**"
