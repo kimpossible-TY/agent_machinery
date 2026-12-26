@@ -43,6 +43,15 @@ static catalog file; `resolve-catalog` emits the same merged snapshot for
 `task-planner preflight --catalog`, and `update-readiness` records `quota_429` cooldowns,
 `auth_error` demotions, or explicit operator-verified `set-availability` updates using
 `flock` + atomic replacement. `inventory.py` never promotes availability.
+A successful `update-readiness` response contains `status`, `schema_version`,
+`updated_at`, `availability_seq` (the profile's sequence after the write, or
+`null` when the event has no target profile), `applied`, and `stale` (`applied:
+false` with `stale: true` means a newer availability change already superseded
+the event, so the row was left untouched). If the readiness lock cannot be
+acquired within the timeout, the command exits 1 with
+`{"status": "error", "reason_codes": ["readiness_lock_timeout"]}`; other
+failures use `invalid_input_state_or_provider_failure`. Callers may retry the
+same event after a lock timeout.
 
 The example catalog is for smoke tests only. Confirm each model ID, effort,
 executor, tool support, quota group, availability and environment before using
@@ -77,7 +86,7 @@ second opinion is confident. See [Policy v4](POLICY_V4.md) for category meanings
 
 Read `assessment.spec_status` alongside `status`. Explicit selections have `not_evaluated`; rubric assignments have `sufficient`. High-impact rubric assignments include an independent-verification recommendation. PM retains the decision on verification and authorization. Review the [v4 evaluation order and resume rules](../README.md#policy-v4).
 
-`check-candidates --packet FILE --catalog FILE [--readiness FILE] [--now EPOCH]` rechecks the saved public profile identities, task constraints and recorded tier/GUI requirements against current availability. The packet contains `task` (Selector input), `assessment` (saved assignment assessment, or an empty object for legacy rows), and `candidates` (the selected profile followed by its fallbacks). Set `"include_quota_resets": true` to receive `quota_resets` and pass `"runtime_cooldowns": {"group-id": 1800000000}` with absolute Unix seconds per quota group. Successful output contains eligible `candidates` in dispatch order, possibly empty. Explicit pins retain priority. Current fallback-only routes follow regular routes, preserving saved order within each group. Use the execution-time result before launching a worker. After a quota error exclude the affected quota group across executors.
+`check-candidates --packet FILE --catalog FILE [--readiness FILE] [--now EPOCH]` rechecks the saved public profile identities, task constraints and recorded tier/GUI requirements against current availability. The packet contains `task` (Selector input), `assessment` (saved assignment assessment, or an empty object for legacy rows), and `candidates` (the selected profile followed by its fallbacks). Set `"include_quota_resets": true` to receive `quota_resets` and pass `"runtime_cooldowns": {"group-id": 1800000000}` with absolute Unix seconds per quota group. Successful output contains eligible `candidates` in dispatch order, possibly empty, plus `execution_authorized: false` and `candidate_families` (profile id to family for active candidates that declare one). Packets may also carry `assigned_worker_ids` / `assigned_workers`, `disabled_profiles`, and `preferred_worker`, which bound which stored candidates may be re-authorized. When `"include_quota_resets": true`, output also contains `cooldowns` (each cooling candidate's `id`, `quota_group`, and `until`) and `quota_resets`. Explicit pins retain priority. Current fallback-only routes follow regular routes, preserving saved order within each group. Use the execution-time result before launching a worker. After a quota error exclude the affected quota group across executors.
 
 Explicit pins must be available when assigning or reusing an assignment. For automatic math assignments, `selection` identifies the first currently eligible route in `candidate_order`. A recovered regular route takes priority over temporary paid fallbacks. On cached assignment reuse, a readiness outage of any assigned profile permits only previously authorized regular peers. If only paid alternatives remain, return `needs_review`. The stored assignment stays unchanged. `fallbacks` contains currently eligible alternatives. `deferred_fallbacks` contains authorized alternatives that are cooling down. Recheck all three groups before dispatch in the saved `candidate_order`, including the selection. Preserve explicit pins and pass authorized peer IDs in `assigned_fallback_ids` for a pinned math task. If no candidate is eligible, use the earliest eligible recovery time in `quota_resets` and recheck at that time. A cooldown does not authorize a lower tier.
 

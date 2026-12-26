@@ -61,6 +61,15 @@ def _api_payload(ergo_in, ergo_out, ergo_cr, ergo_until, ds_in="0.00000015", ds_
 
 
 class OpenGatewayPricingTests(unittest.TestCase):
+    def test_effective_agent_cost_lives_in_pricing_without_cycle(self):
+        from model_selector.opengateway.pricing import effective_agent_cost as pricing_cost
+        from model_selector.opengateway.switcher import effective_agent_cost as switcher_cost
+
+        self.assertIs(pricing_cost, switcher_cost)
+        self.assertEqual(pricing_cost({"prompt_per_1m": 1, "completion_per_1m": 2,
+                                       "cache_read_per_1m": 3}), 1 + 0.8 + 360.0)
+
+
     def setUp(self):
         # Synthetic mixed-provider fixture: exercise price switching even when
         # production only has one OpenGateway route.

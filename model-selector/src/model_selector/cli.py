@@ -414,6 +414,7 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
         if args.command == "math-readiness":
+            _require_nonneg_int(args.now, "now")
             _check_resolved_output(args.output, args.catalog, args.readiness)
             state = (load_readiness(Path(args.readiness)) if args.readiness else
                      {"schema_version": 1, "updated_at": 0, "profiles": {}, "quota_groups": {}})
@@ -452,7 +453,7 @@ def main(argv=None):
             cooling = _deadlines(readiness, catalog["profiles"], now)
             if cooling:
                 # Re-evaluate all other restrictions with only the timers expired.
-                recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values())))
+                recovered = select(resolve_catalog(raw_cat, readiness, now=max(cooling.values()), pricing=pricing))
                 result["cooldowns"] = [{"executor": c["executor"], "until": cooling[c["id"]], "id": c["id"],
                                         "quota_group": c["quota_group"]}
                                        for c in recovered["candidates"] if c["id"] in cooling]

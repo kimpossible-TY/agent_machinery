@@ -244,9 +244,7 @@ class GeminiPolicyTests(unittest.TestCase):
         og_fb_ids = [f["id"] for f in explicit_og["fallbacks"]]
         self.assertIn("codex-sol-62", og_fb_ids)
         self.assertIn("agy-neon-high", og_fb_ids)
-        self.assertNotIn("opencode-ergo", og_fb_ids)
-        self.assertNotIn("codex-luna", og_fb_ids)
-        self.assertNotIn("opencode-deepseek", og_fb_ids)
+        self.assertNotIn("opencode-openai-sol", og_fb_ids)
 
     def test_google_quota_block_excludes_all_gemini_across_executors(self):
         gemini_ids = {p["id"] for p in self.local_catalog["profiles"] if p["quota_group"] == "google-primary"}

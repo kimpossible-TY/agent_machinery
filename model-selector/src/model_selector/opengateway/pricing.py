@@ -21,6 +21,27 @@ OPENGATEWAY_MODEL_PREFIX = "opengateway/"
 DEFAULT_TTL_SEC = 900
 DEFAULT_TIMEOUT_SEC = 4.0
 MAX_CACHE_BYTES = 1_048_576
+# Calibrated from real OpenCode agentic runs (~1.62M input, ~0.62M output+reasoning, ~195M cache read).
+DEFAULT_WEIGHTS = (1.0, 0.4, 120.0)
+
+
+def effective_agent_cost(
+    entry: dict | None,
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
+) -> float | None:
+    """Compute weighted effective agent-loop cost for a model pricing entry."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        p_in = float(entry["prompt_per_1m"])
+        p_out = float(entry["completion_per_1m"])
+        p_cr = float(entry.get("cache_read_per_1m", p_in))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(x) and x >= 0.0 for x in (p_in, p_out, p_cr)):
+        return None
+    w_in, w_out, w_cr = weights
+    return w_in * p_in + w_out * p_out + w_cr * p_cr
 
 
 def _parse_iso_epoch(raw: str | None) -> int | None:
@@ -135,7 +156,6 @@ def is_cache_fresh(snapshot: dict | None, now: int, tracked_model_ids: set[str] 
         return False
     if fetched_at + ttl_sec <= now:
         return False
-    from .switcher import effective_agent_cost
     check_ids = tracked_model_ids if tracked_model_ids else set(models.keys())
     for mid in check_ids:
         entry = models.get(mid)

@@ -1,8 +1,4 @@
-"""Catalog validation shared with standalone runners.
-
-Edit model-selector/src/model_selector/catalog_schema.py and copy it unchanged
-to the standalone packages. A repository test checks these vendored copies.
-"""
+"""Catalog validation and shared helpers for model-selector."""
 import json
 import os
 from pathlib import Path
@@ -33,20 +29,6 @@ VERIFIER_STEPS = VERIFIER_STRATEGIES | {
 
 def supports_step(profile, substep, required_jobs):
     return not (required_jobs and substep == "codebase-details") or profile.get("executor") == "opencode"
-
-
-def normalize_legacy_ranks(catalog):
-    """Only older, unranked catalogs may omit sorting metadata."""
-    profiles = catalog["profiles"]
-    if (catalog.get("require_verified_math_profiles") or catalog.get("verifier_routes")
-            or not isinstance(profiles, list)
-            or any(not isinstance(p, dict) or {"priority", "usage_rank", "latency_rank"}.intersection(p)
-                   for p in profiles)):
-        return catalog
-    return {**catalog, "profiles": [
-        {"capability_tier": 0, "priority": index, "usage_rank": 0, "latency_rank": 0, **p}
-        for index, p in enumerate(profiles)
-    ]}
 
 
 def validate_catalog(catalog):
@@ -102,35 +84,14 @@ def validate_catalog(catalog):
                 raise InvalidInput("verifier_routes must reference existing routing preferences")
 
 
-def preference_key(profile, preference):
-    if preference == "quality":
-        return (-profile["capability_tier"], profile["priority"], profile["latency_rank"], profile["id"])
-    if preference == "economy":
-        return (profile["usage_rank"], profile["priority"], profile["latency_rank"], profile["id"])
-    return (profile["usage_rank"] + profile["latency_rank"], profile["priority"], profile["id"])
-
-
-def sort_profiles(candidates, preferred_order, preference):
-    rank = {}
-    for idx, pid in enumerate(preferred_order):
-        rank.setdefault(pid, idx)
-    default_rank = len(preferred_order)
-    candidates.sort(key=lambda p: (
-        bool(p.get("fallback_only", False)),
-        rank.get(p["id"], default_rank),
-        preference_key(p, preference),
-    ))
-
-
 def escape_id_text(text: str) -> str:
     """Render an identifier (e.g. a task_id derived from a file name) safely.
 
     Valid UTF-8 without a backslash is returned unchanged. Every other
     value (non-UTF-8 bytes arriving via surrogateescape, or a literal
     backslash) is escaped byte-wise as ``\\xNN`` with backslashes
-    doubled, so the result is pure ASCII and injective. This matches
-    the runner's ``escape_path_text`` alias and keeps the identifier
-    bindable in SQLite and storable in JSON.
+    doubled, so the result is pure ASCII and injective, keeping the
+    identifier bindable in SQLite and storable in JSON.
     """
     raw = os.fsencode(text)
     try:

@@ -93,7 +93,14 @@ def math_candidates(catalog, pin, blocked, disabled):
         if any(type(p.get("capability_tier")) is not int or p["capability_tier"] < 0 for p in pool):
             raise ValueError("pin requires capability tiers")
         pool = pinned_pool(pool, pin)
-    order = {pid: i for i, pid in enumerate(DEFAULT_MATH_PROFILE_ORDER)}
+    prefs = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
+    preferred = prefs.get("math") if isinstance(prefs, dict) else None
+    if (isinstance(preferred, list) and preferred
+            and all(isinstance(pid, str) and pid.strip() for pid in preferred)):
+        order_source = preferred
+    else:
+        order_source = DEFAULT_MATH_PROFILE_ORDER
+    order = {pid: i for i, pid in enumerate(order_source)}
     pool.sort(key=lambda p: (p["id"] != pin, p.get("fallback_only", False), order.get(p["id"], len(order))))
     return [candidate(p) for p in pool]
 

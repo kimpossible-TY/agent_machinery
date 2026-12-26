@@ -161,17 +161,28 @@ this section in sync when their meaning changes.
   availability is `unavailable`) from one validated readiness snapshot and prints
   JSON. `--catalog` and `--output` must be supplied together; when given, `--output`
   receives the catalog resolved at the latest active timer (the first moment every
-  temporary cooldown has expired). The Runner's fixed-review snapshot
-  (`integrations.fixed_review_snapshot`) is the production caller: it passes its
-  normalized catalog plus the shared readiness file. Note the `disabled` semantics
-  differ by caller: `math-readiness` itself lists every `unavailable` profile,
-  while the Runner additionally requires a profile to be `available` in the
-  resolved catalog before it may join the fixed review pool, so `unknown`
-  profiles never enter that pool through this path.
+  temporary cooldown has expired). `--now` must be a nonnegative integer. The
+  `disabled` list contains every profile whose readiness availability is
+  `unavailable` in that snapshot, as-is.
 - `resolve-catalog --planning-output PATH`: in addition to `--output` (the catalog
   effective at `--now`), writes a separate feasibility snapshot resolved at the
   latest active cooldown deadline. Planning sees which routes would be eligible
   once temporary timers expire; dispatch still uses the effective catalog.
+- `resolve-catalog --include-cooldowns`: changes stdout to
+  `{"catalog": ..., "cooldowns": {profile_id: until}}`, where `cooldowns` lists
+  deadlines for cooling profiles that are `available` in the feasibility
+  snapshot. The `--output` catalog file, when given, still holds the effective
+  catalog only.
+- `verifier-candidates --role ROLE --tier N ...`: selects verifiers within the
+  allowed tiers. `--protected-merge` excludes `fallback_only` profiles,
+  `--codebase-required-jobs` requires an opencode-capable profile for the
+  `codebase-details` substep, and `--worker-model` / `--worker-family` /
+  `--worker-profile` identify the worker so same-family candidates can be
+  reported. The response contains `candidates` and, when applicable,
+  `same_worker_family`, `substeps` (per-substep ordered ids for routed
+  strategies), `cooldowns` (cooling candidates with their recovery deadlines,
+  computed with the same pricing overlay as the active candidates), and
+  `routing_intent` / `catalog_version` / `reason_codes`.
 - `recommend --resolved-output PATH`: writes the effective catalog actually used
   for the recommendation (readiness + pricing overlays applied) before any
   assignment is stored. The path must not collide with the task, catalog,

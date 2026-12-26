@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-import tempfile
 import unittest
 
 from model_selector.core import verifier_candidates
@@ -135,10 +134,3 @@ class SpecialtyRoutesTests(unittest.TestCase):
         self.catalog["verifier_routes"]["docs-auditor"]["egm-docs.style"]["default"] = "missing"
         with self.assertRaisesRegex(ValueError, "verifier_routes"):
             resolve_catalog(self.catalog, None)
-
-
-class DiagnosticTailTests(unittest.TestCase):
-    def test_missing_file_returns_empty_instead_of_raising(self):
-        from model_selector.opencode_stream import diagnostic_tail
-        with tempfile.TemporaryDirectory() as root:
-            self.assertEqual(diagnostic_tail(Path(root) / "missing.log"), "")

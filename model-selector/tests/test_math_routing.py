@@ -42,6 +42,48 @@ class MathRoutingTests(unittest.TestCase):
                 cli.main(["math-readiness", "--now", "1", option, "unused"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_math_readiness_rejects_negative_now(self):
+        ready = self.state.parent / "ready.json"
+        ready.write_text(json.dumps({"schema_version": 1, "updated_at": 1,
+            "profiles": {"p1": {"blocked_until": None}},
+            "quota_groups": {"g1": {"blocked_until": None}}}))
+        ready.chmod(0o600)
+        with redirect_stdout(io.StringIO()) as output:
+            rc = cli.main(["math-readiness", "--readiness", str(ready), "--now", "-1"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(output.getvalue())["reason_codes"],
+                         ["invalid_input_state_or_provider_failure"])
+
+    def test_math_candidates_honor_routing_preferences_math(self):
+        from model_selector.selection_policy import math_candidates
+
+        def profile(pid):
+            return {"id": pid, "executor": "codex", "model": "fixture", "effort": "high",
+                    "environment": "local", "quota_group": pid,
+                    "tools": ["repository", "shell"], "capability_tier": 3,
+                    "availability": "available", "priority": 1, "usage_rank": 1, "latency_rank": 1}
+
+        catalog = {"profiles": [profile("agy-neon-high"), profile("opencode-neon-high"),
+                                profile("codex-sol-62")],
+                   "routing_preferences": {"math": ["codex-sol-62", "agy-neon-high", "opencode-neon-high"]}}
+        self.assertEqual([c["id"] for c in math_candidates(catalog, None, (), ())],
+                         ["codex-sol-62", "agy-neon-high", "opencode-neon-high"])
+        catalog.pop("routing_preferences")
+        self.assertEqual(math_candidates(catalog, None, (), ())[0]["id"], "agy-neon-high")
+
+    def test_unwired_runner_modules_and_duplicate_ranking_absent(self):
+        import importlib.util
+
+        for name in ("model_selector.opencode_stream", "model_selector.route_binding",
+                     "model_selector.selector_transport"):
+            self.assertIsNone(importlib.util.find_spec(name), name)
+        from model_selector import catalog_schema, readiness_schema
+        for attr in ("preference_key", "sort_profiles", "normalize_legacy_ranks"):
+            self.assertFalse(hasattr(catalog_schema, attr), attr)
+        for attr in ("profile_availability_seq", "note_auth_failure",
+                     "restore_verified_profiles", "legacy_cooldowns", "record_readiness_event"):
+            self.assertFalse(hasattr(readiness_schema, attr), attr)
+
     def test_cli_cooldown_rejects_invalid_timestamps(self):
         for value in ("-5", "1.5", "true"):
             with self.assertRaises(core.InvalidInput):
