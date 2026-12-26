@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner.cli import main as runner_main
 from omb_runner.config import HUB_ROOT
@@ -48,7 +49,7 @@ def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path
     return rpath
 
 
-class ReadinessFeedbackTests(unittest.TestCase):
+class ReadinessFeedbackTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):

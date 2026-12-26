@@ -5,12 +5,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli, state_machine, store
 
 
-class PolicyEntryPointTests(unittest.TestCase):
+class PolicyEntryPointTests(IsolatedRunnerTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -1,4 +1,5 @@
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner.verification_policy import build_plan, validate_policy
 
@@ -46,7 +47,7 @@ def make_policy():
     }
 
 
-class VerificationPolicyTest(unittest.TestCase):
+class VerificationPolicyTest(IsolatedRunnerTestCase):
     def test_slice_uses_direct_tests_without_model(self):
         plan = build_plan(make_policy(), stage="slice", changed_paths=["runner/src/foo.py"])
         self.assertEqual(plan["test_commands"], ["lint"])

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli, state_machine, store, verifiers
@@ -17,7 +18,7 @@ from omb_runner.config import RunnerConfig
 from omb_runner.preflight import review_evidence_lines
 
 
-class PolicyPreflightTests(unittest.TestCase):
+class PolicyPreflightTests(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -421,3 +422,23 @@ class PolicyPreflightTests(unittest.TestCase):
         self.assertIn("src/auth.py", result["verification_plan"]["changed_paths"])
         run_command.assert_called_once()
         self.assertEqual(run_command.call_args.args[0], command)
+
+
+class RunnerTestIsolationContractTests(IsolatedRunnerTestCase):
+    def test_host_env_is_ignored_by_shared_test_base(self):
+        self.assertEqual(os.environ.get("OMB_IGNORE_HOST_ENV"), "1")
+        with tempfile.TemporaryDirectory() as directory:
+            host_env = Path(directory) / "host.env"
+            host_env.write_text("OMB_MAX_CONCURRENT_RUNS=9\n", encoding="utf-8")
+            with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(host_env)}, clear=False):
+                cfg = RunnerConfig.from_env(state_dir=Path(directory) / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 1)
+
+    def test_host_memory_pressure_probe_is_isolated_by_shared_test_base(self):
+        from omb_runner import cli_runner
+
+        self.assertEqual(os.environ.get("OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"), "1")
+        with patch.object(cli_runner.sys, "platform", "linux"), patch.object(
+            cli_runner, "_linux_memory_pressure_level", return_value=4,
+        ):
+            self.assertEqual(cli_runner._host_memory_pressure_level(3072), 1)
