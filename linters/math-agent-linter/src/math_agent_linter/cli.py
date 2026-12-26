@@ -1117,22 +1117,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         has_book_main = render_root is not None and (render_root / "main.typ").is_file()
         replace_relpath = args.replace_in_repo
-        if replace_relpath is None and repo_root is not None and has_book_main:
+        if replace_relpath is None and repo_root is not None:
             try:
                 logical_norm = logical_path.parent.resolve() / logical_path.name
                 replace_relpath = logical_norm.relative_to(repo_root.resolve()).as_posix()
             except ValueError:
                 replace_relpath = None
         use_excerpt_pipeline = (
-            args.replace_in_repo is not None
-            or (
-                has_book_main
-                and (
-                    replace_relpath is not None
-                    or args.output_pdf is not None
-                    or args.output_dark_pdf is not None
-                    or _is_within_dir(logical_path, render_root)  # type: ignore[arg-type]
-                )
+            has_book_main
+            and (
+                args.replace_in_repo is not None
+                or replace_relpath is not None
+                or args.output_pdf is not None
+                or args.output_dark_pdf is not None
+                or _is_within_dir(logical_path, render_root)  # type: ignore[arg-type]
             )
         )
         if args.verify_single_include and args.compile_mode != "book":
@@ -1220,11 +1218,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
             else:
                 try:
-                    rendered = render_typst_document(
-                        target_path,
-                        repo_root=render_root,
-                        font_paths=args.font_path,
-                    )
+                    if (
+                        render_root is not None
+                        and replace_relpath is not None
+                        and not _is_within_dir(target_path, render_root)
+                    ):
+                        import tempfile
+                        from math_agent_linter.engine.renderer import fork_typst_sources
+
+                        with tempfile.TemporaryDirectory(prefix="math_agent_linter_standalone_") as fork_tmp:
+                            fork_root, mounted = fork_typst_sources(
+                                render_root,
+                                Path(fork_tmp) / "fork",
+                                target_path=target_path,
+                                replace_relpath=replace_relpath,
+                            )
+                            assert mounted is not None
+                            rendered = render_typst_document(
+                                mounted,
+                                repo_root=fork_root,
+                                font_paths=args.font_path,
+                            )
+                    else:
+                        rendered = render_typst_document(
+                            target_path,
+                            repo_root=render_root,
+                            font_paths=args.font_path,
+                        )
                     total_imgs = len(rendered.page_images_base64) + len(
                         rendered.dark_page_images_base64
                     )

@@ -13,8 +13,9 @@ from ..._storage import require
 from ..files import decode,digest,read
 from . import FORMAT, META, build
 from .bindings import resolve_references
+from .graph import Graph
 from .render import THEMES, catalog, views
-from .splits import SPLITS
+from .splits import SPLITS, samples
 from .syntax import Tree,local_file,manifest
 
 
@@ -70,7 +71,7 @@ def _graph(doc,record,data,counts,displays,answers,ref_ids):
     return nodes
 
 
-def _partition(split,displays,answers,load):
+def _partition(split,displays,answers,load,expected_tasks):
     roles=split["files"]
     groups=defaultdict(set)
     for fid,record in roles.items():
@@ -113,6 +114,8 @@ def _partition(split,displays,answers,load):
                     answers[y["annotation"]]==(eq,y["terms"][j]) and
                     set(y["terms"])=={term for source,term in answers.values() if source==eq},
                     "Key does not agree with the declaration")
+            require(expected_tasks.get(y["annotation"])==(x,y),
+                    "Masked query or options do not match source")
             signature=digest([x["query"],sorted(x["options"])])
             groups["feature",signature].add(fold)
             choices[signature].add(tuple(x["options"][j]))
@@ -173,7 +176,7 @@ def _verify(root,syntax,d,lineage,renderings,replay):
     bindings=catalog(renderings,saved["files"])
     counts=Counter()
     totals=Counter()
-    displays,answers,refs={},{},{}
+    displays,answers,refs,expected_tasks={},{},{},{}
     for f,r in zip(saved["files"],fresh["files"],strict=True):
         require(all(f[k]==v for k,v in r.items()),"Source order or include evidence changed")
         if f["status"]=="unavailable":
@@ -190,6 +193,10 @@ def _verify(root,syntax,d,lineage,renderings,replay):
         doc=load(f"graphs/{fid}.json")
         nodes=_graph(doc,f,data,counts,displays,answers,refs)
         totals.update(doc["counts"])
+        g=Graph(f,Tree(data,syntax)).extract()
+        for unit in samples(g,saved["seed"]):
+            for sx,sy in unit["tasks"]:
+                expected_tasks[sy["annotation"]]=(sx,sy)
         rendered=load(f"views/{fid}.json")
         stub=SimpleNamespace(fid=fid,t=SimpleNamespace(raw=data,sha=f["sha256"]),nodes=nodes,
                              equations={k:k for k,v in nodes.items() if v["kind"]=="equation"})
@@ -204,7 +211,7 @@ def _verify(root,syntax,d,lineage,renderings,replay):
     base=[{k:r[k] for k in ("node","kind","key")} for r in resolved]
     for a,b in zip(resolved,resolve_references(base),strict=True):
         require(all(a[k]==v for k,v in b.items()),"Inconsistent reference resolution")
-    n=_partition(split,displays,answers,load)
+    n=_partition(split,displays,answers,load,expected_tasks)
     require(checked==set(hashes),"Unknown artifact in corpus index")
     details={}
     if replay:

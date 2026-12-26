@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 
+from .._publish import open_directory, sync_directory
 from ..config import MathRunnerConfig
 from .design import schedule
 from .metrics import validate
@@ -140,6 +141,7 @@ def reserve(path, plan, cap, price=None, ceiling=None):
         stream.write(json.dumps(row) + "\n")
         stream.flush()
         os.fsync(fd)
+        sync_directory(Path(path).resolve().parent)
         return row
 
 
@@ -174,15 +176,22 @@ def evaluate(args, config=None):
         return report
     if args.output.resolve() == args.ledger.resolve() or args.output.exists():
         raise ValueError("Use a fresh output path separate from the budget ledger")
-    fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    out_path = Path(args.output)
+    with open_directory(out_path.parent) as dir_fd:
+        fd = os.open(out_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    created_st = os.fstat(fd)
     try:
         reservation = reserve(args.ledger, report, args.max_calls, args.cost_per_call_usd, args.max_cost_usd)
     except BaseException:
-        os.close(fd)
         try:
-            os.unlink(args.output)
+            with open_directory(out_path.parent) as dir_fd:
+                cur_st = os.lstat(out_path.name, dir_fd=dir_fd)
+                if (cur_st.st_dev, cur_st.st_ino) == (created_st.st_dev, created_st.st_ino):
+                    os.unlink(out_path.name, dir_fd=dir_fd)
         except OSError:
             pass
+        finally:
+            os.close(fd)
         raise
     report.update(status="incomplete", decision_source="gemini_api", reservation=reservation,
                   usage_reported={}, results=[])

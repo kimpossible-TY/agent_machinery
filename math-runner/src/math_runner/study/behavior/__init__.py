@@ -93,10 +93,11 @@ def restore(folder,expected):
     folder=corpus._directory(folder)
     plan=decode(local_file(folder,"plan.json",8<<20))
     require(plan["fingerprint"]==expected,"Wrong plan or reader build")
-    new,reader=materialize(plan["seed"],plan["form"],previous=plan["protocol"]["runner"]=="0.15.0")
+    is_v015 = plan["protocol"]["runner"] == "0.15.0"
+    new,reader=materialize(plan["seed"],plan["form"],previous=is_v015)
     saved = local_file(folder, "reader.html")
     require(new["fingerprint"]==expected and json_bytes(new)==json_bytes(plan)
-            and (saved == reader or saved == reader_page(plan, legacy=True)),
+            and (saved == reader or (is_v015 and saved == reader_page(plan, legacy=True))),
             "Modified tasks, order, scores or reader")
     return plan,reader
 

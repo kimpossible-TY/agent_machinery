@@ -55,7 +55,7 @@ of the experiments and the local-only tests.
 
 The study and personalization commands use the existing Typst syntax adapter.
 Set `MATH_RUNNER_TYPST_LINT_BIN` to the installed `typst-lint` executable beside
-`syntax_client.py`. Install Typst, Poppler and `math-agent-linter` for rendering.
+`syntax_client.py`. Install Typst, Poppler, `qpdf` and `math-agent-linter` for rendering.
 Run `bin/math-runner study --help` to list local study tools. Reader records,
 prior surveys and generated reports stay outside version control.
 

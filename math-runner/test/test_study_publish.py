@@ -305,6 +305,35 @@ class PublicationRace(unittest.TestCase):
                     ))
             self.assertFalse(ledger.exists())
 
+            # Ownership-checked cleanup on reserve failure does NOT unlink a concurrent replacement at output path.
+            out_file = troot / "shared_out.json"
+            def replace_then_fail(*_a, **_kw):
+                out_file.unlink()
+                out_file.write_text('{"other":"owner"}\n')
+                raise ValueError("budget exceeded")
+            with patch.object(experiment, "prepare", return_value=(dict(fake_report), [])), \
+                 patch.object(experiment, "reserve", side_effect=replace_then_fail):
+                with self.assertRaisesRegex(ValueError, "budget exceeded"):
+                    experiment.evaluate(SimpleNamespace(
+                        study_command="compare", files=[f1, f2], bundle=None, seed=1, repeats=1,
+                        show_input=False, decision_file=None, live=True,
+                        expect_request_sha256="req-sha", ledger=ledger,
+                        max_calls=10, cost_per_call_usd=None, max_cost_usd=None, output=out_file,
+                    ))
+            self.assertEqual(out_file.read_text(), '{"other":"owner"}\n')
+
+            # v1.0 behavior plan must reject legacy HTML in restore().
+            from math_runner.study import behavior
+            from math_runner.study import corpus as study_corpus
+            plan_dir = troot / "beh-plan"
+            plan_dir.mkdir()
+            plan, _ = behavior.materialize(17, 0)
+            (plan_dir / "plan.json").write_bytes(_publish.json_bytes(plan))
+            (plan_dir / "reader.html").write_bytes(behavior.reader_page(plan, legacy=True))
+            with patch.object(study_corpus, "_directory", return_value=plan_dir):
+                with self.assertRaisesRegex(ValueError, "Modified tasks, order, scores or reader"):
+                    behavior.restore(plan_dir, plan["fingerprint"])
+
 
 if __name__ == "__main__":
     unittest.main()

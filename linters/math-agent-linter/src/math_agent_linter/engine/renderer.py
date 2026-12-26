@@ -2260,6 +2260,26 @@ def slice_pdf_pages(
     return out_pdf
 
 
+def _sha256_file(path: Path, *, max_bytes: int | None = None) -> str:
+    """Compute SHA-256 of a file incrementally, enforcing max_bytes before reading."""
+    if max_bytes is not None:
+        st = path.stat()
+        if st.st_size > max_bytes:
+            raise RenderError(f"Compiled dependency exceeds size limit ({max_bytes} bytes): {path.name}")
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise RenderError(f"Compiled dependency exceeds size limit ({max_bytes} bytes): {path.name}")
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def _typst_package_roots() -> list[tuple[str, Path]]:
     """Return Typst's package cache and local package roots in resolution priority order."""
     roots: list[tuple[str, Path]] = []
@@ -2576,6 +2596,8 @@ def _verify_single_rendered_inclusion(
     marker: str,
     marked_sites: Sequence[tuple[Path, str]],
     *,
+    repo_root: Path,
+    orig_target_paths: Sequence[Path],
     themes_inputs: Sequence[Mapping[str, str] | None],
     font_paths: Sequence[str | Path],
     typst_bin: str,
@@ -2655,6 +2677,24 @@ def _verify_single_rendered_inclusion(
                 raise RenderError(
                     "Compiled entry rendered the target outside or beyond the single verified excerpt include."
                 )
+            if orig_target_paths:
+                repo_resolved = repo_root.resolve()
+                for dep in probe_deps:
+                    if dep == clone_resolved:
+                        continue
+                    try:
+                        rel_dep = dep.relative_to(fork_resolved)
+                    except ValueError:
+                        continue
+                    orig_dep = repo_resolved / rel_dep
+                    if orig_dep.exists() or orig_dep.is_symlink():
+                        try:
+                            if orig_dep.resolve(strict=True) in orig_target_paths:
+                                raise RenderError(
+                                    "Compiled entry rendered the target outside or beyond the single verified excerpt include."
+                                )
+                        except OSError:
+                            continue
 
             cmd = [
                 typst_bin,
@@ -2908,7 +2948,7 @@ def render_section_excerpt(
                             content_sha = (
                                 original_hashes[dep]
                                 if dep in original_hashes
-                                else hashlib.sha256(dep.read_bytes()).hexdigest()
+                                else _sha256_file(dep, max_bytes=(16 << 20) if cover_file else None)
                             )
                             for rel_key, fixed_val in entries:
                                 val = content_sha if fixed_val is None else fixed_val
@@ -3010,12 +3050,28 @@ def render_section_excerpt(
                         local_total = d_total
 
                 if cover_file and marker is not None:
+                    orig_targets: list[Path] = []
+                    try:
+                        mounted_rel = mounted_resolved.relative_to(fork_resolved)
+                    except ValueError:
+                        mounted_rel = None
+                    if mounted_rel is not None:
+                        orig_at_mount = repo / mounted_rel
+                        if orig_at_mount.exists() or orig_at_mount.is_symlink():
+                            try:
+                                orig_targets.append(orig_at_mount.resolve(strict=True))
+                            except OSError:
+                                pass
+                    if target.is_relative_to(repo) and target not in orig_targets:
+                        orig_targets.append(target)
                     _verify_single_rendered_inclusion(
                         compile_entry,
                         fork_root,
                         mounted_target,
                         marker,
                         marked_sites,
+                        repo_root=repo,
+                        orig_target_paths=orig_targets,
                         themes_inputs=compiled_theme_inputs,
                         font_paths=font_paths,
                         typst_bin=typst_bin,

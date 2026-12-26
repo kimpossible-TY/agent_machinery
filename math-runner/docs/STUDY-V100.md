@@ -21,7 +21,7 @@
 
 ## 1. 한 곳을 지정해 비교한다
 
-`math-runner` 폴더에서 실행한다. Python, 기존 `typst-lint` 구문 어댑터, Typst와 Poppler의 `pdftotext` 및 `pdftoppm`을 사용한다. 책의 절과 독립 원고 미리보기를 렌더링하려면 `math-agent-linter render-excerpt`도 필요하다. 직접 확인할 수 있는 로컬 프로젝트에서 실행한다.
+`math-runner` 폴더에서 실행한다. Python, 기존 `typst-lint` 구문 어댑터, Typst, `qpdf`와 Poppler의 `pdftotext` 및 `pdftoppm`을 사용한다. 책의 절과 독립 원고 미리보기를 렌더링하려면 `math-agent-linter render-excerpt`도 필요하다. 직접 확인할 수 있는 로컬 프로젝트에서 실행한다.
 
 아래 예시는 [새 주제 세 편](../validation/2026-12-24-study-v100/cases.py)을 별도 폴더에 만든다. 외부 모델을 호출하지 않는다. 먼저 `state`가 Git에서 제외되는 경로인지 확인한다.
 

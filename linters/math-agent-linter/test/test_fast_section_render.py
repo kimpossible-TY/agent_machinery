@@ -632,6 +632,55 @@ def test_renderer_edge_cases_quotes_nonliteral_verify_input_packages_symlinks_an
             include_page_images=False,
         )
 
+    # (4d) Duplicate inclusion via intra-repo symlink alias pointing to target must fail closed.
+    (repo / "chapter_alias.typ").symlink_to(target)
+    (repo / "main.typ").write_text(
+        '#include "chapter.typ"\n#pagebreak()\n#include "chapter_alias.typ"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RenderError, match="outside or beyond the single verified excerpt include"):
+        render_section_excerpt(
+            target,
+            repo,
+            output_pdf=tmp_path / "alias_dup.pdf",
+            theme="light",
+            compile_mode="book",
+            verify_input=True,
+            verify_single_include=True,
+            include_page_images=False,
+        )
+    (repo / "chapter_alias.typ").unlink()
+
+    # (5) Standalone document-check with --logical-target and --render-root (no main.typ) mounts outside candidate.
+    standalone_root = tmp_path / "standalone_repo"
+    standalone_root.mkdir()
+    (standalone_root / "macros.typ").write_text("#let s_ok = [STANDALONE-OK]\n", encoding="utf-8")
+    logical_file = standalone_root / "note.typ"
+    logical_file.write_text('#import "macros.typ": s_ok\n= Original\n\n#s_ok\n', encoding="utf-8")
+    candidate_copy = tmp_path / "outside_candidate.typ"
+    candidate_copy.write_text('#import "macros.typ": s_ok\n= Candidate\n\n#s_ok\n', encoding="utf-8")
+    from math_agent_linter.engine.decision_client import DecisionClient
+    from test_engine import MockGenAIClient
+
+    monkeypatch.setattr(
+        "math_agent_linter.cli.DecisionClient",
+        lambda *a, **kw: DecisionClient(client=MockGenAIClient(), no_cache=True),
+    )
+    rc_sa = cli_main([
+        "document-check",
+        str(candidate_copy),
+        "--logical-target",
+        str(logical_file),
+        "--repo-root",
+        str(standalone_root),
+        "--render-root",
+        str(standalone_root),
+        "--no-cache",
+        "--json",
+    ])
+    assert rc_sa == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
+
     # (6) document-check --compile-mode book --verify-input --dry-run must fail closed (exit 2).
     (repo / "main.typ").write_text('#include "chapter.typ"\n', encoding="utf-8")
     rc = cli_main([
