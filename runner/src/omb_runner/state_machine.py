@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -3354,15 +3355,36 @@ def _vm_state_dir(config):
     if not (autostop.is_file() and not autostop.is_symlink()):
         return None
     persisted = _VM_MACHINERY_ROOT_FILE
-    if persisted.is_symlink():
-        raise RunnerError("invalid_vm_machinery_root")
-    if persisted.is_file():
+    # Atomic fail-closed read (single contract with vm-idle-autostop and
+    # config._read_host_env_text): O_NOFOLLOW|O_NONBLOCK + fstat S_ISREG.
+    # Only a missing file (or empty content) falls through to the home
+    # default; symlink/non-regular/unreadable persisted roots raise so a
+    # custom-root fence is never silently detached.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(persisted, flags)
+    except FileNotFoundError:
+        fd = -1
+    except OSError as exc:
+        raise RunnerError("invalid_vm_machinery_root") from exc
+    if fd >= 0:
         try:
-            recorded = persisted.read_text(encoding="utf-8").strip()
-        except OSError:
-            recorded = ""
-        except UnicodeError:
-            raise RunnerError("invalid_vm_machinery_root")
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise RunnerError("invalid_vm_machinery_root")
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                raw = stream.read(4096)
+        except RunnerError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise RunnerError("invalid_vm_machinery_root") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            recorded = raw.decode("utf-8").strip()
+        except UnicodeError as exc:
+            raise RunnerError("invalid_vm_machinery_root") from exc
         if recorded:
             validated = _validated_machinery_root(recorded)
             if validated is None:

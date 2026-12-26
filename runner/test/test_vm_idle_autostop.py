@@ -1,8 +1,11 @@
 """Regression tests for vm-idle-autostop privilege model and fail-safe checks."""
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -31,6 +34,16 @@ def _make_db(path: Path, rows) -> None:
 
 
 class VmIdleAutostopTests(IsolatedRunnerTestCase):
+    def _run_main(self) -> int:
+        # Capture stdout: --dry-run prints a DRY-RUN line that must not
+        # trail unittest's stderr summary under merged stdout+stderr
+        # capture (omb-common test-log requires a terminal summary).
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = autostop.main()
+        self._main_output = out.getvalue()
+        return code
+
     def test_db_checks_terminal_quota_and_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -98,10 +111,10 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                 manager.attach_mock(drop, "drop")
                 manager.attach_mock(dbcheck, "dbcheck")
                 manager.attach_mock(slotcheck, "slotcheck")
-                import sys as _sys
-                with patch.object(_sys, "argv", ["autostop", "--user", "svc",
+                with patch.object(sys, "argv", ["autostop", "--user", "svc",
                                                  "--state-dir", str(state), "--dry-run"]):
-                    self.assertEqual(autostop.main(), 0)
+                    self.assertEqual(self._run_main(), 0)
+            self.assertIn("DRY-RUN would poweroff", self._main_output)
             names = [c[0] for c in manager.mock_calls]
             self.assertLess(names.index("drop"), names.index("dbcheck"))
             self.assertLess(names.index("drop"), names.index("slotcheck"))
@@ -129,9 +142,8 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                   patch.object(autostop, "_is_owned_regular", return_value=True),
                   patch.object(autostop.os, "geteuid", return_value=os.getuid()),
                   patch.dict(os.environ, {}, clear=True)):
-                import sys as _sys
-                with patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
-                    self.assertEqual(autostop.main(), 0)
+                with patch.object(sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                    self.assertEqual(self._run_main(), 0)
             self.assertEqual(captured["db"], state / "runner.sqlite3")
             self.assertNotIn("/home/svc", str(captured["db"]))
 
@@ -152,7 +164,6 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                 captured["db"] = db_path
                 return False
 
-            import sys as _sys
             with (patch.object(autostop.pwd, "getpwnam", return_value=pw),
                   patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", persisted),
                   patch.object(autostop, "_drop_privileges", return_value=True),
@@ -164,8 +175,8 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                   patch.object(autostop.os, "geteuid", return_value=os.getuid()),
                   patch.dict(os.environ, {}, clear=True)):
                 # Without --state-dir or OMB_REMOTE_MACHINERY_ROOT, reads persisted root file.
-                with patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
-                    self.assertEqual(autostop.main(), 0)
+                with patch.object(sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                    self.assertEqual(self._run_main(), 0)
                 self.assertEqual(captured["db"], custom_state / "runner.sqlite3")
 
                 # OMB_REMOTE_MACHINERY_ROOT overrides persisted root file.
@@ -174,27 +185,27 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                 (env_state / "locks").mkdir(parents=True)
                 (env_state / "locks" / "admission.lock").write_text("")
                 with patch.dict(os.environ, {"OMB_REMOTE_MACHINERY_ROOT": str(env_root)}, clear=True), \
-                        patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
-                    self.assertEqual(autostop.main(), 0)
+                        patch.object(sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                    self.assertEqual(self._run_main(), 0)
                 self.assertEqual(captured["db"], env_state / "runner.sqlite3")
 
                 # Invalid persisted values (relative / traversal / symlink) fail safe with exit 2.
                 for bad in ("relative/root\n", f"{root}/a/../b\n"):
                     persisted.write_text(bad, encoding="utf-8")
-                    with patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
-                        self.assertEqual(autostop.main(), 2)
+                    with patch.object(sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                        self.assertEqual(self._run_main(), 2)
                 persisted.write_text(f"{custom_root}\n", encoding="utf-8")
                 sym = root / "machinery-root-link"
                 sym.symlink_to(persisted)
                 with patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", sym), \
-                        patch.object(_sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
-                    self.assertEqual(autostop.main(), 2)
+                        patch.object(sys, "argv", ["autostop", "--user", "svc", "--dry-run"]):
+                    self.assertEqual(self._run_main(), 2)
 
                 # --state-dir rejects ".." segments and relative paths.
                 for bad_state in ("relative/state", f"{root}/a/../state"):
-                    with patch.object(_sys, "argv", ["autostop", "--user", "svc",
+                    with patch.object(sys, "argv", ["autostop", "--user", "svc",
                                                      "--state-dir", bad_state, "--dry-run"]):
-                        self.assertEqual(autostop.main(), 2)
+                        self.assertEqual(self._run_main(), 2)
 
 
 if __name__ == "__main__":

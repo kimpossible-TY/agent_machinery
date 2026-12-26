@@ -707,8 +707,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             remote_home = root / "remote-home"
             remote_home.mkdir()
 
-            _real_run = subprocess.run
-
             def _fake_remote(_cfg, _ip, cmd, data=None, timeout=120):
                 proc = _real_run(
                     ["/bin/sh", "-ec", cmd],
@@ -800,7 +798,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 self.assertIn("final mirror refresh failed", stderr.getvalue())
 
     def test_mirror_snapshot_binds_the_database_to_the_exporting_vm(self):
-        from contextlib import redirect_stdout
         from dataclasses import replace
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -842,7 +839,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     self.assertEqual(status["mirror_synced_at"], meta["synced_at"] if available else None)
 
     def test_mirror_reception_rejects_oversize_output_before_extraction(self):
-        import sys
         command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'123456')"]
         with (tempfile.TemporaryFile() as stream, patch.object(archive, "MAX_ARCHIVE_BYTES", 5),
               patch.object(vm, "_ssh_base_args", return_value=command)):
@@ -869,7 +865,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 2}))
                 return main(*args, **kwargs)
             out = io.StringIO()
-            import os
             with (patch.object(vm, "load_remote_config", return_value=self.cfg),
                   patch.object(vm, "_read_instance_cache", return_value={}),
                   patch.object(vm, "LOCAL_RUNNER_DB", root / "local.sqlite3"),
@@ -989,11 +984,16 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         from dataclasses import replace
         from subprocess import CompletedProcess
         cfg = replace(self.cfg, project="test-project")
+        out = io.StringIO()
         with (patch.object(vm, "load_remote_config", return_value=cfg),
               patch.object(vm, "pull_mirror") as pull,
               patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)),
-              patch.object(vm, "_write_instance_cache") as write):
+              patch.object(vm, "_write_instance_cache") as write,
+              redirect_stdout(out)):
             self.assertEqual(vm.main(["stop"]), 0)
+        # Captured: cmd_stop prints to stdout, which must not trail the
+        # unittest stderr summary under merged stdout+stderr capture.
+        self.assertIn("STOPPED", out.getvalue())
         self.assertEqual(write.call_args.args[0]["target"], cfg.target)
         self.assertEqual(write.call_args.args[0]["status"], "TERMINATED")
         self.assertTrue(pull.call_args.kwargs.get("blocking"))

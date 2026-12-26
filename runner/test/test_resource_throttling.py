@@ -258,6 +258,36 @@ class GlobalRunSlotThrottlingTests(IsolatedRunnerTestCase):
                 patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", sym_persisted):
             with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
                 state_machine._vm_state_dir(cfg)
+        # Non-regular persisted roots (directory/FIFO) and unreadable
+        # persisted files must fail closed, never silently fall back to
+        # the home-default fence detached from vm-idle-autostop.
+        dir_persisted = self.root / "machinery-root-dir"
+        dir_persisted.mkdir()
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", dir_persisted):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
+        if hasattr(os, "mkfifo"):
+            fifo_persisted = self.root / "machinery-root-fifo"
+            os.mkfifo(fifo_persisted)
+            with patch.object(Path, "is_file", return_value=True), \
+                    patch.dict(os.environ, {}, clear=True), \
+                    patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", fifo_persisted):
+                with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                    state_machine._vm_state_dir(cfg)
+        persisted.write_text(f"{self.root}/custom-root\n")
+        _real_open = os.open
+        def _denied_open(path, flags, *a, **kw):
+            if Path(path) == persisted:
+                raise PermissionError("denied")
+            return _real_open(path, flags, *a, **kw)
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(state_machine, "_VM_MACHINERY_ROOT_FILE", persisted), \
+                patch.object(state_machine.os, "open", side_effect=_denied_open):
+            with self.assertRaisesRegex(state_machine.RunnerError, "invalid_vm_machinery_root"):
+                state_machine._vm_state_dir(cfg)
         # IsolatedRunnerTestCase shields _vm_state_dir from host /etc/omb-runner/machinery-root
         # and /usr/local/sbin/omb-idle-autostop by default.
         self.assertIsNone(state_machine._vm_state_dir(cfg))

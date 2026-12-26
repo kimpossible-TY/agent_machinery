@@ -56,8 +56,18 @@ def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             return None
         try:
-            fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return None
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             return None
         try:
             fh = os.fdopen(fd, "rb")
