@@ -1,4 +1,6 @@
 """Subprocess wrappers for task-planner, model-selector, omb-common, and verification commands."""
+from contextlib import contextmanager
+import tempfile
 import copy
 import hashlib
 import json
@@ -6,6 +8,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import selectors
+import time
+
+from .catalog_schema import sqlite_family
 
 from .config import RunnerConfig
 from .process_groups import terminate_process_group, wait_group
@@ -14,6 +20,158 @@ from . import repo_profile
 
 class IntegrationError(RuntimeError):
     pass
+
+
+def generated_review_path(path, run_dir, db_path):
+    # Resolve parent aliases, preserving the identity of leaf symlinks.
+    absolute = path.parent.resolve() / path.name
+    database = db_path.parent.resolve() / db_path.name
+    return (absolute.is_relative_to(run_dir.resolve()) or
+            (absolute.parent == database.parent and
+             absolute.name in {member.name for member in sqlite_family(database)}))
+
+
+# Share rendering rules across review diffs. Only patch commands request context:
+# --unified also enables patch output, and --no-patch can suppress metadata on older Git.
+REVIEW_DIFF_METADATA_OPTIONS = (
+    "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
+    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+    "--indent-heuristic", "--inter-hunk-context=0",
+    "--find-renames=50%", "-l1000", "--ignore-submodules=none",
+)
+# The verifier and its offline observer must hash the same delete/add patch.
+# Rename relationships are separately collected from the metadata stream.
+REVIEW_DIFF_OPTIONS = (*REVIEW_DIFF_METADATA_OPTIONS, "--unified=3", "--no-renames")
+
+
+def review_patch_env(env=None):
+    return {k: v for k, v in (os.environ if env is None else env).items()
+            if k not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIFF_OPTS")} | {
+                "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+            }
+
+
+def review_git_command(repo):
+    return [
+        "git", "--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+        "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false",
+        "-c", f"core.attributesFile={os.devnull}",
+        "-c", "diff.suppressBlankEmpty=false", "-c", "diff.outputIndicatorNew=+",
+        "-c", "diff.outputIndicatorOld=-", "-c", "diff.outputIndicatorContext= ",
+        "-C", str(repo),
+    ]
+
+
+@contextmanager
+def review_git_env(repo):
+    """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
+    env = repo_profile.clean_git_env()
+    flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
+    hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
+    skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
+    if skipped:
+        sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
+                                env=env, capture_output=True, timeout=30)
+        if sparse.stdout.strip() == b"true":
+            skipped = [path for path in skipped if os.path.lexists(Path(repo) / os.fsdecode(path))]
+    if not hidden and not skipped:
+        yield env
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        source = subprocess.check_output(["git", "rev-parse", "--git-path", "index"],
+                                         cwd=repo, env=env, timeout=30).removesuffix(b"\n")
+        index = Path(tmp) / "index"
+        index.write_bytes((Path(repo) / os.fsdecode(source)).read_bytes())
+        env["GIT_INDEX_FILE"] = str(index)
+        for option, paths in (("--no-assume-unchanged", hidden), ("--no-skip-worktree", skipped)):
+            if paths:
+                subprocess.run(["git", "-c", "core.ignorestat=false", "update-index", "--no-split-index",
+                                option, "-z", "--stdin"], input=b"\0".join(paths) + b"\0",
+                               cwd=repo, env=env, check=True, timeout=30)
+        yield env
+
+
+def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0):
+    """Stream subprocess output under one wall-clock deadline."""
+    deadline = time.monotonic() + timeout
+    stderr = bytearray()
+    with subprocess.Popen(command, env=env or repo_profile.clean_git_env(), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE if stderr_limit else subprocess.DEVNULL,
+                          stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            with selectors.DefaultSelector() as events:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                if proc.stderr:
+                    events.register(proc.stderr, selectors.EVENT_READ)
+                while events.get_map():
+                    remaining = deadline - time.monotonic()
+                    ready = events.select(remaining) if remaining > 0 else []
+                    if not ready:
+                        raise subprocess.TimeoutExpired(command, timeout, stderr=bytes(stderr))
+                    for key, _ in ready:
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            events.unregister(key.fileobj)
+                        elif key.fileobj is proc.stdout:
+                            consume(data)
+                        else:
+                            stderr.extend(data)
+                            del stderr[:-stderr_limit]
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, command, stderr=bytes(stderr))
+        except BaseException:
+            terminate_process_group(proc)
+            raise
+
+
+def policy_snapshot(repo: str, head: str, *, generated=None) -> str | None:
+    """Bind preflight evidence to tracked changes and untracked input bytes."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", repo, *args],
+            env=repo_profile.clean_git_env(), timeout=30,
+        )
+
+    try:
+        if git("rev-parse", "HEAD").strip().decode("ascii") != head:
+            return None
+        # Hash staged content separately, preserving the historical byte
+        # stream when there are no staged changes.
+        digest = hashlib.sha256()
+        with review_git_env(repo) as env:
+            env = review_patch_env(env)
+            diff = [*review_git_command(repo), "diff"]
+            staged = hashlib.sha256()
+            stream_command_stdout(
+                [*diff, "--cached", "--raw", "--no-abbrev",
+                 "--no-renames", "--no-ext-diff", "-z", head, "--"], staged.update, env=env,
+            )
+            if staged.digest() != hashlib.sha256(b"").digest():
+                digest.update(b"index\0" + staged.digest())
+            stream_command_stdout(
+                [*diff, *REVIEW_DIFF_OPTIONS, "--full-index" if generated else "--binary", head, "--"],
+                digest.update, env=env,
+            )
+        for raw_path in git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+            if not raw_path:
+                continue
+            path = Path(repo) / os.fsdecode(raw_path)
+            if generated and generated_review_path(path, *generated):
+                continue
+            if path.is_symlink():
+                content = os.fsencode(os.readlink(path))
+            elif path.is_file():
+                content = sha256_file(path).encode("ascii")
+            else:
+                return None
+            if generated:
+                mode = "120000" if path.is_symlink() else ("100755" if path.stat().st_mode & 0o100 else "100644")
+                digest.update(mode.encode("ascii") + b"\0")
+            digest.update(raw_path + b"\0" + hashlib.sha256(content).digest())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def canonical_digest(value) -> str:

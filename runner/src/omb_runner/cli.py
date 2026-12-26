@@ -44,7 +44,7 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def main(argv=None, *, now_fn=time.time) -> int:
+def main(argv=None, *, now_fn=time.time, status_snapshot=None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic Python + SQLite state machine runner")
     parser.add_argument("--db", help="Override SQLite DB path")
     parser.add_argument("--state-dir", help="Override state directory")
@@ -353,7 +353,11 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 os.close(lock_fd)
 
         preview = getattr(args, "preview_policy", False)
-        with closing(store.connect(config.db_path)) if not preview else nullcontext() as conn:
+        if args.command == "status" and status_snapshot is not None:
+            connection = nullcontext(status_snapshot)
+        else:
+            connection = nullcontext() if preview else closing(store.connect(config.db_path))
+        with connection as conn:
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)
                 summary = sm.start_run(
