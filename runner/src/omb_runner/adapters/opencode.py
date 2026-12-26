@@ -6,7 +6,6 @@ from pathlib import Path
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
-    ENVELOPE_KEYS,
     RESET_EVENT_TYPES,
     EarlyDiagnosticBuffer,
     as_object,
@@ -14,13 +13,17 @@ from ..opencode_stream import (
     event_kind,
     extract_single_json_object,
     finishes_response,
+    find_structured_payload,
     has_response_text,
     is_child_line,
     is_diagnostic_event,
+    is_malformed_message_key,
+    message_id_string,
     normalize_session_id,
     parse_envelope_output,
+    response_key,
     response_message_id,
-    stringified_error_envelope,
+    structured_presence,
 )
 from ..utf8_safe import sanitize_utf8_value
 from ..envelope import extract_session_id_from_obj, is_error_envelope
@@ -90,6 +93,15 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
     retry_only = provider_retry_only
     response_id = active_response_id
     response_part_id = active_response_part_id
+    active_key = (response_id, response_part_id) if response_id is not None else None
+    seen_keys: set = {active_key} if active_key is not None else set()
+
+    def _reset_response():
+        nonlocal response_id, response_part_id, active_key
+        response_id = None
+        response_part_id = None
+        active_key = None
+        seen_keys.clear()
     parent_known = parent is not None
     parent_end_offset = 0
 
@@ -157,8 +169,7 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
     if parent_known and scan_start > processed_until:
         # Skipping an unread gap invalidates any pre-gap active response so
         # a later finish cannot certify text across unobserved events.
-        response_id = None
-        response_part_id = None
+        _reset_response()
     stream.seek(scan_start)
     if scan_start > 0 and scan_start < size:
         stream.seek(scan_start - 1)
@@ -175,61 +186,70 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
         try:
             event = decode_event_line(raw)
         except (ValueError, UnicodeError, RecursionError):
-            response_id = None
-            response_part_id = None
+            _reset_response()
             continue
         if event is None or not isinstance(event, dict):
             # Corrupt/non-JSON lines reset response tracking so stale text
             # cannot certify a retry across them.
-            response_id = None
-            response_part_id = None
+            _reset_response()
             continue
         sid = extract_session_id_from_obj(event)
         kind = event_kind(event)
         diagnostic = is_diagnostic_event(event, failed=failed)
         if sid != parent and (sid or not (diagnostic or is_error_envelope(event) or kind in RESET_EVENT_TYPES)):
             continue
+        if event.get("type") is not None and kind is None:
+            _reset_response()
+            continue
         if diagnostic:
             if kind != "retry":
                 retry_only = False
-            response_id = None
-            response_part_id = None
+            _reset_response()
             if line_start >= processed_until:
                 _append_error(event)
             continue
         if kind in RESET_EVENT_TYPES:
-            response_id = None
-            response_part_id = None
+            _reset_response()
             continue
         if kind == "text":
             part_raw = event.get("part")
             part = as_object(part_raw)
-            if part_raw is None or not isinstance(part.get("text"), str):
-                response_id = None
-                response_part_id = None
+            # Shared structured policy (as in worker_output): a
+            # structured error fails closed, a contentful structured
+            # payload counts as the response for its message even
+            # with empty/absent part text, and superseded fragments
+            # (seen_keys) never re-establish an earlier response.
+            presence = structured_presence(event, part_raw)
+            if presence == "error":
+                _reset_response()
+            elif presence == "contentful" or isinstance(part.get("text"), str):
+                mid, pid = response_key(event, part)
+                key = (mid, pid)
+                if active_key is not None and key != active_key and key in seen_keys:
+                    pass
+                else:
+                    if key != active_key:
+                        active_key = key
+                        seen_keys.add(key)
+                        response_id = None
+                        response_part_id = pid
+                    if presence == "contentful" or has_response_text(part.get("text")):
+                        response_id = mid
             else:
-                mid = response_message_id(event, part)
-                pid = part.get("id") if isinstance(part.get("id"), str) else None
-                if pid != response_part_id or response_id != mid:
-                    response_id = None
-                    response_part_id = pid
-                if has_response_text(part.get("text")):
-                    response_id = mid
+                _reset_response()
         elif kind == "step_finish":
-            if response_id and retry_only and finishes_response(event, response_id):
+            if response_id is not None and retry_only and finishes_response(event, response_id):
                 result.provider_error = None
             # Any step_finish (stop or not) closes the response; a
             # non-stop finish must not let later diagnostics be cleared
             # by text retained before it.
-            response_id = None
-            response_part_id = None
+            _reset_response()
         elif kind in ("thinking", "reasoning"):
             pass
         else:
             # Unknown/non-response event kinds (patch, synthetic, ...)
             # break the response just like reset types do.
-            response_id = None
-            response_part_id = None
+            _reset_response()
     return _sanitize_progress(result)
 
 
@@ -253,7 +273,8 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
             has_active = (
                 allow_active_response
                 and not invalid_stream
-                and isinstance(message_id, str)
+                and message_id is not None
+                and not is_malformed_message_key(message_id)
                 and text_since_failure
                 and (any(map(has_response_text, chunks)) or structured_report is not None)
             )
@@ -349,6 +370,18 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 text_since_failure = False
             if not progress.session_id:
                 continue
+            if event.get("type") is not None and kind is None:
+                # Malformed non-string type: fail closed like the
+                # envelope/worker parsers -- never adopt structured
+                # payloads, never mark text-since-failure.
+                chunks.clear()
+                message_id = None
+                part_id = None
+                seen_keys.clear()
+                structured_report = None
+                progress.report_is_current = False
+                text_since_failure = False
+                continue
             if kind == "background_wait":
                 jobs = event.get("jobs")
                 progress.waiting_jobs = {
@@ -385,33 +418,18 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 structured_report = None
                 continue
             if kind in (None, "text") and not invalid_stream:
-                # Structured envelope keys outrank plain part text, exactly
-                # as in parse_envelope_output; a structured error envelope
-                # (dict or JSON-stringified) fails closed instead of
-                # falling through to lower-priority text.
-                structured_candidate = None
-                structured_error = False
-                for source_is_event, source in (
-                        (True, event), (False, part if isinstance(part, dict) else {})):
-                    if structured_candidate is not None or structured_error:
-                        break
-                    for ekey in ENVELOPE_KEYS:
-                        if ekey not in source:
-                            continue
-                        if not source_is_event and ekey == "text":
-                            # Part text is handled by the chunk path below
-                            # (fragment joining, size bound, seen-key guard).
-                            continue
-                        val = source.get(ekey)
-                        if is_error_envelope(val) or stringified_error_envelope(val):
-                            structured_error = True
-                            break
-                        if isinstance(val, dict):
-                            structured_candidate = val
-                        elif isinstance(val, str):
-                            structured_candidate = _extract_progress_report(val)
-                        if structured_candidate is not None:
-                            break
+                # Shared structured policy (find_structured_payload):
+                # schema-validated verifier payloads only -- metadata
+                # dicts under generic keys (event.data/message/...)
+                # are ignored rather than adopted verbatim, so they
+                # cannot hijack part.text. Error envelopes (including
+                # truncated stringified payloads) fail closed. The
+                # payload stays bound to its own message key for the
+                # step_finish tautology check below, and seen_keys is
+                # retained so superseded fragments cannot overwrite it.
+                structured_candidate, structured_error = find_structured_payload(
+                    event, part,
+                    lambda val: extract_last_expected_result(val, "verifier"))
                 if structured_error:
                     chunks.clear()
                     message_id = None
@@ -421,11 +439,15 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                     progress.report_is_current = False
                     continue
                 if structured_candidate is not None:
+                    skey = response_key(event, part if isinstance(part, dict) else {})
+                    if message_id is not None and skey != (message_id, part_id) and skey in seen_keys:
+                        continue
+                    if message_id is not None and (message_id, part_id) != skey:
+                        seen_keys.add((message_id, part_id))
                     structured_report = structured_candidate
                     chunks.clear()
-                    message_id = None
-                    part_id = None
-                    seen_keys.clear()
+                    message_id, part_id = skey
+                    seen_keys.add(skey)
                     text_since_failure = True
                     progress.report_is_current = False
                     continue
@@ -466,6 +488,11 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                     # discard the current response (parity with
                     # parse_envelope_output's seen-key guard).
                     continue
+                if structured_report is not None and key == (message_id, part_id):
+                    # Same part as the structured payload: structured
+                    # precedence within the part (parity with
+                    # parse_envelope_output).
+                    continue
                 if mid != message_id or new_part != part_id:
                     chunks.clear()
                     structured_report = None
@@ -478,16 +505,19 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 chunks.append(part["text"])
             if kind == "step_finish":
                 if structured_report is not None and isinstance(part, dict) \
-                        and finishes_response(event, response_message_id(event, part)):
+                        and message_id is not None and finishes_response(event, message_id):
                     if provider_retry_only and text_since_failure:
                         progress.provider_error = None
                         text_since_failure = False
                     progress.pending_at_report.clear()
-                    progress.report_message_id = response_message_id(event, part)
+                    # Only a real string id is reported; missing or
+                    # malformed ids stay None and can never collide
+                    # with a transcript message id of "_default".
+                    progress.report_message_id = message_id_string(message_id)
                     progress.report = structured_report
                     progress.report_timestamp = event.get("timestamp")
                     progress.report_is_current = True
-                elif message_id and isinstance(message_id, str) and finishes_response(event, message_id):
+                elif message_id is not None and finishes_response(event, message_id):
                     if provider_retry_only and text_since_failure and any(map(has_response_text, chunks)):
                         # Recovered retry: text was emitted after it and
                         # the step completed, so it must not poison quota
@@ -497,7 +527,7 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                     report = _extract_progress_report("".join(chunks))
                     if isinstance(report, dict):
                         progress.pending_at_report.clear()
-                        progress.report_message_id = message_id
+                        progress.report_message_id = message_id_string(message_id)
                         progress.report = report
                         progress.report_timestamp = event.get("timestamp")
                         progress.report_is_current = True

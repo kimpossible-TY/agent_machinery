@@ -32,10 +32,19 @@ def normalize_session_id(value) -> str | None:
 
 
 def stringified_error_envelope(value) -> bool:
-    """True when a JSON string's terminal decoded object is an error envelope."""
+    """True when a JSON string's terminal decoded object is an error envelope.
+
+    A truncated/malformed JSON-structured string (``extract_json_objects``
+    fails closed with ``None`` and the string opens with ``{``/``[``) is
+    also an error payload: callers must not fall through to a
+    lower-priority key carrying a stale/valid result.
+    """
     if not isinstance(value, str):
         return False
     objects = extract_json_objects(value)
+    if objects is None:
+        stripped = value.lstrip()
+        return stripped.startswith(("{", "["))
     return bool(objects) and is_error_envelope(objects[-1])
 
 
@@ -133,15 +142,48 @@ def extract_json_objects(text) -> list[dict] | None:
             if text[start] == "[":
                 # A JSON-looking bracket that failed to decode is a
                 # truncated/malformed array, not prose -- unless it is a
-                # complete primitive-only bracket expression (no nested
-                # object before its closing bracket), which prose such
-                # as "[0, note]" may contain. Object-bearing or
-                # unterminated arrays fail closed so a nested payload
-                # is never unwrapped (including primitive-led arrays).
-                close = text.find("]", start + 1)
-                if close < 0:
-                    return None
-                if text.find("{", start + 1, close) >= 0:
+                # complete primitive-only bracket expression (matching
+                # ``]`` with no nested object), which prose such as
+                # "[0, note]" may contain. Find the *matching* close
+                # (nesting- and string-aware) in one forward pass: the
+                # first ``]`` may close an inner array (``[[], ...]``)
+                # or sit inside a string (``"a]b"``). An unterminated
+                # array (EOF before the matching close) or one bearing
+                # an object fails closed immediately, so nested scans
+                # never rescan the suffix (linear time).
+                depth = 1
+                brace_depth = 0
+                has_object = False
+                in_string = False
+                escaped = False
+                close = -1
+                scan = start + 1
+                while scan < length:
+                    ch = text[scan]
+                    if in_string:
+                        if escaped:
+                            escaped = False
+                        elif ch == "\\":
+                            escaped = True
+                        elif ch == '"':
+                            in_string = False
+                    elif ch == '"':
+                        in_string = True
+                    elif ch == "{":
+                        brace_depth += 1
+                        has_object = True
+                    elif ch == "}":
+                        if brace_depth:
+                            brace_depth -= 1
+                    elif ch == "[":
+                        depth += 1
+                    elif ch == "]":
+                        depth -= 1
+                        if depth == 0:
+                            close = scan
+                            break
+                    scan += 1
+                if close < 0 or has_object:
                     return None
                 pos = close + 1
                 continue

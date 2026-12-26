@@ -10,7 +10,9 @@ from .utf8_safe import sanitize_utf8_value
 __all__ = [
     "TAIL_BYTES", "INCOMPLETE_LOG", "RESET_EVENT_TYPES", "ENVELOPE_KEYS",
     "decode_event_line", "as_object", "event_kind", "has_response_text",
-    "response_message_id", "finishes_response", "is_diagnostic_event",
+    "response_message_id", "message_id_string", "is_malformed_message_key",
+    "part_id_of", "response_key", "find_structured_payload", "structured_presence",
+    "finishes_response", "is_diagnostic_event",
     "classify_single_envelope", "parse_single_envelope",
     "extract_single_json_object", "parse_envelope_output", "worker_output",
     "plain_diagnostics", "read_tail", "diagnostic_tail", "is_child_line",
@@ -82,15 +84,132 @@ class EarlyDiagnosticBuffer:
 
 
 def response_message_id(event, part):
-    # Only a non-empty string messageID is usable as a tracking key.
-    # Malformed values (lists/dicts/ints/...) must never reach the
-    # seen-key sets, where unhashable types would crash the parser.
+    """Return a hashable tracking key distinguishing message identities.
+
+    Categories never collapse into one another:
+    - a non-empty string (including literal ``"_default"``) keys as
+      ``("str", value)`` and matches only the identical string;
+    - absent / ``None`` / empty-string messageIDs (after the legacy
+      part->event fallback for empty/None) key as distinct
+      ``("absent",)`` / ``("none",)`` / ``("empty",)`` categories, so a
+      missing id never certifies a literal ``"_default"`` message;
+    - a malformed non-string messageID (list/dict/int/...) fails
+      closed: each call returns a fresh sentinel that equals nothing
+      else (not a valid event id, not missing, not another malformed
+      id), and a malformed part id never falls back to the event id.
+
+    Empty/None part ids keep the legacy fallback to a valid event id.
+    """
+    fallback = None
     for source in (part, event):
-        if isinstance(source, dict):
-            value = source.get("messageID")
-            if isinstance(value, str) and value:
-                return value
-    return "_default"
+        if not isinstance(source, dict) or "messageID" not in source:
+            continue
+        value = source.get("messageID")
+        if isinstance(value, str) and value:
+            return ("str", value)
+        if isinstance(value, str):  # empty string
+            if fallback is None:
+                fallback = ("empty",)
+            continue
+        if value is None:
+            if fallback is None:
+                fallback = ("none",)
+            continue
+        return ("malformed", object())
+    return fallback if fallback is not None else ("absent",)
+
+
+def message_id_string(key) -> str | None:
+    """The real string message id for a tracking key, else None.
+
+    Only an actual string id (including literal ``"_default"``) is
+    reported; missing/malformed ids are ``None`` so they can never
+    collide with a transcript message whose id is ``"_default"``.
+    """
+    if isinstance(key, tuple) and len(key) == 2 and key[0] == "str" and isinstance(key[1], str) and key[1]:
+        return key[1]
+    return None
+
+
+def is_malformed_message_key(key) -> bool:
+    return isinstance(key, tuple) and len(key) == 2 and key[0] == "malformed"
+
+
+def part_id_of(part):
+    if isinstance(part, dict):
+        pid = part.get("id")
+        if isinstance(pid, str):
+            return pid
+    return None
+
+
+def response_key(event, part):
+    """Full (message key, part id) tracking key for an event/part pair."""
+    return (response_message_id(event, part), part_id_of(part))
+
+
+def find_structured_payload(event, part, candidate_fn):
+    """Shared structured-envelope policy for every OpenCode parser.
+
+    Keys are evaluated in ``ENVELOPE_KEYS`` priority order across the
+    event and its part (``part.text`` is the chunk channel and is
+    skipped here). Returns ``(candidate, error)``: an error envelope
+    (dict, stringified, or truncated JSON-structured string) in a
+    higher-priority key fails closed instead of falling through to
+    lower-priority text; otherwise the first value accepted by
+    ``candidate_fn`` (schema-validated by the caller) wins. Non-result
+    metadata values under generic keys are ignored, never adopted
+    verbatim and never blocking the chunk path.
+    """
+    part_obj = part if isinstance(part, dict) else {}
+    for key in ENVELOPE_KEYS:
+        for source_is_part, source in ((False, event), (True, part_obj)):
+            if source_is_part and key == "text":
+                continue
+            if not isinstance(source, dict) or key not in source:
+                continue
+            val = source.get(key)
+            if is_error_envelope(val) or stringified_error_envelope(val):
+                return None, True
+            candidate = candidate_fn(val)
+            if candidate is not None:
+                return candidate, False
+    return None, False
+
+
+def structured_presence(event, part):
+    """Lightweight structured-channel check for stream retainers.
+
+    Returns ``"error"``, ``"contentful"`` or ``None`` considering only
+    the explicit ``structured_output``/``structuredOutput`` channels
+    on the event or part (in that priority order). ``None``/empty/
+    primitive values are not response content; dict/string payloads
+    bearing a (non-error) object count as contentful. Schema
+    validation itself stays with the envelope parser that consumes
+    the retained stream.
+    """
+    part_obj = part if isinstance(part, dict) else {}
+    for key in ("structured_output", "structuredOutput"):
+        for source in (event, part_obj):
+            if not isinstance(source, dict) or key not in source:
+                continue
+            val = source.get(key)
+            if is_error_envelope(val) or stringified_error_envelope(val):
+                return "error"
+            if isinstance(val, dict):
+                if val:
+                    return "contentful"
+                continue
+            if isinstance(val, str) and val.strip():
+                objects = extract_json_objects(val)
+                if objects is None:
+                    return "error" if val.lstrip().startswith(("{", "[")) else None
+                if any(is_error_envelope(o) for o in objects):
+                    return "error"
+                if objects:
+                    return "contentful"
+            # null/""/[]/primitives: present but not response content.
+    return None
 
 
 def finishes_response(event, message_id):
@@ -223,14 +342,40 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
     text_chunks: list[str] = []
     seen_keys: set[tuple] = set()
     structured = None
+    structured_mid = None
+    structured_pid = None
 
     def _reset_response():
-        nonlocal structured, current_key, finished
+        nonlocal structured, current_key, finished, structured_mid, structured_pid
         structured = None
+        structured_mid = None
+        structured_pid = None
         current_key = None
         text_chunks.clear()
         seen_keys.clear()
         finished = False
+
+    def _apply_structured(candidate, obj, part):
+        """Adopt a structured candidate bound to its own message key.
+
+        Superseded text/structured keys stay in ``seen_keys`` so a
+        trailing fragment of an earlier part cannot overwrite it.
+        Returns False when the candidate belongs to a superseded key.
+        """
+        nonlocal structured, structured_mid, structured_pid, current_key, finished
+        skey = response_key(obj, part if isinstance(part, dict) else {})
+        if skey in seen_keys and skey != current_key and skey != (structured_mid, structured_pid):
+            return False
+        if current_key is not None and current_key != skey:
+            seen_keys.add(current_key)
+        if structured is not None and (structured_mid, structured_pid) != skey:
+            seen_keys.add((structured_mid, structured_pid))
+        structured = candidate
+        structured_mid, structured_pid = skey
+        current_key = None
+        text_chunks.clear()
+        finished = False
+        return True
 
     for obj in items:
         if obj is None:
@@ -284,14 +429,21 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             part0 = obj.get("part")
             finish = part0 if isinstance(part0, dict) else (obj if part0 is None else {})
             has_response = structured is not None or current_key is not None
+            # Structured payloads are bound to the message that carried
+            # them: a finish certifies only its own message, never a
+            # payload from another (or a missing-vs-literal) message.
+            active_mid = structured_mid if structured is not None else (
+                current_key[0] if current_key is not None else None)
             if finish.get("reason") == "stop" and has_response:
-                if current_key is not None and response_message_id(obj, finish) != current_key[0]:
+                if active_mid is None or response_message_id(obj, finish) != active_mid:
                     _reset_response()
                     continue
                 if structured is None and current_key is not None:
                     candidate = try_decode("".join(text_chunks))
                     if candidate is not None and matches(candidate) and not is_error_envelope(candidate):
                         structured = candidate
+                        structured_mid = current_key[0]
+                        structured_pid = current_key[1]
                 current_key = None
                 text_chunks.clear()
                 seen_keys.clear()
@@ -307,40 +459,26 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             _reset_response()
             continue
 
-        # Envelope payload keys take precedence over plain part text, and
-        # ordered first-match keeps structured_output ahead of result/text.
-        envelope_candidate = None
-        envelope_error = False
-        for key in ENVELOPE_KEYS:
-            if key not in obj:
-                continue
-            raw_val = obj.get(key)
-            if is_error_envelope(raw_val) or stringified_error_envelope(raw_val):
-                envelope_error = True
-                break
-            candidate = try_decode(raw_val)
-            if candidate is not None and matches(candidate) and not is_error_envelope(candidate):
-                envelope_candidate = candidate
-                break
+        # Envelope payload keys (event or part, structured_output first)
+        # take precedence over plain part text; error envelopes in any
+        # checked channel fail closed. See find_structured_payload.
+        part = obj.get("part")
+        def _candidate_fn(value):
+            cand = try_decode(value)
+            if cand is not None and matches(cand) and not is_error_envelope(cand):
+                return cand
+            return None
+        envelope_candidate, envelope_error = find_structured_payload(obj, part, _candidate_fn)
         if envelope_error:
             _reset_response()
             continue
         if envelope_candidate is not None:
-            structured = envelope_candidate
-            current_key = None
-            text_chunks.clear()
-            seen_keys.clear()
-            finished = False
+            _apply_structured(envelope_candidate, obj, part)
             continue
         if matches(obj) and not is_error_envelope(obj):
-            structured = obj
-            current_key = None
-            text_chunks.clear()
-            seen_keys.clear()
-            finished = False
+            _apply_structured(obj, obj, part)
             continue
 
-        part = obj.get("part")
         payload_found = False
         if isinstance(part, dict):
             ptext = part.get("text")
@@ -348,12 +486,21 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
                 payload_found = True
                 if finished:
                     _reset_response()
-                mid = response_message_id(obj, part)
-                pid = part.get("id") if isinstance(part.get("id"), str) else None
-                key = (mid, pid)
-                if current_key is None:
+                key = response_key(obj, part)
+                if structured is not None and key == (structured_mid, structured_pid):
+                    # Same part as the structured payload: structured
+                    # precedence within the part; ignore its text.
+                    pass
+                elif current_key is None and structured is not None and key in seen_keys:
+                    # Trailing fragment of a superseded part after a
+                    # structured payload: must not overwrite it.
+                    pass
+                elif current_key is None:
+                    if structured is not None:
+                        seen_keys.add((structured_mid, structured_pid))
                     structured = None
-                    seen_keys.clear()
+                    structured_mid = None
+                    structured_pid = None
                     current_key = key
                     seen_keys.add(key)
                     text_chunks.clear()
@@ -366,18 +513,16 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
                     pass
                 else:
                     structured = None
+                    structured_mid = None
+                    structured_pid = None
                     current_key = key
                     seen_keys.add(key)
                     text_chunks.clear()
                     text_chunks.append(ptext)
-            else:
-                candidate = try_decode(ptext)
-                if candidate is not None and matches(candidate) and not is_error_envelope(candidate):
-                    structured = candidate
-                    current_key = None
-                    text_chunks.clear()
-                    seen_keys.clear()
-                    finished = False
+            elif ptext is not None:
+                candidate = _candidate_fn(ptext)
+                if candidate is not None:
+                    _apply_structured(candidate, obj, part)
                     payload_found = True
         if payload_found:
             continue
@@ -597,7 +742,7 @@ def worker_output(path, resume_id=None, *, failed=False):
             if kind == "step_finish":
                 # Only a stop finish matching retained text certifies it;
                 # a textless stop (no current message) certifies nothing.
-                finished = bool(current_mid) and finishes_response(event, current_mid)
+                finished = current_mid is not None and finishes_response(event, current_mid)
                 if finished:
                     if failure and failure_retry_only and text_since_failure:
                         # Only completed text can clear a retry.
@@ -639,46 +784,43 @@ def worker_output(path, resume_id=None, *, failed=False):
                 size = 0
                 continue
             part_text = part.get("text") if isinstance(part, dict) else None
-            if not isinstance(part_text, str):
-                # A text event carrying only structured_output (no part
-                # text) is still a parent response: retain its raw line
-                # for the envelope parser instead of discarding it. A
-                # structured error envelope fails closed like malformed
-                # text; truly malformed text invalidates prior response.
-                structured_val = None
-                structured_found = False
-                for source in (event, part if isinstance(part, dict) else {}):
-                    for skey in ("structured_output", "structuredOutput"):
-                        if skey in source:
-                            structured_val = source.get(skey)
-                            structured_found = True
-                            break
-                    if structured_found:
-                        break
-                if structured_found and not is_error_envelope(structured_val) \
-                        and not stringified_error_envelope(structured_val):
-                    finished = False
-                    mid = response_message_id(event, part if isinstance(part, dict) else event)
-                    pid = part.get("id") if isinstance(part, dict) and isinstance(part.get("id"), str) else None
-                    key = (mid, pid)
-                    if current_mid is not None and key != (current_mid, current_pid) and key in seen_keys:
-                        continue
-                    if mid != current_mid or pid != current_pid:
-                        retained.clear()
-                        text_since_failure = False
-                        current_mid = mid
-                        current_pid = pid
-                        seen_keys.add(key)
-                        size = 0
-                    text_since_failure = True
-                else:
-                    retained.clear()
-                    size = 0
-                    finished = False
-                    text_since_failure = False
-                    current_mid = current_pid = None
-                    seen_keys.clear()
+            # Structured channels are evaluated regardless of part.text
+            # (shared structured_presence policy): an error envelope
+            # fails closed, a contentful payload is the response for
+            # its message (structured precedence over same-event text,
+            # including empty text), and null/empty values are not
+            # content -- they fall through to the text path below.
+            presence = structured_presence(event, part)
+            if presence == "error":
+                retained.clear()
+                size = 0
+                finished = False
+                text_since_failure = False
+                current_mid = current_pid = None
+                seen_keys.clear()
+                continue
+            if presence == "contentful":
+                finished = False
+                mid, pid = response_key(event, part if isinstance(part, dict) else {})
+                key = (mid, pid)
+                if current_mid is not None and key != (current_mid, current_pid) and key in seen_keys:
                     continue
+                if mid != current_mid or pid != current_pid:
+                    retained.clear()
+                    text_since_failure = False
+                    current_mid = mid
+                    current_pid = pid
+                    seen_keys.add(key)
+                    size = 0
+                text_since_failure = True
+            elif not isinstance(part_text, str):
+                retained.clear()
+                size = 0
+                finished = False
+                text_since_failure = False
+                current_mid = current_pid = None
+                seen_keys.clear()
+                continue
             else:
                 finished = False
                 mid = response_message_id(event, part)

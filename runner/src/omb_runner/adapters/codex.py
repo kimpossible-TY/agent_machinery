@@ -116,7 +116,10 @@ class CodexAdapter:
                 else:
                     fallback_struct = None
             else:
-                if saw_turn_protocol:
+                if event.get("type") is not None or saw_turn_protocol:
+                    # Malformed non-string type fails closed like the
+                    # other adapters; legacy typeless envelopes only
+                    # count before any turn protocol was seen.
                     fallback_struct = None
                 else:
                     fallback_struct = extract_expected_from_envelope(

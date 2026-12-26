@@ -120,13 +120,23 @@ def extract_expected_from_envelope(
         return None
     if looks_like_expected_result(obj, result_kind):
         return sanitize_utf8_value(obj)
+    # Key-priority order across the envelope and its nested part, so a
+    # part.structured_output outranks a top-level text/result and an
+    # error envelope in any higher-priority channel fails closed
+    # (including truncated stringified payloads) instead of falling
+    # through to a lower-priority stale result.
+    part = obj.get("part") if isinstance(obj, dict) else None
+    sources = [obj] + ([part] if isinstance(part, dict) else [])
     for key in keys:
-        val = obj.get(key)
-        if is_error_envelope(val) or stringified_error_envelope(val):
-            return None
-        candidate = extract_last_expected_result(val, result_kind)
-        if candidate is not None:
-            return candidate
+        for source in sources:
+            if key not in source:
+                continue
+            val = source.get(key)
+            if is_error_envelope(val) or stringified_error_envelope(val):
+                return None
+            candidate = extract_last_expected_result(val, result_kind)
+            if candidate is not None:
+                return candidate
     return None
 
 
@@ -162,6 +172,8 @@ def parse_terminal_json_output(
     if isinstance(whole, dict):
         session_id = extract_session_id_from_obj(whole)
         kind = whole.get("type") if isinstance(whole.get("type"), str) else None
+        if whole.get("type") is not None and kind is None:
+            return session_id, None
         if is_error_envelope(whole) or kind in _TERMINAL_JSON_RESET_TYPES:
             return session_id, None
         return session_id, extract_expected_from_envelope(whole, result_keys, result_kind)
@@ -185,6 +197,9 @@ def parse_terminal_json_output(
         if sid:
             session_id = sid
         kind = obj.get("type") if isinstance(obj.get("type"), str) else None
+        if obj.get("type") is not None and kind is None:
+            structured = None
+            continue
         if is_error_envelope(obj) or kind in _TERMINAL_JSON_RESET_TYPES:
             structured = None
             continue

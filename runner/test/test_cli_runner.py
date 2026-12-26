@@ -2142,7 +2142,10 @@ sys.exit(1)
             {"type": "text", "sessionID": "s1", "structured_output": verifier},
             {"type": "step_finish", "sessionID": "s1", "part": {"messageID": "m2", "reason": "stop"}},
         ]
-        self.assertEqual(adapter.parse_output(verifier_req, "\n".join(json.dumps(e) for e in events), None)[1], verifier)
+        # Structured payloads stay bound to their own message: a
+        # finish for m2 must not certify a structured_output carried
+        # by m1 (or by no message at all).
+        self.assertIsNone(adapter.parse_output(verifier_req, "\n".join(json.dumps(e) for e in events), None)[1])
 
     def test_regression_shared_verifier_framing_parity(self):
         """SHOULD_FIX [opencode-parser-duplication]: verifier uses shared framing:
@@ -2337,13 +2340,14 @@ sys.exit(1)
                 path.write_text(stream(events))
                 return path
 
-            # Unhashable messageID must not crash parse_envelope_output.
+            # Malformed (non-string) messageID fails closed: it must
+            # not crash, fall back, or be certified by a missing id.
             bad_id = [start,
                       {"type": "text", "sessionID": "parent",
                        "part": {"messageID": ["m1"], "text": json.dumps(verifier)}},
                       {"type": "step_finish", "sessionID": "parent", "part": {"reason": "stop"}}]
-            self.assertEqual(adapter.parse_output(verifier_req, stream(bad_id), None)[1], verifier)
-            self.assertIsNone(worker_output(check(bad_id))[2])
+            self.assertIsNone(adapter.parse_output(verifier_req, stream(bad_id), None)[1])
+            self.assertIsNotNone(worker_output(check(bad_id))[2])
 
             # Orphan step_finish (no parent step_start) never certifies,
             # and a sessionless step_start does not leak a foreign session.
@@ -2438,6 +2442,170 @@ sys.exit(1)
             retained = worker_output(check(events))
             self.assertIsNone(retained[2])
             self.assertEqual(adapter.parse_output(verifier_req, retained[1], None)[1], second)
+
+    def test_regression_message_id_distinction_and_structured_binding(self):
+        """BLOCKER [opencode-message-id-conflation / structured-output-
+        message-id-bypass / truncated-json-array / review-progress-
+        malformed-type / structured-output-policy / resumed-verifier]:
+        distinct, missing, malformed and literal ``_default`` message
+        ids never certify each other in any parser; structured
+        payloads stay bound to their carrying message; truncated
+        nested arrays fail closed in linear time; malformed event
+        types and metadata dicts cannot hijack or clear retries."""
+        from omb_runner.adapters.base import extract_expected_from_envelope
+        from omb_runner.adapters.opencode import OpencodeAdapter, completed_review_jobs, read_review_progress
+        from omb_runner.envelope import extract_json_objects, stringified_error_envelope
+        from omb_runner.opencode_stream import response_message_id, worker_output
+
+        verifier = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                    "checked_sha": "a", "evidence": [], "unverified_items": [], "next_action": None}
+        worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "x", "remaining_issues": [], "question": None}
+        start = {"type": "step_start", "sessionID": "parent"}
+        adapter = OpencodeAdapter()
+        vreq = CliRequest(run_id="r", step_name="v", repo_root=".", executor="opencode",
+                          model="opencode/test", effort="default", prompt="t", result_kind="verifier")
+        wreq = CliRequest(run_id="r", step_name="w", repo_root=".", executor="opencode",
+                          model="opencode/test", effort="default", prompt="t")
+
+        def stream(events):
+            return "".join(json.dumps(e) + "\n" for e in events)
+
+        def finish(mid=None):
+            part = {"reason": "stop"}
+            if mid is not None:
+                part["messageID"] = mid
+            return {"type": "step_finish", "sessionID": "parent", "part": part}
+
+        def text(mid, payload):
+            part = {"text": payload}
+            if mid is not None:
+                part["messageID"] = mid
+            return {"type": "text", "sessionID": "parent", "part": part}
+
+        # Tracking keys distinguish every category.
+        self.assertNotEqual(response_message_id({}, {}), response_message_id({"messageID": "_default"}, {}))
+        self.assertEqual(response_message_id({}, {}), response_message_id({}, {}))
+        self.assertNotEqual(response_message_id({"messageID": ["m1"]}, {}), response_message_id({"messageID": ["m2"]}, {}))
+        self.assertNotEqual(response_message_id({"messageID": 1}, {}), response_message_id({"messageID": 2}, {}))
+        self.assertNotEqual(response_message_id({"messageID": "m1"}, {"messageID": ["bad"]}),
+                            response_message_id({"messageID": "m1"}, {}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+
+            def progress(events, **kw):
+                path.write_text(stream(events))
+                return read_review_progress(path, final=True, **kw)
+
+            # Literal "_default" and missing ids certify neither way.
+            for events in (
+                [start, text("_default", json.dumps(verifier)), finish()],
+                [start, text(None, json.dumps(verifier)), finish("_default")],
+                [start, text(["m1"], json.dumps(verifier)), finish(["m2"])],
+                [start, text(1, json.dumps(verifier)), finish(2)],
+                [start, text(["m1"], json.dumps(verifier)), finish(["m1"])],
+            ):
+                with self.subTest(events=events):
+                    self.assertIsNone(adapter.parse_output(vreq, stream(events), None)[1])
+                    self.assertFalse(progress(events).report_is_current)
+                    path.write_text(stream(events))
+                    self.assertIsNotNone(worker_output(path)[2])
+
+            # Structured payloads are bound to their carrying message.
+            for events in (
+                [start, {"type": "text", "sessionID": "parent", "structured_output": verifier,
+                         "part": {"messageID": "m1"}}, finish("m2")],
+                [start, {"type": "text", "sessionID": "parent", "structured_output": verifier}, finish("m2")],
+            ):
+                with self.subTest(events=events):
+                    self.assertIsNone(adapter.parse_output(vreq, stream(events), None)[1])
+                    self.assertFalse(progress(events).report_is_current)
+            ok = [start, {"type": "text", "sessionID": "parent", "structured_output": verifier}, finish()]
+            self.assertEqual(adapter.parse_output(vreq, stream(ok), None)[1], verifier)
+            prog = progress(ok)
+            self.assertTrue(prog.report_is_current)
+            # Missing id is never reported as the synthetic "_default".
+            self.assertIsNone(prog.report_message_id)
+            transcript = {"info": {"id": "parent"},
+                          "messages": [{"info": {"id": "_default", "role": "assistant"}}]}
+            self.assertEqual(completed_review_jobs(prog, transcript), set())
+
+            # Malformed event types fail closed everywhere.
+            bad_type = [start, {"type": [], "sessionID": "parent", "structured_output": verifier}, finish()]
+            self.assertFalse(progress(bad_type).report_is_current)
+            self.assertIsNone(adapter.parse_output(vreq, stream(bad_type), None)[1])
+            retry = {"type": "retry", "sessionID": "parent", "message": "HTTP 429"}
+            bad_data = [start, retry, {"type": [], "sessionID": "parent", "data": {"tokens": 42}}, finish()]
+            self.assertIn("429", progress(bad_data).provider_error or "")
+
+            # Metadata dicts must not hijack legitimate part text.
+            meta = [start, {"type": "text", "sessionID": "parent", "data": {"tokens": 42},
+                            "part": {"messageID": "m1", "text": json.dumps(verifier)}}, finish("m1")]
+            self.assertEqual(progress(meta).report, verifier)
+            self.assertEqual(adapter.parse_output(vreq, stream(meta), None)[1], verifier)
+
+            # part.structured_output is honoured (and its errors fail
+            # closed) by the envelope parser, not only the retainers.
+            part_struct = [start, {"type": "text", "sessionID": "parent",
+                                   "part": {"messageID": "m1", "structured_output": verifier}}, finish("m1")]
+            self.assertEqual(adapter.parse_output(vreq, stream(part_struct), None)[1], verifier)
+            self.assertEqual(progress(part_struct).report, verifier)
+            part_err = [start, {"type": "text", "sessionID": "parent",
+                                "part": {"messageID": "m1", "structured_output": {"is_error": True},
+                                         "text": json.dumps(verifier)}}, finish("m1")]
+            self.assertIsNone(adapter.parse_output(vreq, stream(part_err), None)[1])
+
+            # Worker: structured errors/empties never clear a retry;
+            # a valid structured payload (even with empty part text)
+            # does, on a matching finish.
+            # Structured error blocks even present part text; empty
+            # structured values with no part text are not content.
+            events = [start, retry, {"type": "text", "sessionID": "parent",
+                                     "structured_output": {"is_error": True},
+                                     "part": {"messageID": "m1", "text": "ignored"}}, finish("m1")]
+            path.write_text(stream(events))
+            self.assertIsNotNone(worker_output(path)[2])
+            for payload in (None, "", []):
+                events = [start, retry, {"type": "text", "sessionID": "parent",
+                                         "structured_output": payload,
+                                         "part": {"messageID": "m1"}}, finish("m1")]
+                path.write_text(stream(events))
+                with self.subTest(structured=payload):
+                    self.assertIsNotNone(worker_output(path)[2])
+            events = [start, retry, {"type": "text", "sessionID": "parent", "structured_output": worker,
+                                     "part": {"messageID": "m1", "text": ""}}, finish("m1")]
+            path.write_text(stream(events))
+            self.assertIsNone(worker_output(path)[2])
+
+            # A superseded fragment cannot overwrite structured output.
+            events = [start,
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "id": "p1", "text": json.dumps(worker)}},
+                      {"type": "text", "sessionID": "parent", "structured_output": worker},
+                      {"type": "text", "sessionID": "parent",
+                       "part": {"messageID": "m1", "id": "p1", "text": "plain prose"}},
+                      finish()]
+            self.assertEqual(adapter.parse_output(wreq, stream(events), None)[1], worker)
+
+        # Truncated object-bearing arrays fail closed (nesting/string
+        # aware), while complete primitive bracket prose is skipped.
+        vj = json.dumps(verifier)
+        for txt in ('[[], ' + vj, '[0, [1], ' + vj + ', "cut', '["a]b", ' + vj + ', "cut'):
+            with self.subTest(txt=txt[:24]):
+                self.assertIsNone(extract_json_objects(txt))
+        self.assertEqual(extract_json_objects('arr[0] footnote [1] [] ' + vj), [verifier])
+        heavy = ('[0, ' + '1,' * 200 + '[""], ') * 100 + 'x'
+        began = time.monotonic()
+        self.assertIsNone(extract_json_objects(heavy))
+        self.assertLess(time.monotonic() - began, 2.0)
+
+        # Truncated stringified structured errors fail closed instead
+        # of falling through to lower-priority text.
+        self.assertTrue(stringified_error_envelope('{"is_error": true, "message": "cut'))
+        self.assertIsNone(extract_expected_from_envelope(
+            {"structured_output": '{"is_error": true, "message": "cut', "text": json.dumps(worker)},
+            ("structured_output", "text"), "worker"))
 
 
 if __name__ == "__main__":
