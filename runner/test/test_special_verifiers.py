@@ -250,8 +250,8 @@ print(json.dumps({"conversation_id": "c", "structured_output": out}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            # Both profiles available; quality picks codex-sol first, fallback is agy-neon-high
-            rpath = _seed_readiness(root, ["codex-sol", "agy-neon-high"], now=1000)
+            # Both profiles available; quality picks codex-sol-62 first, fallback is agy-neon-high
+            rpath = _seed_readiness(root, ["codex-sol-62", "agy-neon-high"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({

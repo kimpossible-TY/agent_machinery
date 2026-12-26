@@ -61,7 +61,7 @@ class ReadinessFeedbackTests(unittest.TestCase):
             repo = root / "repo"
             _init_git_repo(repo)
             # Catalog has codex-sol, codex-terra (both chatgpt-primary) and agy-neon-high (google-primary).
-            rpath = _seed_readiness(root, ["codex-sol", "codex-terra", "agy-neon-high", "agy-neon-xhigh"], now=1000)
+            rpath = _seed_readiness(root, ["codex-sol-62", "codex-terra", "agy-neon-high", "agy-neon-xhigh"], now=1000)
 
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps({
