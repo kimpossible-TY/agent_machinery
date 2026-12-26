@@ -25,6 +25,12 @@ Planner v2의 각 task에 공개용 `display_title`(한글 포함 60자 이내)�
 
 PR 단계의 일반 코드 리뷰는 선행 테스트가 통과한 기준·후보 SHA, 명령, 종료 코드와 로그 경로를 대체 모델에도 전달합니다. `OMB_PR_REVIEW_BUDGET_SEC`에 초를 지정하면 일반 코드 리뷰의 CLI 실행 시간을 재시도까지 합산해 제한합니다. 기본값 0은 합산 제한을 끕니다. 개별 시도의 기존 제한은 계속 적용됩니다.
 
+## 실험 관리와 검수 수렴
+
+- [Experiment Manager](EXPERIMENTS.md)에서 등록 현황, 측정 장애와 로컬 검토 기한을 확인합니다.
+- [검수 수렴 규칙](REVIEW_DECISION.md)과 [Lean 검증](verification/REVIEW.md)은 실행 경로와 분리해 시험합니다.
+- [GPT Dots 재확인 이벤트](../runner-observer-mcp/EXPERIMENT_EVENTS.md)는 로컬 모의 전송으로 검증합니다.
+
 ## Decision 모델을 쓰는 검수 도구
 
 Selector v4에서 보류한 작업은 `omb-runner status --run-id ID`의 `selector_diagnostic`에서 원인과 다음 확인 사항을 볼 수 있습니다. [보류 사유와 정확도 측정](../model-selector/docs/POLICY_V4.md)을 참고하세요.
