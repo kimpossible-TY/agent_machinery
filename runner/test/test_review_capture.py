@@ -443,14 +443,20 @@ class CaptureTest(unittest.TestCase):
             head = self.head
             self.head = self.git("commit-tree", "HEAD^{tree}", "-p", self.base, "-p", head, "-m", name)
             self.git("checkout", "-q", "--detach", self.head)
-            merge = {"base_sha": self.base, "head_sha": head, "candidate_sha": self.head, "policy_sha256": "1" * 64}
-            self.verify(self.start(name, merge_candidate=merge, deliver_repository="owner/repo", deliver_pr=number))
+            merge = {"base_sha": self.base, "head_sha": head, "candidate_sha": self.head, "policy_sha256": "1" * 64,
+                     "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION}
+            changed = self.git("diff", "--no-renames", "--name-only", self.base, self.head, "--").splitlines()
+            plan = {"stage": "merge", "changed_paths": sorted(changed)}
+            self.verify(self.start(name, merge_candidate=merge, verification_plan=plan,
+                                   deliver_repository="owner/repo", deliver_pr=number))
             self.assertEqual(self.latest()["head_sha"], head)
             self.assertEqual(self.latest()["candidate_sha"], self.head)
             self.assertEqual(self.latest()["snapshot_matched"], 1)
             self.git("checkout", "-q", "--detach", head)
             self.head = head
 
+        # A merge review hashes Git's binary patch, not the textual "files differ" marker.
+        self.head = self.commit({"sample.bin": "\x00snapshot\n"})
         review_merge("initial", 7)
         first = self.latest()["id"]
         older_head = self.head

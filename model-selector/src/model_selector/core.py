@@ -3,8 +3,9 @@ import math
 import re
 
 from . import floors, routing
-from .catalog_schema import reviewer_order, supports_step, preference_key, sort_profiles, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
+from .catalog_schema import reviewer_order, supports_step, InvalidInput, strings, validate_catalog, VERIFIER_STEPS, VERIFIER_STRATEGIES
 from .diagnostics import diagnostic, spec_signal
+from .selection_policy import candidate as public_profile, eligible_profile, pinned_pool, preference_key, sort_candidates as _sort_candidates
 
 POLICY_VERSION = "4"
 SPEC_SUFFICIENT_MIN_NOUL = 0.80
@@ -72,11 +73,9 @@ def requires_cloud(task):
 def eligible(task, catalog):
     cloud = requires_cloud(task)
     return [p for p in catalog["profiles"]
-            if p["availability"] == "available"
-            and (not cloud or p["environment"] == "cloud")
-            and set(task.get("required_tools", [])).issubset(p["tools"])
-            and (not task.get("environment") or p["environment"] == task["environment"])
-            and p["quota_group"] not in task.get("blocked_quota_groups", [])]
+            if (not cloud or p["environment"] == "cloud")
+            and eligible_profile(p, environment=task.get("environment"), tools=task.get("required_tools", []),
+                                 blocked=task.get("blocked_quota_groups", []))]
 
 
 def probability(value):
@@ -191,10 +190,7 @@ def task_intent(task, catalog):
 
 def sort_candidates(candidates, task, catalog):
     """Order post-filter eligible profiles by fallback flag, optional intent, and preference."""
-    preference = task.get("preference", "balanced")
-    intent = task_intent(task, catalog)
-    preferred_order = (catalog.get("routing_preferences") or {}).get(intent, []) if intent else []
-    sort_profiles(candidates, preferred_order, preference)
+    _sort_candidates(candidates, dict(task, routing_intent=task_intent(task, catalog)), catalog)
 
 
 def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked_groups=(), disabled_profiles=(),
@@ -259,10 +255,6 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
             "execution_authorized": False}
 
 
-def public_profile(profile):
-    return {key: profile[key] for key in ("id", "executor", "model", "effort", "environment", "quota_group")}
-
-
 def route(task, catalog, response=None):
     validate(task, catalog)
     result = {"task_id": task["task_id"], "policy_version": POLICY_VERSION, "catalog_version": catalog.get("version", "unspecified")}
@@ -277,16 +269,10 @@ def route(task, catalog, response=None):
     candidates = eligible(task, catalog)
     explicit = task.get("requested_profile")
     if explicit:
-        selected = [p for p in candidates if p["id"] == explicit]
-        if not selected:
+        candidates = pinned_pool(candidates, explicit)
+        if not candidates:
             return stop("unavailable", "requested_profile_not_eligible")
-        chosen = selected[0]
-        fallbacks = [
-            p for p in candidates
-            if p["id"] != chosen["id"]
-            and not p.get("fallback_only", False)
-            and p["capability_tier"] >= chosen["capability_tier"]
-        ]
+        chosen, *fallbacks = candidates
         sort_candidates(fallbacks, task, catalog)
         candidates = [chosen, *fallbacks]
         assessment = {"spec_status": "not_evaluated"}

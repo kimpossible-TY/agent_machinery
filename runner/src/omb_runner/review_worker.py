@@ -151,7 +151,8 @@ def collect(request):
         return result
     if request["fingerprint"] != sha256(b"").hexdigest():
         return {**result, "error": "dirty_checkout"}
-    if sha256(repo.diff(base, target, "--full-index")).hexdigest() != request["diff_sha256"]:
+    options = ("--binary", "--full-index") if request.get("merge_diff", request["merge"]) else ("--full-index",)
+    if sha256(repo.diff(base, target, *options)).hexdigest() != request["diff_sha256"]:
         return {**result, "error": "snapshot_mismatch"}
     current = repo.changes(base, target)
     if sorted(map(escape, current)) != sorted(request["paths"]):

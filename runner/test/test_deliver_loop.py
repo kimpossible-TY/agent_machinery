@@ -259,7 +259,7 @@ if is_finder or is_synth:
             "verdict": "pass",
             "findings": ["1. SHOULD-FIX [return-value]: app.py:2 incorrect value"],
             "checked_sha": sha,
-            "evidence": ["app.py"],
+            "evidence": ["app.py: inspected the return expression in value()"],
             "unverified_items": [],
             "next_action": None,
         }}
@@ -269,7 +269,7 @@ if is_finder or is_synth:
             "verdict": "fail",
             "findings": ["BLOCKER [schema-contract-mismatch]: app.py:2 value() must return 42"],
             "checked_sha": sha,
-            "evidence": ["app.py"],
+            "evidence": ["app.py: inspected the return expression in value()"],
             "unverified_items": [],
             "next_action": "return 42 in app.py",
         }}
@@ -279,7 +279,7 @@ if is_finder or is_synth:
             "verdict": "pass",
             "findings": [],
             "checked_sha": sha,
-            "evidence": ["app.py"],
+            "evidence": ["app.py: inspected the return expression in value()"],
             "unverified_items": [],
             "next_action": None,
         }}

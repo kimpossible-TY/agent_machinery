@@ -24,6 +24,8 @@ from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
+TAIL_BYTES = 65536
+MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -486,10 +488,7 @@ def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
 
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    # Prompt builders escape non-UTF-8 paths to ASCII; the
-                    # surrogateescape fallback preserves any stray path
-                    # bytes instead of failing the spawn encoding.
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
@@ -614,7 +613,8 @@ def _run_cli(req: CliRequest, config: RunnerConfig, meta: dict) -> CliResult:
         if failure and (exit_code != 0 or validate_worker_result(structured) is not None):
             structured = None
     else:
-        session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+        stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
+        session_id, structured = adapter.parse_output(req_with_schema, stdout_for_parse, cmd.last_message_path)
 
     if review_deadline_detail:
         return CliResult(

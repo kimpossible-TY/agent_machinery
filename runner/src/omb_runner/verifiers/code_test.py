@@ -16,6 +16,17 @@ from ..config import RunnerConfig
 from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
 from .. import deliver, store
 from .common import retry_provider
+from .common import (
+    MAX_CLI_PROMPT_BYTES,
+    MAX_INLINE_CHANGED_FILES_BYTES,
+    MAX_INLINE_DIFF_STAT_BYTES,
+    MAX_INLINE_TASK_BYTES,
+    _finalize_bounded_prompt,
+    _format_inline_diff_stat,
+    _format_inline_path_list,
+    _format_inline_text_block,
+    _write_text_atomic,
+)
 
 def _pkg():
     return sys.modules[__package__]
@@ -269,6 +280,8 @@ def _run_code_test_isolated(
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]
     diff_stat = diff_bundle["diff_stat"]
+    changed_files_path = Path(diff_bundle["changed_files_path"]) if diff_bundle.get("changed_files_path") else None
+    diff_stat_path = Path(diff_bundle["diff_stat_path"]) if diff_bundle.get("diff_stat_path") else None
     truncation_banner = diff_bundle["truncation_banner"]
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
     configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
@@ -324,35 +337,74 @@ def _run_code_test_isolated(
             if ignored_report.returncode == 0:
                 reports.add(rel)
 
-        prompt = "\n".join([
-            "역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.",
-            f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}"
-            + (f" (review_base={review_base_ref})" if review_base_ref else ""),
-            f"원래 목표: {task['goal']}",
-            f"완료 기준: {json.dumps(task['acceptance'], ensure_ascii=False)}",
-            f"워커 변경 허용 파일: {json.dumps(task['write_paths'], ensure_ascii=False)}",
-            f"변경 파일 목록 앞 200개(changed_files, {len(changed_files)}개): {json.dumps(_pkg().escape_paths(changed_files[:200]), ensure_ascii=False)}",
-            f"전체 변경 경로는 {diff_bundle['paths_file']}에서 확인하고 모든 파일을 검수하라.",
-            f"허용된 테스트 작성 경로(이 경로 밖은 절대 수정 금지): {json.dumps(test_paths, ensure_ascii=False)}",
-            f"기준 검증 명령: {json.dumps(configured_cmds, ensure_ascii=False)}",
-            f"diff 요약(git diff --stat):\n{diff_stat}",
-            f"전체 diff 스냅샷 파일: {diff_path}",
-            truncation_banner,
-            f"--- DIFF EXCERPT ---\n{diff_excerpt}",
-            "규칙:",
-            "1. 사용자 기대 결과, 경계 조건, 오류/복구 경로를 검증하는 회귀 테스트를 작성하라. "
-            + ("후보 테스트는 Runner가 격리 컨테이너에서 실행한다. 이 세션에서 후보 코드를 실행하지 마라. "
-               if deliver_mode else "작성한 테스트를 직접 실행하라. ")
-            + "인라인 diff가 잘린 경우 전체 diff 파일과 changed_files를 직접 확인하라.",
-            "2. 비활성화된 기능·권한/Origin/크기 거부 경로가 대용량 본문을 먼저 소비하지 않고 조기 차단하는지(보안/DoS 회귀), 그리고 서버의 정상 스트림 종료(EOF/timeout) 시 클라이언트가 오류로 오인해 영구 폴백하지 않고 정상 재연결하는지(교차 경계 수명주기) 등 음성·수명주기 테스트를 반드시 포함하라.",
-            "3. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.",
-            "4. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).",
-            ("5. 작성한 테스트가 대상 동작을 검증하는지 판단해 verdict를 보고하라. 발견한 문제나 검증 공백을 "
-             "findings와 unverified_items에 적어라. 실제 테스트 실행 결과는 Runner가 독립적으로 확인한다."
-             if deliver_mode else
-             "5. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라."),
-            f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}",
-        ])
+        write_paths_list = list(task.get("write_paths") or [])
+        write_paths_snapshot = logs_dir / f"code-test-attempt-{att}-write-paths.json"
+        inline_write_paths = _format_inline_path_list(
+            write_paths_list, MAX_INLINE_CHANGED_FILES_BYTES, write_paths_snapshot, write_snapshot=True,
+        )
+        inline_changed_files = _format_inline_path_list(
+            changed_files, MAX_INLINE_CHANGED_FILES_BYTES, changed_files_path, max_items=200
+        )
+        test_paths_snapshot = logs_dir / f"code-test-attempt-{att}-test-paths.json"
+        inline_test_paths = _format_inline_path_list(
+            list(test_paths), MAX_INLINE_TASK_BYTES, test_paths_snapshot, write_snapshot=True,
+        )
+        cmds_snapshot = logs_dir / f"code-test-attempt-{att}-commands.json"
+        inline_configured_cmds = _format_inline_path_list(
+            configured_cmds, MAX_INLINE_TASK_BYTES, cmds_snapshot, write_snapshot=True,
+        )
+        inline_diff_stat = _format_inline_diff_stat(diff_stat, MAX_INLINE_DIFF_STAT_BYTES, diff_stat_path)
+        goal_text = str(task.get("goal") or "")
+        goal_inline, _ = _format_inline_text_block(
+            "원래 목표:",
+            goal_text,
+            logs_dir / f"code-test-attempt-{att}-goal.txt",
+            MAX_INLINE_TASK_BYTES,
+            tag="TASK GOAL",
+        )
+        acceptance_json = json.dumps(task.get("acceptance") or [], ensure_ascii=False)
+        acceptance_inline, _ = _format_inline_text_block(
+            "완료 기준:",
+            acceptance_json,
+            logs_dir / f"code-test-attempt-{att}-acceptance.json",
+            MAX_INLINE_TASK_BYTES,
+            tag="TASK ACCEPTANCE",
+        )
+        diff_stat_file_line = f"diff 요약 스냅샷 파일: {diff_stat_path}" if diff_stat_path else ""
+        changed_files_file_line = f"변경 파일 목록 스냅샷 파일: {changed_files_path}" if changed_files_path else ""
+
+        prompt_entries: list[tuple[str, bool, Path | None, str | None]] = [
+            ("역할: 독립 코드 테스터(Code Tester). 격리된 임시 git worktree 안에서 실행 중이며 워커의 추론 과정을 보지 않는 fresh-context 검증자다.", False, None, None),
+            (
+                f"task_id={run['task_id']}, task_revision={run['base_sha']}..{run['current_sha']}, review_revision={review_rev_str}"
+                + (f" (review_base={review_base_ref})" if review_base_ref else ""),
+                False, None, None,
+            ),
+            (goal_inline, True, logs_dir / f"code-test-attempt-{att}-goal.txt", goal_text),
+            (acceptance_inline, True, logs_dir / f"code-test-attempt-{att}-acceptance.json", acceptance_json),
+            (f"워커 변경 허용 파일: {inline_write_paths}", True, write_paths_snapshot, json.dumps(write_paths_list, ensure_ascii=False, indent=2)),
+            (f"실제 변경 파일 목록(changed_files, {len(changed_files)}개): {inline_changed_files}", True, changed_files_path, None),
+            (f"허용된 테스트 작성 경로(이 경로 밖은 절대 수정 금지): {inline_test_paths}", True, test_paths_snapshot, json.dumps(list(test_paths), ensure_ascii=False, indent=2)),
+            (f"기준 검증 명령: {inline_configured_cmds}", True, cmds_snapshot, json.dumps(configured_cmds, ensure_ascii=False, indent=2)),
+            (f"diff 요약(git diff --stat):\n{inline_diff_stat}", True, diff_stat_path, None),
+            (f"전체 diff 스냅샷 파일: {diff_path}", False, None, None),
+            *(([(changed_files_file_line, False, None, None)] if changed_files_file_line else [])),
+            *(([(diff_stat_file_line, False, None, None)] if diff_stat_file_line else [])),
+            (truncation_banner, False, None, None),
+            (f"--- DIFF EXCERPT ---\n{diff_excerpt}", True, Path(diff_path), None),
+            ("규칙:", False, None, None),
+            ("1. 구현 내부 조건만 맞추는 검사가 아니라 사용자 기대 결과, 경계 조건, 오류/복구 경로, 회귀 케이스를 검증하는 테스트를 작성하고 직접 실행하라. 인라인 diff가 잘린 경우 전체 diff 파일과 changed_files를 직접 확인하라.", False, None, None),
+            ("2. 비활성화된 기능·권한/Origin/크기 거부 경로가 대용량 본문을 먼저 소비하지 않고 조기 차단하는지(보안/DoS 회귀), 그리고 서버의 정상 스트림 종료(EOF/timeout) 시 클라이언트가 오류로 오인해 영구 폴백하지 않고 정상 재연결하는지(교차 경계 수명주기) 등 음성·수명주기 테스트를 반드시 포함하라.", False, None, None),
+            ("3. 새 테스트 파일이나 테스트 수정은 반드시 허용된 테스트 작성 경로 안에만 작성하라.", False, None, None),
+            ("4. 제품 소스 파일은 단 1바이트도 수정·추가·삭제하지 말 것(실행 후 SHA-256 해시 대조로 위반 시 즉시 실격).", False, None, None),
+            ("5. 실패한 테스트가 있으면 verdict='fail'과 구체적인 findings(파일·케이스·기대/실제 결과)를 보고하라. verdict='unverified'는 테스트 실행 0건, 전부 skipped(all-skipped), 또는 변경 대상 동작을 실행하지 못한 경우에만 보고하라. 대상 단위/회귀 테스트가 실제 실행되어 통과했다면, 무관한 선택적·환경 의존 테스트가 skipped이거나 GUI 검증이 범위 밖이어도 verdict='pass'로 보고하고 해당 skipped/범위 밖 항목은 unverified_items에 참고 사항으로 기록하라.", False, None, None),
+            (f"출력 계약(유일한 최종 응답은 순수 JSON 객체 하나만 출력): {_pkg()._verifier_schema_hint()}", False, None, None),
+        ]
+        prompt = _finalize_bounded_prompt(
+            prompt_entries,
+            max_bytes=MAX_CLI_PROMPT_BYTES,
+            overflow_path=logs_dir / f"code-test-attempt-{att}-prompt.txt",
+        )
 
         st, fn, res = _pkg()._run_isolated_tester_cli(
             config, run, worktree_dir, f"verify:{role}:isolated", cand, prompt, att, now_fn
@@ -399,7 +451,8 @@ def _run_code_test_isolated(
         # Physical product-source immutability gate
         def reject_product_changes(illegal_product_changes):
             patch_path.unlink(missing_ok=True)
-            report_path.write_text(
+            _write_text_atomic(
+                report_path,
                 "\n".join([
                     "# Code Test Isolated Report",
                     "",
@@ -411,7 +464,6 @@ def _run_code_test_isolated(
                     "",
                     "The isolated Code Tester modified files outside allowed test_paths. Results are rejected.",
                 ]) + "\n",
-                encoding="utf-8",
             )
             results[role] = {
                 "role": role,
@@ -434,7 +486,8 @@ def _run_code_test_isolated(
         if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
             patch_path.unlink(missing_ok=True)
             err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
-            report_path.write_text(
+            _write_text_atomic(
+                report_path,
                 "\n".join([
                     "# Code Test Isolated Report",
                     "",
@@ -444,7 +497,6 @@ def _run_code_test_isolated(
                     f"revision={run['base_sha']}..{run['current_sha']}",
                     f"cli_error={err}",
                 ]) + "\n",
-                encoding="utf-8",
             )
             results[role] = {
                 "role": role,
@@ -613,7 +665,7 @@ def _run_code_test_isolated(
         if unverified_items:
             report_lines.extend(["", "## Unverified Items"])
             report_lines.extend([f"- {u}" for u in unverified_items])
-        report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
+        _write_text_atomic(report_path, _pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"))
 
         results[role] = {
             "role": role,

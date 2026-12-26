@@ -33,6 +33,7 @@ from .gate import (
 )
 from . import reducer
 from . import selector
+from .selection_policy import next_candidate as _pick_next_candidate
 from . import store
 from .typst_scope import (
     extract_enclosing_context_snippet,

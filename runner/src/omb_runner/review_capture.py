@@ -233,7 +233,8 @@ def _freeze(conn, config, run, ctx, spec, bundle, identity, now):
         "prior": [] if existing else _prior(conn, lineage, now), "resume": bool(existing),
         # A standalone `review --stage merge` can have just a candidate and
         # trusted base, without an identified GitHub head or PR.
-        "merge": bool(merge.get("head_sha")), "shadow": config.finder_shadow and not resumed,
+        "merge": bool(merge.get("head_sha")), "merge_diff": bool(merge),
+        "shadow": config.finder_shadow and not resumed,
         "cache": str(cache) if cache else None,
     }
     try:

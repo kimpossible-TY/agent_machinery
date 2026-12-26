@@ -21,6 +21,18 @@ Replace model IDs, tool capabilities, tiers, quota groups and availability with 
 local values before production. Unknown availability is excluded. Usage ranks are
 ordinal operator estimates, not API dollars or subscription token conversion.
 
+## Shared selection policy
+
+`src/model_selector/selection_policy.py` owns profile eligibility, preference ordering,
+pin fallback floors, the local review and math queues, and traversal after quota or
+authentication failures. Runner and Math Runner ship generated copies for independent
+installation. After editing the source, run `python3 tools/sync_selection_policy.py`
+from `model-selector/` and commit both copies. `--check` reports drift without writing.
+`runner/test/test_selection_policy.py` checks the copies and exercises all three entry
+points with the same catalog. Task scoring, cloud requirements and tier floors still
+belong to Model Selector. A configured verifier selection keeps its role, tool and tier
+constraints. The generic review queue retains its soft Tier 2 preference.
+
 **Switching from fixture to `--live`:** Use a separate `--state` database for live runs
 (for example `--state .state/live-smoke.sqlite3` or `.state/production.sqlite3`).
 If you merely replace `--decision-file` with `--live` while reusing the same `task.json`

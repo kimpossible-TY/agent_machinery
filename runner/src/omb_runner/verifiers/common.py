@@ -1,18 +1,23 @@
 """Shared constants, diff capture, worktree mirroring, and CLI/report helpers."""
 import codecs
+from contextlib import nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import selectors
 import shutil
 import subprocess
-import tempfile
 import sys
+import tempfile
+import time
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from ..catalog_schema import escape_id_text as escape_path_text, write_bytes_atomic
 from .. import store
+from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
 from ..readiness_schema import note_auth_failure, record_readiness_event
 
 def review_fingerprint(run, run_dir, config):
@@ -42,6 +47,14 @@ MAX_FULL_DIFF_BYTES = 2 * 1024 * 1024
 MAX_INLINE_DIFF_BYTES = 24 * 1024
 
 MAX_UNTRACKED_FILE_BYTES = 64 * 1024
+
+MAX_CLI_PROMPT_BYTES = 96 * 1024  # Strictly under Linux MAX_ARG_STRLEN (128 KiB) with headroom for CLI flags + NUL
+MAX_INLINE_CHANGED_FILES_BYTES = 6 * 1024
+MAX_INLINE_DIFF_STAT_BYTES = 6 * 1024
+MAX_INLINE_FINDER_BYTES = 16 * 1024
+MAX_INLINE_CONTEXT_BYTES = 12 * 1024
+MAX_INLINE_PREFLIGHT_BYTES = 4 * 1024
+MAX_INLINE_TASK_BYTES = 4 * 1024
 
 WORKTREE_IGNORED_DIR_NAMES = frozenset({
     ".git",
@@ -154,6 +167,342 @@ def _snapshot_file(path, content, *, verify_only):
     write_bytes_atomic(path, content)
 
 
+def _merge_artifact_filename(prefix: str, base_sha: str, head_sha: str, ext: str) -> str:
+    safe_base = re.sub(r"[^0-9A-Za-z._-]", "_", base_sha)[:40] or "base"
+    safe_head = re.sub(r"[^0-9A-Za-z._-]", "_", head_sha)[:40] or "head"
+    digest = hashlib.sha256(utf8_bytes(f"{base_sha}\0{head_sha}")).hexdigest()[:12]
+    return f"{prefix}-{safe_base}-{safe_head}-{digest}.{ext}"
+
+
+def _merge_diff_filename(base_sha: str, head_sha: str) -> str:
+    return _merge_artifact_filename("merge-review-diff", base_sha, head_sha, "patch")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+_utf8_bytes = utf8_bytes
+_truncate_utf8 = truncate_utf8
+
+
+def _format_inline_path_list(
+    paths: list[str],
+    max_bytes: int,
+    full_file_path: Path | None = None,
+    *,
+    max_items: int | None = None,
+    write_snapshot: bool = False,
+) -> str:
+    preview: list[str] = []
+    used = 2
+    single_clipped = False
+    limit = len(paths) if max_items is None else min(len(paths), max_items)
+    for item in paths[:limit]:
+        safe_item = sanitize_utf8_value(item)
+        piece = json.dumps(safe_item, ensure_ascii=False)
+        extra = len(utf8_bytes(piece)) + (2 if preview else 0)
+        if preview and used + extra > max_bytes:
+            break
+        if not preview and used + extra > max_bytes:
+            clipped, _ = truncate_utf8(safe_item, max(64, max_bytes - 16))
+            preview.append(clipped + "...")
+            single_clipped = True
+            break
+        preview.append(safe_item)
+        used += extra
+    rendered = json.dumps(preview, ensure_ascii=False)
+    omitted = len(paths) - len(preview)
+    if single_clipped or omitted > 0:
+        if write_snapshot and full_file_path is not None:
+            _write_text_atomic(
+                full_file_path,
+                json.dumps(sanitize_utf8_value(paths), ensure_ascii=False, indent=2) + "\n",
+            )
+        ref = f" — 전체 목록은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+        if single_clipped and omitted > 0:
+            detail = f"항목 일부 잘림, {omitted}개 생략"
+        elif omitted > 0:
+            detail = f"{omitted}개 생략"
+        else:
+            detail = "항목 일부 잘림"
+        return f"{rendered} ... ({detail}{ref})"
+    return rendered
+
+
+def _format_inline_diff_stat(diff_stat: str, max_bytes: int, full_file_path: Path | None = None) -> str:
+    clipped, truncated = truncate_utf8(diff_stat, max_bytes)
+    if not truncated:
+        return clipped
+    ref = f" — 전체 요약은 {full_file_path}에서 직접 확인하라" if full_file_path else ""
+    return f"{clipped}\n... [DIFF STAT TRUNCATED at {max_bytes} UTF-8 bytes{ref}]"
+
+
+def _format_inline_text_block(
+    header: str,
+    body: str,
+    snapshot_path: Path,
+    max_bytes: int,
+    *,
+    tag: str,
+    snapshot_content: str | None = None,
+) -> tuple[str, bool]:
+    """Format a text context section within max_bytes UTF-8, offloading full text to snapshot_path if needed."""
+    full_block = sanitize_utf8_value(f"{header}\n{body}" if header else body)
+    if len(utf8_bytes(full_block)) <= max_bytes:
+        return full_block, False
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    to_write = body if snapshot_content is None else snapshot_content
+    _write_text_atomic(snapshot_path, to_write if to_write.endswith("\n") else to_write + "\n")
+    notice = f"\n... [{tag} TRUNCATED — 반드시 {snapshot_path}를 직접 읽어 전체 내용을 확인하라]"
+    prefix = sanitize_utf8_value(f"{header}\n") if header else ""
+    budget = max(256, max_bytes - len(utf8_bytes(prefix)) - len(utf8_bytes(notice)))
+    clipped, _ = truncate_utf8(body, budget)
+    return f"{prefix}{clipped}{notice}", True
+
+
+def _finalize_bounded_prompt(
+    entries: list[tuple[str, bool, Path | None, str | None]],
+    *,
+    max_bytes: int,
+    overflow_path: Path,
+) -> str:
+    """Assemble prompt sections strictly within max_bytes UTF-8 bytes.
+
+    Each entry is (text, shrinkable, offload_path, full_text). When the assembled
+    prompt exceeds max_bytes, shrinkable sections are trimmed proportionally after
+    persisting their full text to offload_path. If fixed sections alone exceed
+    max_bytes, the complete prompt is saved to overflow_path and a compact pointer
+    prompt <= max_bytes is returned.
+    """
+    safe_entries = [
+        (sanitize_utf8_value(text), shrinkable, offload_path, full_text)
+        for text, shrinkable, offload_path, full_text in entries
+    ]
+    full_prompt = "\n".join(text for text, *_ in safe_entries)
+    if len(utf8_bytes(full_prompt)) <= max_bytes:
+        return full_prompt
+
+    shrink_indices: list[int] = []
+    notices: dict[int, str] = {}
+    for idx, (_text, shrinkable, offload_path, full_text) in enumerate(safe_entries):
+        if not shrinkable:
+            continue
+        if offload_path is not None and full_text is not None:
+            offload_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _write_text_atomic(offload_path, full_text if full_text.endswith("\n") else full_text + "\n")
+        ref = f" — 전체 내용은 {offload_path}에서 직접 확인하라" if offload_path else ""
+        notices[idx] = f"\n... [PROMPT SECTION TRUNCATED{ref}]"
+        shrink_indices.append(idx)
+
+    if shrink_indices:
+        fixed_bytes = max(0, len(safe_entries) - 1)
+        shrink_sizes: dict[int, int] = {}
+        for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
+            b = len(utf8_bytes(text))
+            if shrinkable:
+                shrink_sizes[idx] = b
+                fixed_bytes += len(utf8_bytes(notices[idx]))
+            else:
+                fixed_bytes += b
+
+        available = max_bytes - fixed_bytes
+        if available >= 0:
+            total_shrink = sum(shrink_sizes.values())
+            rendered: list[str] = []
+            remaining_avail = available
+            remaining_total = total_shrink
+            for idx, (text, shrinkable, *_rest) in enumerate(safe_entries):
+                if not shrinkable:
+                    rendered.append(text)
+                    continue
+                cur_size = shrink_sizes[idx]
+                if remaining_total <= 0 or remaining_avail <= 0:
+                    alloc = 0
+                else:
+                    alloc = min(cur_size, (remaining_avail * cur_size) // remaining_total)
+                remaining_total -= cur_size
+                if alloc >= cur_size:
+                    rendered.append(text)
+                    remaining_avail -= cur_size
+                else:
+                    clipped, _ = truncate_utf8(text, alloc)
+                    piece = f"{clipped}{notices[idx]}" if clipped else notices[idx].lstrip("\n")
+                    rendered.append(piece)
+                    remaining_avail -= len(utf8_bytes(clipped))
+            candidate = "\n".join(rendered)
+            if len(utf8_bytes(candidate)) <= max_bytes:
+                return candidate
+
+    overflow_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_text_atomic(overflow_path, full_prompt + "\n")
+    role_header = safe_entries[0][0] if safe_entries else "역할: Verifier"
+    schema_line = safe_entries[-1][0] if len(safe_entries) > 1 else ""
+    pointer = (
+        f"[PROMPT OFFLOADED DUE TO CLI ARG SIZE LIMIT] "
+        f"반드시 전체 검수 지시 파일({overflow_path})을 직접 열어 처음부터 끝까지 읽은 뒤 모든 규칙과 출력 계약을 준수해 판정하라."
+    )
+    compact_parts = [role_header, pointer]
+    if schema_line and schema_line != role_header:
+        compact_parts.append(schema_line)
+    compact = "\n".join(compact_parts)
+    if len(utf8_bytes(compact)) <= max_bytes:
+        return compact
+    clipped, _ = truncate_utf8(compact, max_bytes)
+    return clipped
+
+
+CANONICAL_GIT_DIFF_FLAGS: tuple[str, ...] = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--ignore-submodules=none",
+)
+_CANONICAL_GIT_DIFF_FLAGS = CANONICAL_GIT_DIFF_FLAGS
+
+
+def _canonical_git_diff_cmd(repo: str | Path, *diff_args: str) -> list[str]:
+    return [
+        "git", "--no-optional-locks", "--no-replace-objects",
+        "-c", "core.quotePath=false", "-C", str(repo), "diff",
+        *CANONICAL_GIT_DIFF_FLAGS, *diff_args,
+    ]
+
+
+def _stream_merge_diff(
+    cmd: list[str],
+    env: dict[str, str],
+    limit: int,
+    *,
+    timeout: float = 30.0,
+) -> tuple[bytes, bool, bytes]:
+    """Stream merge diff bytes up to `limit`, terminating Git early when exceeded."""
+    cap = max(0, int(limit))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    buf = bytearray()
+    truncated = False
+    deadline = time.monotonic() + timeout
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                if not sel.select(remaining):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                want = min(65536, cap + 1 - len(buf))
+                try:
+                    chunk = os.read(fd, max(1, want))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > cap:
+                    truncated = True
+                    break
+        if truncated:
+            return bytes(buf[:cap]), True, bytes(buf[:11])
+        remaining = max(0.0, deadline - time.monotonic())
+        rc = proc.wait(timeout=remaining)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd)
+        raw = bytes(buf)
+        return raw, False, raw[:11]
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def collect_changed_paths(
+    repo: str | Path,
+    base_sha: str,
+    head_sha: str | None = None,
+    *,
+    merge: bool = False,
+) -> list[str]:
+    """Return sorted deduplicated changed paths with canonical Git diff options."""
+    if merge and not head_sha:
+        raise ValueError("merge path collection requires head_sha")
+    diff_args = ["--name-only", "-z", base_sha]
+    if head_sha:
+        diff_args.append(head_sha)
+    diff_args.append("--")
+    environment = (nullcontext(_pkg().repo_profile.clean_git_env()) if head_sha
+                   else _pkg().integrations.review_git_env(repo))
+    with environment as env:
+        proc = subprocess.run(
+            _canonical_git_diff_cmd(repo, *diff_args),
+            capture_output=True, env=env, timeout=30, check=False,
+        )
+    proc.check_returncode()
+    if merge:
+        paths = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
+    else:
+        paths = [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
+    return sorted(set(paths))
+
+
+def _merge_diff_inputs(repo, effective_base, run):
+    git_env = _pkg().repo_profile.clean_git_env()
+
+    def diff_cmd(*options: str) -> list[str]:
+        return _canonical_git_diff_cmd(
+            repo, "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+            *options, effective_base, run["current_sha"], "--",
+        )
+
+    def diff(*options: str) -> str:
+        proc = subprocess.run(diff_cmd(*options), capture_output=True, env=git_env,
+                              timeout=30, check=False)
+        proc.check_returncode()
+        return proc.stdout.decode("utf-8")
+
+    limit = _pkg().MAX_FULL_DIFF_BYTES
+    diff_stat = diff("--stat").strip()
+    changed_files = collect_changed_paths(repo, effective_base, run["current_sha"], merge=True)
+    raw_diff, file_truncated, raw_prefix = _stream_merge_diff(
+        diff_cmd("--binary", "--full-index"), git_env, limit,
+    )
+    if file_truncated:
+        expected_prefix = b"diff --git "[:min(11, len(raw_prefix))]
+        if not changed_files or not diff_stat or not raw_prefix or not raw_prefix.startswith(expected_prefix):
+            raise ValueError("incomplete merge diff")
+        diff_text = raw_diff.decode("utf-8", "ignore")
+    else:
+        diff_text = raw_diff.decode("utf-8")
+        # Git emits both a deletion and an addition for a change of file type.
+        headers = {line for line in diff_text.split("\n") if line.startswith("diff --git ")}
+        if not changed_files or not diff_stat or not diff_text.startswith("diff --git ") or len(headers) != len(changed_files):
+            raise ValueError("incomplete merge diff")
+    return raw_diff, file_truncated, diff_stat, changed_files
+
+
 def _capture_diff_bundle(
     config: RunnerConfig,
     run: dict,
@@ -162,7 +511,10 @@ def _capture_diff_bundle(
     *,
     diff_base_sha: str | None = None,
     verify_only: bool = False,
+    merge: bool = False,
 ) -> dict:
+    if verify_only and run.get("context", {}).get("merge_candidate"):
+        merge = True
     repo = Path(run["repo_root"])
     effective_base = diff_base_sha or run["base_sha"]
     log_dir = run_dir.resolve() / "logs"
@@ -194,76 +546,80 @@ def _capture_diff_bundle(
         total_chars += len(text)
         prefix.extend(raw[:capacity - len(prefix)])
 
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-    with _pkg().integrations.review_git_env(repo) as index_env:
-        git_env = _pkg().integrations.review_patch_env(index_env)
-        diff_stat = escape_nonutf8_text(diff("--stat").strip())
-        changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
-        _pkg().integrations.stream_command_stdout(
-            diff_command("--full-index", diff_options=patch_options),
-            lambda data: append(decoder.decode(data)), env=git_env,
-        )
-        append(decoder.decode(b"", final=True))
-        # Isolated testers also receive the index, including partially staged changes.
-        staged_options = ("--cached", "--no-renames")
-        paths = subprocess.check_output(
-            diff_command(*staged_options, "--name-only", "-z", diff_options=metadata_options, base="HEAD"),
-            env=git_env, timeout=30,
-        )
-        if paths:
-            names = [os.fsdecode(path) for path in paths.split(b"\0") if path]
-            changed_files = list(dict.fromkeys(changed_files + names))
-            diff_stat += "\nStaged against HEAD: " + json.dumps(escape_paths(names), ensure_ascii=False)
-            append("\n\n=== STAGED AGAINST HEAD ===\n")
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-            staged = diff_command(*staged_options, diff_options=patch_options, base="HEAD")
-            _pkg().integrations.stream_command_stdout(staged, lambda data: append(decoder.decode(data)), env=git_env)
-            append(decoder.decode(b"", final=True))
-
-    untracked_rels = _pkg()._collect_untracked_files(repo)
-    source_truncated = False
     repo_resolved = repo.resolve()
-    seen_files = set(changed_files)
-    for rel in untracked_rels:
-        rel_posix = PurePosixPath(rel)
-        if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
-            continue
-        fp = repo / rel_posix
-        if _pkg().integrations.generated_review_path(fp, run_dir, config.db_path):
-            continue
-        if rel not in seen_files:
-            changed_files.append(rel)
-            seen_files.add(rel)
-        if total_chars:
-            append("\n\n")
-        if fp.is_symlink():
-            target = json.dumps(os.readlink(fp))
-            append(f"=== NEW UNTRACKED SYMLINK: {rel} ===\n{target}")
-            continue
-        if not fp.is_file() or not fp.resolve().is_relative_to(repo_resolved):
-            raise ValueError("untracked_input_unreadable")
-        with fp.open("rb") as stream:
-            raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
-        source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
-        body = ("[binary file]" if b"\0" in raw else
-                raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
-        trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
-        mode = "100755" if fp.stat().st_mode & 0o100 else "100644"
-        append(f"=== NEW UNTRACKED FILE: {rel} ===\nnew file mode {mode}\n{body}{trunc_note}")
+    if merge:
+        raw, source_truncated, diff_stat, changed_files = _merge_diff_inputs(repo, effective_base, run)
+        append(raw.decode("utf-8", "ignore" if source_truncated else "strict"))
+    else:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+        with _pkg().integrations.review_git_env(repo) as index_env:
+            git_env = _pkg().integrations.review_patch_env(index_env)
+            diff_stat = escape_nonutf8_text(diff("--stat").strip())
+            changed_files = [p for p in diff("--no-renames", "--name-only", "-z").split("\0") if p]
+            _pkg().integrations.stream_command_stdout(
+                diff_command("--full-index", diff_options=patch_options),
+                lambda data: append(decoder.decode(data)), env=git_env,
+            )
+            append(decoder.decode(b"", final=True))
+            # Isolated testers also receive the index, including partially staged changes.
+            staged_options = ("--cached", "--no-renames")
+            paths = subprocess.check_output(
+                diff_command(*staged_options, "--name-only", "-z", diff_options=metadata_options, base="HEAD"),
+                env=git_env, timeout=30,
+            )
+            if paths:
+                names = [os.fsdecode(path) for path in paths.split(b"\0") if path]
+                changed_files = list(dict.fromkeys(changed_files + names))
+                diff_stat += "\nStaged against HEAD: " + json.dumps(escape_paths(names), ensure_ascii=False)
+                append("\n\n=== STAGED AGAINST HEAD ===\n")
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+                staged = diff_command(*staged_options, diff_options=patch_options, base="HEAD")
+                _pkg().integrations.stream_command_stdout(staged, lambda data: append(decoder.decode(data)), env=git_env)
+                append(decoder.decode(b"", final=True))
 
-    if not total_chars:
-        for rel in run["context"]["task_snapshot"].get("write_paths", []):
-            fp = repo / rel
-            if not fp.is_symlink() and fp.is_file() and fp.resolve().is_relative_to(repo_resolved):
-                if rel not in seen_files:
-                    changed_files.append(rel)
-                    seen_files.add(rel)
-                with fp.open("rb") as stream:
-                    raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
-                source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
-                if total_chars:
-                    append("\n")
-                append(f"=== {rel} ===\n" + raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", "replace"))
+        untracked_rels = _pkg()._collect_untracked_files(repo)
+        source_truncated = False
+        seen_files = set(changed_files)
+        for rel in untracked_rels:
+            rel_posix = PurePosixPath(rel)
+            if rel_posix.is_absolute() or ".." in rel_posix.parts or ".git" in rel_posix.parts:
+                continue
+            fp = repo / rel_posix
+            if _pkg().integrations.generated_review_path(fp, run_dir, config.db_path):
+                continue
+            if rel not in seen_files:
+                changed_files.append(rel)
+                seen_files.add(rel)
+            if total_chars:
+                append("\n\n")
+            if fp.is_symlink():
+                target = json.dumps(os.readlink(fp))
+                append(f"=== NEW UNTRACKED SYMLINK: {rel} ===\n{target}")
+                continue
+            if not fp.is_file() or not fp.resolve().is_relative_to(repo_resolved):
+                raise ValueError("untracked_input_unreadable")
+            with fp.open("rb") as stream:
+                raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
+            source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
+            body = ("[binary file]" if b"\0" in raw else
+                    raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
+            trunc_note = "\n... [untracked file truncated]" if len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES else ""
+            mode = "100755" if fp.stat().st_mode & 0o100 else "100644"
+            append(f"=== NEW UNTRACKED FILE: {rel} ===\nnew file mode {mode}\n{body}{trunc_note}")
+
+        if not total_chars:
+            for rel in run["context"]["task_snapshot"].get("write_paths", []):
+                fp = repo / rel
+                if not fp.is_symlink() and fp.is_file() and fp.resolve().is_relative_to(repo_resolved):
+                    if rel not in seen_files:
+                        changed_files.append(rel)
+                        seen_files.add(rel)
+                    with fp.open("rb") as stream:
+                        raw = stream.read(_pkg().MAX_UNTRACKED_FILE_BYTES + 1)
+                    source_truncated |= len(raw) > _pkg().MAX_UNTRACKED_FILE_BYTES
+                    if total_chars:
+                        append("\n")
+                    append(f"=== {rel} ===\n" + raw[:_pkg().MAX_UNTRACKED_FILE_BYTES].decode("utf-8", "replace"))
 
     encoded = bytes(prefix)
     file_truncated = source_truncated or len(encoded) > _pkg().MAX_FULL_DIFF_BYTES
@@ -274,7 +630,8 @@ def _capture_diff_bundle(
         patch_bytes = encoded[:limit].decode("utf-8", "ignore").encode("utf-8") + note
     patch_digest = hashlib.sha256(patch_bytes).hexdigest()
     scope = _pkg().integrations.canonical_digest([spec.get("role"), effective_base])
-    diff_path = log_dir / f"code-review-diff-{scope}-{patch_digest}.patch"
+    diff_path = (log_dir / _merge_diff_filename(effective_base, run["current_sha"]) if merge
+                 else log_dir / f"code-review-diff-{scope}-{patch_digest}.patch")
     _snapshot_file(diff_path, patch_bytes, verify_only=verify_only)
 
     inline_truncated = source_truncated or len(encoded) > _pkg().MAX_INLINE_DIFF_BYTES
@@ -282,37 +639,48 @@ def _capture_diff_bundle(
     changed_files = sorted(set(changed_files))
     paths_bytes = json.dumps(escape_paths(changed_files), ensure_ascii=False, indent=2).encode("utf-8")
     paths_digest = hashlib.sha256(paths_bytes).hexdigest()
-    paths_file = log_dir / f"changed-files-{scope}-{paths_digest}.json"
+    paths_file = (log_dir / _merge_artifact_filename("merge-review-changed-files", effective_base, run["current_sha"], "json")
+                  if merge else log_dir / f"changed-files-{scope}-{paths_digest}.json")
+    stat_path = (log_dir / _merge_artifact_filename("merge-review-diff-stat", effective_base, run["current_sha"], "txt")
+                 if merge else log_dir / f"code-review-diff-stat-{scope}-{patch_digest}.txt")
+    _snapshot_file(stat_path, (diff_stat + "\n").encode("utf-8"), verify_only=verify_only)
     _snapshot_file(paths_file, paths_bytes, verify_only=verify_only)
 
     if inline_truncated:
         truncation_banner = (
             f"[WARNING: INLINE DIFF TRUNCATED — showing {len(inline_excerpt)} / {total_chars} chars across {len(changed_files)} changed file(s). "
-            f"Full diff file: {diff_path} (file_truncated={file_truncated}). "
-            f"You MUST read {diff_path} and inspect EVERY file in changed_files directly before returning verdict='pass'.]"
+            f"Full diff file: {diff_path} (file_truncated={file_truncated}); "
+            f"changed_files file: {paths_file}; diff_stat file: {stat_path}. "
+            f"You MUST read {diff_path} and inspect EVERY file in {paths_file} directly before returning verdict='pass'.]"
         )
     else:
-        truncation_banner = f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s).]"
+        truncation_banner = (
+            f"[Full diff included inline: {total_chars} chars across {len(changed_files)} changed file(s). "
+            f"changed_files file: {paths_file}; diff_stat file: {stat_path}.]"
+        )
 
     jscpd_summary = None
+    jscpd_note = None
     if not verify_only and spec.get("use_jscpd") and Path(config.jscpd_bin).is_file():
         try:
             with tempfile.TemporaryDirectory(prefix=f"jscpd-{scope}-{patch_digest}-", dir=log_dir) as directory:
                 jscpd_out = Path(directory)
-                candidate_rels = sorted(set(changed_files) | set(run["context"]["task_snapshot"].get("write_paths", [])))
+                task = (run.get("context") or {}).get("task_snapshot") or {}
+                candidate_rels = sorted(set(changed_files) | set(task.get("write_paths", [])))
                 targets = []
                 for rel in candidate_rels:
                     path = repo / rel
                     if (not path.is_symlink() and path.resolve().is_relative_to(repo_resolved)
                             and path.is_file()):
                         targets.append(str(path))
+                proc = None
                 if targets:
                     options = {}
                     if run.get("context", {}).get("deliver_mode"):
                         from .. import deliver
                         env = {**os.environ, **deliver.sanitized_test_env_overrides(config.state_dir)}
                         options["env"] = {k: v for k, v in env.items() if v is not None}
-                    subprocess.run(
+                    proc = subprocess.run(
                         [config.jscpd_bin, "--output", str(jscpd_out), "--reporters", "json", "--silent", *targets],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
                         **options,
@@ -321,14 +689,34 @@ def _capture_diff_bundle(
                 if rep.is_file():
                     try:
                         data = json.loads(rep.read_text(encoding="utf-8"))
-                        stats = data.get("statistics", {}).get("total", {})
-                        dups = data.get("duplicates", [])[:10]
-                        jscpd_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)[:4000]
-                    except ValueError:
-                        jscpd_summary = None
-        except (OSError, subprocess.SubprocessError, AttributeError, TypeError):
-            # Advisory analysis must not invalidate an already captured patch.
-            jscpd_summary = None
+                        if not isinstance(data, dict):
+                            raise TypeError("jscpd report root must be object")
+                        raw_stats = data.get("statistics", {})
+                        if not isinstance(raw_stats, dict):
+                            raise TypeError("jscpd statistics must be object")
+                        stats = raw_stats.get("total", {})
+                        if not isinstance(stats, dict):
+                            raise TypeError("jscpd statistics.total must be object")
+                        raw_dups = data.get("duplicates", [])
+                        if not isinstance(raw_dups, list):
+                            raise TypeError("jscpd duplicates must be list")
+                        dups = raw_dups[:10]
+                        raw_summary = json.dumps({"statistics": stats, "duplicates_sample": dups}, ensure_ascii=False)
+                        raw_summary.encode("utf-8")
+                        jscpd_summary = raw_summary[:4000]
+                    except (UnicodeError, ValueError, TypeError, AttributeError):
+                        jscpd_note = "optional jscpd skipped (invalid_report_json)"
+                        jscpd_summary = json.dumps({"status": "skipped", "reason": "invalid_report_json"}, ensure_ascii=False)
+                elif proc is not None and proc.returncode != 0:
+                    jscpd_note = f"optional jscpd skipped (exit_code={proc.returncode})"
+                    jscpd_summary = json.dumps({"status": "skipped", "returncode": proc.returncode}, ensure_ascii=False)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            jscpd_note = f"optional jscpd skipped ({type(exc).__name__})"
+            detail = sanitize_utf8_text(str(exc)[:200])
+            jscpd_summary = json.dumps(
+                {"status": "skipped", "reason": type(exc).__name__, "detail": detail},
+                ensure_ascii=False,
+            )
 
     return {
         "diff_base_sha": effective_base,
@@ -338,6 +726,8 @@ def _capture_diff_bundle(
         "diff_stat": diff_stat or "(no git diff --stat)",
         "changed_files": changed_files,
         "paths_file": paths_file,
+        "changed_files_path": paths_file,
+        "diff_stat_path": stat_path,
         "paths_sha256": paths_digest,
         "inline_excerpt": inline_excerpt,
         "inline_truncated": inline_truncated,
@@ -345,6 +735,7 @@ def _capture_diff_bundle(
         "total_chars": total_chars,
         "truncation_banner": truncation_banner,
         "jscpd_summary": jscpd_summary,
+        "jscpd_note": jscpd_note,
     }
 
 def _capture_diff_and_jscpd(config: RunnerConfig, run: dict, spec: dict, run_dir: Path) -> tuple[Path, str | None]:
@@ -360,14 +751,14 @@ def _make_attempt_record(step_name: str, attempt: int, cand: dict, started_at: i
         profile_id=cand["id"],
         model=cand["model"],
         quota_group=cand["quota_group"],
-        cli_session_id=res.session_id,
+        cli_session_id=sanitize_utf8_value(res.session_id),
         request_metadata=getattr(res, "request_metadata", ()),
         review=review,
         exit_code=res.exit_code,
         status=res.status,
         stdout_log_path=res.stdout_log_path,
         stderr_log_path=res.stderr_log_path,
-        result_json=res.structured_output or ({"error": res.error_detail} if res.error_detail else None),
+        result_json=sanitize_utf8_value(res.structured_output) or ({"error": sanitize_utf8_value(res.error_detail)} if res.error_detail else None),
         started_at=started_at,
         finished_at=finished_at,
     )

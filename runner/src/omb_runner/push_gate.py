@@ -32,7 +32,7 @@ def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str
     _subprocess = _collab("subprocess", subprocess)
     with integrations.review_git_env(repo_root) as env:
         proc = _subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo_root), *git_args],
+            ["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.quotePath=false", "-C", str(repo_root), *git_args],
             capture_output=True, env=env, timeout=30, check=False,
         )
     if proc.returncode != 0 or not proc.stdout:
@@ -48,9 +48,18 @@ def _git_modified_or_deleted_paths(
     """Return existing files modified, deleted, or type-changed relative to `base_sha` (excluding brand-new adds)."""
     if not isinstance(base_sha, str) or not base_sha.strip():
         return []
-    args = ["diff", "--no-renames", "--name-only", "--diff-filter=MDT", "-z", base_sha.strip()]
+    _verifiers = _collab("verifiers", verifiers)
+    args = [
+        "diff",
+        *_verifiers.common.CANONICAL_GIT_DIFF_FLAGS,
+        "--name-only",
+        "--diff-filter=MDT",
+        "-z",
+        base_sha.strip(),
+    ]
     if isinstance(head_sha, str) and head_sha.strip():
         args.append(head_sha.strip())
+    args.append("--")
     return _collab("_git_name_only_paths", _git_name_only_paths)(repo_root, args)
 
 
@@ -252,14 +261,32 @@ def verify_push(
         else None
     )
 
+    canonical_diff_flags = _verifiers.common.CANONICAL_GIT_DIFF_FLAGS
     touched_paths_set: set[str] = set()
     done_base_sha = done_run.get("base_sha")
     if done_base_sha:
-        touched_paths_set.update(_git_paths(repo_path, ["diff", "--no-renames", "--name-only", "-z", done_base_sha, resolved_sha]))
+        touched_paths_set.update(
+            _git_paths(repo_path, ["diff", *canonical_diff_flags, "--name-only", "-z", done_base_sha, resolved_sha, "--"])
+        )
     if branch_merge_base and branch_merge_base != resolved_sha:
-        touched_paths_set.update(_git_paths(repo_path, ["diff", "--no-renames", "--name-only", "-z", branch_merge_base, resolved_sha]))
+        touched_paths_set.update(
+            _git_paths(repo_path, ["diff", *canonical_diff_flags, "--name-only", "-z", branch_merge_base, resolved_sha, "--"])
+        )
     touched_paths_set.update(
-        _git_paths(repo_path, ["diff-tree", "--no-renames", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", resolved_sha])
+        _git_paths(
+            repo_path,
+            [
+                "diff-tree",
+                "--no-commit-id",
+                *canonical_diff_flags,
+                "--name-only",
+                "-r",
+                "-m",
+                "--root",
+                "-z",
+                resolved_sha,
+            ],
+        )
     )
 
     if (profile or {}).get("require_branch_review_on_push") is True:

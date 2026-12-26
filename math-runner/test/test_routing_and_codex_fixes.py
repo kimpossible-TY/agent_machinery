@@ -512,16 +512,22 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                               scope={}, has_authoring_prompt=False, now=1000,
                                               catalog_path=str(self.case_dir / "missing"), **options)["candidates"][0]
-        profiles = [choose(), choose(cli="codex", model="custom"), choose(cli="codex", effort="low")]
+        profiles = [choose(cli="codex"), choose(cli="codex", model="custom"), choose(cli="codex", effort="low")]
         self.assertEqual(len({p["id"] for p in profiles}), 3)
         self.assertEqual({p["quota_group"] for p in profiles}, {"chatgpt-primary"})
 
-    def test_catalogless_worker_observes_cooldowns_before_dry_run(self):
+    def test_automatic_routing_requires_catalog_and_observes_cooldowns_before_dry_run(self):
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
-        result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
-                                            scope={}, has_authoring_prompt=False, now=1000,
-                                            catalog_path=str(self.case_dir / "absent.json"),
-                                            runtime_cooldowns={"chatgpt-primary": 1500})
+        path = self.case_dir / "worker.json"
+        def assign():
+            return resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                              scope={}, has_authoring_prompt=False, now=1000,
+                                              catalog_path=str(path), runtime_cooldowns={"chatgpt-primary": 1500})
+        self.assertEqual(assign(), {"status": "error", "error": f"catalog_not_found:{path}"})
+        sample = _sample_catalog()
+        sample["profiles"] = sample["profiles"][:1]
+        path.write_text(json.dumps(sample))
+        result = assign()
         self.assertEqual((result["status"], result["resume_after"]), ("paused_quota", 1500))
 
     def test_standalone_feedback_persists_between_calls(self):
@@ -547,7 +553,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         readiness.chmod(0o600)
         default = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ", scope={},
                                              has_authoring_prompt=False, readiness_path=str(readiness), now=1000)
-        self.assertEqual(default["status"], "assigned")
+        self.assertEqual(default, {"status": "error", "error": "catalog_not_found:None"})
         path = self.case_dir / "catalog.json"
         path.write_text(json.dumps(_sample_catalog()))
         def assign(source):
@@ -624,7 +630,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(catalog))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001)[0], 1)
 
-    def test_dispatch_refreshes_quota_and_accepts_initially_missing_optional_files(self):
+    def test_dispatch_refreshes_quota_and_accepts_initially_missing_readiness(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 
         catalog = self.case_dir / "catalog.json"
@@ -635,7 +641,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             result = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
                                                 scope={}, has_authoring_prompt=False, now=1000, **request)
             return {"routing_request": request, "candidates": result["candidates"]}
-        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, assign(), 1000)[0], 0)
+        missing = resolve_routing_candidates(cfg, run_dir=self.run_dir, target_file="main.typ",
+                                             scope={}, has_authoring_prompt=False, now=1000, **request)
+        self.assertEqual(missing, {"status": "error", "error": f"catalog_not_found:{catalog}"})
         sample = _sample_catalog()
         sample["profiles"] = sample["profiles"][:1]
         catalog.write_text(json.dumps(sample))
@@ -1012,7 +1020,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
         path.write_text(json.dumps(sample))
         self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1001), (None, None))
 
-    def test_standalone_unknown_primary_remains_eligible(self):
+    def test_standalone_unknown_primary_is_excluded(self):
         from math_runner.state_machine import _pick_dispatch_candidate
 
         path = self.case_dir / "catalog.json"
@@ -1024,7 +1032,9 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
                                             scope={}, has_authoring_prompt=False,
                                             catalog_path=str(path), now=1000)
         ctx = {"routing_request": {"catalog_path": str(path)}, "candidates": result["candidates"]}
-        self.assertEqual(_pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)[0], 0)
+        self.assertNotIn("codex-sol", [candidate["id"] for candidate in result["candidates"]])
+        index, selected = _pick_dispatch_candidate(cfg, self.run_dir, ctx, 1000)
+        self.assertEqual((index, selected["id"]), (0, "agy-neon-high"))
 
     def test_legacy_unknown_primary_cooldown_preserves_assigned_api_peer(self):
         from math_runner.state_machine import _pick_dispatch_candidate
@@ -1152,6 +1162,7 @@ class RoutingAndCodexFixesTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        readiness_path.chmod(0o600)
         cfg = MathRunnerConfig.from_env(state_dir=self.state_dir, db_path=self.state_dir / "mr.sqlite3")
         readiness_path.chmod(0o600)
         scope = {"mode": "lines", "subsection_ids": ["S01"], "lines": [86, 96], "document_stage": False}

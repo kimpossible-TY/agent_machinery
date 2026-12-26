@@ -1,14 +1,12 @@
 """Antigravity (`agy`) CLI adapter."""
-import json
-
 from ..config import RunnerConfig
 from .base import (
     AdapterCommand,
     CliRequest,
-    extract_session_id_from_obj,
-    looks_like_expected_result,
-    try_decode_json_dict,
+    parse_terminal_json_output,
 )
+
+_AGY_RESULT_KEYS = ("structured_output", "result", "response", "output", "message")
 
 
 class AgyAdapter:
@@ -47,36 +45,4 @@ class AgyAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        session_id = None
-        structured = None
-
-        objects = []
-        try:
-            whole = json.loads(stdout_tail.strip())
-        except ValueError:
-            whole = None
-        if isinstance(whole, dict):
-            objects.append(whole)
-        else:
-            for raw_line in stdout_tail.splitlines():
-                line = raw_line.strip()
-                if line.startswith("{"):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict):
-                        objects.append(obj)
-
-        for obj in objects:
-            sid = extract_session_id_from_obj(obj)
-            if sid:
-                session_id = sid
-            if looks_like_expected_result(obj, req.result_kind):
-                structured = obj
-                continue
-            for key in ("structured_output", "result", "response", "output", "message"):
-                candidate = try_decode_json_dict(obj.get(key))
-                if candidate and looks_like_expected_result(candidate, req.result_kind):
-                    structured = candidate
-        return session_id, structured
+        return parse_terminal_json_output(stdout_tail, _AGY_RESULT_KEYS, req.result_kind)

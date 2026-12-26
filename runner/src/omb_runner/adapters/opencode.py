@@ -13,21 +13,48 @@ from ..opencode_stream import (
     decode_event_line,
     finishes_response,
     has_response_text,
-    parse_envelope_output,
+    extract_session_id_from_obj as raw_session_id,
     response_message_id,
     worker_output,
 )
+from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value
 from .base import (
     AdapterCommand,
     CliRequest,
+    extract_expected_from_envelope,
+    extract_last_expected_result,
     extract_session_id_from_obj,
+    is_error_envelope,
     looks_like_expected_result,
-    try_decode_json_dict,
 )
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
 _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
+_RESET_EVENT_TYPES = frozenset(
+    {"step_start", "tool_use", "tool_call", "tool_result", "tool", "retry", "error", "turn.failed"}
+)
+
+
+def _event_kind(obj: dict) -> str | None:
+    kind = obj.get("type")
+    return kind if isinstance(kind, str) else None
+
+
+def _event_session_id(obj: dict) -> str | None:
+    raw_sid = obj.get("sessionID")
+    return raw_sid if isinstance(raw_sid, str) and raw_sid else None
+
+
+def _is_sessionless_reset_event(kind: str | None, obj: dict, ev_sid: str | None) -> bool:
+    return (kind in ("error", "retry") or is_error_envelope(obj)) and ev_sid is None
+
+
+def _step_field(obj: dict, key: str):
+    part = obj.get("part")
+    if isinstance(part, dict) and key in part:
+        return part.get(key)
+    return obj.get(key)
 
 
 @dataclass
@@ -64,7 +91,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
                 event = _object(json.loads(line))
             except (ValueError, UnicodeError, RecursionError):
                 continue
-            sid = extract_session_id_from_obj(event)
+            sid = raw_session_id(event)
             if event.get("type") == "step_start" and sid:
                 parent = sid
                 for esid, text, ekind in pre_start:
@@ -90,7 +117,7 @@ def _overflow_progress(stream, size, parent, final, failed=False):
             event = _object(json.loads(line))
         except (ValueError, UnicodeError, RecursionError):
             continue
-        sid = extract_session_id_from_obj(event)
+        sid = raw_session_id(event)
         diagnostic = _is_diagnostic_event(event, failed=failed)
         if sid != parent and (sid or not diagnostic):
             continue
@@ -151,9 +178,13 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                     invalid_stream = True
                 continue
             if event is None:
+                if line.strip() and progress.session_id:
+                    progress.report_is_current = False
+                    chunks.clear()
+                    message_id = None
                 continue
-            kind, sid = event.get("type"), extract_session_id_from_obj(event)
-            diagnostic = _is_diagnostic_event(event, failed=failed)
+            kind, sid = event.get("type"), raw_session_id(event)
+            diagnostic = _is_diagnostic_event(event, failed=failed) or is_error_envelope(event)
             established = bool(progress.session_id)
             if not established and kind == "step_start" and isinstance(sid, str):
                 progress.session_id = sid
@@ -177,7 +208,7 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 continue
             if kind == "step_start" and sid and sid == progress.session_id:
                 invalid_stream = False
-            if diagnostic and not kind:
+            if diagnostic and kind not in ("error", "retry"):
                 kind = "error"
             if kind in ("error", "retry"):
                 if kind != "retry":
@@ -211,10 +242,12 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                 part = {"messageID": message_id, "reason": "stop"}
             elif kind == "step_finish" and part is None:
                 part = event
-            if kind in ("step_start", "tool_use", "retry", "error"):
+            if kind in _RESET_EVENT_TYPES or kind not in ("text", "step_finish", "reasoning", "thinking"):
                 chunks.clear()
                 message_id = None
                 part_id = None
+                progress.report_is_current = False
+            if kind == "step_finish" or (kind in ("thinking", "reasoning") and not message_id):
                 progress.report_is_current = False
             if not isinstance(part, dict):
                 continue
@@ -256,7 +289,9 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
                         text_since_failure = False
                     try:
                         text = "".join(chunks).strip()
-                        report = try_decode_json_dict(text, single_object=not legacy)
+                        report = json.loads(text)
+                        if is_error_envelope(report):
+                            report = None
                     except (ValueError, RecursionError):
                         report = None
                     if isinstance(report, dict):
@@ -279,6 +314,10 @@ def read_review_progress(path: Path, *, final=False, legacy_finish=False, failed
             progress.provider_error = "\n".join(text for _, text, _ in pre_parent_errors)[-65536:]
     if invalid_stream:
         return OpenCodeReviewProgress(provider_error=progress.provider_error)
+    progress.session_id = sanitize_utf8_value(progress.session_id)
+    progress.waiting_jobs = sanitize_utf8_value(progress.waiting_jobs)
+    progress.launched_jobs = sanitize_utf8_value(progress.launched_jobs)
+    progress.report = sanitize_utf8_value(progress.report)
     return progress
 
 
@@ -502,10 +541,155 @@ class OpencodeAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        return parse_envelope_output(
-            stdout_tail,
-            resume_session_id=req.resume_session_id,
-            extract_session_id=extract_session_id_from_obj,
-            try_decode=try_decode_json_dict,
-            matches=lambda obj: looks_like_expected_result(obj, req.result_kind),
-        )
+        if req.result_kind == "worker":
+            # worker_output enforces completion on the original event stream.
+            # Its retained text may omit step_finish and must respect part IDs.
+            from ..opencode_stream import parse_envelope_output
+            sid, result = parse_envelope_output(
+                stdout_tail, resume_session_id=req.resume_session_id,
+                extract_session_id=raw_session_id, try_decode=extract_last_expected_result,
+                matches=lambda item: looks_like_expected_result(item, "worker") and not is_error_envelope(item),
+            )
+            return sanitize_utf8_value(sid), sanitize_utf8_value(result)
+        session_id = None
+        parent_session_id = None
+
+        try:
+            whole = json.loads(stdout_tail.strip())
+        except ValueError:
+            whole = None
+        objs: list[dict | None] = [whole] if isinstance(whole, dict) else []
+        if not objs:
+            for raw_line in stdout_tail.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if not line.startswith("{"):
+                    objs.append(None)
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    objs.append(None)
+                    continue
+                objs.append(obj if isinstance(obj, dict) else None)
+
+        saw_step_protocol = False
+        step_open = False
+        step_msgs: dict[str, list[str]] = {}
+        step_order: list[str] = []
+        final_result: dict | None = None
+
+        for obj in objs:
+            if obj is None:
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = False
+                continue
+            kind = _event_kind(obj)
+            ev_sid = _event_session_id(obj)
+            if not saw_step_protocol and (kind in ("step_start", "step_finish") or kind in _RESET_EVENT_TYPES):
+                saw_step_protocol = True
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = False
+            if not parent_session_id and kind == "step_start" and ev_sid:
+                parent_session_id = ev_sid
+            if saw_step_protocol:
+                if _is_sessionless_reset_event(kind, obj, ev_sid):
+                    step_msgs.clear()
+                    step_order.clear()
+                    final_result = None
+                    step_open = False
+                    continue
+                if not parent_session_id or ev_sid != parent_session_id:
+                    continue
+
+            sid = extract_session_id_from_obj(obj)
+            if sid:
+                session_id = sid
+
+            if kind == "background_wait":
+                continue
+
+            if is_error_envelope(obj):
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = False
+                continue
+
+            if kind in _RESET_EVENT_TYPES:
+                step_msgs.clear()
+                step_order.clear()
+                final_result = None
+                step_open = kind == "step_start"
+                continue
+
+            if kind == "step_finish":
+                raw_reason = _step_field(obj, "reason")
+                raw_mid = _step_field(obj, "messageID")
+                finish_mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+                if step_open and raw_reason == "stop" and finish_mid is not None and finish_mid in step_msgs:
+                    final_result = extract_last_expected_result("".join(step_msgs[finish_mid]), req.result_kind)
+                else:
+                    final_result = None
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+                continue
+
+            if not saw_step_protocol and looks_like_expected_result(obj, req.result_kind):
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+                final_result = sanitize_utf8_value(obj)
+                continue
+
+            part = obj.get("part")
+            if kind in (None, "text") and isinstance(part, dict) and isinstance(part.get("text"), str):
+                final_result = None
+                step_open = True
+                raw_mid = _step_field(obj, "messageID")
+                mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+                if saw_step_protocol:
+                    if mid is not None:
+                        if mid not in step_msgs:
+                            step_msgs[mid] = []
+                            step_order.append(mid)
+                        step_msgs[mid].append(part["text"])
+                else:
+                    key = mid or "_default"
+                    if key not in step_msgs:
+                        step_msgs[key] = []
+                        step_order.append(key)
+                    step_msgs[key].append(part["text"])
+                continue
+
+            if not saw_step_protocol and kind is None:
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+                final_result = extract_expected_from_envelope(
+                    obj,
+                    ("structured_output", "text", "content", "message", "result"),
+                    req.result_kind,
+                )
+                continue
+
+            final_result = None
+            if not (saw_step_protocol and step_open and kind in ("reasoning", "thinking")):
+                step_msgs.clear()
+                step_order.clear()
+                step_open = False
+
+        if step_open:
+            if saw_step_protocol:
+                return session_id, None
+            if step_order:
+                joined = "".join(step_msgs[step_order[-1]])
+                return session_id, extract_last_expected_result(joined, req.result_kind)
+            return session_id, None
+        return session_id, final_result

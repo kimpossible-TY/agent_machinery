@@ -846,7 +846,7 @@ import json
 print(json.dumps({{"type": "step_start", "sessionID": "ses_real_1"}}))
 print(json.dumps({{"type": "text", "sessionID": "ses_real_1", "part": {{"messageID": "msg_1", "text": {full_text[:mid]!r}}}}}))
 print(json.dumps({{"type": "text", "sessionID": "ses_real_1", "part": {{"messageID": "msg_1", "text": {full_text[mid:]!r}}}}}))
-print(json.dumps({{"type": "step_finish", "sessionID": "ses_real_1"}}))
+print(json.dumps({{"type": "step_finish", "sessionID": "ses_real_1", "part": {{"messageID": "msg_1", "reason": "stop"}}}}))
 """,
             )
             cfg = RunnerConfig(state_dir=root / "state", db_path=root / "state" / "r.sqlite3", opencode_bin=mock_opencode)

@@ -39,7 +39,9 @@ REVIEW_DIFF_METADATA_OPTIONS = (
     "--indent-heuristic", "--inter-hunk-context=0",
     "--find-renames=50%", "-l1000", "--ignore-submodules=none",
 )
-REVIEW_DIFF_OPTIONS = (*REVIEW_DIFF_METADATA_OPTIONS, "--unified=3")
+# The verifier and its offline observer must hash the same delete/add patch.
+# Rename relationships are separately collected from the metadata stream.
+REVIEW_DIFF_OPTIONS = (*REVIEW_DIFF_METADATA_OPTIONS, "--unified=3", "--no-renames")
 
 
 def review_patch_env(env=None):
