@@ -8,6 +8,7 @@ import sys
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import store
+from ..preflight import verifier_task
 
 def _pkg():
     return sys.modules[__package__]
@@ -101,7 +102,7 @@ def _run_gui_design(
     run_id = run["run_id"]
     role = spec["role"]
     safe_role = _pkg()._safe_gui_token(role)
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     canonical_root = Path(ctx.get("canonical_repo_root") or repo_root)
     run_dir = config.state_dir / "runs" / run_id

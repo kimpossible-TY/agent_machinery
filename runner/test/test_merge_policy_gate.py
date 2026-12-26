@@ -280,6 +280,162 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn("missing caller coverage", str(result["gate_summary"]))
         self.assertEqual(result["verification_results"]["code-reviewer"]["verdict"], "fail")
 
+    def test_resumed_deep_review_reruns_finder_from_older_scope(self):
+        """A Finder persisted under the pre-scoping prompt demands status
+        publication/merge in unverified_items; on resume it must be rerun
+        under the scoped prompt, not reused (which merge_findings rejects
+        even when a fresh Synth passes) nor silently edited."""
+        from types import SimpleNamespace
+        BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+        BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
+
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-stale-scope.sqlite3")
+        run = {"run_id": "run-stale-scope", "task_id": BRANCH_REVIEW_TASK_ID,
+               "repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
+        stale_finder = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": candidate,
+            "evidence": ["src/changed.py: checked callers directly"],
+            "unverified_items": ["omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함"],
+            "next_action": None,
+        }
+        ctx = {
+            "task_snapshot": {"task_id": BRANCH_REVIEW_TASK_ID, "title": "Branch-wide verification",
+                              "goal": "verify branch",
+                              "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+                              "write_paths": []},
+            "verification_plan": {"stage": "merge", "changed_paths": ["src/changed.py"]},
+            "merge_candidate": {"base_sha": self.base_sha, "candidate_sha": candidate},
+            "verification_results": {},
+            "verifier_substeps": {"code-reviewer": {"finders": {"finder1": stale_finder}}},
+        }
+        spec = {"role": "code-reviewer", "strategy": "code-review-deep", "review_base": self.base_sha}
+        cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "d.patch").write_text("+value = 1\n", encoding="utf-8")
+        (self.state / "cf.json").write_text(json.dumps(["src/changed.py"]), encoding="utf-8")
+        (self.state / "ds.txt").write_text(" src/changed.py | 1 +\n", encoding="utf-8")
+        fake_bundle = {
+            "diff_path": str(self.state / "d.patch"), "changed_files_path": str(self.state / "cf.json"),
+            "diff_stat_path": str(self.state / "ds.txt"), "diff_stat": " src/changed.py | 1 +\n",
+            "changed_files": ["src/changed.py"], "inline_excerpt": "+value = 1\n",
+            "inline_truncated": False, "file_truncated": False, "total_chars": 10,
+            "truncation_banner": "", "jscpd_summary": None, "jscpd_note": None,
+        }
+        steps = []
+
+        def fake_cli(_cfg, _run, step, _cand, prompt, _att, _now_fn):
+            steps.append(step)
+            self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompt)
+            return 100, 101, CliResult(
+                status="ok", exit_code=0, session_id=f"ses-{step}",
+                structured_output={"role": "code-reviewer", "verdict": "pass", "findings": [],
+                                   "checked_sha": candidate,
+                                   "evidence": ["src/changed.py: verified callers and tests"],
+                                   "unverified_items": [], "next_action": None},
+                stdout_log_path=None, stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            )
+
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+                patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_cli):
+            _, outcome, _ = verifiers._run_code_review_deep(
+                None, cfg, run, ctx, spec,
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1,
+                now_fn=lambda: 100,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertIn("verify:code-reviewer:finder1", steps)
+        result = ctx["verification_results"]["code-reviewer"]
+        self.assertEqual(result["verdict"], "pass", result)
+        self.assertEqual(result["unverified_items"], [])
+        self.assertTrue(ctx["verifier_substeps"]["code-reviewer"].get("verifier_scope"))
+
+    def test_standard_and_isolated_verifier_prompts_use_scoped_merge_task(self):
+        from types import SimpleNamespace
+        BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+        BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
+
+        candidate = self.commit("src/changed.py", "value = 1\n")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "r-scoped-prompts.sqlite3")
+        task = {"task_id": BRANCH_REVIEW_TASK_ID, "title": "Branch-wide verification",
+                "goal": "verify branch",
+                "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+                "write_paths": [], "verification": []}
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": candidate},
+               "verification_results": {}, "verification_preflight": None}
+        run = {"run_id": "run-scoped-prompts", "task_id": BRANCH_REVIEW_TASK_ID,
+               "repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
+        cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+
+        # Standard verifier path (_run_verifier_once -> _build_verifier_prompt).
+        prompts = []
+
+        def fake_run_cli(request, _config):
+            prompts.append(request.prompt)
+            return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                             stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                             structured_output={"role": "code-reviewer", "verdict": "pass", "findings": [],
+                                                "checked_sha": candidate, "evidence": [],
+                                                "unverified_items": [], "next_action": None})
+
+        with patch.object(state_machine, "run_cli", side_effect=fake_run_cli):
+            state_machine._run_verifier_once(
+                cfg, run, ctx,
+                {"role": "code-reviewer", "strategy": "standard", "read_only": True, "resources": []},
+                cand, 1, lambda: 100,
+            )
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompts[0])
+        self.assertIn("검수 이후 러너가 수행", prompts[0])
+
+        # Isolated code-tester path.
+        logs_dir = cfg.state_dir / "runs" / run["run_id"] / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "code-review-changed-files.json").write_text(json.dumps(["src/changed.py"]), encoding="utf-8")
+        (logs_dir / "code-review-diff-stat.txt").write_text(" src/changed.py | 1 +\n", encoding="utf-8")
+        (logs_dir / "code-review-diff.patch").write_text("+value = 1\n", encoding="utf-8")
+        fake_bundle = {
+            "diff_path": str(logs_dir / "code-review-diff.patch"), "inline_excerpt": "+value = 1\n",
+            "changed_files": ["src/changed.py"], "diff_stat": " src/changed.py | 1 +",
+            "changed_files_path": str(logs_dir / "code-review-changed-files.json"),
+            "diff_stat_path": str(logs_dir / "code-review-diff-stat.txt"),
+            "truncation_banner": "", "total_chars": 10, "file_truncated": False,
+            "inline_truncated": False, "jscpd_summary": None, "jscpd_note": None,
+        }
+        isolated_prompts = []
+
+        def fake_tester_cli(_cfg, _run, _wt, _step, _cand, prompt, _att, _now_fn):
+            isolated_prompts.append(prompt)
+            return 100, 101, CliResult(
+                status="ok", exit_code=0, session_id="ses-ct", structured_output={
+                    "role": "code-tester", "verdict": "pass", "findings": [],
+                    "checked_sha": candidate, "evidence": ["ok"], "unverified_items": [],
+                    "next_action": None},
+                stdout_log_path=None, stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            )
+
+        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
+            wt_dir.mkdir(parents=True, exist_ok=True)
+
+        iso_ctx = dict(ctx, verification_plan={"stage": "merge", "changed_paths": ["src/changed.py"]})
+        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
+                patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
+                patch.object(verifiers, "_cleanup_isolated_worktree"), \
+                patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
+                patch.object(verifiers.code_test.subprocess, "run",
+                             return_value=SimpleNamespace(returncode=0, stdout="OK\n", stderr="")):
+            _, outcome, _ = verifiers._run_code_test_isolated(
+                None, cfg, run, iso_ctx,
+                {"role": "code-tester", "strategy": "code-test-isolated", "test_paths": ["runner/test/**"]},
+                pick_candidate_fn=lambda _c, _s: cand,
+                next_attempt_fn=lambda _conn, _rid, _step: 1, now_fn=lambda: 100,
+            )
+        self.assertEqual(outcome, "done")
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, isolated_prompts[0])
+        self.assertIn("검수 이후 러너가 수행", isolated_prompts[0])
+
     def test_resumed_gate_rejects_stale_identity_and_review(self):
         original = state_machine.HANDLERS["GATING"]
         for stale in ("identity", "result", "skipped"):

@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from ..config import RunnerConfig
-from ..preflight import review_evidence_lines, verifier_task
+from ..preflight import finder_results_current, review_evidence_lines, verifier_scope_id, verifier_task
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
@@ -161,6 +161,10 @@ def preserve_exhausted_deep_reviews(
         if role in results:
             continue
         sub = substeps.get(role) or {}
+        if not finder_results_current(ctx, sub):
+            # Produced under an older verifier prompt; do not preserve its
+            # out-of-scope items as blocking evidence for this run.
+            continue
         finders_done = sub.get("finders") or {}
         if not finders_done:
             continue
@@ -231,6 +235,13 @@ def _run_code_review_deep(
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {"finders": {}})
     finders_done = dict(sub.get("finders") or {})
+    if finders_done and not finder_results_current(ctx, sub):
+        # Resume after an interruption under the pre-scoping prompt: rerun
+        # the Finders under the current scope instead of reusing results
+        # whose unverified_items may demand this verifier's own gate,
+        # status publication, or merge.
+        finders_done = {}
+        sub = {"finders": {}}
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -509,6 +520,7 @@ def _run_code_review_deep(
                 failed_finders.append((fkey, res.error_detail or res.status))
 
         sub["finders"] = finders_done
+        sub["verifier_scope"] = verifier_scope_id(ctx)
         substeps[role] = sub
         ctx["verifier_substeps"] = substeps
 

@@ -22,7 +22,12 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
-from .preflight import review_evidence_lines, verifier_task
+from .preflight import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    review_evidence_lines,
+    verifier_task,
+)
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -704,14 +709,14 @@ def start_review_run(
         else f"Headless branch-wide code verification for {effective_base_ref}..{head_sha[:8]} ({len(branch_changed)} changed file(s): {changed_summary})"
     )
     synthetic_task = {
-        "task_id": "BRANCH-REVIEW",
+        "task_id": BRANCH_REVIEW_TASK_ID,
         "title": "Branch-wide verification",
         "goal": review_goal,
         "depends_on": [],
         "acceptance": [
             f"Audit the full branch diff ({effective_base_ref}..{head_sha[:8]}, {len(branch_changed)} changed file(s): {changed_summary}) and confirm zero BLOCKER or SHOULD_FIX findings.",
             "Headless CLI-only code review and automated test verification (no GUI or browser interaction required).",
-            "All configured verifiers and repository invariants pass cleanly.",
+            BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
         ],
         "verification": list(test_commands or []),
         "write_paths": [],

@@ -14,7 +14,14 @@ from unittest.mock import patch
 from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
-from omb_runner.preflight import review_evidence_lines, verifier_task
+from omb_runner.preflight import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    finder_results_current,
+    review_evidence_lines,
+    verifier_scope_id,
+    verifier_task,
+)
 
 
 class VerifierTaskTests(unittest.TestCase):
@@ -32,6 +39,42 @@ class VerifierTaskTests(unittest.TestCase):
         self.assertEqual(task["acceptance"], [aggregate, "verify status publishing code"])
         ctx["deliver_mode"] = False
         self.assertIs(verifier_task(ctx), task)
+
+    def test_branch_review_literals_have_single_owner(self):
+        # Task creation (state_machine) and scope projection (preflight) must
+        # share the one definition, so renaming the aggregate/task id in the
+        # owner cannot silently reintroduce self-verification.
+        self.assertIs(state_machine.BRANCH_REVIEW_TASK_ID, BRANCH_REVIEW_TASK_ID)
+        self.assertIs(state_machine.BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, BRANCH_REVIEW_AGGREGATE_ACCEPTANCE)
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        scoped = verifier_task(ctx)
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, scoped["acceptance"])
+        self.assertIn("check the diff", scoped["acceptance"])
+
+    def test_finder_results_stale_only_when_scope_projection_changed(self):
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        # Unstamped result under a scoped prompt: may predate scoping -> stale.
+        self.assertFalse(finder_results_current(ctx, {"finders": {"finder1": {}}}))
+        self.assertFalse(finder_results_current(ctx, {"verifier_scope": "old"}))
+        self.assertTrue(finder_results_current(ctx, {"verifier_scope": verifier_scope_id(ctx)}))
+        # Unscoped task: prompt never changed, legacy unstamped results stay valid.
+        plain = {"task_snapshot": {"task_id": "T-1", "goal": "g", "acceptance": ["ok"]},
+                 "merge_candidate": {"candidate_sha": "a" * 40}}
+        self.assertTrue(finder_results_current(plain, {"finders": {"finder1": {}}}))
+        # No merge candidate: no projection at all.
+        self.assertTrue(finder_results_current({"task_snapshot": task}, {}))
 
 
 class PolicyPreflightTests(unittest.TestCase):

@@ -197,6 +197,94 @@ class GuiBackendsUnitTest(unittest.TestCase):
                                      pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
             self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
 
+    def _deliver_ctx(self):
+        aggregate = "All --stage merge tests and verifiers pass for PR #38 against main"
+        task = {"task_id": "deliver-pr-38", "title": "PR #38", "goal": "Deliver PR #38 cleanly into main",
+                "acceptance": [aggregate, "app opens"], "write_paths": []}
+        return aggregate, dict(task_snapshot=task, deliver_mode=True, deliver_pr=38,
+                               deliver_base_ref="main", merge_candidate={"candidate_sha": "a" * 40},
+                               verification_results={})
+
+    def test_gui_verify_prompt_uses_scoped_merge_task(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        aggregate, ctx = self._deliver_ctx()
+        prompts = []
+        backend = SimpleNamespace(
+            name="fake",
+            prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=()),
+            build_tool_instructions=lambda session, artifacts_dir=None: "tools",
+        )
+        readiness = SimpleNamespace(reason="fake", next_step=None, details={})
+
+        def fake_cli(request, config):
+            prompts.append(request.prompt)
+            return CliResult(status="transient_error", exit_code=1, session_id=None,
+                             stdout_log_path=None, stderr_log_path=None, error_detail="stop",
+                             retry_after_sec=None, structured_output=None)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(repo_profile, "load_run_profile", return_value={}), \
+                patch.object(verifiers, "_resolve_gui_plan_source", return_value=None), \
+                patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, readiness, None)), \
+                patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            run = dict(run_id="review", task_id="deliver-pr-38", current_sha="a" * 40, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=Path(tmp) / "state")
+            cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+            _, outcome, _ = _run_gui_verify(None, cfg, run, ctx, dict(role="gui-tester", strategy="gui-background"),
+                                            pick_candidate_fn=lambda _c, _s: cand,
+                                            next_attempt_fn=lambda _conn, _rid, _step: 1, now_fn=lambda: 100)
+        self.assertEqual(outcome, "retry")
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn(aggregate, prompts[0])
+        self.assertIn("app opens", prompts[0])
+        self.assertIn("검수 이후 러너가 수행", prompts[0])
+        self.assertNotIn("Deliver PR #38 cleanly into main", prompts[0])
+
+    def test_gui_design_prompt_uses_scoped_merge_goal(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.verifiers.gui_design import _run_gui_design
+
+        aggregate, ctx = self._deliver_ctx()
+        prompts = []
+        readiness = SimpleNamespace(reason="no backend", next_step="")
+
+        def fake_cli(request, config):
+            prompts.append(request.prompt)
+            return CliResult(status="transient_error", exit_code=1, session_id=None,
+                             stdout_log_path=None, stderr_log_path=None, error_detail="stop",
+                             retry_after_sec=None, structured_output=None)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(repo_profile, "load_run_profile", return_value={}), \
+                patch.object(verifiers, "_resolve_design_skill_docs", return_value=([], [])), \
+                patch.object(verifiers, "_discover_existing_gui_screenshots", return_value=["shot.png"]), \
+                patch.object(gui_backends, "resolve_gui_backend", return_value=(None, readiness, None)), \
+                patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            run = dict(run_id="review", task_id="deliver-pr-38", current_sha="a" * 40, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=Path(tmp) / "state")
+            cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+            _, outcome, _ = _run_gui_design(None, cfg, run, ctx, dict(role="gui-designer", strategy="gui-design"),
+                                            pick_candidate_fn=lambda _c, _s: cand,
+                                            next_attempt_fn=lambda _conn, _rid, _step: 1, now_fn=lambda: 100)
+        self.assertEqual(outcome, "retry")
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn(aggregate, prompts[0])
+        self.assertNotIn("Deliver PR #38 cleanly into main", prompts[0])
+        self.assertIn("Verify the candidate diff against main for PR #38", prompts[0])
+
 
     def test_agent_desktop_background_shim_blocks_headed_and_physical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
