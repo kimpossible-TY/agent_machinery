@@ -31,7 +31,7 @@
 
 발화, 원고, 실행 원본은 별도 보관한다. 비공개 자료의 `2026-12-12-editorial-feedback` 디렉터리에는 18회 실행의 `runs.json`, 입력 명세 `inputs.json`, 압축된 원고 두 개가 있다. 4.1은 실험 시점 원고에서 해당 편집만 되돌렸고, 3.6은 과거 첨부본을 사용했다. 참조 파일과 용어집은 실험 당시 로컬 PDE 저장소에서 읽었다.
 
-기본 실행은 입력 해시만 대조한다. `--live`는 원고를 외부 모델에 전송할 수 있고 비용이 발생할 수 있다.
+기본 실행은 입력 해시만 대조한다. `--live`는 원고를 외부 모델에 전송할 수 있고 비용이 발생할 수 있다. 재실행 스크립트는 아카이브의 모든 실행 기록 해시와 행 범위를 대조하며, 약어 플래그는 받지 않고 `--live` 호출에는 시간 제한을 둔다. 실행 프로그램은 `MATH_RUNNER_MATH_LINTER_BIN`으로 바꿀 수 있다.
 
 ```sh
 python3 replay.py difference latest --data "$PRIVATE_VALIDATION/2026-12-12-editorial-feedback" --repo-root "$PDE_ROOT"

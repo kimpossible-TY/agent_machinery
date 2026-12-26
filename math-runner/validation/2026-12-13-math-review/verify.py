@@ -8,8 +8,32 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE.parents[1]
 SAMPLES = RUNNER / "examples/review"
-CASES = Path(os.environ.get("MATH_REVIEW_CASES", HERE.parent / "2026-12-12-editorial-feedback/cases.json")).resolve()
 SEED = ("--seed", "20261213")
+
+
+def _resolve_cases():
+    """Return ``(path, explicit)`` for the private calibration cases file.
+
+    Unset, empty, or whitespace-only ``MATH_REVIEW_CASES`` counts as
+    unset and falls back to the default sibling archive. An explicit
+    value is anchored with ``os.path.abspath`` (relative to the current
+    directory, before the calibration command runs with ``cwd=SAMPLES``)
+    but never ``resolve()``d: dereferencing a symlink here would bypass
+    the downstream ``O_NOFOLLOW`` regular-file guard, which must see
+    (and reject) the symlink itself.
+    """
+    raw = os.environ.get("MATH_REVIEW_CASES")
+    if raw is None or not raw.strip():
+        default = HERE.parent / "2026-12-12-editorial-feedback/cases.json"
+        return Path(os.path.abspath(default)), False
+    return Path(os.path.abspath(raw.strip())), True
+
+
+def _is_usable_explicit_cases(path):
+    return not path.is_symlink() and path.is_file()
+
+
+CASES, CASES_EXPLICIT = _resolve_cases()
 
 
 def check(condition, message):
@@ -30,6 +54,13 @@ def command(name, *args):
 
 
 def verify():
+    cases, cases_explicit = _resolve_cases()
+    if cases_explicit and not _is_usable_explicit_cases(cases):
+        # Fail closed: an explicitly supplied cases path must exist as a
+        # non-symlink regular file. Only the unset default may fall back
+        # to the recorded unavailable_inputs entry below.
+        raise ValueError(
+            f"MATH_REVIEW_CASES must be an existing non-symlink regular file: {cases}")
     commands = {
         "impact": ("impact", "--repo-root", "book"),
         "division": ("compare", "division.typ", "division.typ", "--before-lines", "1:1", "--lines", "3:3",
@@ -38,7 +69,7 @@ def verify():
         "compare": ("compare", "pairing.typ", "induction.typ", *SEED),
         "reader": ("read", "reader.typ", "--lines", "5:5"),
         "motivated": ("read", "motivated.typ", "--lines", "5:5"),
-        "calibration": ("calibrate-style", "--cases", CASES, *SEED),
+        "calibration": ("calibrate-style", "--cases", cases, *SEED),
         "contradiction": ("impact", "--repo-root", "changed", "--baseline", "book/rules/math-wiki.json"),
         "prior": ("read", "reader.typ", "--prior", "prior.typ", "--check", "prerequisites", "--lines", "5:5"),
     }
@@ -50,7 +81,7 @@ def verify():
               and report["call_count"] == report["request_count"] and not report["cache_hits"]
               and report["advisory_only"] and not report["simulation"] and "requests" not in report,
               f"Inconsistent historical run metadata for {name}")
-        if name == "calibration" and not CASES.is_file():
+        if name == "calibration" and not cases.is_file():
             skipped.append(name)
             continue
         preview = command(name, *args, "--preview-model", report["model"])
