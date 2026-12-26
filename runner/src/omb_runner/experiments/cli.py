@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sqlite3
 import subprocess
 import sys
 from collections import Counter
@@ -10,7 +11,9 @@ from pathlib import Path
 
 from .assessment import assess, iso
 from .inventory import inventory
-from .registry import ROOT, Registry, read_json
+from .journal import Journal
+from .lifecycle import ACTIONS, PLANS, RATIONALES
+from .registry import REASONS, ROOT, Registry, read_json
 
 
 def parser():
@@ -19,52 +22,128 @@ def parser():
     listing = groups.add_parser("list", allow_abbrev=False)
     listing.add_argument("--project")
     listing.add_argument("--category")
-    for command in ("status", "assess"):
-        lookup = groups.add_parser(command, allow_abbrev=False)
-        lookup.add_argument("--project", default="agent_machinery")
-        lookup.add_argument("--id", required=True)
-        lookup.add_argument("--revision", type=int)
-        if command == "assess":
-            lookup.add_argument("--report", type=Path)
-            lookup.add_argument("--as-of")
-            lookup.add_argument("--started-at")
-            lookup.add_argument("--decision-due-at")
+    listing.add_argument("--local", action="store_true", help="include saved local reminders")
     scan = groups.add_parser("inventory", allow_abbrev=False)
     scan.add_argument("--repo", type=Path, default=ROOT.parent)
     scan.add_argument("--profile", type=Path)
     scan.add_argument("--project")
+    for command in ("status", "assess", "reconcile", "record"):
+        lookup = groups.add_parser(command, allow_abbrev=False)
+        lookup.add_argument("--project", default="agent_machinery")
+        lookup.add_argument("--id", required=command != "reconcile")
+        lookup.add_argument("--revision", type=int, required=command == "record")
+        if command == "status":
+            lookup.add_argument("--history", action="store_true")
+        if command in ("assess", "reconcile"):
+            lookup.add_argument("--report", type=Path)
+        if command == "assess":
+            lookup.add_argument("--as-of")
+            lookup.add_argument("--started-at")
+            lookup.add_argument("--decision-due-at")
+        if command == "reconcile":
+            lookup.add_argument("--start-calendar", type=Path, help="start a local review clock")
+            lookup.add_argument(
+                "--missing", action="store_true", help="mark a previously imported source unavailable"
+            )
+        if command == "record":
+            lookup.add_argument("--expected-sequence", type=int, required=True)
+            lookup.add_argument("--expected-evidence", required=True)
+            lookup.add_argument("--action", choices=ACTIONS, required=True)
+            lookup.add_argument("--rationale", choices=RATIONALES, required=True)
+            lookup.add_argument("--until")
+            lookup.add_argument("--plan", choices=PLANS)
+            lookup.add_argument("--change-pr", type=int)
     return p
+
+
+def _object(path):
+    if path is None:
+        return None
+    obj = read_json(path)
+    if not isinstance(obj, dict):
+        raise TypeError("expected an input object")
+    return obj
+
+
+def _list(args, registry):
+    rows = [
+        {k: row[k] for k in ("project", "id", "revision", "title", "category", "track", "origin")}
+        for row in registry.entries.values()
+        if (not args.project or row["project"] == args.project)
+        and (not args.category or row["category"] == args.category)
+    ]
+    rows.sort(key=lambda r: (r["project"], r["id"], r["revision"]))
+    if args.local:
+        Journal().summaries(rows)
+        order = {name: i for i, name in enumerate(REASONS)}
+        rows.sort(
+            key=lambda r: (
+                order.get((r["local"] or {}).get("priority"), len(order)),
+                not (r["local"] or {}).get("triage_due"),
+                bool((r["local"] or {}).get("local_owner")),
+            )
+        )
+    return {"count": len(rows), "categories": Counter(r["category"] for r in rows), "entries": rows}
+
+
+def _reconcile(args, registry):
+    if args.id is None:
+        if args.revision is not None or args.report or args.start_calendar or args.missing:
+            raise ValueError("a single experiment id is required")
+        entries = [row for row in registry.entries.values() if row["project"] == args.project]
+    else:
+        entries = [registry.resolve(args.project, args.id, args.revision)]
+    states, changed = Journal().reconcile(
+        entries,
+        registry.policy,
+        report=_object(args.report),
+        start_calendar=_object(args.start_calendar),
+        missing=args.missing,
+    )
+    return {
+        "count": len(states),
+        "changed": changed,
+        "triage_due": sum(s["triage_due"] for s in states),
+        "local": states[0] if len(states) == 1 else None,
+    }
 
 
 def execute(args, registry):
     if args.command == "inventory":
-        profile = read_json(args.profile) if args.profile else None
-        if args.profile and not isinstance(profile, dict):
-            raise ValueError("expected a profile object")
-        return inventory(registry, args.repo, profile=profile, project=args.project)
+        return inventory(registry, args.repo, profile=_object(args.profile), project=args.project)
     if args.command == "list":
-        rows = [
-            {k: row[k] for k in ("project", "id", "revision", "title", "category", "track", "origin")}
-            for row in registry.entries.values()
-            if (not args.project or row["project"] == args.project)
-            and (not args.category or row["category"] == args.category)
-        ]
-        rows.sort(key=lambda r: (r["project"], r["id"], r["revision"]))
-        return {"count": len(rows), "categories": Counter(r["category"] for r in rows), "entries": rows}
+        return _list(args, registry)
+    if args.command == "reconcile":
+        return _reconcile(args, registry)
     entry = registry.resolve(args.project, args.id, args.revision)
     if args.command == "assess":
-        report = read_json(args.report) if args.report else None
-        if args.report and not isinstance(report, dict):
-            raise ValueError("expected a report object")
         return assess(
             entry,
             registry.policy,
-            report,
+            _object(args.report),
             as_of=iso(datetime.now(UTC)) if args.as_of is None else args.as_of,
             started_at=args.started_at,
             decision_due_at=args.decision_due_at,
         )
-    return {"definition": entry, "current_enabled": None, "decision": None, "owner_confirmed": False}
+    if args.command == "record":
+        fields = (
+            "expected_sequence",
+            "expected_evidence",
+            "action",
+            "rationale",
+            "until",
+            "plan",
+            "change_pr",
+        )
+        state = Journal().record(entry, registry.policy, **{field: getattr(args, field) for field in fields})
+        return {"local": state}
+    return dict(
+        definition=entry,
+        current_enabled=None,
+        decision=None,
+        owner_confirmed=False,
+        **Journal().inspect(entry, history=args.history),
+    )
 
 
 def main(argv=None):
@@ -87,7 +166,15 @@ def main(argv=None):
             )
         )
         return 0
-    except (OSError, OverflowError, RecursionError, ValueError, subprocess.SubprocessError) as e:
+    except (
+        OSError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as e:
         # Never echo raw report contents, paths or credentials in a diagnostic.
         detail = str(e) if type(e) is ValueError else "invalid or unavailable input"
         print(json.dumps({"error": detail, "execution_authorized": False}), file=sys.stderr)
