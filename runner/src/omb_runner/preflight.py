@@ -3,6 +3,34 @@
 import json
 
 
+def verifier_task(ctx):
+    """Keep runner-owned outcomes out of the verifier's own prerequisites."""
+    task = ctx["task_snapshot"]
+    if not ctx.get("merge_candidate"):
+        return task
+
+    # Project only the runner's synthetic tasks. Keep the original for workers,
+    # reporting and final gating, including when resuming an existing run.
+    if ctx.get("deliver_mode"):
+        pr, base = ctx["deliver_pr"], ctx["deliver_base_ref"]
+        aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
+        goal = f"Verify the candidate diff against {base} for {task['title']}"
+    elif task.get("task_id") == "BRANCH-REVIEW":
+        aggregate = "All configured verifiers and repository invariants pass cleanly."
+        goal = task["goal"]
+    else:
+        return task
+
+    acceptance = [item for item in task["acceptance"] if item != aggregate]
+    acceptance.append(
+        "담당 검증 범위에서 후보 변경과 필수 근거를 확인하라. 실제 필수 검증 누락은 unverified_items에 남긴다. "
+        "이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행한다. "
+        "이 후속 단계의 완료 여부를 검수하거나 unverified_items에 넣지 말라. "
+        "단, 변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다."
+    )
+    return {**task, "goal": goal, "acceptance": acceptance}
+
+
 def review_evidence_lines(preflight, base_sha, candidate_sha):
     if (
         not preflight or not base_sha or not candidate_sha

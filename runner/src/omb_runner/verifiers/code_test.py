@@ -10,6 +10,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from ..preflight import verifier_task
 from .. import store
 from .common import (
     MAX_CLI_PROMPT_BYTES,
@@ -132,7 +133,7 @@ def _run_code_test_isolated(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"

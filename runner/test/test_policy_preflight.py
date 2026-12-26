@@ -14,7 +14,24 @@ from unittest.mock import patch
 from omb_runner import cli, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
-from omb_runner.preflight import review_evidence_lines
+from omb_runner.preflight import review_evidence_lines, verifier_task
+
+
+class VerifierTaskTests(unittest.TestCase):
+    def test_deliver_verifier_does_not_need_its_own_result(self):
+        aggregate = "All --stage merge tests and verifiers pass for PR #37 against main"
+        task = {"title": "PR #37", "goal": "Deliver the PR", "acceptance": [aggregate, "verify status publishing code"]}
+        ctx = {"task_snapshot": task, "deliver_mode": True, "deliver_pr": 37, "deliver_base_ref": "main"}
+        self.assertIs(verifier_task(ctx), task)
+        ctx["merge_candidate"] = {"candidate_sha": "a" * 40}
+        scoped = verifier_task(ctx)
+        self.assertNotIn(aggregate, scoped["acceptance"])
+        self.assertIn("verify status publishing code", scoped["acceptance"])
+        self.assertIn("검수 이후 러너가 수행", scoped["acceptance"][-1])
+        self.assertNotEqual(scoped["goal"], task["goal"])
+        self.assertEqual(task["acceptance"], [aggregate, "verify status publishing code"])
+        ctx["deliver_mode"] = False
+        self.assertIs(verifier_task(ctx), task)
 
 
 class PolicyPreflightTests(unittest.TestCase):

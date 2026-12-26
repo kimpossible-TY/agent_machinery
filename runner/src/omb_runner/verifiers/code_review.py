@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from ..config import RunnerConfig
-from ..preflight import review_evidence_lines
+from ..preflight import review_evidence_lines, verifier_task
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
@@ -222,7 +222,7 @@ def _run_code_review_deep(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
+    task = verifier_task(ctx)
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

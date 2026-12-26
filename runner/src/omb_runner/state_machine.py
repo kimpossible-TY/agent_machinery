@@ -22,7 +22,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
-from .preflight import review_evidence_lines
+from .preflight import review_evidence_lines, verifier_task
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -1909,7 +1909,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
     role = spec["role"]
     started_at = int(now_fn())
     prompt = _build_verifier_prompt(
-        ctx["task_snapshot"],
+        verifier_task(ctx),
         spec,
         worker_result=ctx.get("last_worker_result"),
         current_sha=run["current_sha"],

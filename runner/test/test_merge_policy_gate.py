@@ -219,6 +219,8 @@ class MergePolicyGateTest(unittest.TestCase):
             self.assertIn("동일 기준·후보 SHA에서 runner가 직접 통과시킨 검사", request.prompt)
             self.assertIn(self.test_command, request.prompt)
             self.assertIn("policy-preflight-1-0.log", request.prompt)
+            self.assertIn("검수 이후 러너가 수행", request.prompt)
+            self.assertNotIn("All configured verifiers and repository invariants", request.prompt)
             self.assertIn("기존 호출자·의존성", request.prompt)
             self.assertIn("finder1.2" if request.step_name.endswith(":synth") else "기존 문제", request.prompt)
             self.assertIn("필수 검증 누락만 unverified_items", request.prompt)
@@ -267,6 +269,16 @@ class MergePolicyGateTest(unittest.TestCase):
         code, result = self.run_deep_review(self.commit("src/changed.py", "value = 1"))
         self.assertEqual(code, 0, result)
         self.assertEqual(result["state"], "DONE")
+
+    def test_merge_still_blocks_real_evidence_gaps(self):
+        candidate = self.commit("src/changed.py", "value = 1")
+        code, result = self.run_deep_review(
+            candidate, lambda step: {"unverified_items": ["missing caller coverage"]} if step == "synth" else {},
+            check_reuse=False,
+        )
+        self.assertEqual(code, 1, result)
+        self.assertIn("missing caller coverage", str(result["gate_summary"]))
+        self.assertEqual(result["verification_results"]["code-reviewer"]["verdict"], "fail")
 
     def test_resumed_gate_rejects_stale_identity_and_review(self):
         original = state_machine.HANDLERS["GATING"]
