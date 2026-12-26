@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import zlib
 
@@ -29,7 +30,8 @@ class ArchiveError(ValueError):
     """A manifest-supplied path or archive member failed validation."""
 
 
-def _resolved_root(root):
+def resolved_root(root):
+    """Resolve ``root`` to an existing directory or raise ``ArchiveError``."""
     path = Path(root)
     try:
         if not path.is_dir():
@@ -40,11 +42,6 @@ def _resolved_root(root):
     except (OSError, RuntimeError, ValueError) as error:
         raise ArchiveError(
             f"Root is not an existing directory: {path}: {error}") from error
-
-
-def resolved_root(root):
-    """Resolve ``root`` to an existing directory or raise ``ArchiveError``."""
-    return _resolved_root(root)
 
 
 def _check_relative_parts(parts):
@@ -58,7 +55,7 @@ def _check_relative_parts(parts):
 
 def _contained(root, parts):
     """Join ``parts`` onto the resolved ``root`` with containment checks."""
-    root = _resolved_root(root)
+    root = resolved_root(root)
     _check_relative_parts(parts)
     current = root
     try:
@@ -170,6 +167,34 @@ def load_json(root, *parts):
     return json.loads(read_text(root, *parts))
 
 
+def validate_line_number(value, field="line"):
+    """Return ``value`` if it is a 1-based line number, else reject it.
+
+    ``bool`` is an ``int`` subclass, so it must be rejected explicitly;
+    floats/strings that merely look numeric are likewise not line numbers
+    in the archived manifest.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ArchiveError(f"Invalid archive: {field} must be a positive integer: {value!r}")
+    return value
+
+
+def validate_line_range(value):
+    """Return ``(first, last)`` for a manifest ``range`` or reject it.
+
+    Validates arity, non-bool int element types, 1-based bounds, and
+    ``first <= last`` up front so offline validation rejects the same
+    archives that live reader-check would reject downstream.
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ArchiveError(f"Invalid archive: range must be a [first, last] pair: {value!r}")
+    first = validate_line_number(value[0], "range first line")
+    last = validate_line_number(value[1], "range last line")
+    if first > last:
+        raise ArchiveError(f"Invalid archive: range first line exceeds last line: {value!r}")
+    return first, last
+
+
 def bare_typ_name(name):
     """Return ``name`` if it is a bare ``.typ`` file name, else reject it."""
     if (not isinstance(name, str) or not name or name in (".", "..")
@@ -242,6 +267,19 @@ def sha256_text(text):
 
 
 def linter_bin():
-    """Reader-check executable, honouring MATH_RUNNER_MATH_LINTER_BIN."""
+    """Reader-check executable, honouring MATH_RUNNER_MATH_LINTER_BIN.
+
+    Fallback mirrors ``math_runner.config._resolve_math_linter`` (without
+    importing it, keeping these standalone scripts import-light): PATH
+    lookup first, then ``~/.local/bin/math-agent-linter``.
+    """
     override = os.environ.get("MATH_RUNNER_MATH_LINTER_BIN", "")
-    return override.strip() or "math-agent-linter"
+    if override.strip():
+        return override.strip()
+    found = shutil.which("math-agent-linter")
+    if found:
+        return found
+    try:
+        return str(Path.home() / ".local" / "bin" / "math-agent-linter")
+    except RuntimeError:
+        return "math-agent-linter"

@@ -164,6 +164,38 @@ class ReplayArchiveTest(unittest.TestCase):
         with self.assertRaises(self.archive.ArchiveError):
             self.archive.variant_candidate("OLD\n", item, "latest")
 
+    def test_validate_line_range_rejects_bad_bounds_and_types(self):
+        self.assertEqual(self.archive.validate_line_range([1, 1]), (1, 1))
+        self.assertEqual(self.archive.validate_line_range([2, 5]), (2, 5))
+        for bad in ([0, 1], [2, 1], [True, 1], [1, True], ["1", 1], [1.0, 1],
+                    [1], [1, 1, 1], "1:1", None, 1, []):
+            with self.subTest(bad=bad):
+                with self.assertRaises(self.archive.ArchiveError):
+                    self.archive.validate_line_range(bad)
+        for bad in (0, -1, True, "1", 1.0, None):
+            with self.subTest(bad_line=bad):
+                with self.assertRaises(self.archive.ArchiveError):
+                    self.archive.validate_line_number(bad)
+
+    def test_resolved_root_has_no_forwarding_wrapper(self):
+        text = (VALIDATION / "_replay_archive.py").read_text(encoding="utf-8")
+        self.assertNotIn("_resolved_root", text)
+        self.assertEqual(text.count("def resolved_root("), 1)
+
+    def test_linter_bin_falls_back_like_config(self):
+        with mock.patch.dict(os.environ, {"MATH_RUNNER_MATH_LINTER_BIN": "  "}):
+            with mock.patch.object(self.archive.shutil, "which", return_value=None), \
+                    mock.patch.dict(os.environ, {"HOME": str(self.tmp.name)}):
+                self.assertEqual(
+                    self.archive.linter_bin(),
+                    str(Path(self.tmp.name) / ".local" / "bin" / "math-agent-linter"))
+            with mock.patch.object(self.archive.shutil, "which",
+                                   return_value="/usr/bin/math-agent-linter"):
+                self.assertEqual(self.archive.linter_bin(), "/usr/bin/math-agent-linter")
+        with mock.patch.dict(os.environ,
+                             {"MATH_RUNNER_MATH_LINTER_BIN": "/fake/linter with spaces"}):
+            self.assertEqual(self.archive.linter_bin(), "/fake/linter with spaces")
+
     def test_read_study_source_rejects_bare_dot_typ_in_subdirectory(self):
         subdir = self.root / "Book" / "subdir"
         subdir.mkdir(parents=True)
@@ -218,6 +250,27 @@ class EditorialReplayTest(unittest.TestCase):
         (self.data / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
         result = run_editorial(data=self.data)
         self.assertEqual(result.returncode, 2)
+
+    def test_invalid_line_ranges_are_rejected_offline_and_live(self):
+        candidate = write_editorial_archive(self.data)
+        for bad in ([0, 1], [2, 1], [True, 1], ["1", 1], [1], "1:1", None):
+            with self.subTest(bad=bad):
+                runs = [{"case": "difference", "variant": "latest",
+                         "input_sha256": sha(candidate), "range": bad}]
+                (self.data / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+                result = run_editorial(data=self.data)
+                self.assertEqual(result.returncode, 2, (bad, result.stdout, result.stderr))
+                self.assertNotIn("Traceback", result.stderr)
+        # Live mode must reject before invoking the linter, not downstream.
+        fake = write_fake_linter(Path(self.tmp.name) / "fake-linter")
+        log = Path(self.tmp.name) / "linter-log.jsonl"
+        runs = [{"case": "difference", "variant": "latest",
+                 "input_sha256": sha(candidate), "range": [0, 1]}]
+        (self.data / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+        result = run_editorial("--live", data=self.data, env_extra={
+            "MATH_RUNNER_MATH_LINTER_BIN": str(fake), "FAKE_LINTER_LOG": str(log)})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(log.exists())
 
     def test_corrupt_deflate_is_cli_error_not_traceback(self):
         write_editorial_archive(self.data)
@@ -437,6 +490,35 @@ class ToolIntroductionReplayTest(unittest.TestCase):
         outside.mkdir()
         os.symlink(outside, self.study / "Partial_Differential_Equations")
         with self.assertRaises(self.module.archive.ArchiveError):
+            list(self.module.read_cases(self.study, self.data))
+
+    def test_invalid_held_out_range_offset_and_first_line_are_rejected(self):
+        for changes in ({"range": [0, 1]}, {"range": [2, 1]}, {"range": [True, 1]},
+                        {"range": "1:1"}, {"range": [1]}):
+            with self.subTest(changes=changes):
+                self.mutate_held_out(**changes)
+                with self.assertRaises(ValueError):
+                    list(self.module.read_cases(self.study, self.data))
+                self.study, self.data = write_tool_archive(self.root)
+        held_path = self.data / "2026-12-12-tool-introduction" / "held-out.json"
+        held = json.loads(held_path.read_text(encoding="utf-8"))
+        held[0]["variants"][0]["target_offset"] = True
+        held_path.write_text(json.dumps(held), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            list(self.module.read_cases(self.study, self.data))
+        self.study, self.data = write_tool_archive(self.root)
+        held_path = self.data / "2026-12-12-tool-introduction" / "held-out.json"
+        held = json.loads(held_path.read_text(encoding="utf-8"))
+        held[0]["variants"][0]["target_offset"] = -5
+        held_path.write_text(json.dumps(held), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            list(self.module.read_cases(self.study, self.data))
+        self.study, self.data = write_tool_archive(self.root)
+        inputs_path = self.data / "2026-12-12-editorial-feedback" / "inputs.json"
+        inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
+        inputs["difference"]["first_line"] = 0
+        inputs_path.write_text(json.dumps(inputs), encoding="utf-8")
+        with self.assertRaises(ValueError):
             list(self.module.read_cases(self.study, self.data))
 
     def test_variant_substitution_uses_shared_archive_policy(self):
@@ -749,27 +831,39 @@ class MathReviewVerifyCasesTest(unittest.TestCase):
         text = bin_path.read_text(encoding="utf-8")
         self.assertLess(text.index("sys.dont_write_bytecode = True"),
                         text.index("from math_runner.cli import main"))
-        src = ROOT / "math-runner" / "src" / "math_runner"
-        caches = sorted(src.rglob("__pycache__"))
-        for cache in caches:
-            shutil.rmtree(cache)
+        # Stage a writable copy under self.root: never delete or write
+        # __pycache__ inside the real checkout (read-only mounts would make
+        # the check vacuous/races, and parallel runs would interfere).
+        staged = self.root / "staged-runner"
+        staged_src = staged / "src" / "math_runner"
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(ROOT / "math-runner" / "src" / "math_runner", staged_src,
+                        ignore=ignore)
+        staged_bin = staged / "bin" / "math-runner"
+        staged_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(bin_path, staged_bin)
+        staged_bin.chmod(0o755)
+        self.assertEqual(sorted(staged_src.rglob("__pycache__")), [])
+        real_src = ROOT / "math-runner" / "src" / "math_runner"
+        real_caches_before = sorted(p.relative_to(real_src)
+                                    for p in real_src.rglob("__pycache__"))
         fake = write_fake_linter(self.root / "fake-linter")
         env = dict(os.environ, MATH_RUNNER_MATH_LINTER_BIN=str(fake),
                    FAKE_LINTER_MODE="review",
                    GEMINI_API_KEY="", GOOGLE_API_KEY="")
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         samples = ROOT / "math-runner" / "examples" / "review"
-        try:
-            result = subprocess.run(
-                [str(bin_path), "review", "read", "reader.typ",
-                 "--lines", "5:5", "--json", "--no-cache"],
-                cwd=str(samples), env=env, capture_output=True, text=True,
-                timeout=60)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(sorted(src.rglob("__pycache__")), [])
-        finally:
-            for cache in sorted(src.rglob("__pycache__")):
-                shutil.rmtree(cache)
+        result = subprocess.run(
+            [str(staged_bin), "review", "read", "reader.typ",
+             "--lines", "5:5", "--json", "--no-cache"],
+            cwd=str(samples), env=env, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(staged_src.rglob("__pycache__")), [])
+        # The real checkout was not mutated (no deletion, no new caches).
+        real_caches_after = sorted(p.relative_to(real_src)
+                                   for p in real_src.rglob("__pycache__"))
+        self.assertEqual(real_caches_after, real_caches_before)
 
     def test_explicit_regular_file_is_usable(self):
         real = self.root / "cases.json"

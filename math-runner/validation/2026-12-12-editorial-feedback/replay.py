@@ -49,7 +49,7 @@ def main():
         for record in records:
             if record["input_sha256"] != digest:
                 parser.error("Input hash mismatch")
-            ranges.add(tuple(record["range"]))
+            ranges.add(archive.validate_line_range(record["range"]))
         if len(ranges) != 1:
             parser.error("Archived runs disagree on the line range")
         (first, last), = ranges

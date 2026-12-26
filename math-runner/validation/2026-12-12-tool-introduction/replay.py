@@ -29,18 +29,24 @@ def read_cases(study, data):
         source = archive.load_gz_text(data, item['file'], history)
         for variant in variants:
             yield (key, variant, variant == 'old', book,
-                   archive.variant_candidate(source, item, variant), item['first_line'])
+                   archive.variant_candidate(source, item, variant),
+                   archive.validate_line_number(item['first_line'], 'first_line'))
     for task in archive.load_json(data, '2026-12-12-tool-introduction', 'held-out.json'):
         source, book = archive.read_study_source(study, task['book'], task['file'])
         if archive.sha256_text(source) != task['source_sha256']:
             raise ValueError(f"Source changed: {task['file']}")
         for variant in task['variants']:
             lines = source.splitlines(keepends=True)
-            first, last = task['range']
+            first, last = archive.validate_line_range(task['range'])
             if 'text' in variant:
                 lines[first-1:last] = [variant['text'] + '\n']
+            offset = variant.get('target_offset', 0)
+            if isinstance(offset, bool) or not isinstance(offset, int):
+                raise archive.ArchiveError(
+                    f"Invalid archive: target_offset must be an integer: {offset!r}")
             yield (task['topic'], variant['name'], variant['expect_warning'], book,
-                   ''.join(lines), first + variant.get('target_offset', 0))
+                   ''.join(lines),
+                   archive.validate_line_number(first + offset, 'target_line'))
 
 
 def run(job):
