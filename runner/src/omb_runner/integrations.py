@@ -15,7 +15,7 @@ from .catalog_schema import sqlite_family
 from .config import RunnerConfig
 from .process_groups import terminate_process_group, wait_group
 from .selector_transport import _run_json_tool, _selector_env
-from . import repo_profile
+from . import repo_profile, test_evidence
 
 
 class IntegrationError(RuntimeError):
@@ -298,6 +298,17 @@ def test_log(config: RunnerConfig, log_path: str, exit_code: int, *, fmt: str = 
         "--exit-code",
         str(exit_code),
     ])
+
+
+def check_required_log(config: RunnerConfig, path: Path, exit_code: int,
+                       timed_out: bool, *, fmt: str) -> test_evidence.LogCheck:
+    """Called only for commands requiring structured test evidence."""
+    if timed_out or exit_code != 0:
+        return test_evidence.LogCheck(False, test_evidence.Report.ABSENT, None, None)
+    tool_rc, payload, diagnostic = test_log(config, str(path), exit_code, fmt=fmt)
+    report = test_evidence.classify(payload, diagnostic)
+    passed = test_evidence.accepts(exit_code == 0, timed_out, tool_rc == 0, report)
+    return test_evidence.LogCheck(passed, report, payload, tool_rc)
 
 
 def test_log_unittest(config: RunnerConfig, log_path: str, exit_code: int) -> tuple[int, dict | None, str]:

@@ -441,6 +441,19 @@ class DeliverLoopTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertFalse(gh.statuses or gh.merged_calls)
 
+    def test_missing_required_log_cannot_publish_success_or_dispatch_review(self):
+        gh = self._fixture()
+        before = gh.head_sha()
+        with patch("omb_runner.integrations.test_log", return_value=(0, None, "{")) as check:
+            code, out = self._run_cli([*self.args, "--no-fix", "--authorize"])
+        self.assertEqual(code, 1, out)
+        check.assert_called_once()
+        self.assertIn("unittest_log_unverified", [f.get("reason") for f in out["gate_summary"]["failures"]])
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(gh.head_sha(), before)
+        self.assertEqual([r["state"] for r in gh.statuses], ["failure"])
+        self.assertFalse(gh.merged_calls)
+
     def test_unsuccessful_merge_preflight_spends_no_review_credit(self):
         gh = self._fixture()
         (gh.seed / "app.py").write_text("def value():\n    return -1\n")
