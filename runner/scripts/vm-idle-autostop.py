@@ -31,65 +31,63 @@ TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 _VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
 
 
-def _validated_abs_path(path: Path) -> Path | None:
-    if not path.is_absolute() or ".." in path.parts:
+def _validated_abs_path(path: Path, *, min_parts: int = 2) -> Path | None:
+    # Single machinery-root contract (shared with state_machine.py,
+    # remote_vm.require_target, and setup-agent-vm.sh): absolute, no
+    # ".." segment, no whitespace/control characters, never "/".
+    text = str(path)
+    if not text or text != text.strip():
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+        return None
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < min_parts:
+        return None
+    if str(path) == "/":
         return None
     return path
 
 
 def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
-    """Resolve state dir using the shared VM machinery-root contract."""
+    """Resolve state dir using the shared VM machinery-root contract.
+
+    The persisted root is read atomically (single open/fstat, bounded
+    4096-byte read that fails closed on overflow) exactly like
+    state_machine._vm_state_dir -- no racy pre-open lstat, no unbounded
+    read. Callers must drop privileges before calling this.
+    """
     if explicit_state_dir is not None:
         return _validated_abs_path(explicit_state_dir)
     env_root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
     if env_root:
-        root = _validated_abs_path(Path(env_root))
+        root = _validated_abs_path(Path(env_root), min_parts=3)
         return (root / "runner/state") if root is not None else None
     persisted = _VM_MACHINERY_ROOT_FILE
     try:
-        info = persisted.lstat()
+        fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        info = None
+        fd = -1
     except OSError:
         return None
-    if info is not None:
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            return None
-        try:
-            fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
-            return None
+    if fd >= 0:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                os.close(fd)
                 return None
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            return None
-        try:
-            fh = os.fdopen(fd, "rb")
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            return None
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        try:
-            with fh:
-                recorded = fh.read().decode("utf-8").strip()
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                raw = stream.read(4097)
+                if len(raw) > 4096:
+                    return None
         except (OSError, UnicodeError):
             return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            recorded = raw.decode("utf-8").strip()
+        except UnicodeError:
+            return None
         if recorded:
-            root = _validated_abs_path(Path(recorded))
+            root = _validated_abs_path(Path(recorded), min_parts=3)
             return (root / "runner/state") if root is not None else None
     if pw.pw_dir:
         home = _validated_abs_path(Path(pw.pw_dir))
@@ -159,8 +157,38 @@ def _any_run_slot_locked(locks_dir: Path, uid: int | None = None) -> bool:
     return False
 
 
+def _transfer_activity_recent(locks_dir: Path, now: float, idle_sec: int, uid: int | None = None) -> bool:
+    """True while a non-interactive VM transfer is in flight.
+
+    remote_vm._remote_admission_command touches
+    <state_dir>/locks/transfer.activity under the shared admission
+    lock before each sync/upload/export step; a fresh mtime means a
+    transfer is running (or between steps) and must not be powered
+    off. Symlink/non-regular/wrong-owner anomalies fail safe.
+    """
+    activity = locks_dir / "transfer.activity"
+    if activity.is_symlink():
+        return True
+    if not activity.exists():
+        return False
+    if uid is not None and not _is_owned_regular(activity, uid):
+        return True
+    try:
+        return (now - activity.stat().st_mtime) < idle_sec
+    except OSError:
+        return True
+
+
 def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int, uid: int | None = None) -> bool:
-    if db_path.is_symlink() or not db_path.is_file():
+    # A genuinely absent DB (fresh VM, no run ever started) is idle, not
+    # an anomaly: neither admission.lock nor runner.sqlite3 exists until
+    # the first run, and treating absence as work bills the VM forever.
+    # Symlinks and non-regular existing paths still fail safe.
+    if db_path.is_symlink():
+        return True
+    if not db_path.exists():
+        return False
+    if not db_path.is_file():
         return True
     if uid is not None and not _is_owned_regular(db_path, uid):
         return True
@@ -168,10 +196,8 @@ def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int, uid: int 
         # absolute() (not resolve()): no symlink-resolution TOCTOU walk.
         conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=2.0)
         try:
-            placeholders = ",".join("?" for _ in TERMINAL_STATES)
             rows = conn.execute(
-                f"SELECT state, updated_at, resume_after FROM runs WHERE state NOT IN ({placeholders})",
-                tuple(sorted(TERMINAL_STATES)),
+                "SELECT state, updated_at, resume_after FROM runs",
             ).fetchall()
         finally:
             conn.close()
@@ -180,11 +206,25 @@ def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int, uid: int 
         return True
 
     for state, updated_at, resume_after in rows:
+        recent = updated_at is not None and (now - int(updated_at)) < idle_sec
         if state == "PAUSED_QUOTA":
             if resume_after is None or int(resume_after) <= now + 3600:
                 return True
-        elif state != "PAUSED_APPROVAL":
-            if updated_at is not None and (now - int(updated_at)) < idle_sec:
+            if recent:
+                return True
+        elif state == "PAUSED_APPROVAL":
+            # A run paused awaiting approval still owns the VM for the
+            # idle window after its last update.
+            if recent:
+                return True
+        elif state in TERMINAL_STATES:
+            # Post-run grace: a just-finished run may still be followed
+            # by a final mirror pull / follow-up dispatch, so terminal
+            # rows block poweroff for idle_sec after their last update.
+            if recent:
+                return True
+        else:
+            if recent:
                 return True
     return False
 
@@ -218,13 +258,14 @@ def main() -> int:
         return 2
     idle_sec = max(args.idle_minutes, 10) * 60
     now = int(time.time())
-    state_dir = _resolve_state_dir(args.state_dir, pw)
-    if state_dir is None:
-        return 2
 
-    # Drop privileges BEFORE touching state_dir/locks/DB as the service user.
+    # Drop privileges BEFORE any state-dir access (including resolving
+    # the persisted machinery root) as the service user.
     dropped = _drop_privileges(pw)
     try:
+        state_dir = _resolve_state_dir(args.state_dir, pw)
+        if state_dir is None:
+            return 2
         if _uptime_sec() < idle_sec:
             return 0
         locks = state_dir / "locks"
@@ -232,6 +273,16 @@ def main() -> int:
             return 0
         try:
             fd = os.open(locks / "admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            # Fresh VM: no run has created the lock yet (and no DB).
+            # Create it so the shutdown marker has a fence to write,
+            # then fall through to the idle checks below.
+            try:
+                locks.mkdir(parents=True, exist_ok=True)
+                fd = os.open(locks / "admission.lock",
+                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            except OSError:
+                return 0
         except OSError:
             return 0
         with os.fdopen(fd, "r+b") as admission:
@@ -245,6 +296,7 @@ def main() -> int:
             except BlockingIOError:
                 return 0
             if (_any_run_slot_locked(locks, pw.pw_uid)
+                    or _transfer_activity_recent(locks, float(now), idle_sec, pw.pw_uid)
                     or _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec, pw.pw_uid)
                     or _recent_pty_activity(float(now), idle_sec)):
                 return 0

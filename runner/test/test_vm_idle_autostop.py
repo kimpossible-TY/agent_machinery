@@ -208,5 +208,113 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                         self.assertEqual(self._run_main(), 2)
 
 
+    def test_absent_db_is_idle_but_anomalies_fail_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertFalse(autostop._db_has_active_or_due_work(
+                root / "nope.sqlite3", 1_000_000, 2700))
+            dbdir = root / "dbdir.sqlite3"
+            dbdir.mkdir()
+            self.assertTrue(autostop._db_has_active_or_due_work(
+                dbdir, 1_000_000, 2700))
+
+    def test_terminal_and_paused_approval_recency_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "runner.sqlite3"
+            now = 1_000_000
+            _make_db(db, [("r1", "DONE", now - 10, None)])
+            self.assertTrue(autostop._db_has_active_or_due_work(db, now, 2700))
+            _make_db(db, [("r1", "DONE", now - 7200, None)])
+            self.assertFalse(autostop._db_has_active_or_due_work(db, now, 2700))
+            _make_db(db, [("r2", "PAUSED_APPROVAL", now - 10, None)])
+            self.assertTrue(autostop._db_has_active_or_due_work(db, now, 2700))
+            _make_db(db, [("r2", "PAUSED_APPROVAL", now - 7200, None)])
+            self.assertFalse(autostop._db_has_active_or_due_work(db, now, 2700))
+            _make_db(db, [("r3", "FAILED", now - 60, None)])
+            self.assertTrue(autostop._db_has_active_or_due_work(db, now, 2700))
+
+    def test_transfer_activity_fence(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            locks = Path(tmp) / "locks"
+            locks.mkdir()
+            self.assertFalse(autostop._transfer_activity_recent(locks, _time.time(), 2700))
+            act = locks / "transfer.activity"
+            act.write_text("")
+            self.assertTrue(autostop._transfer_activity_recent(
+                locks, _time.time(), 2700, os.getuid()))
+            old = _time.time() - 7200
+            os.utime(act, (old, old))
+            self.assertFalse(autostop._transfer_activity_recent(
+                locks, _time.time(), 2700, os.getuid()))
+            act.unlink()
+            act.symlink_to(locks)
+            self.assertTrue(autostop._transfer_activity_recent(locks, _time.time(), 2700))
+
+    def test_main_fresh_vm_without_lock_or_db_powers_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            pw = Mock(pw_name="svc", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=str(root))
+            with (patch.object(autostop.pwd, "getpwnam", return_value=pw),
+                  patch.object(autostop, "_drop_privileges", return_value=True),
+                  patch.object(autostop, "_uptime_sec", return_value=999999.0),
+                  patch.object(autostop, "_recent_pty_activity", return_value=False),
+                  patch.object(autostop.os, "geteuid", return_value=os.getuid())):
+                with patch.object(sys, "argv", ["autostop", "--user", "svc",
+                                                 "--state-dir", str(state), "--dry-run"]):
+                    self.assertEqual(self._run_main(), 0)
+            self.assertIn("DRY-RUN would poweroff", self._main_output)
+            self.assertTrue((state / "locks" / "admission.lock").is_file())
+
+    def test_machinery_root_policy_unified(self):
+        from omb_runner import state_machine as sm
+        for bad in ("/", "/onlyone", "/a/b c", "/a/b\nc", "/a/../b", "relative/x"):
+            self.assertIsNone(sm._validated_machinery_root(bad), bad)
+            self.assertIsNone(autostop._validated_abs_path(Path(bad), min_parts=3), bad)
+        self.assertIsNotNone(sm._validated_machinery_root("/home/u/agent_machinery"))
+        # Oversized persisted root fails closed (bounded read), like state_machine.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            persisted = root / "machinery-root"
+            persisted.write_text("/" + "a" * 5000 + "\n")
+            pw = Mock(pw_dir=str(root))
+            with patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", persisted), \
+                    patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(autostop._resolve_state_dir(None, pw))
+            persisted.write_text("/\n")
+            with patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", persisted), \
+                    patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(autostop._resolve_state_dir(None, pw))
+
+    def test_start_run_and_review_wrap_admission(self):
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock
+        from omb_runner import state_machine as sm
+        seen = []
+
+        @contextmanager
+        def fake_admission(config):
+            seen.append("enter")
+            yield
+            seen.append("exit")
+
+        conn = MagicMock()
+        config = MagicMock()
+        with (patch.object(sm, "_run_admission", side_effect=fake_admission),
+              patch.object(sm, "_start_run_impl", return_value={"state": "DONE"}) as impl):
+            self.assertEqual(sm.start_run(conn, config, run_id="r"), {"state": "DONE"})
+            impl.assert_called_once()
+        self.assertEqual(seen, ["enter", "exit"])
+        seen.clear()
+        with (patch.object(sm, "_run_admission", side_effect=fake_admission),
+              patch.object(sm, "_start_review_run_impl", return_value={"state": "DONE"}) as impl):
+            self.assertEqual(sm.start_review_run(conn, config, run_id="r"), {"state": "DONE"})
+            impl.assert_called_once()
+        self.assertEqual(seen, ["enter", "exit"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,4 +43,29 @@ files after the associated runs have finished.
 VM staging remaps absolute plan and verifier paths by directory component.
 Verification commands remap literal absolute arguments and option values, including
 quoted paths. Use repository-relative paths for shell expansions. Task goals and
-evidence files are uploaded as supplied.
+evidence files are uploaded as supplied. The same remapping applies to CLI
+`--test-cmd`, `--gui-build-cmd`, `--gui-launch-cmd` (command remapping) and
+`--gui-artifact-path` / `--gui-design-skill` (path remapping), in both
+`--flag value` and `--flag=value` forms.
+
+Before the VM is started, dispatch screens the effective inputs and routes
+locally (or fails, when `--vm` was forced): `--verify-spec` files are parsed
+and rejected when they declare `gui-live`/`gui-external`, macOS
+artifact/build/launch/test entries, `copy_ignored_paths`, or acceptance-plan /
+design-skill paths outside the synced repo; CLI `--copy-ignored-path` and
+repo-profile `verification_policy` `copy_ignored_paths` likewise stay local
+because ignored files are never synced. Repositories with Git submodules
+stay local. Every base the run may resolve (`--base`, `--review-base`,
+per-spec `review_base`, repo-profile `branch_base_ref`) is resolved to a
+local commit before start; those commits are bundled into the VM mirror and
+the CLI/spec refs are rewritten to the exact SHAs, so local branches, tags,
+and unpushed bases resolve identically on the VM.
+
+Non-interactive transfers (repo sync, staged uploads, machinery rsync,
+mirror export, `omb-vm ssh` commands) run under the shared admission lock
+on the VM and refuse to start once the idle autostop has fenced the boot;
+the autostop also observes the transfer-activity fence instead of powering
+off mid-transfer. A freshly provisioned VM with no runs yet is idle (no
+admission lock or DB) and can auto-stop once uptime exceeds the idle window;
+recently finished or approval-paused runs keep the VM up for the same
+window.

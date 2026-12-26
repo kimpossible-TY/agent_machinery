@@ -324,7 +324,19 @@ def _resolve_work_item(task: dict, requested: str | None) -> str | None:
     return planned if planned is not None else requested
 
 
-def start_run(
+def start_run(*args, **kwargs):
+    """Start under the VM admission fence from the first setup step.
+
+    drive() acquires the same shared admission lock, but the pre-drive
+    setup (plan/profile/base resolution and run creation) previously
+    ran unfenced, letting the idle autostop power off mid-start.
+    """
+    config = args[1] if len(args) > 1 else kwargs["config"]
+    with _run_admission(config):
+        return _start_run_impl(*args, **kwargs)
+
+
+def _start_run_impl(
     conn,
     config: RunnerConfig,
     *,
@@ -535,7 +547,14 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
     return profile, identity
 
 
-def start_review_run(
+def start_review_run(*args, **kwargs):
+    """Review start under the VM admission fence (see start_run)."""
+    config = args[1] if len(args) > 1 else kwargs["config"]
+    with _run_admission(config):
+        return _start_review_run_impl(*args, **kwargs)
+
+
+def _start_review_run_impl(
     conn,
     config: RunnerConfig,
     *,
@@ -3322,8 +3341,15 @@ _VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
 
 
 def _validated_machinery_root(value: str) -> Path | None:
+    # Single machinery-root contract (shared with vm-idle-autostop.py,
+    # remote_vm.require_target, and setup-agent-vm.sh): absolute, at
+    # least /<a>/<b>, no ".." segment, and no whitespace/control chars.
+    if not value or value != value.strip():
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+        return None
     root = Path(value)
-    if not root.is_absolute() or ".." in root.parts:
+    if not root.is_absolute() or ".." in root.parts or len(root.parts) < 3:
         return None
     return root
 
@@ -3373,7 +3399,9 @@ def _vm_state_dir(config):
                 raise RunnerError("invalid_vm_machinery_root")
             with os.fdopen(fd, "rb") as stream:
                 fd = -1
-                raw = stream.read(4096)
+                raw = stream.read(4097)
+                if len(raw) > 4096:
+                    raise RunnerError("invalid_vm_machinery_root")
         except RunnerError:
             raise
         except (OSError, UnicodeError) as exc:

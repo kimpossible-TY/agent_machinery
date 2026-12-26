@@ -51,6 +51,9 @@ def _flock_free_path(bin_dir: Path) -> str:
     return str(bin_dir)
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
 def _make_db(path: Path, run_ids: list[str]) -> None:
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
@@ -724,7 +727,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm, "pull_mirror"),
                   patch.object(vm.subprocess, "run", side_effect=_fake_run) as ssh):
                 self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
-            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current))
+            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current), preserve_refs=())
             self.assertEqual([c.args[3] for c in uploads.call_args_list if len(c.args) > 3], [b"current"])
             command = shlex.split(ssh.call_args.args[0][-1])
             self.assertEqual(vm._extract_all_opt_values(command, "--test-cmd"), ["one", "two"])
@@ -1073,6 +1076,312 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 t0 = _time.monotonic()
                 self.assertEqual(vm.pull_mirror(cfg, quiet=True, cache_ttl_sec=0, blocking=True), 0)
                 self.assertGreaterEqual(_time.monotonic() - t0, 0.5)
+
+    def _fake_ssh_run(self, argv, **kwargs):
+        from subprocess import CompletedProcess as _CP
+        if argv and argv[0] == "ssh":
+            return _CP([], 0)
+        return _REAL_SUBPROCESS_RUN(argv, **kwargs)
+
+    def _dispatch(self, argv, db):
+        return decide_dispatch(argv, remote_cfg=self.cfg, local_db=db, mirror_db=db,
+                               env={}, repo_has_remote_fn=lambda _: True)[0]
+
+    def test_tokenizer_option_values_are_never_flags(self):
+        # Values spelling flags/subcommands must not be misclassified.
+        args = ["review", "--repo", "/workspace/app", "--goal", "--verify-gui-live",
+                "--task-id", "watch"]
+        self.assertEqual(vm._extract_all_opt_values(args, "--repo"), ["/workspace/app"])
+        self.assertFalse(vm._has_cli_flag(args, "--verify-gui-live"))
+        self.assertEqual(vm._cli_positionals(args), ["review"])
+        args2 = ["approve", "--run-id", "r1", "--note", "--vm"]
+        self.assertFalse(vm._has_cli_flag(args2, "--vm"))
+        self.assertEqual(vm._cli_positionals(args2), ["approve"])
+        # Upload flags reject flag-like separate values as missing
+        # (argparse behavior), even though the tokenizer consumed them.
+        with self.assertRaises(ValueError):
+            vm._upload_arguments(["start", "--catalog", "--readiness=x.json"])
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "d.sqlite3"
+            _make_db(db, [])
+            # --goal value "--verify-gui-live" does not force local routing.
+            self.assertEqual(self._dispatch(args, db), "vm")
+            self.assertEqual(self._dispatch(
+                ["review", "--repo", "/workspace/app", "--goal=--vm"], db), "vm")
+
+    def test_macos_gui_cli_args_route_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "d.sqlite3"
+            _make_db(db, [])
+            base = ["review", "--repo", "/workspace/app"]
+            for argv in (
+                [*base, "--gui-artifact-path", "~/Applications/Foo.app/"],
+                [*base, "--gui-artifact-path", "/tmp/Foo.app/Contents/MacOS/foo"],
+                [*base, "--gui-artifact-path=apps/macos/build/Foo.app"],
+                [*base, "--gui-build-cmd", "xcodebuild -project apps/macos/App.xcodeproj"],
+                [*base, "--gui-launch-cmd=open /Applications/Foo.app"],
+                [*base, "--test-cmd", "swiftc main.swift"],
+            ):
+                self.assertEqual(self._dispatch(argv, db), "local", argv)
+
+    def test_verify_spec_screening_routes_local_and_fails_prestart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            cases = {
+                "gui_live": [{"role": "g", "strategy": "gui-live"}],
+                "gui_external": [{"role": "g", "strategy": "gui-external"}],
+                "copy_ignored": [{"role": "c", "strategy": "code-test-isolated",
+                                  "copy_ignored_paths": ["vendor/x"]}],
+                "mac_artifact": [{"role": "g", "strategy": "gui-background",
+                                  "artifact_path": "/tmp/Foo.app/Contents/MacOS/foo"}],
+                "mac_test": [{"role": "c", "strategy": "code-test-isolated",
+                              "test_commands": ["swiftc x.swift"]}],
+                "external_acceptance": [{"role": "g", "strategy": "gui-external",
+                                         "acceptance_plan_path": "/etc/outside/plan.json"}],
+                "external_skill": [{"role": "d", "strategy": "gui-design",
+                                    "design_skills": ["/etc/outside/skill.md"]}],
+            }
+            for name, specs in cases.items():
+                spec_path = root / f"{name}.json"
+                spec_path.write_text(json.dumps(specs))
+                argv = ["review", "--repo", "/workspace/app", "--verify-spec", str(spec_path)]
+                self.assertEqual(self._dispatch(argv, db), "local", name)
+                with patch.object(vm, "ensure_vm_running") as start:
+                    with self.assertRaises(ValueError, msg=name):
+                        vm.run_remote_omb(self.cfg, argv)
+                    start.assert_not_called()
+            # Invalid and missing specs fail pre-start (never billed).
+            bad = root / "bad.json"
+            bad.write_text("{nope")
+            for spec_arg in (str(bad), str(root / "missing.json")):
+                argv = ["review", "--repo", "/workspace/app", "--verify-spec", spec_arg]
+                self.assertEqual(self._dispatch(argv, db), "local")
+                with patch.object(vm, "ensure_vm_running") as start:
+                    with self.assertRaises((ValueError, OSError)):
+                        vm.run_remote_omb(self.cfg, argv)
+                    start.assert_not_called()
+            # A clean code-test spec still routes to the VM.
+            clean = root / "clean.json"
+            clean.write_text(json.dumps([{"role": "c", "strategy": "code-test-isolated",
+                                          "test_commands": ["python3 -m unittest"]}]))
+            self.assertEqual(self._dispatch(
+                ["review", "--repo", "/workspace/app", "--verify-spec", str(clean)], db), "vm")
+
+    def test_copy_ignored_cli_and_profile_route_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            self.assertEqual(self._dispatch(
+                ["start", "--repo", "/workspace/app", "--copy-ignored-path", "vendor/x"], db), "local")
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / ".omb-runner.json").write_text(json.dumps({
+                "branch_base_ref": "main",
+                "verification_policy": {
+                    "version": 1, "merge_review_profile": "p",
+                    "stages": {s: {"test_commands": ["true"], "verifiers": []}
+                               for s in ("slice", "pr", "merge")},
+                },
+            }))
+            # Inject a copy_ignored_paths verifier into the slice stage.
+            profile = json.loads((repo / ".omb-runner.json").read_text())
+            profile["verification_policy"]["stages"]["slice"]["verifiers"] = [
+                {"role": "c", "strategy": "code-test-isolated", "profile": "p",
+                 "copy_ignored_paths": ["vendor/x"]}]
+            # merge stage must not carry a deep-review verifier for validate;
+            # screening only walks the raw policy, which is sufficient here.
+            (repo / ".omb-runner.json").write_text(json.dumps(profile))
+            self.assertEqual(self._dispatch(
+                ["review", "--repo", str(repo)], db), "local")
+            reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertIsNotNone(reason)
+            self.assertIn("copy_ignored_paths", reason)
+
+    def _make_git_repo(self, root: Path):
+        repo = root / "repo"
+        repo.mkdir()
+        def git(*a, cwd=None):
+            return subprocess.check_output(["git", "-C", str(cwd or repo), *a],
+                                           env=vm.repo_profile.clean_git_env())
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@example.org")
+        git("config", "user.name", "T")
+        (repo / "a.txt").write_text("base\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        git("remote", "add", "origin", "https://example.invalid/team/project.git")
+        return repo, git
+
+    def test_base_refs_resolve_locally_and_rewrite_to_sha(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            git("branch", "feature-base")
+            (repo / "a.txt").write_text("head\n")
+            git("commit", "-qam", "head")
+            inputs = vm._upload_arguments(
+                ["review", "--repo", str(repo), "--base=feature-base"])
+            sha_map = vm._base_ref_sha_map(inputs, repo)
+            self.assertEqual(sha_map.get("feature-base"), base_sha)
+            with self.assertRaises(ValueError):
+                vm._base_ref_sha_map(vm._upload_arguments(
+                    ["review", "--repo", str(repo), "--base", "no-such-ref"]), repo)
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run) as ssh):
+                self.assertEqual(vm.run_remote_omb(
+                    self.cfg, ["review", "--repo", str(repo), "--base=feature-base"]), 0)
+            self.assertEqual(sync.call_args.kwargs["preserve_refs"], (base_sha,))
+            remote_cmd = ssh.call_args.args[0][-1]
+            self.assertIn(f"--base={base_sha}", remote_cmd)
+            self.assertNotIn("feature-base", remote_cmd)
+
+    def test_sync_bundles_unpushed_non_ancestor_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            origin = "https://example.invalid/team/project.git"
+            # Divergent local-only base commit (not reachable from HEAD).
+            git("checkout", "-q", "-b", "feature-base")
+            (repo / "baseonly.txt").write_text("baseonly\n")
+            git("add", "baseonly.txt")
+            git("commit", "-qm", "local base only")
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            git("checkout", "-q", "main")
+            (repo / "a.txt").write_text("head\n")
+            git("commit", "-qam", "head")
+            cfg = RemoteVmConfig(enabled=True, project="test",
+                                 remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(root / "tools"))
+            (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
+                                      env=env, capture_output=True)
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo),
+                                              preserve_refs=("feature-base",)))
+            fetched = subprocess.check_output(
+                ["git", "-C", str(dst), "cat-file", "-t", base_sha],
+                env=vm.repo_profile.clean_git_env()).decode().strip()
+            self.assertEqual(fetched, "commit")
+
+    def test_submodule_repo_fails_prestart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            sub = root / "subsrc"
+            sub.mkdir()
+            def sgit(*a):
+                return subprocess.check_output(["git", "-C", str(sub), *a],
+                                               env=vm.repo_profile.clean_git_env())
+            sgit("init", "-q", "-b", "main")
+            sgit("config", "user.email", "t@example.org")
+            sgit("config", "user.name", "T")
+            (sub / "s.txt").write_text("s\n")
+            sgit("add", ".")
+            sgit("commit", "-qm", "sub")
+            subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always",
+                            "submodule", "add", "-q", str(sub), "submod"],
+                           env=vm.repo_profile.clean_git_env(), check=True, timeout=60)
+            with patch.object(vm, "ensure_vm_running") as start:
+                with self.assertRaises(ValueError):
+                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+                start.assert_not_called()
+
+    def test_cli_command_and_path_args_remap_preserving_form(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, _git = self._make_git_repo(root)
+            current = str(repo)
+            args = ["review", "--repo", current,
+                    "--test-cmd", f"python3 {current}/run.py",
+                    f"--test-cmd={current}/other.py --flag",
+                    "--gui-build-cmd", f"make -C {current}",
+                    f"--gui-launch-cmd={current}/dist/launch",
+                    "--gui-artifact-path", f"{current}/dist/app.bin",
+                    "--gui-design-skill", f"{current}/skills/s.md"]
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current"),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run) as ssh):
+                self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
+            tokens = shlex.split(ssh.call_args.args[0][-1])
+            self.assertEqual(vm._extract_all_opt_values(tokens, "--test-cmd"),
+                             ["python3 /work/current/run.py", "/work/current/other.py --flag"])
+            self.assertEqual(vm._extract_opt_value(tokens, "--gui-build-cmd"),
+                             "make -C /work/current")
+            self.assertEqual(vm._extract_opt_value(tokens, "--gui-launch-cmd"),
+                             "/work/current/dist/launch")
+            self.assertEqual(vm._extract_opt_value(tokens, "--gui-artifact-path"),
+                             "/work/current/dist/app.bin")
+            self.assertEqual(vm._extract_opt_value(tokens, "--gui-design-skill"),
+                             "/work/current/skills/s.md")
+            self.assertIn("--test-cmd=/work/current/other.py --flag", tokens)
+            self.assertNotIn(current, " ".join(tokens))
+            # External design skill outside every synced prefix stays local.
+            with tempfile.TemporaryDirectory() as ext:
+                db = root / "d.sqlite3"
+                _make_db(db, [])
+                skill = str(Path(ext) / "skill.md")
+                self.assertEqual(self._dispatch(
+                    ["review", "--repo", "/workspace/app",
+                     "--gui-design-skill", skill], db), "local")
+
+    def test_rewrite_spec_review_base_and_copy_ignored_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "spec.json"
+            src.write_text(json.dumps([{
+                "role": "c", "strategy": "code-test-isolated",
+                "copy_ignored_paths": ["vendor/x"],
+                "review_base": "feature-base",
+                "test_commands": ["python3 /workspace/app/t.py"],
+            }]))
+            stage = root / "stage"
+            stage.mkdir()
+            copied = _rewrite_staged_file_copy(
+                src, stage, {"/workspace/app": "/work/current"}, "--verify-spec",
+                base_sha_map={"feature-base": "a" * 40})
+            spec = json.loads(copied.read_bytes())[0]
+            self.assertEqual(spec["copy_ignored_paths"], ["vendor/x"])
+            self.assertEqual(spec["review_base"], "a" * 40)
+            self.assertEqual(spec["test_commands"], ["python3 /work/current/t.py"])
+
+    def test_admission_guard_blocks_fenced_vm_and_touches_activity(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = replace(self.cfg, remote_machinery_root=str(root / "mach"))
+            locks = Path(cfg.remote_state_dir) / "locks"
+            locks.mkdir(parents=True)
+            lock_path = locks / "admission.lock"
+            cmd = vm._remote_admission_command(cfg, "printf ran-ok")
+            self.assertIn("admission.lock", cmd)
+            self.assertIn("transfer.activity", cmd)
+            res = subprocess.run(["/bin/sh", "-ec", cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout, "ran-ok")
+            self.assertTrue((locks / "transfer.activity").is_file())
+            boot = Path("/proc/sys/kernel/random/boot_id")
+            if boot.is_file():
+                lock_path.write_bytes(boot.read_bytes())
+                res = subprocess.run(["/bin/sh", "-ec", cmd], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 75)
+                self.assertNotIn("ran-ok", res.stdout)
 
     def test_omb_vm_entrypoint_ignores_cwd_poisoning(self):
         entry = Path(vm.__file__).resolve().parents[2] / "bin" / "omb-vm"
