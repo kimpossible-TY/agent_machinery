@@ -1,6 +1,5 @@
 import argparse
 from contextlib import closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, math_retry_pool, paths_conflict
+from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, json_digest, math_retry_pool, paths_conflict
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -32,10 +31,6 @@ def _pricing_cache_path(pricing_cache_arg=None, readiness_path=None, fallback=No
     if readiness_path:
         return Path(readiness_path).parent / "opengateway_pricing.local.json"
     return fallback
-
-
-def _valid_id(value):
-    return is_valid_identifier(value)
 
 
 def _validate_assessment_routing_intent(assessment):
@@ -73,7 +68,7 @@ def _packet_profiles(packet, key, *, required=False):
         return []
     value = packet[key]
     if not isinstance(value, list) or any(
-            not isinstance(item, dict) or not _valid_id(item.get("id")) for item in value):
+            not isinstance(item, dict) or not is_valid_identifier(item.get("id")) for item in value):
         raise InvalidInput(f"{key} must be a list of profile objects with nonempty id")
     return value
 
@@ -81,7 +76,7 @@ def _packet_profiles(packet, key, *, required=False):
 def _packet_optional_label(packet, key):
     if key not in packet or packet[key] is None:
         return None
-    if not _valid_id(packet[key]):
+    if not is_valid_identifier(packet[key]):
         raise InvalidInput(f"{key} must be a nonempty string")
     return packet[key]
 
@@ -162,11 +157,11 @@ def _deadlines(readiness, candidates, now):
     sections = {name: readiness.get(name) if isinstance(readiness.get(name), dict) else {}
                 for name in ("profiles", "quota_groups")}
     for c in candidates or ():
-        if not isinstance(c, dict) or not _valid_id(c.get("id")):
+        if not isinstance(c, dict) or not is_valid_identifier(c.get("id")):
             continue
         until = 0
         for section, ident in (("profiles", c["id"]), ("quota_groups", c.get("quota_group"))):
-            if not _valid_id(ident):
+            if not is_valid_identifier(ident):
                 continue
             row = sections[section].get(ident)
             if isinstance(row, dict):
@@ -185,17 +180,9 @@ def assignment_intent(task, catalog, assessment):
     intent = assessment.get("routing_intent")
     if intent is not None:
         return intent
-    if not isinstance(task, dict):
-        raise InvalidInput("task must be a JSON object")
-    task_routing = task.get("routing_intent")
-    if task_routing is not None and not is_valid_identifier(task_routing):
-        raise InvalidInput("routing_intent must be a nonempty string")
-    if not isinstance(catalog, dict):
-        raise InvalidInput("catalog must be a JSON object")
-    fallback = task_intent(task, catalog)
-    if fallback is not None and not is_valid_identifier(fallback):
-        raise InvalidInput("routing_intent must be a nonempty string")
-    return fallback
+    # core.task_intent is the single owner of task/catalog/routing_intent
+    # (and infer_intent) validation for this fallback path.
+    return task_intent(task, catalog)
 
 
 def _math_outages(task, assessment, assigned, raw_catalog, readiness, routes, now):
@@ -220,11 +207,11 @@ def current_candidates(task, catalog, candidates, assessment, *, fallback_ids=()
     if not isinstance(assessment, dict):
         raise InvalidInput("assessment must be a JSON object")
     if not isinstance(candidates, list) or any(
-            not isinstance(c, dict) or not _valid_id(c.get("id")) for c in candidates):
+            not isinstance(c, dict) or not is_valid_identifier(c.get("id")) for c in candidates):
         raise InvalidInput("candidates must be a list of profile objects with nonempty id")
     minimum = _validate_minimum_tier(assessment)
     _validate_assessment_routing_intent(assessment)
-    if preferred is not None and not _valid_id(preferred):
+    if preferred is not None and not is_valid_identifier(preferred):
         raise InvalidInput("preferred_worker must be a nonempty string")
     # A falsy non-list ("", 0, False, {}) must fail closed, not be skipped.
     if not isinstance(fallback_ids, (list, tuple)):
@@ -330,7 +317,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     task = {**task, "task_id": escaped_id}
 
     def task_digest(value):
-        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogateescape")).hexdigest()
+        return json_digest(value, sort_keys=True)
 
     digest_esc = task_digest(task)
     digest_raw = task_digest(original)

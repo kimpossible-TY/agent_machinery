@@ -59,6 +59,8 @@ def sort_candidates(candidates, task, catalog, *, review_only=False):
     """Preserve the generic review queue's soft Tier 2 preference after explicit intent."""
     if not isinstance(task, dict):
         raise ValueError("task must be an object")
+    if not isinstance(catalog, dict):
+        raise ValueError("catalog must be an object")
     raw_intent = task.get("routing_intent")
     # Malformed intents (unhashable, non-string, falsy "") must fail
     # closed, not crash on ``intent in preferences`` or silently fall
@@ -67,7 +69,7 @@ def sort_candidates(candidates, task, catalog, *, review_only=False):
                                        and "\x00" not in raw_intent):
         raise ValueError("invalid routing_intent")
     intent = raw_intent or ("review" if review_only else None)
-    preferences = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
+    preferences = catalog.get("routing_preferences")
     if preferences is None:
         preferred = []
     elif not isinstance(preferences, dict):
@@ -117,12 +119,14 @@ def review_candidates(catalog, task, blocked, disabled):
 
 
 def math_candidates(catalog, pin, blocked, disabled):
+    if not isinstance(catalog, dict):
+        raise ValueError("catalog must be an object")
     pool = local_pool(catalog, tools=MATH_TOOLS, blocked=blocked, disabled=disabled)
     if pin:
         if any(type(p.get("capability_tier")) is not int or p["capability_tier"] < 0 for p in pool):
             raise ValueError("pin requires capability tiers")
         pool = pinned_pool(pool, pin)
-    prefs = catalog.get("routing_preferences") if isinstance(catalog, dict) else None
+    prefs = catalog.get("routing_preferences")
     if prefs is None:
         order_source = DEFAULT_MATH_PROFILE_ORDER
     elif not isinstance(prefs, dict):

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import stat
 
-from .catalog_schema import InvalidInput, is_valid_identifier, write_json_atomic
+from .catalog_schema import InvalidInput, canonical_json_bytes, is_valid_identifier, write_json_atomic
 
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
@@ -191,7 +191,7 @@ def with_cooldowns(readiness, groups, now):
 
 def apply_readiness(resolved, readiness, current_now):
     """Overlay validated availability and active timers on a catalog copy."""
-    canonical = json.dumps(readiness, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogateescape")
+    canonical = canonical_json_bytes(readiness, sort_keys=True, separators=(",", ":"))
     r_sha = hashlib.sha256(canonical).hexdigest()[:12]
     resolved["version"] = f"{resolved.get('version', 'unspecified')}+readiness:{r_sha}"
 

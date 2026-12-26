@@ -1,4 +1,5 @@
 """Pure routing policy. Model grades are operator policy, not benchmark claims."""
+from collections.abc import Mapping
 import math
 import re
 
@@ -194,6 +195,11 @@ def task_intent(task, catalog):
     # direct sort/eligible callers may not have run validate() first.
     if intent is not None and not is_valid_identifier(intent):
         raise InvalidInput("routing_intent must be a nonempty string")
+    # Direct callers may bypass validate_catalog(); mirror its single-owner
+    # bool rule before the early return so a truthy non-bool ('false', 1)
+    # cannot silently enable inference.
+    if type(catalog.get("infer_intent", False)) is not bool:
+        raise InvalidInput("infer_intent must be a boolean")
     if intent is not None or not catalog.get("infer_intent"):
         return intent
     goal = task.get("goal", "")
@@ -214,10 +220,10 @@ def verifier_candidates(catalog, role, required_tools, allowed_tiers, *, blocked
                         strategy="standard", routing_intent=None, worker_profile=None, required_jobs=False, worker_model=None, worker_family=None):
     """Rank each verification step within the same authorized role, tools and tiers."""
     validate_catalog(catalog)
-    if strategy not in VERIFIER_STRATEGIES:
+    if not isinstance(strategy, str) or strategy not in VERIFIER_STRATEGIES:
         raise InvalidInput("unsupported verifier strategy")
     strings(required_tools, "required_tools")
-    if isinstance(allowed_tiers, (str, bytes)):
+    if isinstance(allowed_tiers, (str, bytes, bytearray, Mapping)):
         raise InvalidInput("allowed_tiers must contain capability tiers")
     try:
         tiers = list(allowed_tiers)

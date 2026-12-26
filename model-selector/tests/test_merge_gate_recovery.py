@@ -793,6 +793,107 @@ class GateReworkRegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["status"], "error")
 
 
+class SecondGateReworkRegressionTests(unittest.TestCase):
+    """Rework gate: adjacent/lone surrogates, strategy/catalog/infer types."""
+
+    def setUp(self):
+        self.task, self.catalog, self.response = _examples()
+
+    def test_adjacent_surrogateescape_ids_escape_injectively_and_bind_sqlite(self):
+        adjacent = ["\udcc3\udca9", "a\udcc3\udca9b", "\udce2\udc80\udc94",
+                    "\ud800", "\udfff", "\udc00", "\udcff"]
+        for task_id in adjacent:
+            with self.subTest(task_id=repr(task_id)):
+                escaped = escape_id_text(task_id)
+                escaped.encode("utf-8")  # strict: must be SQLite-bindable
+                self.assertNotEqual(escaped, task_id)
+                self.assertNotIn("\x00", escaped)
+        # Adjacent surrogateescape bytes must not collapse onto valid é.
+        self.assertEqual(escape_id_text("\udcc3\udca9"), r"\xc3\xa9")
+        self.assertEqual(escape_id_text("a\udcff"), r"a\xff")
+        self.assertEqual(escape_id_text("\ud800"), r"\ud800")
+        self.assertNotEqual(escape_id_text("\udcc3\udca9\\"),
+                            escape_id_text("é\\"))
+        # End-to-end through recommend/SQLite: adjacent-surrogate and
+        # valid-é backslash IDs coexist without aliasing or crashing.
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp) / "assignments.sqlite3"
+            for task_id in ("a\udcc3\udca9b", "é\\"):
+                result = cli.recommend(dict(self.task, task_id=task_id),
+                                       self.catalog, self.response, state, now=1000)
+                self.assertEqual(result["status"], "assigned", task_id)
+                self.assertNotIn("reused", result)
+            again = cli.recommend(dict(self.task, task_id="a\udcc3\udca9b"),
+                                  self.catalog, self.response, state, now=1000)
+            self.assertTrue(again.get("reused"))
+            lone = cli.recommend(dict(self.task, task_id="\ud800x"),
+                                 self.catalog, self.response, state, now=1000)
+            self.assertEqual(lone["status"], "assigned")
+            self.assertEqual(lone["task_id"], r"\ud800x")
+
+    def test_surrogate_safe_digests_are_injective_and_crash_free(self):
+        from model_selector.catalog_schema import json_digest
+        from model_selector.revmux import digest as revmux_digest
+        self.assertNotEqual(json_digest({"x": "\udcc3\udca9"}, sort_keys=True),
+                            json_digest({"x": "é"}, sort_keys=True))
+        self.assertNotEqual(revmux_digest({"x": "\udcc3\udca9\\"}),
+                            revmux_digest({"x": "é\\"}))
+        # Lone (non-surrogateescape) surrogates must not raise.
+        json_digest({"x": "\ud800"}, sort_keys=True)
+        revmux_digest({"x": "\ud800"})
+        # Readiness canonical hash (apply_readiness via resolve_catalog)
+        # must not crash or collapse surrogate vs valid text.
+        def version_for(pid):
+            readiness = {"schema_version": 1, "updated_at": 1000,
+                         "profiles": {pid: {"blocked_until": 1200}},
+                         "quota_groups": {}}
+            return resolve_catalog(self.catalog, readiness, now=1000)["version"]
+        self.assertNotEqual(version_for("\udcc3\udca9"), version_for("é"))
+        self.assertTrue(version_for("\ud800"))
+
+    def test_verifier_strategy_unhashable_and_tiers_container_fail_closed(self):
+        catalog = json.loads(LOCAL_CATALOG.read_text())
+        for p in catalog["profiles"]:
+            p["availability"] = "available"
+        for strategy in (["standard"], {"a": 1}, None, 123, b"standard"):
+            with self.subTest(strategy=repr(strategy)), \
+                    self.assertRaises(core.InvalidInput):
+                verifier_candidates(catalog, "code-reviewer", ["shell"], [2],
+                                    strategy=strategy)
+        for tiers in (bytearray(b"\x02"), {2: "bad"}, "2", b"2"):
+            with self.subTest(tiers=repr(tiers)), \
+                    self.assertRaises(core.InvalidInput):
+                verifier_candidates(catalog, "code-reviewer", ["shell"], tiers)
+
+    def test_sort_candidates_rejects_non_dict_catalog(self):
+        pool = lambda: [_profile("a"), _profile("b")]
+        for catalog in (None, "bad", [], 123):
+            with self.subTest(catalog=repr(catalog)), \
+                    self.assertRaisesRegex(ValueError, "catalog must be an object"):
+                sort_candidates(pool(), {}, catalog)
+
+    def test_task_intent_rejects_non_bool_infer_intent_on_all_paths(self):
+        for value in ("false", 1, 0, [1], "true", None):
+            with self.subTest(infer_intent=repr(value)):
+                with self.assertRaises(core.InvalidInput):
+                    core.task_intent({"goal": "prove convergence"},
+                                     {"infer_intent": value})
+                # Even with an explicit intent (pre-fix early return).
+                with self.assertRaises(core.InvalidInput):
+                    core.task_intent({"routing_intent": "math", "goal": "x"},
+                                     {"infer_intent": value})
+                with self.assertRaises(core.InvalidInput):
+                    cli.assignment_intent({"goal": "prove convergence"},
+                                          {"infer_intent": value}, {})
+                with self.assertRaises(core.InvalidInput):
+                    core.sort_candidates([_profile("a")], {"goal": "prove convergence"},
+                                         {"infer_intent": value})
+        self.assertEqual(core.task_intent({"goal": "prove convergence"},
+                                          {"infer_intent": True}), "math")
+        self.assertIsNone(core.task_intent({"goal": "prove convergence"},
+                                           {"infer_intent": False}))
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))

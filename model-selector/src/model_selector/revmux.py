@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from .catalog_schema import is_valid_identifier
+from .catalog_schema import is_valid_identifier, json_digest
 from .core import InvalidInput, classify, route, strings, validate
 
 POLICY_VERSION = "revmux-review-1"
@@ -21,8 +21,7 @@ UPSTREAM_STOPS = {"needs_review", "needs_clarification", "needs_decision", "unav
 
 
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                     allow_nan=False).encode("utf-8", "surrogateescape")).hexdigest()
+    return json_digest(value, sort_keys=True, allow_nan=False)
 
 
 def require(condition):

@@ -1,4 +1,5 @@
 """Catalog validation and shared helpers for model-selector."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -104,48 +105,78 @@ def validate_catalog(catalog):
 def escape_id_text(text: str) -> str:
     """Render an identifier (e.g. a task_id derived from a file name) safely.
 
-    Valid UTF-8 without a backslash or control byte is returned
-    unchanged. Every other value (non-UTF-8 bytes arriving via
-    surrogateescape, a literal backslash, or a control/NUL byte) is
-    escaped byte-wise as ``\\xNN`` with backslashes doubled, so the
-    result is pure ASCII and injective and can never contain a literal
-    NUL -- keeping the ESCAPED_STORAGE_PREFIX namespace disjoint from
-    every escaped or legacy literal ID -- and remains bindable in
-    SQLite and storable in JSON.
+    Strictly UTF-8-encodable text without a backslash or control byte
+    is returned unchanged. Every other value is escaped per code point
+    so the result is pure ASCII, injective, NUL-free (keeping the
+    ESCAPED_STORAGE_PREFIX namespace disjoint), and bindable in SQLite:
+    backslashes are doubled, surrogateescape code points
+    (U+DC80..U+DCFF) become ``\\xNN`` for their byte, all other
+    surrogates (U+D800..U+DFFF) become ``\\uXXXX``, controls become
+    ``\\xNN``, and valid non-ASCII code points become ``\\uXXXX`` /
+    ``\\UXXXXXXXX``. Checking ``text.encode("utf-8")`` directly (not
+    ``os.fsencode`` bytes) means adjacent surrogateescape code points
+    whose bytes happen to form valid UTF-8 (e.g. U+DCC3 U+DCA9) are
+    still escaped, and never collapse onto the valid character they
+    would decode to (``é``).
     """
-    raw = os.fsencode(text)
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
     try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
         pass
     else:
         if "\\" not in text and all(0x20 <= ord(ch) != 0x7F for ch in text):
             return text
     out = []
-    for byte in raw:
-        if byte == 0x5C:
+    for ch in text:
+        cp = ord(ch)
+        if ch == "\\":
             out.append("\\\\")
-        elif 0x20 <= byte < 0x7F:
-            out.append(chr(byte))
+        elif 0xDC80 <= cp <= 0xDCFF:
+            out.append(f"\\x{cp - 0xDC00:02x}")
+        elif 0xD800 <= cp <= 0xDFFF:
+            out.append(f"\\u{cp:04x}")
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
+        elif cp < 0x80:
+            out.append(ch)
+        elif cp <= 0xFFFF:
+            out.append(f"\\u{cp:04x}")
         else:
-            out.append(f"\\x{byte:02x}")
+            out.append(f"\\U{cp:08x}")
     return "".join(out)
 
 
-def json_text(value, *, indent=None) -> str:
-    """JSON text that safely round-trips surrogateescape code points.
+def json_text(value, *, indent=None, sort_keys=False, separators=None,
+              allow_nan=True) -> str:
+    """JSON text that safely round-trips any surrogate code points.
 
     Valid text keeps the historical ensure_ascii=False form. Values
-    carrying surrogateescape code points (non-UTF-8 paths) fall back to
-    ASCII \\uXXXX escaping, which json.loads restores exactly and which
-    is legal UTF-8 for strict readers and SQLite TEXT columns.
+    carrying surrogates (surrogateescape paths or lone surrogates)
+    fall back to ASCII \\uXXXX escaping, which json.loads restores
+    exactly and which is legal UTF-8 for strict readers and SQLite
+    TEXT columns. The fallback is injective: surrogateescape text is
+    never collapsed to the valid UTF-8 bytes it would decode to.
     """
-    text = json.dumps(value, indent=indent, ensure_ascii=False)
+    kwargs = {"indent": indent, "sort_keys": sort_keys,
+              "separators": separators, "allow_nan": allow_nan}
+    text = json.dumps(value, ensure_ascii=False, **kwargs)
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
-        text = json.dumps(value, indent=indent, ensure_ascii=True)
+        text = json.dumps(value, ensure_ascii=True, **kwargs)
     return text
+
+
+def canonical_json_bytes(value, **kwargs) -> bytes:
+    """UTF-8 bytes of :func:`json_text`; safe for any surrogate input."""
+    return json_text(value, **kwargs).encode("utf-8")
+
+
+def json_digest(value, **kwargs) -> str:
+    """SHA-256 of the canonical JSON bytes (single surrogate-safe owner)."""
+    return hashlib.sha256(canonical_json_bytes(value, **kwargs)).hexdigest()
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:

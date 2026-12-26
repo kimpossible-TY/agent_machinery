@@ -7,8 +7,7 @@ profiles to 'available'.
 import copy
 import time
 
-from .catalog_schema import write_json_atomic
-from .core import InvalidInput, validate as validate_core
+from .catalog_schema import InvalidInput, validate_catalog, write_json_atomic
 from .opengateway import apply_opengateway_pricing
 
 from .readiness_schema import (
@@ -25,7 +24,7 @@ def resolve_catalog(
     now: int | None = None,
     pricing: dict | None = None,
 ) -> dict:
-    validate_core({"task_id": "_catalog_check", "goal": "_catalog_check"}, catalog)
+    validate_catalog(catalog)
     # Validate the clock before any early return: a negative --now must
     # never reach pricing freshness checks, which would treat an expired
     # cache as fresh (fetched_at + ttl <= negative is False).
