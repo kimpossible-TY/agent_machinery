@@ -102,6 +102,8 @@ math-runner run <file.typ> \
 - **Routing**:
   - Direct local CLI mode for interactive sessions: `--cli codex|agy|opencode [--model <id>]`
   - `model-selector` / readiness mode: `--live-selector`, `--profile <id>`, or default catalog+readiness fallback order (`codex-sol` → `agy-neon-high` → `opencode-neon-high` → `agy-hydrogen-high` → `opencode-deepseek`), updating `.state/readiness.local.json` on `quota_429` / `auth_error` and falling back across `quota_group`s before pausing at `PAUSED_QUOTA` (exit `10`).
+  - Automatic routing requires a catalog with `available` local profiles declaring `repository` and `shell`. An existing readiness file must resolve successfully through Model Selector. With no readiness file, a standalone installation can use a verified catalog. Unknown profiles, including fallbacks, are excluded. Missing or empty catalogs cannot create a default assignment. A pin requires capability tiers and limits substitutes to ordinary profiles at least as capable. The explicit `--cli` path is operator-directed and remains separate.
+  - Offline `--decision-file` assignment results and simulated assignments cannot become executable Math Runner candidates. Use Model Selector directly to inspect simulations. Live candidates must match the resolved catalog, including model, effort and quota group.
 
 ### 3. Lifecycle Management
 
