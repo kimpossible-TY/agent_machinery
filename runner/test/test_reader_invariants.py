@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from test_repo_profiles_and_push_gate import _commit_file, _git, _init_git_repo
 from omb_runner.config import RUNNER_ROOT
 
 
-class ReaderInvariants(unittest.TestCase):
+class ReaderInvariants(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

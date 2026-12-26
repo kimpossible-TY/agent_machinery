@@ -9,6 +9,7 @@ import tempfile
 import time
 import sys
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import integrations, store
 from omb_runner.cli import main as runner_main
@@ -51,7 +52,7 @@ def _seed_readiness(root: Path, profiles: list[str], *, now: int = 1000) -> Path
     return rpath
 
 
-class Phase2AndPhase3Tests(unittest.TestCase):
+class Phase2AndPhase3Tests(IsolatedRunnerTestCase):
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):

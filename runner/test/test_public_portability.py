@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest import mock
 
 import omb_runner
@@ -14,10 +15,7 @@ from omb_runner.config import RUNNER_ROOT, RunnerConfig, _resolve_bin
 from omb_runner.integrations import _resolve_shell_command, run_verification_command
 
 
-class PublicPortabilityTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
-
+class PublicPortabilityTests(IsolatedRunnerTestCase):
     def test_no_personal_handle_in_runner_tree(self) -> None:
         targets = [
             RUNNER_ROOT / "src",
@@ -92,7 +90,11 @@ class PublicPortabilityTests(unittest.TestCase):
                 "OMB_AGENT_DESKTOP_BIN": "/custom/agent-desktop",
                 "OMB_EGM_PLUGIN_ROOT": "/custom/egm",
             }
-            with mock.patch.dict(os.environ, override_env, clear=True):
+            with (
+                mock.patch.dict(os.environ, override_env, clear=True),
+                mock.patch("omb_runner.config.Path.home", return_value=fake_home),
+                mock.patch("omb_runner.config.shutil.which", return_value=None),
+            ):
                 cfg = RunnerConfig.from_env(state_dir=Path(tmp) / "state")
                 self.assertEqual(cfg.python_bin, "/custom/python3")
                 self.assertEqual(cfg.codex_bin, "/custom/codex")

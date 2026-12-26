@@ -6,6 +6,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import cli_runner
@@ -31,7 +32,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-class OpencodePluginIsolationTests(unittest.TestCase):
+class OpencodePluginIsolationTests(IsolatedRunnerTestCase):
     def test_opencode_strips_plugins_for_opengateway_and_preserves_provider_and_agents(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -99,11 +100,7 @@ class OpencodePluginIsolationTests(unittest.TestCase):
                 self.assertNotIn("OPENCODE_CONFIG_DIR", env_keep)
 
 
-class MemoryGuardTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
-        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
-
+class MemoryGuardTests(IsolatedRunnerTestCase):
     def test_config_defaults_include_opengateway_serialization_and_memory_guards(self):
         cfg = RunnerConfig()
         self.assertIn("aws-bedrock", cfg.serialized_quota_groups)
@@ -189,7 +186,7 @@ time.sleep(30)
             self.assertEqual(res.error_detail, "cli_rss_limit_exceeded:700MB>512MB")
 
 
-class MemoryWatchdogTests(unittest.TestCase):
+class MemoryWatchdogTests(IsolatedRunnerTestCase):
     def test_watchdog_classifies_leaking_daemons_and_spares_standalone_workers(self):
         wd = _load_watchdog_module()
         raw = "\n".join([

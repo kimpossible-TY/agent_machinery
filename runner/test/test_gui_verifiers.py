@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -152,7 +153,7 @@ def _make_design_acceptance_plan(root: Path, cases: list[dict], features: list[d
     return path
 
 
-class GuiBackendsUnitTest(unittest.TestCase):
+class GuiBackendsUnitTest(IsolatedRunnerTestCase):
     def test_receipt_requires_successful_action_and_post_action_observation(self):
         for backend, key, observe in (("cua", "tool", "get_window_state"),
                                       ("agent-desktop", "command", "snapshot")):
@@ -420,7 +421,7 @@ class GuiBackendsUnitTest(unittest.TestCase):
             self.assertEqual(picked["id"], "codex-terra")
 
 
-class GuiVerifiersE2ETest(unittest.TestCase):
+class GuiVerifiersE2ETest(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

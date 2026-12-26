@@ -561,8 +561,8 @@ CLI와 검증 명령은 각각 자신이 시작한 프로세스 그룹의 작업
 | `OMB_SERIALIZED_QUOTA_GROUPS` | `aws-bedrock,opengateway` | 쉼표 구분 목록 | 쿼터 그룹별 직렬 실행 대상 목록 |
 | `OMB_MAX_TIMEOUT_FALLBACKS` | `2` | 정수 (`>= 0`) | CLI 타임아웃 시 대체 실행 허용 횟수 |
 | `OMB_PR_REVIEW_BUDGET_SEC` | `0` | 정수 (`>= 0`) | PR 리뷰 예산(초), `0`이면 무제한 |
-| `OMB_MAX_SUBPROCESS_RSS_MB` | `2560` | 정수 (`>= 0`) | 서브프로세스 그룹 RSS 상한(MiB), `0`이면 무제한 |
-| `OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE` | `1` | boolean | 호스트 메모리 압박이 치명 수준이면 CLI 스폰을 보류할지 여부 |
+| `OMB_MAX_SUBPROCESS_RSS_MB` | `2560` | 정수 `0..1048576` | 서브프로세스 그룹 RSS 상한(MiB), `0`이면 무제한 |
+| `OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE` | `1` | boolean (`1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`) | 호스트 메모리 압박이 치명 수준이면 CLI 스폰을 보류할지 여부 |
 
 잘못된 형식이나 허용 범위를 벗어난 값은 시작 시 즉시 `ValueError`를 발생시킵니다.
 
