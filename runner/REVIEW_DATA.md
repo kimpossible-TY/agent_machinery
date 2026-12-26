@@ -32,6 +32,52 @@ DB=runner/state/runner.sqlite3
 새 Runner가 처음 DB를 열 때 관측 테이블을 추가한다. 기존 이력에서 과거에 고정하지
 않은 순위는 만들지 않는다. 미설치 스키마, 없는 DB·run 등은 조회 종료 코드 2다.
 
+### 선택 사항 · 이전 지적의 해결 근거 비교
+
+```sh
+"$H" --db "$DB" reviews --receipts
+"$H" --db "$DB" reviews --receipts --links links.json --run-id "$RUN_ID"
+```
+
+`receipts.rounds`는 독립적인 사후 관측이다. 선택하지 않으면 기존 출력이 유지된다.
+실행 중 판정·프롬프트·재시도·DB 스키마는 그대로다. `authorizes_merge`는 항상 거짓이다.
+이 데이터와 연결 파일은 로컬에만 보관한다. 보고서에 지적 원문, 근거 문장, 파일 경로를 싣지 않는다.
+
+첫 조회의 `source_id`, `identity_sha256`와 `observations`에서 필요한 항목을 골라 다음 형태로 연결한다.
+키는 회차 번호다. 파일은 1 MiB 이하이며 선택한 회차와 그 선행 회차만 포함한다.
+
+```json
+{
+  "1": [{
+    "source_id": "<stream_id>",
+    "identity_sha256": "<round digest>",
+    "attempt_id": 6,
+    "ref": "synth.1",
+    "text_sha256": "<finding digest>",
+    "causes": ["evolution-v1/cli/linter", "evolution-v1/reviewer/name"]
+  }]
+}
+```
+
+원인 ID는 규칙 버전/대상 동작/반례로 구성한다. 세 부분은 각각 영숫자로 시작하는 1~64자의
+ASCII 영숫자와 `_.-`만 쓴다. `finder1.1`은 해당 시도의 원본 순번 0이다. 중복도 순번을 유지한다.
+문구나 위치가 비슷하다는 이유로 자동 연결하지 않는다. 원인 지정은 사람의 판단이며, 출처·시도·해시가
+다르면 조회가 실패한다. 위치나 스냅샷이 불확실하면 연결을 보류한다. 짧은 파일명은 전체 경로가
+같은 관측에 있고 그 파일로 유일하게 해석되는 반복 인용일 때만 허용한다.
+
+- 이전 회차는 같은 저장소·PR·역할·기준에서 미리 고정된 `previous_id`를 따라간다.
+  `--run-id`는 해당 실행만 출력하되 비교를 위해 선행 회차를 읽는다. 최초 관측으로 과거 의무의 부재를 보장할 수 없다.
+- 전체 관측 중 최종 Synth의 BLOCKER와 SHOULD_FIX가 차단 원인을 만든다. `comparison.prior`는
+  이전 항목마다 `still_open`, `closed`, `unclear` 중 한 값을 갖는다. 신규와 재발은 따로 표시한다.
+  미언급과 일반 PASS는 `unclear`다. 현재 재지적은 종결 근거보다 우선한다.
+- 이 단계에서 확인 가능한 종결은 같은 후보에서 끝난 Synth의 기존 `evidence` 문자열에
+  `verified-fix/v1 <원인 ID> <경로>:<행> <수정 근거>`가 있고, 해당 파일이 이전 head 이후 바뀌었으며
+  시도·후보·명세·정책·관측이 일치한 경우로 제한한다. 자유 형식 근거를 추측해 변환하지 않는다.
+  원문 내용의 타당성은 독립 검수자의 판단에 의존한다. `--links`로 종결을 선언할 수 없다.
+- `sample=false`인 미완료·누락·동일 후보 회차는 추세에서 제외한다. 누락이 있으면
+  `unresolved`는 확인한 부분집합이다. `same_input`과 `same_result`로 재저장 여부를 비교한다.
+  비교 가능한 두 연속 변경에서 미해결 수가 줄지 않으면 `stall_reason`에 이유만 남긴다.
+
 ### 선택 사항: 네트워크 없이 토큰 측정하기
 
 Python 3.11+ 표준 라이브러리만으로 검수와 기본 기록이 동작한다. 패치 토큰과
