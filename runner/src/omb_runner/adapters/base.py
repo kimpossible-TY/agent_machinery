@@ -4,7 +4,7 @@ import json
 from typing import Protocol
 
 from ..config import RunnerConfig
-from ..opencode_stream import extract_session_id_from_obj, is_error_envelope
+from ..envelope import extract_session_id_from_obj, is_error_envelope
 from ..utf8_safe import sanitize_utf8_value
 
 __all__ = [
@@ -198,7 +198,3 @@ def parse_terminal_json_output(
             continue
         structured = extract_expected_from_envelope(obj, result_keys, result_kind)
     return session_id, structured
-
-
-# extract_session_id_from_obj is defined once in omb_runner.opencode_stream
-# (sanitized) and re-exported above; do not fork a second copy here.

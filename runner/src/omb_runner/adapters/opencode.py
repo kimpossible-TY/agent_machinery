@@ -19,7 +19,7 @@ from ..opencode_stream import (
     response_message_id,
     worker_output,
 )
-from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value
+from ..utf8_safe import sanitize_utf8_value
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -38,11 +38,6 @@ _PLUGIN_KEYS = frozenset({"plugins", "plugin"})
 def _event_kind(obj: dict) -> str | None:
     kind = obj.get("type")
     return kind if isinstance(kind, str) else None
-
-
-def _event_session_id(obj: dict) -> str | None:
-    raw_sid = obj.get("sessionID")
-    return raw_sid if isinstance(raw_sid, str) and raw_sid else None
 
 
 def _is_sessionless_reset_event(kind: str | None, obj: dict, ev_sid: str | None) -> bool:
@@ -167,6 +162,20 @@ def _overflow_progress(stream, size, parent, final, failed=False):
         elif event.get("type") == "step_finish":
             if response_id and retry_only and finishes_response(event, response_id):
                 result.provider_error = None
+            # Any step_finish (stop or not) closes the response; a
+            # non-stop finish must not let later diagnostics be cleared
+            # by text retained before it.
+            response_id = None
+            response_part_id = None
+        elif event.get("type") in ("thinking", "reasoning"):
+            pass
+        else:
+            # Unknown/non-response event kinds (patch, synthetic, ...)
+            # break the response just like reset types do in
+            # read_review_progress, so retry diagnostics cannot be
+            # cleared across them by stale retained text.
+            response_id = None
+            response_part_id = None
     return _sanitize_progress(result)
 
 
@@ -201,12 +210,16 @@ def read_review_progress(path: Path, *, final=False, failed=False) -> OpenCodeRe
             except (ValueError, UnicodeError, RecursionError):
                 if not _child_prefix(line, progress.session_id):
                     invalid_stream = True
+                    progress.waiting_jobs.clear()
+                    part_id = None
                 continue
             if event is None:
                 if line.strip() and progress.session_id:
                     progress.report_is_current = False
+                    progress.waiting_jobs.clear()
                     chunks.clear()
                     message_id = None
+                    part_id = None
                 continue
             kind, sid = _event_kind(event), raw_session_id(event)
             diagnostic = _is_diagnostic_event(event, failed=failed)
@@ -563,10 +576,14 @@ class OpencodeAdapter:
             from ..opencode_stream import parse_envelope_output
             sid, result = parse_envelope_output(
                 stdout_tail, resume_session_id=req.resume_session_id,
-                extract_session_id=raw_session_id, try_decode=extract_last_expected_result,
+                extract_session_id=raw_session_id, try_decode=lambda v: extract_last_expected_result(v, "worker"),
                 matches=lambda item: looks_like_expected_result(item, "worker") and not is_error_envelope(item),
             )
             return sanitize_utf8_value(sid), sanitize_utf8_value(result)
+        # Verifier legacy framing (bare objects, split chunks) is retained
+        # for compatibility, with the session/part/_default divergences
+        # from read_review_progress fixed via the shared extractor and
+        # (messageID, part.id) keys above.
         session_id = None
         parent_session_id = None
 
@@ -592,7 +609,7 @@ class OpencodeAdapter:
 
         saw_step_protocol = False
         step_open = False
-        step_msgs: dict[str, list[str]] = {}
+        step_msgs: dict[tuple, list[str]] = {}
         step_order: list[str] = []
         final_result: dict | None = None
 
@@ -604,7 +621,7 @@ class OpencodeAdapter:
                 step_open = False
                 continue
             kind = _event_kind(obj)
-            ev_sid = _event_session_id(obj)
+            ev_sid = extract_session_id_from_obj(obj)
             if not saw_step_protocol and (kind in ("step_start", "step_finish") or kind in _RESET_EVENT_TYPES):
                 saw_step_protocol = True
                 step_msgs.clear()
@@ -647,9 +664,10 @@ class OpencodeAdapter:
             if kind == "step_finish":
                 raw_reason = _step_field(obj, "reason")
                 raw_mid = _step_field(obj, "messageID")
-                finish_mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
-                if step_open and raw_reason == "stop" and finish_mid is not None and finish_mid in step_msgs:
-                    final_result = extract_last_expected_result("".join(step_msgs[finish_mid]), req.result_kind)
+                finish_mid = raw_mid if isinstance(raw_mid, str) and raw_mid else "_default"
+                part_keys = [k for k in step_order if k[0] == finish_mid] if finish_mid is not None else []
+                if step_open and raw_reason == "stop" and part_keys:
+                    final_result = extract_last_expected_result("".join(step_msgs[part_keys[-1]]), req.result_kind)
                 else:
                     final_result = None
                 step_msgs.clear()
@@ -669,19 +687,13 @@ class OpencodeAdapter:
                 final_result = None
                 step_open = True
                 raw_mid = _step_field(obj, "messageID")
-                mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
-                if saw_step_protocol:
-                    if mid is not None:
-                        if mid not in step_msgs:
-                            step_msgs[mid] = []
-                            step_order.append(mid)
-                        step_msgs[mid].append(part["text"])
-                else:
-                    key = mid or "_default"
-                    if key not in step_msgs:
-                        step_msgs[key] = []
-                        step_order.append(key)
-                    step_msgs[key].append(part["text"])
+                mid = raw_mid if isinstance(raw_mid, str) and raw_mid else "_default"
+                pid = part.get("id") if isinstance(part.get("id"), str) else None
+                key = (mid, pid)
+                if key not in step_msgs:
+                    step_msgs[key] = []
+                    step_order.append(key)
+                step_msgs[key].append(part["text"])
                 continue
 
             if not saw_step_protocol and kind is None:

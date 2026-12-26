@@ -18,14 +18,13 @@ from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, worker_output
-from .opencode_stream import INCOMPLETE_LOG, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail
-from .utf8_safe import sanitize_utf8_value
+from .opencode_stream import INCOMPLETE_LOG, TAIL_BYTES, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail
+from .utf8_safe import sanitize_utf8_value, utf8_bytes
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
-TAIL_BYTES = 65536
 MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
@@ -410,7 +409,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     safe_step = re.sub(r"[^A-Za-z0-9_.-]+", "_", req.step_name)
     if req.result_kind == "verifier":
-        safe_step = f"{safe_step[:110]}-{hashlib.sha256(req.step_name.encode()).hexdigest()}"
+        safe_step = f"{safe_step[:110]}-{hashlib.sha256(utf8_bytes(req.step_name)).hexdigest()}"
     prefix = f"{safe_step}-attempt-{req.attempt}"
     stdout_path = log_dir / f"{prefix}.stdout.log"
     stderr_path = log_dir / f"{prefix}.stderr.log"
@@ -579,12 +578,16 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
     progress = None
-    final_review = req.executor == "opencode" and req.result_kind == "verifier" and req.require_final_report
-    if (watch_egm or final_review) and not timed_out and not review_deadline_detail:
+    # Every OpenCode verifier (not only require_final_report callers) is
+    # bound to the bounded parent-session snapshot; the legacy 16 MiB
+    # tail parse must never re-derive session/report from child events
+    # on timeout/deadline paths.
+    final_review = req.executor == "opencode" and req.result_kind == "verifier"
+    if watch_egm or final_review:
         # Bind the output and child evidence to the same complete parent message.
         progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0)
         session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
-        if structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
+        if not timed_out and not review_deadline_detail and structured is None and not progress.session_id and stdout_path.stat().st_size <= 1024 * 1024:
             stdout_tail = _read_tail(stdout_path, 1024 * 1024)
             # Non-streaming OpenCode versions return a single JSON envelope.
             # Shared classification (parse_single_envelope) applies the same
@@ -592,7 +595,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
             if kind == "invalid":
                 if exit_code != 0:
-                    plain = plain_diagnostics(stdout_tail)
+                    plain = plain_diagnostics(stdout_tail, parent_session_id=progress.session_id)
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
@@ -610,7 +613,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = sanitize_utf8_value(parent or session_id)
-        plain = _diagnostic_tail(stdout_path)
+        plain = _diagnostic_tail(stdout_path, parent_session_id=parent or session_id)
         # An incomplete-log marker must not mask plain-text provider
         # diagnostics (e.g. a bare HTTP 429 line) on stdout.
         combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
@@ -661,7 +664,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         combined_tail = progress.provider_error or ""
         # Missing required EGM evidence takes precedence over startup stderr noise.
         if exit_code != 0 or structured is None or not req.egm_required_jobs:
-            combined_tail += "\n" + _diagnostic_tail(stdout_path) + "\n" + stderr_tail
+            combined_tail += "\n" + _diagnostic_tail(stdout_path, parent_session_id=progress.session_id) + "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
     if not (exit_code == 0 and schema_err is None) and (diagnosis := provider_failure(combined_tail)):

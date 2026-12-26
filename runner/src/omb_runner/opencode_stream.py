@@ -4,7 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .envelope import SESSION_ID_KEYS, extract_session_id_from_obj, is_error_envelope
 from .utf8_safe import sanitize_utf8_value
+
+__all__ = [
+    "TAIL_BYTES", "INCOMPLETE_LOG", "extract_session_id_from_obj", "is_error_envelope",
+]
 
 TAIL_BYTES = 65536
 INCOMPLETE_LOG = "OpenCode log incomplete or over limit"
@@ -33,33 +38,6 @@ def finishes_response(event, message_id):
     part = event.get("part")
     finish = part if isinstance(part, dict) else event
     return finish.get("reason") == "stop" and response_message_id(event, finish) == message_id
-
-
-def is_error_envelope(obj) -> bool:
-    """Return True when a parsed JSON object explicitly signals an error.
-
-    Single shared fail-closed contract for every adapter parser: an outer
-    ``is_error: true`` / ``status: "error"`` envelope must never be unwrapped
-    for its payload keys.
-    """
-    return isinstance(obj, dict) and (obj.get("is_error") is True or obj.get("status") == "error")
-
-
-def extract_session_id_from_obj(obj) -> str | None:
-    """Sanitized session-id extraction (single owner for all adapters)."""
-    if not isinstance(obj, dict):
-        return None
-    for key in ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return sanitize_utf8_value(val.strip())
-    for nested_key in ("thread", "session", "conversation", "metadata"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            sid = extract_session_id_from_obj(nested)
-            if sid:
-                return sid
-    return None
 
 
 # Event kinds that start a new step/turn or otherwise invalidate any prior
@@ -131,6 +109,16 @@ def extract_single_json_object(text) -> dict | None:
         try:
             value, end = decoder.raw_decode(text, start)
         except (ValueError, RecursionError):
+            # Fail closed on malformed/truncated JSON-structured input
+            # (same guard as _last_response): a brace/bracket immediately
+            # followed by a quote or another structured opener -- or by
+            # nothing -- is a truncated object/array, not prose. Recovering
+            # a nested/stale object from it would unwrap error envelopes
+            # or resurrect a superseded verdict. Plain prose braces such
+            # as "{foo}" or "[note]" are still skipped.
+            rest = text[start + 1:].lstrip()
+            if not rest or rest[0] in ('"', "{", "["):
+                return None
             pos = start + 1
             continue
         if isinstance(value, list):
@@ -147,29 +135,52 @@ ENVELOPE_KEYS = ("structured_output", "structuredOutput", "text", "content", "me
 
 
 def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_session_id, try_decode, matches):
-    """Frame JSON/JSONL and track parent message parts."""
-    session_id = resume_session_id
+    """Frame JSON/JSONL and track parent message parts.
+
+    Shared framing for worker and verifier envelope parsing: foreign-session
+    events are ignored, sessionless diagnostics/resets still apply, blank
+    lines are framing, and non-blank non-JSON or truncated lines reset any
+    prior response. Completion itself is enforced by worker_output on
+    the original stream before text is retained for this parser.
+    """
+    def _sanitize_sid(value):
+        if isinstance(value, str) and value.strip():
+            return sanitize_utf8_value(value.strip())
+        return None
+    resume_sid = _sanitize_sid(resume_session_id)
+    session_id = resume_sid
     structured = None
     try:
         whole = json.loads(stdout_tail.strip())
     except (ValueError, RecursionError):
         whole = None
-    objs = [whole] if isinstance(whole, dict) else []
-    if not objs:
+    # Items preserve framing failures as None markers so trailing garbage
+    # or truncated lines reset prior state instead of being dropped.
+    items: list = []
+    if isinstance(whole, dict):
+        items = [whole]
+    elif isinstance(whole, list):
+        items = [None]
+    else:
         for raw_line in stdout_tail.splitlines():
             line = raw_line.strip()
-            if line.startswith("{"):
-                try:
-                    obj = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(obj, dict):
-                    objs.append(obj)
-    parent = resume_session_id or next(
-        (extract_session_id(obj) for obj in objs if obj.get("type") == "step_start"), None)
-    if parent and not (isinstance(whole, dict) and not extract_session_id(whole)
-                       and not whole.get("type") and "part" not in whole):
-        objs = [obj for obj in objs if extract_session_id(obj) == parent]
+            if not line:
+                continue
+            if not line.startswith("{"):
+                items.append(None)
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, RecursionError):
+                items.append(None)
+                continue
+            items.append(obj if isinstance(obj, dict) else None)
+    parent = resume_sid or next(
+        (extract_session_id(obj) for obj in items
+         if isinstance(obj, dict) and obj.get("type") == "step_start" and extract_session_id(obj)), None)
+    legacy_whole = (isinstance(whole, dict) and not extract_session_id(whole)
+                    and not whole.get("type") and "part" not in whole)
+    if parent and not legacy_whole:
         session_id = parent
     text_by_msg: dict[tuple, list[str]] = {}
     last_text_key = None
@@ -182,17 +193,39 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
         structured = None
         finished = False
 
-    for obj in objs:
+    for obj in items:
+        if obj is None:
+            _reset()
+            continue
+        sid = extract_session_id(obj)
+        if parent and sid and sid != parent:
+            continue
+        if sid:
+            session_id = sid
+            if not parent and obj.get("type") == "step_start":
+                parent = sid
         kind = obj.get("type")
         # Fail closed on an explicit error envelope before any unwrapping
-        # of payload keys (result/structured_output/...).
+        # of payload keys (result/structured_output/...). Sessionless
+        # diagnostics reach here (sid is None) and still reset.
         if is_error_envelope(obj) or kind in RESET_EVENT_TYPES:
             _reset()
+            continue
+        if kind == "background_wait":
             continue
         if kind == "step_finish":
             part0 = obj.get("part")
             finish = part0 if isinstance(part0, dict) else obj
-            if finish.get("reason") == "stop":
+            has_response = last_text_key is not None or structured is not None
+            if finish.get("reason") == "stop" and has_response:
+                # A matching stop certifies the current response. The
+                # message id must match the retained text when both are
+                # present; a textless/stale finish certifies nothing.
+                if last_text_key is not None:
+                    fmid = str(finish.get("messageID") or obj.get("messageID") or "_default")
+                    if fmid != last_text_key[0]:
+                        _reset()
+                        continue
                 finished = True
             else:
                 _reset()
@@ -206,9 +239,6 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
         if kind not in (None, "text"):
             _reset()
             continue
-        sid = extract_session_id(obj)
-        if sid:
-            session_id = sid
         if matches(obj) and not is_error_envelope(obj):
             structured = obj
             finished = False
@@ -219,13 +249,15 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             ptext = part.get("text")
             if isinstance(ptext, str):
                 payload_found = True
+                was_finished = finished
                 finished = False
                 mid = str(part.get("messageID") or obj.get("messageID") or "_default")
                 # Only fragments of the same part join; validate the
-                # last part instead of merging distinct parts.
+                # last part instead of merging distinct parts. Text after
+                # a stop finish starts a new response, never appends.
                 pid = part.get("id") if isinstance(part.get("id"), str) else None
                 key = (mid, pid)
-                if key not in text_by_msg:
+                if was_finished or key not in text_by_msg:
                     text_by_msg.clear()
                 structured = None
                 last_text_key = key
@@ -239,17 +271,16 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             if candidate and not is_error_envelope(candidate) and matches(candidate):
                 structured = candidate
                 payload_found = True
-        if kind == "text" and not payload_found:
-            # A malformed text event (missing/non-dict part or missing/
-            # non-string text, with no decodable payload) invalidates any
-            # prior response instead of leaving it current.
+        if kind in (None, "text") and not payload_found:
+            # A malformed text event, or a trailing non-matching typeless
+            # object, invalidates any prior response instead of leaving
+            # it current.
             _reset()
     if structured is None and last_text_key in text_by_msg:
         candidate = _last_response("".join(text_by_msg[last_text_key]))
         if candidate and matches(candidate):
             structured = candidate
     return session_id, structured
-
 
 def _last_response(text):
     """Read successive complete objects in order, including split text events."""
@@ -290,8 +321,13 @@ def _child_prefix(raw, parent):
             while text[pos].isspace():
                 pos += 1
             value, pos = decoder.raw_decode(text, pos)
-            if key in ("sessionID", "sessionId", "session_id"):
-                return isinstance(value, str) and bool(value.strip()) and value.strip() != parent
+            if key in SESSION_ID_KEYS:
+                if not isinstance(value, str) or not value.strip():
+                    return False
+                # Compare after the same sanitization applied to the
+                # parent id (lone surrogates fold to "?"), and share the
+                # full key set with extract_session_id_from_obj.
+                return sanitize_utf8_value(value.strip()) != sanitize_utf8_value(parent)
             while text[pos].isspace():
                 pos += 1
             if text[pos] != ",":
@@ -378,6 +414,16 @@ def worker_output(path, resume_id=None, *, failed=False):
                 incomplete |= not is_child
                 continue
             if event is None:
+                if raw.strip() and parent:
+                    # Trailing/non-JSON garbage after the parent stream
+                    # started invalidates any retained/finished response
+                    # (banner lines before a parent is established are
+                    # still framing and ignored above via parent check).
+                    retained.clear()
+                    size = 0
+                    finished = False
+                    text_since_failure = False
+                    current_mid = current_pid = None
                 continue
             sid = extract_session_id_from_obj(event)
             kind = event.get("type")
@@ -431,11 +477,24 @@ def worker_output(path, resume_id=None, *, failed=False):
             part = event.get("part")
             if kind == "step_finish":
                 finish = part if isinstance(part, dict) else event
-                finished = finishes_response(event, current_mid or response_message_id(event, finish))
-                if finished and failure and failure_retry_only and text_since_failure:
-                    # Only completed text can clear a retry.
-                    failure = None
+                # Only a stop finish matching retained text certifies it;
+                # a textless stop (no current message) certifies nothing.
+                finished = bool(current_mid) and finishes_response(event, current_mid)
+                if finished:
+                    if failure and failure_retry_only and text_since_failure:
+                        # Only completed text can clear a retry.
+                        failure = None
+                        text_since_failure = False
+                    # The step is closed: later text with the same
+                    # messageID starts a new response, not an append.
+                    current_mid = current_pid = None
+                else:
+                    # Non-stop/mismatched finish reopens the step and
+                    # discards text retained before it.
+                    retained.clear()
+                    size = 0
                     text_since_failure = False
+                    current_mid = current_pid = None
                 continue
             # Only parent text is a response. Reasoning can interleave
             # with it, but examples in non-response events must never
@@ -491,11 +550,16 @@ def worker_output(path, resume_id=None, *, failed=False):
     return parent, b"".join(retained).decode("utf-8", "replace"), failure
 
 
-def plain_diagnostics(text: str) -> str:
+def plain_diagnostics(text: str, parent_session_id=None) -> str:
     # Keep provider prefixes such as HTTP 429 followed by a JSON response
     # while excluding complete event records and their quoted child output.
     # Explicit error envelopes are the exception: their payload may carry
     # the quota/auth detail needed for classification, so keep those lines.
+    # When the parent session is established, an error envelope carrying a
+    # different session id is a child subagent's diagnostic and must not
+    # trigger parent quota/auth classification; sessionless envelopes are
+    # kept (they cannot be attributed to a child).
+    parent = sanitize_utf8_value(parent_session_id.strip()) if isinstance(parent_session_id, str) and parent_session_id.strip() else None
     kept = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -505,6 +569,9 @@ def plain_diagnostics(text: str) -> str:
             except (ValueError, RecursionError):
                 continue
             if is_error_envelope(obj):
+                sid = extract_session_id_from_obj(obj) if isinstance(obj, dict) else None
+                if parent and sid and sid != parent:
+                    continue
                 kept.append(line)
             continue
         kept.append(line)
@@ -521,10 +588,10 @@ def read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         return stream.read(max_bytes).decode("utf-8", errors="replace")
 
 
-def diagnostic_tail(path, tail_bytes: int = TAIL_BYTES) -> str:
+def diagnostic_tail(path, tail_bytes: int = TAIL_BYTES, parent_session_id=None) -> str:
     if not path.is_file():
         return ""
     data = read_tail(path, tail_bytes + 1)
     if path.stat().st_size > tail_bytes:
         data = data.partition("\n")[2]
-    return plain_diagnostics(data)
+    return plain_diagnostics(data, parent_session_id=parent_session_id)
