@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .assessment import assess, iso
+from .events import example
 from .inventory import inventory
 from .journal import Journal
 from .lifecycle import ACTIONS, PLANS, RATIONALES
@@ -23,6 +24,9 @@ def parser():
     listing.add_argument("--project")
     listing.add_argument("--category")
     listing.add_argument("--local", action="store_true", help="include saved local reminders")
+    preview = groups.add_parser("preview-event", allow_abbrev=False, help="synthetic example, never sent")
+    preview.add_argument("--reason", choices=REASONS, required=True)
+    preview.add_argument("--as-of", required=True)
     scan = groups.add_parser("inventory", allow_abbrev=False)
     scan.add_argument("--repo", type=Path, default=ROOT.parent)
     scan.add_argument("--profile", type=Path)
@@ -109,6 +113,8 @@ def _reconcile(args, registry):
 
 
 def execute(args, registry):
+    if args.command == "preview-event":
+        return example(registry, args.reason, args.as_of)
     if args.command == "inventory":
         return inventory(registry, args.repo, profile=_object(args.profile), project=args.project)
     if args.command == "list":
