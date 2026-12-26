@@ -13,6 +13,15 @@ import os
 import unittest
 from unittest import mock
 
+# Test modules import this helper before omb_runner.config. Never resolve the
+# sibling model-selector/readiness tools from an ambient developer/harness
+# checkout override: runner suites must exercise this repository's checkout.
+os.environ.pop("AGENT_MACHINERY_ROOT", None)
+os.environ.pop("OMB_MODEL_SELECTOR_ROOT", None)
+os.environ.pop("OMB_DEFAULT_CATALOG", None)
+os.environ.pop("OMB_DEFAULT_READINESS", None)
+os.environ.pop("OMB_DEFAULT_SELECTOR_STATE", None)
+
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
 

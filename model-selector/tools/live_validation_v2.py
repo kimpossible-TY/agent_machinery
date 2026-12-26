@@ -703,7 +703,7 @@ def load_and_verify_cases(
 
     try:
         cases_doc = json.loads(raw_cases_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         raise CasesValidationError(
             "cases_invalid_json",
             cases_sha256=cases_sha256,
@@ -837,7 +837,7 @@ def load_and_verify_cases(
 
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
             src_report["error"] = "source_invalid_json"
             all_sources_ok = False
             source_reports[ref] = src_report

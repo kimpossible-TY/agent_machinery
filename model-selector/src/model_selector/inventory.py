@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 from .catalog_schema import json_text
 
@@ -52,7 +53,7 @@ def collect():
                 record["source"] = "cli_models"
                 record["models"] = parse_models(executor, completed.stdout)
             record["status"] = "observed" if record["models"] else "empty"
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, subprocess.SubprocessError):
             record["status"] = "lookup_failed"
             # Never serialize raw subprocess stderr or local cache identity fields.
     return result
@@ -78,11 +79,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", help="Optional candidate catalog to check; never modified")
     args = parser.parse_args()
-    result = collect()
-    if args.catalog:
-        result["catalog_checks"] = check_catalog(json.loads(Path(args.catalog).read_text()), result)
+    try:
+        result = collect()
+        if args.catalog:
+            result["catalog_checks"] = check_catalog(json.loads(Path(args.catalog).read_text()), result)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        print(json.dumps({"status": "error", "reason_codes": ["invalid_inventory_input"]}))
+        return 1
     print(json_text(result, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

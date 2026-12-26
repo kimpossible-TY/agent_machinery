@@ -1197,6 +1197,384 @@ class SurrogateStdoutAndFetchOrderTests(unittest.TestCase):
             self.assertEqual(json.loads(text)["revision"], "revision-\ud800")
 
 
+class CircularSymlinkLoopSafetyTests(unittest.TestCase):
+    """PR #36: circular symlinks are rejected portably before writes/pricing."""
+
+    def setUp(self):
+        self.task, self.catalog, self.response = _examples()
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _subdir(self, name):
+        path = self.root / name
+        path.mkdir()
+        return path
+
+    def _write_json(self, path, value):
+        path.write_text(json.dumps(value, ensure_ascii=True))
+        path.chmod(0o600)
+        return path
+
+    def test_write_bytes_atomic_and_update_readiness_reject_circular_paths(self):
+        from model_selector.catalog_schema import write_bytes_atomic
+        loop_dir = self.root / "loopdir"
+        loop_dir.symlink_to("loopdir")
+        with self.assertRaises(core.InvalidInput):
+            write_bytes_atomic(loop_dir / "out.json", b"{}")
+        with self.assertRaises(core.InvalidInput):
+            update_readiness(loop_dir / "nested" / "readiness.json",
+                             event="quota_429", quota_group="g",
+                             blocked_until=10, now=1000)
+
+        sidecar_dir = self._subdir("sidecar")
+        out = sidecar_dir / "out.json"
+        (sidecar_dir / "out.json.lock").symlink_to("out.json.lock")
+        with self.assertRaises(core.InvalidInput):
+            write_bytes_atomic(out, b"{}")
+        self.assertFalse(out.exists())
+
+        lock_dir = self._subdir("lock")
+        rpath = lock_dir / "readiness.json"
+        (lock_dir / "readiness.json.lock").symlink_to("readiness.json.lock")
+        with self.assertRaises(core.InvalidInput):
+            update_readiness(rpath, event="quota_429", quota_group="g",
+                             blocked_until=10, now=1000)
+        self.assertFalse(rpath.exists())
+
+    def test_paths_conflict_and_resolved_output_reject_circular_families(self):
+        from model_selector.catalog_schema import paths_conflict
+        loop_dir = self.root / "loopdir"
+        loop_dir.symlink_to("loopdir")
+        with self.assertRaises(core.InvalidInput):
+            paths_conflict(loop_dir / "out.json", [])
+
+        mutual = self._subdir("mutual")
+        candidate = mutual / "out.json"
+        readiness = mutual / "readiness.json"
+        (mutual / "out.json.lock").symlink_to("readiness.json.lock")
+        (mutual / "readiness.json.lock").symlink_to("out.json.lock")
+        with self.assertRaises(core.InvalidInput):
+            cli._check_resolved_output(str(candidate), str(readiness))
+
+        lock_candidate = self._subdir("candidate_lock")
+        out = lock_candidate / "out.json"
+        (lock_candidate / "out.json.lock").symlink_to("out.json.lock")
+        with self.assertRaises(core.InvalidInput):
+            cli._check_resolved_output(str(out), str(lock_candidate / "input.json"))
+
+        wal_source = self._subdir("source_wal")
+        state = wal_source / "state.sqlite3"
+        (wal_source / "state.sqlite3-wal").symlink_to("state.sqlite3-wal")
+        with self.assertRaises(core.InvalidInput):
+            cli._check_resolved_output(str(wal_source / "out.json"), str(state))
+
+    def test_recommend_direct_api_rejects_circular_state_family_before_writes(self):
+        for name, suffix in (("state", ""), ("wal", "-wal"), ("shm", "-shm"),
+                             ("journal", "-journal"), ("lock", ".lock")):
+            directory = self._subdir(name)
+            state = directory / "state.sqlite3"
+            if suffix == "":
+                state.symlink_to("state.sqlite3")
+            else:
+                (directory / ("state.sqlite3" + suffix)).symlink_to("state.sqlite3" + suffix)
+            out = directory / "resolved.json"
+            with self.subTest(suffix=suffix):
+                with self.assertRaises(core.InvalidInput):
+                    cli.recommend(self.task, self.catalog, self.response, state,
+                                  now=1000, resolved_output=out)
+                self.assertFalse(out.exists())
+                with self.assertRaises(core.InvalidInput):
+                    cli.recommend(self.task, self.catalog, self.response, state, now=1000)
+
+        parent = self._subdir("parent")
+        loop_dir = parent / "loop"
+        loop_dir.symlink_to("loop")
+        state = loop_dir / "assignments.sqlite3"
+        out = parent / "resolved.json"
+        with self.assertRaises(core.InvalidInput):
+            cli.recommend(self.task, self.catalog, self.response, state,
+                          now=1000, resolved_output=out)
+        self.assertFalse(out.exists())
+
+    def test_recommend_cli_rejects_state_loops_and_key_conflict_before_pricing(self):
+        directory = self._subdir("cli")
+        task_path = self._write_json(directory / "task.json", self.task)
+        catalog_path = self._write_json(directory / "catalog.json", self.catalog)
+        decision_path = self._write_json(directory / "decision.json", self.response)
+        state = directory / "state.sqlite3"
+        (directory / "state.sqlite3-wal").symlink_to("state.sqlite3-wal")
+        out = directory / "resolved.json"
+        with patch.object(cli, "_resolve_pricing_overlay") as pricing:
+            rc, text = _run_strict_stdout(lambda: cli.main([
+                "recommend", "--task", str(task_path), "--catalog", str(catalog_path),
+                "--decision-file", str(decision_path), "--state", str(state),
+                "--resolved-output", str(out), "--now", "1000"]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+        pricing.assert_not_called()
+        self.assertFalse(out.exists())
+
+        key_dir = self._subdir("key")
+        key_path = key_dir / "gemini-api-key"
+        key_path.write_text("secret", encoding="utf-8")
+        key_path.chmod(0o600)
+        with patch.object(cli, "_resolve_pricing_overlay") as pricing:
+            rc, text = _run_strict_stdout(lambda: cli.main([
+                "recommend", "--task", str(task_path), "--catalog", str(catalog_path),
+                "--decision-file", str(decision_path),
+                "--state", str(key_dir / "state.sqlite3"),
+                "--key-file", str(key_path),
+                "--resolved-output", str(key_path), "--now", "1000"]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+        pricing.assert_not_called()
+        self.assertEqual(key_path.read_text(encoding="utf-8"), "secret")
+
+        target_dir = self._subdir("resolved_target")
+        target = target_dir / "real.sqlite3"
+        state = target_dir / "state.sqlite3"
+        state.symlink_to(target)
+        (target_dir / "real.sqlite3-wal").symlink_to("real.sqlite3-wal")
+        resolved = target_dir / "resolved.json"
+        with patch.object(cli, "_resolve_pricing_overlay") as pricing:
+            rc, text = _run_strict_stdout(lambda: cli.main([
+                "recommend", "--task", str(task_path), "--catalog", str(catalog_path),
+                "--decision-file", str(decision_path), "--state", str(state),
+                "--resolved-output", str(resolved), "--now", "1000"]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+        pricing.assert_not_called()
+        self.assertFalse(resolved.exists())
+
+    def test_review_queue_rejects_circular_state_parent_and_sidecar(self):
+        from model_selector.review_queue import review_queue
+        loop_dir = self.root / "loopdir"
+        loop_dir.symlink_to("loopdir")
+        state = loop_dir / "assignments.sqlite3"
+        with self.assertRaises(core.InvalidInput):
+            review_queue(state, limit=1)
+        rc, text = _run_strict_stdout(
+            lambda: cli.main(["review-queue", "--state", str(state)]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+
+        sidecar_dir = self._subdir("queue_sidecar")
+        state = sidecar_dir / "assignments.sqlite3"
+        (sidecar_dir / "assignments.sqlite3-wal").symlink_to("assignments.sqlite3-wal")
+        with self.assertRaises(core.InvalidInput):
+            review_queue(state, limit=1)
+        rc, text = _run_strict_stdout(
+            lambda: cli.main(["review-queue", "--state", str(state)]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+
+    def test_pricing_rejects_circular_cache_parent_and_sidecars_before_fetch(self):
+        from model_selector.opengateway.pricing import load_or_refresh_pricing
+        loop_dir = self.root / "loopdir"
+        loop_dir.symlink_to("loopdir")
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            with self.assertRaises(ValueError):
+                load_or_refresh_pricing(loop_dir / "sub" / "pricing.json",
+                                        force_refresh=True)
+            fetch.assert_not_called()
+            for suffix in ("-wal", "-shm", "-journal", ".lock"):
+                directory = self._subdir("sidecar_" + suffix.strip("-."))
+                cache = directory / "pricing.json"
+                (directory / ("pricing.json" + suffix)).symlink_to("pricing.json" + suffix)
+                with self.subTest(suffix=suffix):
+                    with self.assertRaises(ValueError):
+                        load_or_refresh_pricing(cache, force_refresh=True)
+                    fetch.assert_not_called()
+
+        catalog_path = self._write_json(self.root / "catalog.json", self.catalog)
+        cli_dir = self._subdir("sync_cli")
+        cli_loop = cli_dir / "loop"
+        cli_loop.symlink_to("loop")
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            rc, text = _run_strict_stdout(lambda: cli.main([
+                "sync-opengateway-pricing", "--catalog", str(catalog_path),
+                "--cache", str(cli_loop / "pricing.json")]))
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(text)["status"], "error")
+            fetch.assert_not_called()
+
+        cache = cli_dir / "pricing.json"
+        (cli_dir / "pricing.json-wal").symlink_to("pricing.json-wal")
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            rc, text = _run_strict_stdout(lambda: cli.main([
+                "sync-opengateway-pricing", "--catalog", str(catalog_path),
+                "--cache", str(cache)]))
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(text)["status"], "error")
+            fetch.assert_not_called()
+            self.assertFalse(cache.exists())
+
+    def test_pre_pricing_input_validation_is_uniform_across_cli_commands(self):
+        catalog_path = self._write_json(self.root / "catalog.json", self.catalog)
+        bad_catalog = self._write_json(self.root / "bad-catalog.json", {"profiles": "not-a-list"})
+        readiness_path = self._write_json(self.root / "readiness.json", {
+            "schema_version": 1, "updated_at": 1000, "profiles": {}, "quota_groups": {}})
+        bad_readiness = self._write_json(self.root / "bad-readiness.json", {"schema_version": 999})
+        task_path = self._write_json(self.root / "task.json", self.task)
+        bad_task = self._write_json(self.root / "bad-task.json", {"task_id": "t"})
+        decision_path = self._write_json(self.root / "decision.json", self.response)
+        output = self.root / "out.json"
+
+        cases = [
+            ["resolve-catalog", "--catalog", str(bad_catalog),
+             "--readiness", str(readiness_path), "--output", str(output), "--now", "1000"],
+            ["resolve-catalog", "--catalog", str(catalog_path),
+             "--readiness", str(bad_readiness), "--output", str(output), "--now", "1000"],
+            ["verifier-candidates", "--role", "code-reviewer", "--tier", "2",
+             "--catalog", str(bad_catalog), "--readiness", str(readiness_path), "--now", "1000"],
+            ["verifier-candidates", "--role", "code-reviewer", "--tier", "2",
+             "--catalog", str(catalog_path), "--readiness", str(bad_readiness), "--now", "1000"],
+            ["recommend", "--task", str(task_path), "--catalog", str(bad_catalog),
+             "--decision-file", str(decision_path), "--state", str(self.root / "s1.sqlite3"),
+             "--now", "1000"],
+            ["recommend", "--task", str(bad_task), "--catalog", str(catalog_path),
+             "--decision-file", str(decision_path), "--state", str(self.root / "s2.sqlite3"),
+             "--now", "1000"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv[0:3]),                     patch.object(cli, "_resolve_pricing_overlay") as pricing:
+                rc, text = _run_strict_stdout(lambda: cli.main(argv))
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(text)["status"], "error")
+                pricing.assert_not_called()
+        self.assertFalse(output.exists())
+
+
+class JsonBoundaryHardeningTests(unittest.TestCase):
+    """PR #36: deeply nested/huge JSON numbers fail closed everywhere."""
+
+    def setUp(self):
+        self.task, self.catalog, self.response = _examples()
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _deep_json(self, name):
+        path = self.root / name
+        depth = 12000
+        path.write_bytes((b'{"x":' * depth) + b"0" + (b"}" * depth))
+        path.chmod(0o600)
+        return path
+
+    def test_cli_and_readiness_reject_deep_json_with_structured_errors(self):
+        from model_selector.readiness_schema import load_readiness
+        deep = self._deep_json("deep.json")
+        with self.assertRaises(core.InvalidInput):
+            cli.load(deep)
+        with self.assertRaises(core.InvalidInput):
+            load_readiness(deep)
+        rc, text = _run_strict_stdout(
+            lambda: cli.main(["math-readiness", "--readiness", str(deep), "--now", "1000"]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+        catalog = self.root / "catalog.json"
+        catalog.write_text(json.dumps(self.catalog), encoding="utf-8")
+        readiness = self.root / "readiness.json"
+        readiness.write_text(json.dumps({
+            "schema_version": 1, "updated_at": 1000,
+            "profiles": {}, "quota_groups": {}}), encoding="utf-8")
+        readiness.chmod(0o600)
+        rc, text = _run_strict_stdout(lambda: cli.main([
+            "resolve-catalog", "--catalog", str(deep),
+            "--readiness", str(readiness), "--now", "1000"]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+
+    def test_pricing_cache_fetch_and_numeric_parse_fail_safe_on_deep_or_huge_json(self):
+        import urllib.error
+        from model_selector.opengateway.pricing import (
+            load_or_refresh_pricing, load_pricing_cache, parse_models_api_payload,
+        )
+        deep = self._deep_json("deep-pricing.json")
+        self.assertIsNone(load_pricing_cache(deep))
+        with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing",
+                   side_effect=urllib.error.URLError("offline")):
+            self.assertIsNone(load_or_refresh_pricing(deep, force_refresh=True))
+
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _size):
+                return deep.read_bytes()
+
+        missing = self.root / "missing.json"
+        with patch("model_selector.opengateway.pricing.urllib.request.urlopen",
+                   return_value=_Response()):
+            self.assertIsNone(load_or_refresh_pricing(missing, force_refresh=True))
+
+        payload = {"data": [
+            {"id": "huge-prompt", "status": "active",
+             "pricing": {"prompt": 10 ** 310, "completion": "0.000001"}},
+            {"id": "huge-discount", "status": "active",
+             "pricing": {"prompt": "0.000001", "completion": "0.000002",
+                         "discount_percent": 10 ** 310}},
+        ]}
+        parsed = parse_models_api_payload(payload, fetched_at=1)
+        self.assertNotIn("huge-prompt", parsed["models"])
+        self.assertIn("huge-discount", parsed["models"])
+        self.assertNotIn("discount_percent", parsed["models"]["huge-discount"])
+
+    def test_decision_and_revmux_cli_boundaries_return_structured_errors(self):
+        from model_selector import decision, revmux, revmux_selector
+        deep = self._deep_json("deep.json")
+
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, _size):
+                return deep.read_bytes()
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Response()
+
+        with patch("model_selector.decision.urllib.request.build_opener",
+                   return_value=_Opener()):
+            with self.assertRaises(ValueError):
+                decision.send_request({"input": "x", "questions": {}}, "k", timeout=1)
+
+        fixtures = EXAMPLES / "revmux"
+        argv = ["revmux", "--review", str(deep),
+                "--catalog", str(fixtures / "catalog.fixture.json"),
+                "--inventory", str(EXAMPLES.parent / "docs/model-inventory.json"),
+                "--decisions-file", str(fixtures / "decisions.fixture.json"),
+                "--body-file", str(fixtures / "profile-body.md")]
+        with patch.object(sys, "argv", argv):
+            rc, text = _run_strict_stdout(revmux.main)
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["reason_codes"], ["invalid_revmux_input"])
+
+        argv = ["--decision-source", "selector", "--review", str(deep),
+                "--catalog", str(fixtures / "catalog.fixture.json"),
+                "--inventory", str(EXAMPLES.parent / "docs/model-inventory.json"),
+                "--readiness", str(self._deep_json("deep-readiness.json")),
+                "--body-file", str(fixtures / "profile-body.md")]
+        rc, text = _run_strict_stdout(lambda: revmux_selector.main(argv))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["reason_codes"], ["invalid_selector_review_input"])
+
+        from model_selector import inventory
+        with patch.object(inventory, "collect", return_value={"executors": {}}), \
+                patch.object(sys, "argv", ["inventory.py", "--catalog", str(deep)]):
+            rc, text = _run_strict_stdout(inventory.main)
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(text)["status"], "error")
+
+
 class HygieneTests(unittest.TestCase):
     def test_core_does_not_import_unused_verifier_steps(self):
         self.assertFalse(hasattr(core, "VERIFIER_STEPS"))

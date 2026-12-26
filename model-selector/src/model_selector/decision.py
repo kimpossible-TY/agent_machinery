@@ -49,7 +49,10 @@ def send_request(payload, key, timeout):
             raw = response.read(1_000_001)
             if len(raw) > 1_000_000:
                 raise ValueError("decision response exceeds size limit")
-            return json.loads(raw)
+            try:
+                return json.loads(raw)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                raise ValueError("decision_invalid_response") from exc
     except urllib.error.HTTPError as e:
         # Never print upstream bodies, which could echo inputs or credentials.
         code = e.code

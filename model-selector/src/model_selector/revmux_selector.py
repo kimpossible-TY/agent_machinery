@@ -168,7 +168,7 @@ def build_selector_review(review, catalog, inventory, readiness, body, *, live=F
             if isinstance(response.get("usage"), dict):
                 routing["decision_usage"] = {k: v for k, v in response["usage"].items()
                     if k in ("total_input_tokens", "total_output_tokens", "total_tokens") and type(v) is int and v >= 0}
-        except (ValueError, OSError, TypeError, KeyError) as error:
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError) as error:
             routing = error_result(task, error)
         if clock() >= deadline:
             routing = stopped(task, "timeout", "selector_deadline_exceeded")
@@ -205,7 +205,7 @@ def main(argv=None, *, provider=None, key_loader=None):
         result = build_selector_review(read(args.review), read(args.catalog), read(args.inventory),
             read(args.readiness), Path(args.body_file).read_bytes().decode("utf-8"), live=args.live,
             timeout_seconds=args.timeout_seconds, provider=provider, key_loader=key_loader)
-    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError):
+    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
         print(json.dumps({"status": "error", "reason_codes": ["invalid_selector_review_input"],
                           "execution_candidate": False, "execution_authorized": False, "dispatch_authorized": False}))
         return 1

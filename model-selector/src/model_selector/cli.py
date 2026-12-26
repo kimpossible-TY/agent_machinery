@@ -8,7 +8,12 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, json_digest, json_text, math_retry_pool, paths_conflict, validate_catalog
+from .catalog_schema import (
+    ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier,
+    json_digest, json_text, math_retry_pool, paths_conflict,
+    reject_symlink_loops_in_family, reject_symlink_path, safe_resolve_path,
+    validate_catalog,
+)
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -127,7 +132,10 @@ def _usable_prices(snapshot, clock, tracked):
 
 
 def load(path):
-    value = json.loads(Path(path).read_text())
+    try:
+        value = json.loads(Path(path).read_text())
+    except (ValueError, OverflowError, RecursionError) as exc:
+        raise InvalidInput("invalid_json_input") from exc
     if not isinstance(value, dict):
         raise InvalidInput("input must be a JSON object")
     return value
@@ -286,27 +294,43 @@ def _available_assignment(result, task, catalog, raw_catalog, readiness, now, di
 def _check_resolved_output(output, *inputs):
     if not output:
         return
+    output_path = Path(output)
     # Reject symlink outputs here, before any pricing fetch or write, so
     # callers never spend an external lookup on an unwritable target.
-    if Path(output).is_symlink():
-        raise InvalidInput("resolved_output_symlink_rejected")
-    if paths_conflict(Path(output), [Path(source) for source in inputs if source]):
+    reject_symlink_path(output_path, "resolved_output_symlink_rejected")
+    if paths_conflict(output_path, [Path(source) for source in inputs if source]):
         raise InvalidInput("resolved_output_conflicts_with_input")
 
 
-def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None):
+def _validate_state_and_output(state, resolved_output, key_file, conflict_inputs=()):
+    """Single owner for state/output path safety used by CLI and direct API.
+
+    Rejects circular symlinks on state, its resolved target, sidecars and
+    lock, and validates resolved-output conflicts before pricing/reads/writes.
+    """
+    state = Path(state)
+    reject_symlink_loops_in_family(state)
+    resolved_state = safe_resolve_path(state)
+    reject_symlink_loops_in_family(resolved_state)
+    sources = [state, resolved_state, Path(key_file) if key_file else
+               Path.home() / ".config/model-selector/gemini-api-key"]
+    for source in conflict_inputs:
+        if source:
+            sources.append(Path(source))
+    if resolved_output:
+        _check_resolved_output(resolved_output, *sources)
+    return resolved_state
+
+
+def recommend(task, catalog, response, state, live=False, key_file=None, *, readiness=None, now=None, pricing=None, resolved_output=None, conflict_inputs=()):
     now = _sample_now(now)
+    state = Path(state)
+    _validate_state_and_output(state, resolved_output, key_file, conflict_inputs)
     raw_catalog = catalog
     if readiness is not None or pricing is not None:
         catalog = resolve_catalog(catalog, readiness, now=now, pricing=pricing)
     validate(task, catalog)
     if resolved_output:
-        db = state.resolve()
-        # Pass state as well as its resolution: a symlinked state makes
-        # SQLite create -wal/-shm/-journal sidecars beside the symlink
-        # path too, so both families must conflict with the output.
-        _check_resolved_output(resolved_output, db, state,
-                               key_file or Path.home() / ".config/model-selector/gemini-api-key")
         write_json_atomic(Path(resolved_output), catalog)
     # A task_id derived from a non-UTF-8 file name cannot be bound in
     # SQLite; escape it once (same scheme for every caller) so the
@@ -353,7 +377,10 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         if old:
             if old[0] != digest:
                 raise InvalidInput("task_id already assigned with different input; use a revised task_id")
-            result = json.loads(old[1])
+            try:
+                result = json.loads(old[1])
+            except (ValueError, OverflowError, RecursionError) as exc:
+                raise InvalidInput("stored_assignment_invalid") from exc
             if not valid_assignment(task["task_id"], digest, result):
                 return {"task_id": task["task_id"], "status": "needs_review",
                         "reason_codes": ["stored_assignment_metadata_mismatch"], "execution_authorized": False}
@@ -578,9 +605,10 @@ def main(argv=None):
         if args.command == "verifier-candidates":
             now = _sample_now(args.now)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, now)
+            validate_catalog(raw_cat)
             readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             readiness = _with_cooldowns(readiness, args.cooling_group, now)
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, False, now)
             catalog = resolve_catalog(raw_cat, readiness, now=now, pricing=pricing)
             intent = task_intent({"goal": sys.stdin.read()}, catalog) if args.goal_stdin else args.routing_intent
 
@@ -660,21 +688,27 @@ def main(argv=None):
         if args.command == "recommend":
             now = _sample_now(args.now)
             price_path = _pricing_cache_path(args.pricing_cache, args.readiness)
-            _check_resolved_output(args.resolved_output, args.task, args.catalog, args.decision_file,
-                                   args.readiness, price_path, args.state)
+            conflict_inputs = (args.task, args.catalog, args.decision_file, args.readiness, price_path)
+            _validate_state_and_output(Path(args.state), args.resolved_output, args.key_file, conflict_inputs)
             raw_cat = load(args.catalog)
+            validate_catalog(raw_cat)
             readiness_data = load_readiness(Path(args.readiness)) if args.readiness else None
+            readiness = _with_cooldowns(readiness_data, args.cooling_group, now)
+            task_data = load(args.task)
+            decision_data = load(args.decision_file) if args.decision_file else None
+            validate(task_data, raw_cat)
             pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, now)
             result = recommend(
-                load(args.task),
+                task_data,
                 raw_cat,
-                load(args.decision_file) if args.decision_file else None,
+                decision_data,
                 Path(args.state),
                 args.live,
                 args.key_file,
-                readiness=_with_cooldowns(readiness_data, args.cooling_group, now),
+                readiness=readiness,
                 now=now,
                 pricing=pricing, resolved_output=args.resolved_output,
+                conflict_inputs=conflict_inputs,
             )
             print(json_text(result, indent=2))
             return 0 if result["status"] == "assigned" else 2
@@ -684,8 +718,9 @@ def main(argv=None):
             _check_resolved_output(args.output, args.catalog, args.readiness, price_path, args.planning_output)
             _check_resolved_output(args.planning_output, args.catalog, args.readiness, price_path)
             raw_cat = load(args.catalog)
-            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, clock)
+            validate_catalog(raw_cat)
             readiness = load_readiness(Path(args.readiness))
+            pricing = _resolve_pricing_overlay(raw_cat, args.readiness, args.pricing_cache, args.no_opengateway_pricing, clock)
             resolved = resolve_catalog(raw_cat, readiness, now=clock, pricing=pricing)
             if args.planning_output or args.include_cooldowns:
                 timers = _deadlines(readiness, resolved["profiles"], clock)
@@ -754,7 +789,7 @@ def main(argv=None):
                 "stale": updated.get("stale", False),
             }, indent=2))
             return 0
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error, OverflowError, RecursionError) as exc:
         # Avoid echoing JSON inputs, paths, or upstream responses into bot transcripts.
         busy = args.command == "update-readiness" and isinstance(exc, TimeoutError) and str(exc) == "readiness_lock_timeout"
         reason = "readiness_lock_timeout" if busy else "invalid_input_state_or_provider_failure"

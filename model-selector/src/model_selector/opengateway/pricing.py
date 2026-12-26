@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.request
 
+from ..catalog_schema import reject_symlink_loops_in_family, reject_symlink_path
+
 OPENGATEWAY_MODELS_URL = "https://apis.opengateway.ai/v1/models"
 OPENGATEWAY_QUOTA_GROUP = "opengateway"
 OPENGATEWAY_MODEL_PREFIX = "opengateway/"
@@ -64,7 +66,7 @@ def _parse_per_1m(raw) -> float | None:
         return None
     try:
         val = float(raw) * 1_000_000.0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val < 0.0:
         return None
@@ -131,7 +133,7 @@ def parse_models_api_payload(
                 dval = float(disc)
                 if math.isfinite(dval):
                     entry["discount_percent"] = dval
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         until_epoch = _parse_iso_epoch(pricing.get("until"))
         if until_epoch is not None:
@@ -186,7 +188,7 @@ def load_pricing_cache(path: Path) -> dict | None:
         return None
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) and parsed.get("schema_version") == 1 else None
 
@@ -202,7 +204,10 @@ def fetch_opengateway_pricing(
     req = urllib.request.Request(url, headers={"User-Agent": "model-selector/1.0"})
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         raw = resp.read(MAX_CACHE_BYTES * 4)
-    payload = json.loads(raw.decode("utf-8"))
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError("invalid_opengateway_models_payload") from exc
     return parse_models_api_payload(payload, fetched_at=current_now, ttl_sec=ttl_sec, source_url=url)
 
 
@@ -224,14 +229,15 @@ def load_or_refresh_pricing(
     if now is not None and (type(now) is not int or now < 0):
         raise ValueError("invalid_now")
     current_now = int(time.time()) if now is None else now
+    cache_path = Path(cache_path)
+    # Refuse symlink targets and circular symlink parents/sidecars before
+    # even reading the cache or any external fetch/write.
+    reject_symlink_path(cache_path, "pricing_cache_symlink_rejected")
+    reject_symlink_loops_in_family(cache_path)
     tracked = collect_tracked_model_ids(catalog) if isinstance(catalog, dict) else None
     cached = load_pricing_cache(cache_path)
     if not force_refresh and is_cache_fresh(cached, current_now, tracked):
         return cached
-    if Path(cache_path).is_symlink():
-        # Refuse before any external fetch: write_atomic would reject
-        # this target only after the lookup already happened.
-        raise ValueError("pricing_cache_symlink_rejected")
     try:
         fresh = fetch_opengateway_pricing(now=current_now, ttl_sec=ttl_sec, url=url, timeout_sec=timeout_sec)
         if write_atomic is not None:
@@ -240,5 +246,5 @@ def load_or_refresh_pricing(
             except OSError:
                 pass
         return fresh
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, OverflowError, RecursionError):
         return cached

@@ -220,7 +220,7 @@ def main():
         result = build_review(read(args.review), read(args.catalog), read(args.inventory),
                               read(args.decisions_file), Path(args.body_file).read_bytes().decode("utf-8"),
                               args.timeout_seconds)
-    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError):
+    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
         print(json.dumps({"status": "error", "reason_codes": ["invalid_revmux_input"],
                           "simulation": True, "execution_authorized": False, "dispatch_authorized": False}))
         return 1

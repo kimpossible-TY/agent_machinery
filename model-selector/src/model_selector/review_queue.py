@@ -5,9 +5,12 @@ import heapq
 import json
 import math
 import sqlite3
+from pathlib import Path
 
 from . import core, routing
-from .catalog_schema import ESCAPED_STORAGE_PREFIX
+from .catalog_schema import (
+    ESCAPED_STORAGE_PREFIX, reject_symlink_loops_in_family, safe_resolve_path,
+)
 
 
 def checksum(digest, result):
@@ -95,7 +98,11 @@ def review_queue(path, *, limit, fixtures=False, order="lower_mass"):
         score = -item["lower_mass"] if order == "lower_mass" else item["down_kl"]
         return score, item["task_id"]
 
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    state_path = Path(path)
+    reject_symlink_loops_in_family(state_path)
+    resolved_state = safe_resolve_path(state_path)
+    reject_symlink_loops_in_family(resolved_state)
+    with closing(sqlite3.connect(resolved_state.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         items = heapq.nsmallest(limit, rows(db), key=key)

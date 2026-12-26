@@ -9,7 +9,10 @@ import os
 from pathlib import Path
 import stat
 
-from .catalog_schema import InvalidInput, canonical_json_bytes, is_valid_identifier, write_json_atomic
+from .catalog_schema import (
+    InvalidInput, canonical_json_bytes, is_valid_identifier,
+    reject_symlink_loops_in_family, reject_symlink_path, write_json_atomic,
+)
 
 MAX_READINESS_BYTES = 1_048_576
 VALID_AVAILABILITY = ("available", "unavailable", "unknown")
@@ -39,7 +42,7 @@ def _parse_json_strict(raw: bytes) -> dict:
             object_pairs_hook=_unique_object,
             parse_constant=_bad_constant,
         )
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
         raise InvalidInput("invalid_readiness_json") from exc
     if not isinstance(data, dict):
         raise InvalidInput("readiness_must_be_object")
@@ -223,15 +226,15 @@ def update_readiness(
     source_run_id: str | None = None,
     reason: str | None = None,
 ) -> dict:
-    if path.is_symlink():
-        raise InvalidInput("readiness_symlink_rejected")
+    path = Path(path)
+    reject_symlink_path(path, "readiness_symlink_rejected")
+    reject_symlink_loops_in_family(path)
+    lock_path = path.parent / f"{path.name}.lock"
+    reject_symlink_path(lock_path, "readiness_lock_symlink_rejected")
     current_now = int(time.time()) if now is None else now
     _require_nonneg_int(current_now, "now")
 
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = path.parent / f"{path.name}.lock"
-    if lock_path.is_symlink():
-        raise InvalidInput("readiness_lock_symlink_rejected")
 
     applied = True
     stale = False
@@ -247,8 +250,7 @@ def update_readiness(
                 if time.monotonic() >= deadline:
                     raise TimeoutError("readiness_lock_timeout") from exc
                 time.sleep(0.05)
-        if path.is_symlink():
-            raise InvalidInput("readiness_symlink_rejected")
+        reject_symlink_path(path, "readiness_symlink_rejected")
         if path.exists():
             data = load_readiness(path)
         else:

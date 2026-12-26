@@ -1,8 +1,10 @@
 """Catalog validation and shared helpers for model-selector."""
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 
@@ -183,9 +185,50 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     write_bytes_atomic(path, (json_text(payload, indent=2) + "\n").encode("utf-8"))
 
 
+def _reject_symlink_loop(path: Path) -> None:
+    """Reject circular symlinks in *path* or any ancestor.
+
+    os.stat (unlike pathlib.Path.exists/is_symlink, which swallow ELOOP
+    as "missing") surfaces circular symlink chains portably across
+    Python 3.11-3.15.
+    """
+    try:
+        os.stat(path)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InvalidInput("symlink_loop_rejected") from None
+
+
+def reject_symlink_path(path: Path, reason: str = "refusing_symlink_target") -> None:
+    """Reject a symlink target or a circular symlink in its path/ancestors."""
+    path = Path(path)
+    _reject_symlink_loop(path)
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InvalidInput("symlink_loop_rejected") from None
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return
+        raise
+    if stat.S_ISLNK(info.st_mode):
+        raise InvalidInput(reason)
+
+
+def safe_resolve_path(path: Path) -> Path:
+    """Resolve a path without crashing on or silently accepting symlink loops."""
+    path = Path(path)
+    _reject_symlink_loop(path)
+    try:
+        return Path(os.path.realpath(path))
+    except (OSError, RuntimeError):
+        raise InvalidInput("symlink_loop_rejected") from None
+
+
 def write_bytes_atomic(path: Path, encoded: bytes) -> None:
-    if path.is_symlink():
-        raise InvalidInput("refusing_symlink_target")
+    path = Path(path)
+    reject_symlink_path(path, "refusing_symlink_target")
+    reject_symlink_loops_in_family(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
@@ -217,15 +260,38 @@ def protected_path_family(path):
     return [*sqlite_family(path), Path(str(Path(path)) + ".lock")]
 
 
+def reject_symlink_loops_in_family(path: Path) -> None:
+    """Reject circular symlinks on a path, its SQLite sidecars, or its lock."""
+    for member in protected_path_family(path):
+        _reject_symlink_loop(member)
+
+
+def _samefile(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def paths_conflict(candidate, sources) -> bool:
-    """True when candidate, its sidecars, or its lock alias any source family."""
-    candidates = protected_path_family(candidate)
+    """True when candidate, its sidecars, or its lock alias any source family.
+
+    Circular symlinks anywhere in the candidate/source families are rejected
+    before any resolution so callers fail closed on every Python version.
+    """
+    candidate = Path(candidate)
+    reject_symlink_loops_in_family(candidate)
+    candidates = [(item, safe_resolve_path(item))
+                  for item in protected_path_family(candidate)]
     for source in sources:
-        for member in protected_path_family(source):
-            if any(item.resolve() == member.resolve() for item in candidates):
-                return True
-            for item in candidates:
-                if item.exists() and member.exists() and item.samefile(member):
+        if source is None or (isinstance(source, str) and not source):
+            continue
+        source_path = Path(source)
+        reject_symlink_loops_in_family(source_path)
+        for member in protected_path_family(source_path):
+            member_resolved = safe_resolve_path(member)
+            for item, item_resolved in candidates:
+                if item_resolved == member_resolved or _samefile(item, member):
                     return True
     return False
 
