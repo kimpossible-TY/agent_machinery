@@ -3,6 +3,8 @@
 import hashlib
 import json
 
+from .utf8_safe import utf8_bytes
+
 BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
 BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
 VERIFIER_SCOPE_ACCEPTANCE = (
@@ -36,6 +38,16 @@ def verifier_task(ctx):
     return {**task, "goal": goal, "acceptance": acceptance}
 
 
+def verifier_scope_required(ctx):
+    """Whether merge task projection actually changes the prompt shown to verifiers."""
+    if not ctx.get("merge_candidate"):
+        return False
+    original = ctx.get("task_snapshot")
+    if not isinstance(original, dict):
+        return False
+    return verifier_task(ctx) != original
+
+
 def verifier_scope_id(ctx):
     """Fingerprint of the goal/acceptance actually shown to a verifier."""
     task = verifier_task(ctx)
@@ -43,7 +55,24 @@ def verifier_scope_id(ctx):
         {"goal": task.get("goal"), "acceptance": task.get("acceptance")},
         ensure_ascii=False, sort_keys=True,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(utf8_bytes(payload)).hexdigest()
+
+
+def stamp_verifier_result(ctx, result):
+    """Bind a stored verification result to the verifier prompt scope that produced it."""
+    if not verifier_scope_required(ctx) or not isinstance(result, dict):
+        return result
+    scope = verifier_scope_id(ctx)
+    if result.get("verifier_scope") == scope:
+        return result
+    return {**result, "verifier_scope": scope}
+
+
+def verification_result_current(ctx, result):
+    """Whether a stored role result was produced under the current verifier scope."""
+    if not verifier_scope_required(ctx):
+        return True
+    return isinstance(result, dict) and result.get("verifier_scope") == verifier_scope_id(ctx)
 
 
 def finder_results_current(ctx, sub):
@@ -56,10 +85,7 @@ def finder_results_current(ctx, sub):
     (which asked the verifier to confirm its own gate/status/merge), so it
     must be re-run rather than trusted or silently edited.
     """
-    if not ctx.get("merge_candidate"):
-        return True
-    original = ctx["task_snapshot"]
-    if verifier_task(ctx) == original:
+    if not verifier_scope_required(ctx):
         return True
     return (sub or {}).get("verifier_scope") == verifier_scope_id(ctx)
 

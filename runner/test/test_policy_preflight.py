@@ -76,6 +76,20 @@ class VerifierTaskTests(unittest.TestCase):
         # No merge candidate: no projection at all.
         self.assertTrue(finder_results_current({"task_snapshot": task}, {}))
 
+    def test_scope_fingerprint_encodes_lone_surrogates_like_shared_utf8_helper(self):
+        task = {
+            "task_id": BRANCH_REVIEW_TASK_ID,
+            "title": "Branch-wide verification",
+            "goal": "verify branch \ud800",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE],
+        }
+        ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
+        safe = {"task_snapshot": {**task, "goal": "verify branch ?"},
+                "merge_candidate": {"candidate_sha": "a" * 40}}
+        scope = verifier_scope_id(ctx)
+        self.assertRegex(scope, r"^[a-f0-9]{64}$")
+        self.assertEqual(scope, verifier_scope_id(safe))
+
 
 class PolicyPreflightTests(unittest.TestCase):
     def setUp(self):

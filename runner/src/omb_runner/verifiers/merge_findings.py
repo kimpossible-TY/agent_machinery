@@ -336,8 +336,9 @@ def collect_merge_finder_defects(
     *,
     expected_sha: str | None,
     changed_files: list[str] | None,
+    include_verdict: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Return deduplicated (findings, unverified_items) for completed Finder SHA/evidence defects in merge mode."""
+    """Return Finder SHA/evidence defects and optionally unsuccessful verdicts."""
     findings: list[str] = []
     unverified: list[str] = []
     target_paths = {p for p in (changed_files or []) if isinstance(p, str) and p}
@@ -367,7 +368,7 @@ def collect_merge_finder_defects(
                     u_item = f"{role}: missing grounded evidence for {path}"
                     if u_item not in unverified:
                         unverified.append(u_item)
-        if result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
+        if include_verdict and result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
             msg = f"{role}: incomplete or unsuccessful review"
             entry = f"BLOCKER: {msg}"
             if entry not in findings:

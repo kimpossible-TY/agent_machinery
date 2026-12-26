@@ -285,7 +285,6 @@ class MergePolicyGateTest(unittest.TestCase):
         publication/merge in unverified_items; on resume it must be rerun
         under the scoped prompt, not reused (which merge_findings rejects
         even when a fresh Synth passes) nor silently edited."""
-        from types import SimpleNamespace
         BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
         BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = "All configured verifiers and repository invariants pass cleanly."
 
@@ -351,6 +350,109 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "pass", result)
         self.assertEqual(result["unverified_items"], [])
         self.assertTrue(ctx["verifier_substeps"]["code-reviewer"].get("verifier_scope"))
+
+    def resume_merge_checkpoint(self, seed_context, *, state="VERIFYING"):
+        """Seed a legacy checkpoint after real merge preflight has passed."""
+        original = state_machine.HANDLERS["VERIFYING"]
+        seeded = False
+
+        def verifying(conn, config, run, now_fn):
+            nonlocal seeded
+            ctx = run["context"]
+            if not seeded and ctx.get("verification_preflight"):
+                seeded = True
+                seed_context(ctx)
+                return store.commit_step(
+                    conn, run["run_id"], next_state=state, reason="legacy_checkpoint",
+                    context=ctx, now=int(now_fn()),
+                )
+            return original(conn, config, run, now_fn)
+
+        return patch.dict(state_machine.HANDLERS, VERIFYING=verifying)
+
+    def legacy_review(self, candidate, **overrides):
+        return {
+            "role": "code-reviewer",
+            "verdict": "unverified",
+            "checked_sha": candidate,
+            "findings": [],
+            "evidence": [f"{path}: checked callers directly"
+                         for path in collect_changed_paths(self.repo, self.base_sha, candidate, merge=True)],
+            "unverified_items": ["omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함"],
+            "next_action": None,
+            **overrides,
+        }
+
+    def test_stale_scope_finder_blocking_defect_preserved_on_selector_failure(self):
+        cand = self.commit("src/stale_preserve.py", "x = 1\n")
+        finding = "SHOULD_FIX [audit]: stale finder real defect on stale_preserve.py:1"
+
+        def seed(ctx):
+            ctx["verification_specs"][0]["selection"] = {"required_tools": ["repository", "shell"]}
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {"finder1": self.legacy_review(cand, findings=[finding])}},
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            state_machine.integrations, "verifier_candidates", return_value=(1, None, "selector_down"),
+        ), patch.object(verifiers, "run_cli", side_effect=AssertionError("selector failed")):
+            code, result = self.merge_review(cand)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        entry = result["verification_results"]["code-reviewer"]
+        self.assertIn(finding, entry["findings"])
+        self.assertIn("verifier_selector_failed", entry["unverified_items"])
+        self.assertNotIn("상태 게시", str(entry["unverified_items"]))
+        report = (self.state / "runs" / result["run_id"] / "reports" / "code-review-deep.md").read_text()
+        self.assertIn(finding, report)
+        self.assertNotIn("상태 게시", report)
+
+    def test_resumed_stale_scope_verification_result_is_reviewed_again(self):
+        for state in ("VERIFYING", "GATING"):
+            with self.subTest(state=state):
+                cand = self.commit("src/rerun_scope.py", f"state = {state!r}\n")
+
+                def seed(ctx):
+                    ctx["verification_results"] = {"code-reviewer": self.legacy_review(cand)}
+
+                with self.resume_merge_checkpoint(seed, state=state):
+                    code, result = self.run_deep_review(cand)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result["state"], "DONE")
+                self.assertEqual(result["verification_results"]["code-reviewer"]["unverified_items"], [])
+
+    def test_stale_scope_diff_failure_retries_only_when_no_real_defects_were_found(self):
+        finding = "SHOULD_FIX [audit]: candidate defect in diff_retry_scope.py:1"
+        for findings in ([], [finding]):
+            with self.subTest(findings=findings):
+                cand = self.commit("src/diff_retry_scope.py", f"has_defect = {bool(findings)!r}\n")
+
+                def seed(ctx):
+                    ctx["verifier_substeps"] = {
+                        "code-reviewer": {"finders": {"finder1": self.legacy_review(cand, findings=findings)}},
+                    }
+
+                self.test_marker.unlink(missing_ok=True)
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(cand)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                entry = first["verification_results"]["code-reviewer"]
+                self.assertEqual(entry["findings"], ["merge_review_diff_incomplete", *findings])
+                self.assertEqual(entry["unverified_items"], ["merge_review_diff_incomplete"])
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    saved = store.load_run(conn, first["run_id"])
+                self.assertEqual(saved["context"]["verifier_substeps"]["code-reviewer"]["finders"], {})
+                if findings:
+                    code, second = self.merge_review(cand)
+                    self.assertEqual(code, 1, second)
+                    self.assertEqual(second["run_id"], first["run_id"])
+                else:
+                    code, second = self.run_deep_review(cand)
+                    self.assertEqual(code, 0, second)
+                    self.assertNotEqual(second["run_id"], first["run_id"])
 
     def test_standard_and_isolated_verifier_prompts_use_scoped_merge_task(self):
         from types import SimpleNamespace
