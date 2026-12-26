@@ -1,5 +1,7 @@
 """Provider failure policy, vendored identically for standalone Runner and Math Runner."""
 from datetime import datetime
+from fractions import Fraction
+import math
 import re
 import time
 
@@ -15,11 +17,15 @@ TRANSIENT_ERR_RE = re.compile(
     r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b.*(?:bad gateway|service unavailable|gateway timeout))",
     re.IGNORECASE,
 )
+# Bound provider-supplied numbers before conversion. A unit must match in
+# full so "ms" cannot turn a short retry into a wait measured in minutes.
 RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
+    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*"
+    r"([0-9]{1,13}(?:\.[0-9]{1,9})?)(?!\d|\.\d)"
+    r"(?:[ \t]*(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))?\b",
     re.IGNORECASE,
 )
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})", re.IGNORECASE)
+RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})(?!\d)", re.IGNORECASE)
 RESET_DATE_RE = re.compile(
     r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
     re.IGNORECASE,
@@ -49,13 +55,15 @@ def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
                 continue
     dur_match = RETRY_DURATION_RE.search(text)
     if dur_match:
-        qty = int(dur_match.group(1))
+        qty = Fraction(dur_match.group(1))
         unit = (dur_match.group(2) or "s").lower()
-        if unit.startswith("h"):
-            return qty * 3600
-        if unit.startswith("m"):
-            return qty * 60
-        return qty
+        if unit.startswith(("ms", "milli")):
+            qty /= 1000
+        elif unit.startswith("h"):
+            qty *= 3600
+        elif unit.startswith("m"):
+            qty *= 60
+        return math.ceil(qty)
     return None
 
 

@@ -895,6 +895,20 @@ print(json.dumps({{"type": "step_finish", "sessionID": "ses_real_1", "part": {{"
             self.assertEqual(res.session_id, "ses_real_1")
             self.assertEqual(res.structured_output["verdict"], "pass")
 
+    def test_provider_retry_durations_are_whole_seconds_without_unit_prefix_truncation(self):
+        from omb_runner.provider_diagnostics import provider_failure
+
+        for value, expected in (
+            ("250ms", 1), ("1001 milliseconds", 2), ("0.1s", 1), ("1.5 min", 90),
+            ("30", 30), ("2m", 120), ("1 hour", 3600), ("9" * 4800, None),
+            ("7malformed", None),
+        ):
+            with self.subTest(value=value[:20]):
+                failure = provider_failure(f"429 Retry-After: {value}", now=1000)
+                self.assertEqual(failure[0], "quota_429")
+                self.assertEqual(failure[2], expected)
+        self.assertIsNone(parse_retry_after_sec("reset_at: " + "8" * 30, now=1000))
+
     def test_codex_reset_date_parsing_and_exit0_ignores_mcp_stderr_auth_noise(self):
         expected_delta = int(datetime(2026, 11, 25, 13, 52).timestamp()) - 1795000000
         parsed = parse_retry_after_sec(
