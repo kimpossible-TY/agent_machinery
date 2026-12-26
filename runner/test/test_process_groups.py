@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from omb_runner import integrations
@@ -51,12 +52,19 @@ class ProcessGroupPolicyTests(unittest.TestCase):
         code = wait_group(proc, timeout=10)
         self.assertEqual(code, 0)
 
+    def _run_posix(self, command, **kwargs):
+        with patch.object(
+            integrations, "_resolve_shell_command",
+            side_effect=lambda cmd: ["/bin/sh", "-c", cmd],
+        ):
+            return integrations.run_verification_command(command, **kwargs)
+
     def test_timeout_after_leader_exit_stops_its_writer(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "background.log"
-            code, timed_out = integrations.run_verification_command(
+            code, timed_out = self._run_posix(
                 "echo $$; sleep 30 & exit 0", repo_root=folder, log_path=log,
-                timeout_sec=1, posix_shell=True,
+                timeout_sec=1,
             )
             self.assertEqual((code, timed_out), (-1, True))
             with self.assertRaises(ProcessLookupError):
@@ -66,9 +74,9 @@ class ProcessGroupPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "out.log"
             started = time.monotonic()
-            code, timed_out = integrations.run_verification_command(
+            code, timed_out = self._run_posix(
                 "sleep 0.3 & printf done", repo_root=folder, log_path=log,
-                timeout_sec=15, posix_shell=True,
+                timeout_sec=15,
             )
             self.assertEqual((code, timed_out), (0, False))
             self.assertGreaterEqual(time.monotonic() - started, 0.25)

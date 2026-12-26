@@ -301,28 +301,25 @@ def update_readiness(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def _resolve_shell_command(command: str, *, login=True) -> list[str]:
+def _resolve_shell_command(command: str) -> list[str]:
     for shell in ("/bin/zsh", "/bin/bash"):
         if os.path.isfile(shell) and os.access(shell, os.X_OK):
-            return [shell, "-lc" if login else "-c", command]
+            return [shell, "-lc", command]
     return ["/bin/sh", "-c", command]
 
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str | None] | None = None, login: bool = True, posix_shell: bool = False,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**repo_profile.clean_git_env(), "NO_COLOR": "1"}
     for k, v in (env_overrides or {}).items():
-        if v is None:
-            env.pop(str(k), None)
-        else:
-            env[str(k)] = str(v)
+        env[str(k)] = str(v)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as out_f:
         proc = subprocess.Popen(
-            ["/bin/sh", "-c", command] if posix_shell else _resolve_shell_command(command, login=login),
+            _resolve_shell_command(command),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,

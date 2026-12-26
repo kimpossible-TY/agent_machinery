@@ -1,5 +1,6 @@
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -94,6 +95,10 @@ def _create_run_at_gating(
 
 
 class ProtectedSpecGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+
     def test_profile_validation_glob_matching_and_lagrangian_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)

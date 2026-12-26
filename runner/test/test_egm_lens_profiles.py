@@ -19,6 +19,7 @@ from omb_runner.verifiers.specs import VerifierSpecError, normalize_verification
 
 class EgmLensProfilesTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)

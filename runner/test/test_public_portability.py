@@ -15,6 +15,9 @@ from omb_runner.integrations import _resolve_shell_command, run_verification_com
 
 
 class PublicPortabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {"OMB_IGNORE_HOST_ENV": "1"}, clear=False))
+
     def test_no_personal_handle_in_runner_tree(self) -> None:
         targets = [
             RUNNER_ROOT / "src",

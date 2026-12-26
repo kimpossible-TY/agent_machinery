@@ -163,6 +163,9 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
             timed_out = True
             _terminate_process_group(proc)
             exit_code = proc.returncode
+        except BaseException:
+            _terminate_process_group(proc)
+            raise
 
     stdout_tail = _read_tail(stdout_path)
     stderr_tail = _read_tail(stderr_path)
