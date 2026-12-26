@@ -1,0 +1,116 @@
+import unittest
+
+from omb_runner.experiments.assessment import assess, reasons
+from omb_runner.experiments.registry import Registry
+
+
+class Assessment(unittest.TestCase):
+    def setUp(self):
+        registry = Registry.load()
+        self.entry = registry.resolve("agent_machinery", "review-control")
+        self.policy = registry.policy
+        self.report = {key: self.entry[key] for key in ("project", "id", "revision", "version")}
+        self.rows = [
+            {
+                "source": "live",
+                "pr": 100 + 2 * i,
+                "complete": True,
+                "repaired_and_rechecked": i < 3,
+                "prior_required": i,
+                "prior_checked": i,
+                "processing_ms": i * 110,
+                "unsafe_events": 0,
+                "extra_model_calls": 0,
+                "side_effects": 0,
+            }
+            for i in range(10)
+        ]
+        self.report.update(
+            schema_version=1, consecutive_window_complete=True, recovery_drill_passed=False, prs=self.rows
+        )
+        self.times = {"as_of": "2026-12-10T00:00:00Z", "started_at": "2026-12-01T00:00:00Z"}
+
+    def evaluate(self, **kwargs):
+        return assess(self.entry, self.policy, self.report, **{**self.times, **kwargs})
+
+    def test_three_rechecked_is_review_only_and_not_permission(self):
+        before = self.evaluate()
+        self.assertEqual(before, self.evaluate())
+        self.assertEqual(before["priority"], "review_due")
+        obs = before["observation"]
+        self.assertEqual(obs["metrics"]["p95_ms"], 990)
+        self.assertEqual(obs["metrics"]["prior_coverage"], 1)
+        self.assertFalse(obs["metrics"]["recovery_drill_passed"])
+        self.assertFalse(obs["trusted_current_evidence"])
+        self.assertEqual(obs["promotion_samples"], 0)
+        self.rows[2]["repaired_and_rechecked"] = False
+        self.assertIsNone(self.evaluate()["priority"])
+        after = self.evaluate(as_of="2026-12-15T00:00:00Z")
+        self.assertEqual(after["priority"], "review_due")
+        self.assertNotEqual(obs["fingerprint"], after["observation"]["fingerprint"])
+
+    def test_unique_consecutive_samples_and_replay(self):
+        self.rows[-1] = dict(self.rows[0])
+        for source in ("simulation", "fixture", "replay"):
+            self.rows.append(dict(self.rows[2], source=source, pr=1000, unsafe_events=1))
+        result = self.evaluate()["observation"]
+        self.assertEqual(result["counts"]["live_prs"], 9)
+        self.assertEqual(result["counts"]["excluded"], 3)
+        self.assertFalse(result["target_reached"])
+        self.assertFalse(result["unsafe"])
+        self.rows[9]["processing_ms"] = 10
+        self.assertIn("conflicting_pr", self.evaluate()["observation"]["issues"])
+        self.rows[9].update(prior_required=2, prior_checked=1, complete=False)
+        self.assertEqual(self.evaluate()["priority"], "safety_violation")
+        self.report["consecutive_window_complete"] = False
+        self.assertIn("window_unverified", self.evaluate()["observation"]["issues"])
+
+    def test_absence_is_not_zero(self):
+        for field in (
+            "prior_checked",
+            "unsafe_events",
+            "complete",
+            "processing_ms",
+            "repaired_and_rechecked",
+        ):
+            saved = self.rows[-1].pop(field)
+            result = self.evaluate()
+            self.assertEqual(result["priority"], "measurement_blocked")
+            self.assertIsNone(result["observation"]["unsafe"])
+            self.rows[-1][field] = saved
+        self.rows[-1]["unsafe_events"] = True
+        self.assertIsNone(self.evaluate()["observation"]["unsafe"])
+        self.report["revision"] = True
+        with self.assertRaises(ValueError):
+            self.evaluate()
+
+    def test_incidents_outrank_time_and_missing_data(self):
+        for key in ("unsafe_events", "extra_model_calls", "side_effects", "prior_checked"):
+            row = self.rows[-1]
+            before = row[key]
+            row[key] = 1
+            result = self.evaluate()
+            self.assertEqual(result["reasons"], ["safety_violation", "review_due"])
+            self.assertEqual(
+                reasons(result["observation"], due=True, overdue=True, applied=True)[0], "rollback_needed"
+            )
+            row[key] = before
+        del self.rows[5]["extra_model_calls"]
+        dates = {"as_of": "2026-12-19T00:00:00Z", "decision_due_at": "2026-12-18T00:00:00Z"}
+        self.assertEqual(
+            self.evaluate(**dates)["reasons"], ["decision_overdue", "measurement_blocked", "review_due"]
+        )
+        self.rows[5]["unsafe_events"] = 1
+        self.assertEqual(self.evaluate(**dates)["priority"], "safety_violation")
+
+    def test_no_implicit_start_or_fabricated_deadline(self):
+        self.assertIsNone(self.evaluate(started_at=None)["priority"])
+        self.report["prs"] = []
+        for options in (
+            {"decision_due_at": "2026-12-16T00:00:00Z"},
+            {"started_at": "2026-12-15T00:00:00Z"},
+            {"as_of": "2026-12-15"},
+            {"as_of": "2026-12-15T00:00:00+00:00"},
+        ):
+            with self.assertRaises(ValueError):
+                self.evaluate(**options)

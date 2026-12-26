@@ -5,8 +5,10 @@ import json
 import subprocess
 import sys
 from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .assessment import assess, iso
 from .inventory import inventory
 from .registry import ROOT, Registry, read_json
 
@@ -17,10 +19,16 @@ def parser():
     listing = groups.add_parser("list", allow_abbrev=False)
     listing.add_argument("--project")
     listing.add_argument("--category")
-    lookup = groups.add_parser("status", allow_abbrev=False)
-    lookup.add_argument("--project", default="agent_machinery")
-    lookup.add_argument("--id", required=True)
-    lookup.add_argument("--revision", type=int)
+    for command in ("status", "assess"):
+        lookup = groups.add_parser(command, allow_abbrev=False)
+        lookup.add_argument("--project", default="agent_machinery")
+        lookup.add_argument("--id", required=True)
+        lookup.add_argument("--revision", type=int)
+        if command == "assess":
+            lookup.add_argument("--report", type=Path)
+            lookup.add_argument("--as-of")
+            lookup.add_argument("--started-at")
+            lookup.add_argument("--decision-due-at")
     scan = groups.add_parser("inventory", allow_abbrev=False)
     scan.add_argument("--repo", type=Path, default=ROOT.parent)
     scan.add_argument("--profile", type=Path)
@@ -44,6 +52,18 @@ def execute(args, registry):
         rows.sort(key=lambda r: (r["project"], r["id"], r["revision"]))
         return {"count": len(rows), "categories": Counter(r["category"] for r in rows), "entries": rows}
     entry = registry.resolve(args.project, args.id, args.revision)
+    if args.command == "assess":
+        report = read_json(args.report) if args.report else None
+        if args.report and not isinstance(report, dict):
+            raise ValueError("expected a report object")
+        return assess(
+            entry,
+            registry.policy,
+            report,
+            as_of=iso(datetime.now(UTC)) if args.as_of is None else args.as_of,
+            started_at=args.started_at,
+            decision_due_at=args.decision_due_at,
+        )
     return {"definition": entry, "current_enabled": None, "decision": None, "owner_confirmed": False}
 
 
@@ -67,7 +87,7 @@ def main(argv=None):
             )
         )
         return 0
-    except (OSError, RecursionError, ValueError, subprocess.SubprocessError) as e:
+    except (OSError, OverflowError, RecursionError, ValueError, subprocess.SubprocessError) as e:
         # Never echo raw report contents, paths or credentials in a diagnostic.
         detail = str(e) if type(e) is ValueError else "invalid or unavailable input"
         print(json.dumps({"error": detail, "execution_authorized": False}), file=sys.stderr)
