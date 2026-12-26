@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import zlib
 
 
 class ArchiveError(ValueError):
@@ -30,9 +31,20 @@ class ArchiveError(ValueError):
 
 def _resolved_root(root):
     path = Path(root)
-    if not path.is_dir():
-        raise ArchiveError(f"Root is not an existing directory: {path}")
-    return path.resolve()
+    try:
+        if not path.is_dir():
+            raise ArchiveError(f"Root is not an existing directory: {path}")
+        return path.resolve()
+    except ArchiveError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ArchiveError(
+            f"Root is not an existing directory: {path}: {error}") from error
+
+
+def resolved_root(root):
+    """Resolve ``root`` to an existing directory or raise ``ArchiveError``."""
+    return _resolved_root(root)
 
 
 def _check_relative_parts(parts):
@@ -49,12 +61,19 @@ def _contained(root, parts):
     root = _resolved_root(root)
     _check_relative_parts(parts)
     current = root
-    for part in parts:
-        for component in Path(part).parts:
-            current = current / component
-            if current.is_symlink():
-                raise ArchiveError(f"Symlink inside archive root: {current}")
-    if not current.resolve().is_relative_to(root):
+    try:
+        for part in parts:
+            for component in Path(part).parts:
+                current = current / component
+                if current.is_symlink():
+                    raise ArchiveError(f"Symlink inside archive root: {current}")
+        resolved = current.resolve()
+    except ArchiveError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ArchiveError(
+            f"Cannot resolve archive path {parts!r}: {error}") from error
+    if not resolved.is_relative_to(root):
         raise ArchiveError(f"Archive path escapes its root: {parts!r}")
     return current
 
@@ -165,16 +184,22 @@ def load_gz_text(root, file_name, *prefix_parts):
     name = bare_typ_name(file_name)
     try:
         return gzip.decompress(read_bytes(root, *prefix_parts, name + ".gz")).decode("utf-8")
-    except (OSError, EOFError, UnicodeDecodeError) as error:
+    except (OSError, EOFError, UnicodeDecodeError, zlib.error) as error:
         raise ArchiveError(f"Cannot decode archived source {name!r}: {error}") from error
 
 
 def variant_candidate(source, item, variant):
     """Substitute one variant into ``source``; the passage must be unique."""
     old = item["old"]
-    if not isinstance(old, str) or source.count(old) != 1:
+    if not isinstance(old, str) or not old or source.count(old) != 1:
         raise ArchiveError("Expected a unique source passage")
-    return source.replace(old, item["variants"][variant])
+    variants = item["variants"]
+    if not isinstance(variants, dict):
+        raise ArchiveError("Expected a mapping of variants")
+    replacement = variants[variant]
+    if not isinstance(replacement, str):
+        raise ArchiveError("Expected a string variant replacement")
+    return source.replace(old, replacement)
 
 
 def contained_study_path(study, *parts):
@@ -194,10 +219,16 @@ def read_study_source(study, book, file_name):
     must be relative, stay inside the study root after resolution, and
     traverse no symlink below that root. The file must be a ``.typ``.
     """
-    if not isinstance(file_name, str) or not file_name.endswith(".typ") or len(file_name) <= 4:
+    if (not isinstance(file_name, str) or not file_name.endswith(".typ")
+            or len(Path(file_name).name) <= len(".typ")):
         raise ArchiveError(f"Expected a Typst file name: {file_name!r}")
     book_dir = contained_study_path(study, book)
-    if not book_dir.is_dir():
+    try:
+        is_dir = book_dir.is_dir()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ArchiveError(
+            f"Cannot inspect book directory {book!r}: {error}") from error
+    if not is_dir:
         raise ArchiveError(f"Book directory does not exist: {book!r}")
     target = contained_study_path(study, book, file_name)
     try:

@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,13 @@ def write_editorial_archive(data, *, file_name="a.typ", runs=None, gz_name=None)
                  "input_sha256": sha(candidate), "range": [1, 1]}]
     (data / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
     return candidate
+
+
+def corrupt_deflate_gz_bytes():
+    # Valid gzip header, then a DEFLATE block header with reserved BTYPE=3
+    # (0xff bytes), then CRC/size: gzip.decompress raises zlib.error.
+    return (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+            + b"\xff\xff\xff\xff" + b"\x00\x00\x00\x00\x01\x00\x00\x00")
 
 
 def run_editorial(*extra, data, env_extra=None):
@@ -103,6 +111,67 @@ def write_fake_linter(path):
     return path
 
 
+class ReplayArchiveTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "data"
+        self.root.mkdir(parents=True)
+        self.archive = load_module(
+            "replay_archive_under_test", VALIDATION / "_replay_archive.py")
+
+    def test_corrupt_deflate_raises_archive_error_not_zlib_error(self):
+        (self.root / "a.typ.gz").write_bytes(corrupt_deflate_gz_bytes())
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.load_gz_text(self.root, "a.typ")
+
+    def test_overlong_paths_raise_archive_error_not_oserror(self):
+        overlong = "x" * 300
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.resolved_root(Path(self.tmp.name) / overlong)
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.read_bytes(self.root, overlong + ".typ")
+        book = self.root / "Book"
+        book.mkdir()
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.read_study_source(self.root, "Book", overlong + ".typ")
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.read_study_source(self.root, overlong, "ch.typ")
+
+    def test_unreadable_paths_raise_archive_error_not_permission_error(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("permission bits do not restrict root")
+        locked = Path(self.tmp.name) / "locked"
+        locked.mkdir()
+        (locked / "a.typ").write_text("OLD\n", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            with self.assertRaises(self.archive.ArchiveError):
+                self.archive.read_bytes(locked, "a.typ")
+            with self.assertRaises(self.archive.ArchiveError):
+                self.archive.resolved_root(locked / "sub")
+        finally:
+            locked.chmod(0o755)
+
+    def test_variant_candidate_rejects_bad_inputs_with_archive_error(self):
+        item = {"old": "", "variants": {"latest": "NEW"}}
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.variant_candidate("", item, "latest")
+        item = {"old": "OLD", "variants": {"latest": 123}}
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.variant_candidate("OLD\n", item, "latest")
+        item = {"old": "OLD", "variants": ["NEW"]}
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.variant_candidate("OLD\n", item, "latest")
+
+    def test_read_study_source_rejects_bare_dot_typ_in_subdirectory(self):
+        subdir = self.root / "Book" / "subdir"
+        subdir.mkdir(parents=True)
+        (subdir / ".typ").write_text("secret\n", encoding="utf-8")
+        with self.assertRaises(self.archive.ArchiveError):
+            self.archive.read_study_source(self.root, "Book", "subdir/.typ")
+
+
 class EditorialReplayTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -149,6 +218,55 @@ class EditorialReplayTest(unittest.TestCase):
         (self.data / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
         result = run_editorial(data=self.data)
         self.assertEqual(result.returncode, 2)
+
+    def test_corrupt_deflate_is_cli_error_not_traceback(self):
+        write_editorial_archive(self.data)
+        (self.data / "a.typ.gz").write_bytes(corrupt_deflate_gz_bytes())
+        result = run_editorial(data=self.data)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("zlib.error", result.stderr)
+
+    def test_missing_or_bad_subsection_is_rejected_offline_and_live(self):
+        for label, mutate in (
+                ("missing", lambda case: case.pop("subsection")),
+                ("non-string", lambda case: case.update(subsection=41)),
+                ("empty", lambda case: case.update(subsection="")),
+                ("whitespace", lambda case: case.update(subsection="  "))):
+            with self.subTest(label=label):
+                write_editorial_archive(self.data)
+                inputs_path = self.data / "inputs.json"
+                inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
+                mutate(inputs["difference"])
+                inputs_path.write_text(json.dumps(inputs), encoding="utf-8")
+                result = run_editorial(data=self.data)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
+                fake = write_fake_linter(Path(self.tmp.name) / f"fake-{label}")
+                log = Path(self.tmp.name) / f"log-{label}.jsonl"
+                result = run_editorial(
+                    "--live", data=self.data, env_extra={
+                        "MATH_RUNNER_MATH_LINTER_BIN": str(fake),
+                        "FAKE_LINTER_LOG": str(log)})
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(log.exists())
+
+    def test_live_overlong_repo_root_is_cli_error_before_linter_runs(self):
+        write_editorial_archive(self.data)
+        fake = write_fake_linter(Path(self.tmp.name) / "fake-linter")
+        log = Path(self.tmp.name) / "linter-log.jsonl"
+        env = dict(os.environ, PYTHONUTF8="0", LC_ALL="C", LANG="C",
+                   MATH_RUNNER_MATH_LINTER_BIN=str(fake),
+                   FAKE_LINTER_LOG=str(log))
+        result = subprocess.run(
+            [sys.executable, str(EDITORIAL / "replay.py"), "difference", "latest",
+             "--data", str(self.data), "--live",
+             "--repo-root", str(Path(self.tmp.name) / ("x" * 300))],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(log.exists())
 
     def test_traversal_file_name_is_rejected(self):
         outside = Path(self.tmp.name) / "secret.typ.gz"
@@ -603,6 +721,55 @@ class MathReviewVerifyCasesTest(unittest.TestCase):
             data = self.module.command("reader", "read", "reader.typ", "--lines", "5:5")
         self.assertEqual(data["call_count"], 0)
         self.assertTrue(data["simulation"])
+
+    def test_explicit_cases_overlong_and_unreadable_fail_closed(self):
+        overlong = self.root / ("x" * 300 + ".json")
+        self.assertFalse(self.module._is_usable_explicit_cases(overlong))
+        with mock.patch.dict(os.environ, {"MATH_REVIEW_CASES": str(overlong)}):
+            with self.assertRaises(ValueError):
+                self.module.verify()
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("permission bits do not restrict root")
+        locked = self.root / "locked"
+        locked.mkdir()
+        (locked / "cases.json").write_text("{}", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            inaccessible = locked / "cases.json"
+            self.assertFalse(self.module._is_usable_explicit_cases(inaccessible))
+            with mock.patch.dict(os.environ,
+                                 {"MATH_REVIEW_CASES": str(inaccessible)}):
+                with self.assertRaises(ValueError):
+                    self.module.verify()
+        finally:
+            locked.chmod(0o755)
+
+    def test_math_runner_bin_suppresses_bytecode_without_env(self):
+        bin_path = ROOT / "math-runner" / "bin" / "math-runner"
+        text = bin_path.read_text(encoding="utf-8")
+        self.assertLess(text.index("sys.dont_write_bytecode = True"),
+                        text.index("from math_runner.cli import main"))
+        src = ROOT / "math-runner" / "src" / "math_runner"
+        caches = sorted(src.rglob("__pycache__"))
+        for cache in caches:
+            shutil.rmtree(cache)
+        fake = write_fake_linter(self.root / "fake-linter")
+        env = dict(os.environ, MATH_RUNNER_MATH_LINTER_BIN=str(fake),
+                   FAKE_LINTER_MODE="review",
+                   GEMINI_API_KEY="", GOOGLE_API_KEY="")
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        samples = ROOT / "math-runner" / "examples" / "review"
+        try:
+            result = subprocess.run(
+                [str(bin_path), "review", "read", "reader.typ",
+                 "--lines", "5:5", "--json", "--no-cache"],
+                cwd=str(samples), env=env, capture_output=True, text=True,
+                timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(src.rglob("__pycache__")), [])
+        finally:
+            for cache in sorted(src.rglob("__pycache__")):
+                shutil.rmtree(cache)
 
     def test_explicit_regular_file_is_usable(self):
         real = self.root / "cases.json"

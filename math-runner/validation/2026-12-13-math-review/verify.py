@@ -3,6 +3,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -30,7 +31,10 @@ def _resolve_cases():
 
 
 def _is_usable_explicit_cases(path):
-    return not path.is_symlink() and path.is_file()
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def check(condition, message):
@@ -79,7 +83,7 @@ def verify():
               and report["call_count"] == report["request_count"] and not report["cache_hits"]
               and report["advisory_only"] and not report["simulation"] and "requests" not in report,
               f"Inconsistent historical run metadata for {name}")
-        if name == "calibration" and not cases_explicit and not cases.is_file():
+        if name == "calibration" and not cases_explicit and not os.path.isfile(cases):
             skipped.append(name)
             continue
         preview = command(name, *args, "--preview-model", report["model"])

@@ -31,6 +31,10 @@ def main():
         if args.case not in inputs:
             parser.error(f"Choose one of {list(inputs)}")
         case = inputs[args.case]
+        subsection = case["subsection"]
+        if not isinstance(subsection, str) or not subsection.strip():
+            raise archive.ArchiveError(
+                "Invalid archive: subsection must be a non-empty string")
         if args.variant not in case["variants"]:
             parser.error(f"Choose one of {list(case['variants'])}")
         runs = archive.load_json(args.data, "runs.json")
@@ -49,6 +53,7 @@ def main():
         if len(ranges) != 1:
             parser.error("Archived runs disagree on the line range")
         (first, last), = ranges
+        repo_root = archive.resolved_root(args.repo_root) if args.live else None
     except archive.ArchiveError as error:
         parser.error(str(error))
     except (KeyError, TypeError, ValueError) as error:
@@ -61,9 +66,9 @@ def main():
         source.write_text(candidate, encoding="utf-8")
         return subprocess.run([
             archive.linter_bin(), "reader-check", str(source),
-            "--subsection", case["subsection"], "--lines", f"{first}:{last}",
+            "--subsection", subsection, "--lines", f"{first}:{last}",
             "--all-proof-paragraphs", "--no-cache", "--json",
-            "--repo-root", str(args.repo_root.resolve()),
+            "--repo-root", str(repo_root),
         ], timeout=240).returncode
 
 
