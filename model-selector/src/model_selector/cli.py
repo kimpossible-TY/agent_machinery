@@ -8,7 +8,7 @@ import sys
 import time
 
 from . import floors
-from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, json_digest, math_retry_pool, paths_conflict
+from .catalog_schema import ESCAPED_STORAGE_PREFIX, dispatch_order, escape_id_text, is_valid_identifier, json_digest, json_text, math_retry_pool, paths_conflict, validate_catalog
 from .readiness_schema import with_cooldowns as _with_cooldowns
 from .core import public_profile, sort_candidates, InvalidInput, eligible, route, strings, task_intent, validate, verifier_candidates
 from .credentials import read_api_key
@@ -316,11 +316,7 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
     escaped_id = escape_id_text(raw_id)
     task = {**task, "task_id": escaped_id}
 
-    def task_digest(value):
-        return json_digest(value, sort_keys=True)
-
-    digest_esc = task_digest(task)
-    digest_raw = task_digest(original)
+    digest_raw = json_digest(original, sort_keys=True)
     non_utf8 = any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_id)
     escaped = raw_id != escaped_id
     if escaped:
@@ -330,10 +326,9 @@ def recommend(task, catalog, response, state, live=False, key_file=None, *, read
         # literal/escaped form equals another ID's escaped form, nor a
         # legacy literal UTF-8 row.
         storage_key = ESCAPED_STORAGE_PREFIX + escaped_id
-        digest = digest_raw
     else:
         storage_key = escaped_id
-        digest = digest_esc
+    digest = digest_raw
     state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Reserve a private state file before SQLite opens it.
     fd = os.open(state, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600) if not state.exists() else None
@@ -561,7 +556,7 @@ def main(argv=None):
     try:
         if args.command == "review-queue":
             result = review_queue(args.state, limit=args.limit, fixtures=args.fixtures, order=args.order)
-            print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+            print(json_text(result, allow_nan=False))
             return 0
         if args.command == "math-readiness":
             _require_nonneg_int(args.now, "now")
@@ -681,7 +676,7 @@ def main(argv=None):
                 now=now,
                 pricing=pricing, resolved_output=args.resolved_output,
             )
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(json_text(result, indent=2))
             return 0 if result["status"] == "assigned" else 2
         if args.command == "resolve-catalog":
             clock = _sample_now(args.now)
@@ -703,10 +698,14 @@ def main(argv=None):
                 resolved = {"catalog": resolved, "cooldowns": {
                     p["id"]: timers[p["id"]] for p in feasible["profiles"]
                     if p["id"] in timers and p["availability"] == "available"}}
-            print(json.dumps(resolved, ensure_ascii=False, indent=2))
+            print(json_text(resolved, indent=2))
             return 0
         if args.command == "sync-opengateway-pricing":
             raw_cat = load(args.catalog)
+            # Validate catalog and readiness before any refresh/fetch or
+            # cache write (fail-before-fetch, same rule as output checks).
+            validate_catalog(raw_cat)
+            readiness = load_readiness(Path(args.readiness)) if args.readiness else None
             cache_path = _pricing_cache_path(
                 args.cache, args.readiness, fallback=Path(".state/opengateway_pricing.local.json"))
             _check_resolved_output(cache_path, args.catalog, args.readiness)
@@ -721,17 +720,17 @@ def main(argv=None):
             snapshot = _usable_prices(snapshot, clock, collect_tracked_model_ids(raw_cat))
             resolved = resolve_catalog(
                 raw_cat,
-                load_readiness(Path(args.readiness)) if args.readiness else None,
+                readiness,
                 now=clock,
                 pricing=snapshot,
             )
-            print(json.dumps({
+            print(json_text({
                 "status": "ok" if snapshot is not None else "unavailable",
                 "cache_path": str(cache_path),
                 "fetched_at": snapshot.get("fetched_at") if snapshot else None,
                 "implementation_order": (resolved.get("routing_preferences") or {}).get("implementation", []),
                 "ranking": ranking_summary(resolved, snapshot),
-            }, ensure_ascii=False, indent=2))
+            }, indent=2))
             return 0 if snapshot is not None else 2
         if args.command == "update-readiness":
             updated = update_readiness(
@@ -746,14 +745,14 @@ def main(argv=None):
                 source_run_id=args.source_run_id,
                 reason=args.reason,
             )
-            print(json.dumps({
+            print(json_text({
                 "status": "ok",
                 "schema_version": 1,
                 "updated_at": updated["updated_at"],
                 "availability_seq": updated.get("availability_seq"),
                 "applied": updated.get("applied", True),
                 "stale": updated.get("stale", False),
-            }, ensure_ascii=False, indent=2))
+            }, indent=2))
             return 0
     except (ValueError, OSError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         # Avoid echoing JSON inputs, paths, or upstream responses into bot transcripts.

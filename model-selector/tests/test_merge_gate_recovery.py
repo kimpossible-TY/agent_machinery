@@ -1,12 +1,16 @@
 """Regression tests for the PR #36 merge-gate findings (split-36-b)."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from contextlib import closing, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -892,6 +896,204 @@ class SecondGateReworkRegressionTests(unittest.TestCase):
                                           {"infer_intent": True}), "math")
         self.assertIsNone(core.task_intent({"goal": "prove convergence"},
                                            {"infer_intent": False}))
+
+
+def _run_strict_stdout(callback):
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="utf-8", errors="strict")
+    try:
+        with redirect_stdout(stream):
+            result = callback()
+        stream.flush()
+        text = raw.getvalue().decode("utf-8")
+    finally:
+        stream.detach()
+    return result, text
+
+
+class SurrogateStdoutAndFetchOrderTests(unittest.TestCase):
+    """Third gate rework: all ensure_ascii=False CLI stdout emitters must
+    use the surrogate-safe json_text policy, and sync-opengateway-pricing
+    must validate inputs before any network fetch or cache write."""
+
+    def setUp(self):
+        self.task, self.catalog, self.response = _examples()
+
+    def _write_json(self, path, value):
+        path.write_text(json.dumps(value, ensure_ascii=True))
+        return path
+
+    def test_review_queue_and_update_readiness_stdout_escape_surrogates(self):
+        queue_result = {
+            "status": "ok", "version": "4", "simulation": False,
+            "order": "lower_mass", "execution_authorized": False,
+            "counts": {}, "items": [{"task_id": "queue-\ud800"}],
+        }
+        with patch.object(cli, "review_queue", return_value=queue_result):
+            rc, text = _run_strict_stdout(
+                lambda: cli.main(["review-queue", "--state", "state.sqlite3"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(text)["items"][0]["task_id"], "queue-\ud800")
+
+        updated = {"updated_at": 1000, "availability_seq": "seq-\ud800",
+                   "applied": True, "stale": False}
+        with patch.object(cli, "update_readiness", return_value=updated):
+            rc, text = _run_strict_stdout(
+                lambda: cli.main(["update-readiness", "--readiness", "r.json",
+                                  "--event", "quota_429"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(text)["availability_seq"], "seq-\ud800")
+
+    def test_recommend_cli_stdout_succeeds_after_commit_and_resolved_write(self):
+        self.catalog["version"] = "catalog-\ud800"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_path = self._write_json(root / "task.json", self.task)
+            catalog_path = self._write_json(root / "catalog.json", self.catalog)
+            decision_path = self._write_json(root / "decision.json", self.response)
+            state = root / "state.sqlite3"
+            resolved = root / "resolved.json"
+            rc, text = _run_strict_stdout(
+                lambda: cli.main(["recommend", "--task", str(task_path),
+                                  "--catalog", str(catalog_path),
+                                  "--decision-file", str(decision_path),
+                                  "--state", str(state),
+                                  "--resolved-output", str(resolved),
+                                  "--no-opengateway-pricing", "--now", "1000"]))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)["catalog_version"], "catalog-\ud800")
+            self.assertTrue(resolved.exists())
+            self.assertEqual(json.loads(resolved.read_text())["version"], "catalog-\ud800")
+            with closing(sqlite3.connect(state)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM assignments").fetchone()[0], 1)
+
+    def test_resolve_catalog_cli_stdout_succeeds_after_output_writes(self):
+        self.catalog["version"] = "catalog-\ud800"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = self._write_json(root / "catalog.json", self.catalog)
+            readiness_path = self._write_json(
+                root / "readiness.json",
+                {"schema_version": 1, "updated_at": 1000, "profiles": {}, "quota_groups": {}})
+            readiness_path.chmod(0o600)
+            output = root / "resolved.json"
+            planning = root / "planning.json"
+            rc, text = _run_strict_stdout(
+                lambda: cli.main(["resolve-catalog", "--catalog", str(catalog_path),
+                                  "--readiness", str(readiness_path),
+                                  "--output", str(output),
+                                  "--planning-output", str(planning),
+                                  "--no-opengateway-pricing", "--now", "1000"]))
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(text)["version"].startswith("catalog-\ud800+readiness:"))
+            self.assertTrue(output.exists() and planning.exists())
+            self.assertTrue(json.loads(output.read_text())["version"].startswith(
+                "catalog-\ud800+readiness:"))
+
+    def test_sync_opengateway_pricing_stdout_escapes_surrogate_paths_and_ids(self):
+        self.catalog["profiles"][0] = dict(
+            self.catalog["profiles"][0], id="profile-\ud800",
+            quota_group="opengateway", model="opengateway/model-a")
+        snapshot = {"schema_version": 1, "source_url": "https://example.invalid/models",
+                    "fetched_at": int(time.time()), "ttl_sec": 900,
+                    "models": {"model-a": {"prompt_per_1m": 1.0, "completion_per_1m": 2.0}}}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = self._write_json(root / "catalog.json", self.catalog)
+            cache_path = root / os.fsdecode(b"pricing-\xff.json")
+            with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing",
+                       return_value=snapshot) as fetch:
+                rc, text = _run_strict_stdout(
+                    lambda: cli.main(["sync-opengateway-pricing",
+                                      "--catalog", str(catalog_path),
+                                      "--cache", str(cache_path)]))
+            self.assertEqual(rc, 0)
+            fetch.assert_called_once()
+            self.assertTrue(cache_path.exists())
+            result = json.loads(text)
+            self.assertEqual(result["cache_path"], str(cache_path))
+            self.assertEqual(result["ranking"][0]["profile_id"], "profile-\ud800")
+
+    def test_sync_opengateway_pricing_validates_before_fetch_or_cache_write(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_path = root / "pricing.json"
+            bad_catalog = root / "bad-catalog.json"
+            self._write_json(bad_catalog, {"profiles": "not-a-list"})
+            valid_catalog = self._write_json(root / "catalog.json", self.catalog)
+            bad_readiness = root / "bad-readiness.json"
+            self._write_json(bad_readiness, {"schema_version": 999})
+            bad_readiness.chmod(0o600)
+            for argv in (
+                ["sync-opengateway-pricing", "--catalog", str(bad_catalog),
+                 "--cache", str(cache_path)],
+                ["sync-opengateway-pricing", "--catalog", str(valid_catalog),
+                 "--readiness", str(bad_readiness), "--cache", str(cache_path)],
+            ):
+                with self.subTest(argv=argv), \
+                        patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+                    rc, text = _run_strict_stdout(lambda: cli.main(argv))
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(json.loads(text)["status"], "error")
+                    fetch.assert_not_called()
+                    self.assertFalse(cache_path.exists())
+
+    def test_revmux_cli_stdout_escapes_surrogate_revision(self):
+        from model_selector import revmux
+        fixtures = EXAMPLES / "revmux"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            review = json.loads((fixtures / "review.json").read_text())
+            review["revision"] = "revision-\ud800"
+            decisions = json.loads((fixtures / "decisions.fixture.json").read_text())
+            decisions["review_sha256"] = revmux.digest(review)
+            review_path = self._write_json(root / "review.json", review)
+            decisions_path = self._write_json(root / "decisions.json", decisions)
+            argv = ["revmux", "--review", str(review_path),
+                    "--catalog", str(fixtures / "catalog.fixture.json"),
+                    "--inventory", str(EXAMPLES.parent / "docs/model-inventory.json"),
+                    "--decisions-file", str(decisions_path),
+                    "--body-file", str(fixtures / "profile-body.md")]
+            with patch.object(sys, "argv", argv):
+                rc, text = _run_strict_stdout(revmux.main)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(text)["revision"], "revision-\ud800")
+
+    def test_revmux_selector_cli_stdout_escapes_surrogate_revision(self):
+        from model_selector import revmux, revmux_selector
+        fixtures = EXAMPLES / "revmux"
+        now = datetime(2026, 11, 13, tzinfo=timezone.utc)
+        catalog = json.loads((fixtures / "catalog.fixture.json").read_text())
+        inventory = json.loads((EXAMPLES.parent / "docs/model-inventory.json").read_text())
+        review = json.loads((fixtures / "review.json").read_text())
+        review["revision"] = "revision-\ud800"
+        readiness = {
+            "schema_version": 1, "simulation": True,
+            "catalog_sha256": revmux.digest(catalog),
+            "inventory_sha256": revmux.digest(inventory),
+            "checked_at": (now - timedelta(minutes=1)).isoformat(),
+            "expires_at": (now + timedelta(minutes=14)).isoformat(),
+            "profiles": [{"profile_id": p["id"], "profile_sha256": revmux.digest(p),
+                          "checks": {"authentication": True, "quota": True,
+                                     "repository": True, "shell": True},
+                          "evidence_id": "fabricated-unit-test-evidence"}
+                         for p in catalog["profiles"]],
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            review_path = self._write_json(root / "review.json", review)
+            readiness_path = self._write_json(root / "readiness.json", readiness)
+            argv = ["--decision-source", "selector",
+                    "--review", str(review_path),
+                    "--catalog", str(fixtures / "catalog.fixture.json"),
+                    "--inventory", str(EXAMPLES.parent / "docs/model-inventory.json"),
+                    "--readiness", str(readiness_path),
+                    "--body-file", str(fixtures / "profile-body.md")]
+            with patch.object(revmux_selector, "utc_now", return_value=now):
+                rc, text = _run_strict_stdout(
+                    lambda: revmux_selector.main(argv))
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(text)["revision"], "revision-\ud800")
 
 
 class HygieneTests(unittest.TestCase):

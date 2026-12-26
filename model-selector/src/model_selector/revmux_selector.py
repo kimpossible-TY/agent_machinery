@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from .catalog_schema import is_valid_identifier
+from .catalog_schema import is_valid_identifier, json_text
 from .core import InvalidInput, eligible, route, validate
 from .credentials import read_api_key
 from .decision import evaluate
@@ -209,7 +209,7 @@ def main(argv=None, *, provider=None, key_loader=None):
         print(json.dumps({"status": "error", "reason_codes": ["invalid_selector_review_input"],
                           "execution_candidate": False, "execution_authorized": False, "dispatch_authorized": False}))
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json_text(result, indent=2))
     return 0 if result["status"] in ("selector_review_simulation", "selector_review_candidate") else 2
 
 

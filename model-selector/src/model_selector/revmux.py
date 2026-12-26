@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from .catalog_schema import is_valid_identifier, json_digest
+from .catalog_schema import is_valid_identifier, json_digest, json_text
 from .core import InvalidInput, classify, route, strings, validate
 
 POLICY_VERSION = "revmux-review-1"
@@ -150,7 +150,7 @@ def model_string(selection):
 
 def render_profile(review, slots, body, *, simulation=True):
     """JSON quoted scalars/lists are YAML-compatible; body bytes are preserved."""
-    quote = lambda value: json.dumps(value, ensure_ascii=False)
+    quote = lambda value: json_text(value)
     by_slot = {s["slot"]: s["routing"]["selection"] for s in slots}
     synthesis = model_string(by_slot["synthesis"])
     label = "SIMULATION ONLY: " if simulation else "SELECTOR CANDIDATE, NOT AUTHORIZED: "
@@ -224,7 +224,7 @@ def main():
         print(json.dumps({"status": "error", "reason_codes": ["invalid_revmux_input"],
                           "simulation": True, "execution_authorized": False, "dispatch_authorized": False}))
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json_text(result, indent=2))
     return 0 if result["status"] == "fixture_review_only" else 2
 
 
