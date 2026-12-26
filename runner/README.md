@@ -538,10 +538,19 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 
 ## 자원 스로틀링 및 동시 실행 제어
 
+Runner는 호스트별 기본값을 `~/.config/omb-runner/host.env`에서 읽습니다.
+`OMB_HOST_ENV_FILE`로 경로를 지정할 수 있으며, 심볼릭 링크는 허용하지 않습니다.
+프로세스 환경 변수가 파일 값보다 우선합니다. `OMB_IGNORE_HOST_ENV=1`로 파일을 무시할 수 있습니다.
+CLI와 검증 명령은 각각 자신이 시작한 프로세스 그룹의 작업이 끝날 때까지 기다립니다.
+제한 시간을 넘기면 해당 그룹에 종료 신호를 보낸 뒤, 종료되지 않은 프로세스를 강제로 중단합니다.
+
 메모리가 제한된 환경(예: 16~24 GB 통합 메모리)에서 여러 `omb-runner` 프로세스와 내부 병렬 검수 CLI가 동시에 기동해 메모리 압박·스왑 폭주를 일으키는 것을 방지하기 위해, 기본값은 **단일 슬롯 직렬화(single-slot serialization)**로 동작합니다.
 
 | 환경변수 | 기본값 | 허용 범위 | 설명 |
 | --- | --- | --- | --- |
+| `OMB_RUNNER_CLI_TIMEOUT_SEC` | `900` | 양의 정수 | 작업자와 검수자 CLI 호출별 기본 제한 시간(초) |
+| `OMB_RUNNER_GATE_TIMEOUT_SEC` | `600` | 양의 정수 | 검증 명령별 기본 제한 시간(초) |
+| `OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB` | `3072` | 양의 정수 | Linux에서 사용 가능한 메모리가 이 값(MiB) 미만이면 메모리 압박 방지 기능이 CLI 실행을 보류합니다. |
 | `OMB_MAX_CONCURRENT_RUNS` | `1` | 양의 정수 (`>= 1`) | `<state_dir>/locks/run-slot-{idx}.lock` OS `flock` 슬롯 락(`O_NOFOLLOW`, `0o600`)으로 전역 동시 실행 런 수를 제한합니다. 기본값 `1`에서는 `run-slot-0.lock` 블로킹 `LOCK_EX`로 모든 활성 런을 순차 직렬화하며, `2` 이상에서는 슬롯별 non-blocking 획득 + 짧은 backoff 대기를 사용합니다. 이미 종료·일시정지 상태(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`, `PAUSED_*`)인 런은 슬롯 락을 기다리지 않고 즉시 요약을 반환합니다. |
 | `OMB_MAX_PARALLEL_VERIFIERS` | `1` | 양의 정수 (`>= 1`) | 단일 런 내부의 표준 읽기 전용 검수자, `code-review-deep` Finder(`finder1`/`finder2`), `egm-docs` Goldfish 렌즈의 `ThreadPoolExecutor` 동시 워커 상한입니다. 기본값 `1`에서는 순차 실행되며, 메모리 여유가 충분할 때 `2` 또는 `3` 등으로 병렬 실행을 opt-in 할 수 있습니다. |
 | `OMB_SUBPROCESS_NICE` | `10` | 정수 `0..20` | `cli_runner.run_cli()`가 스폰하는 CLI 서브프로세스를 `/usr/bin/nice -n <값>`으로 감싸 낮은 CPU 우선순위로 실행해 대화형 작업 응답성을 보호합니다(`cwd`/`stdin`/`env`/`start_new_session=True` 및 타임아웃 프로세스 그룹 종료 유지). `0`으로 설정하면 `nice` 래핑을 비활성화하고 명령을 직접 실행합니다. |

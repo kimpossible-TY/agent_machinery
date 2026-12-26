@@ -21,6 +21,11 @@ def _write_exec(path: Path, body: str) -> str:
 
 
 class CliRunnerTests(unittest.TestCase):
+    def setUp(self):
+        # Fake executors should reach the adapter regardless of host load.
+        # Pressure-specific tests override this probe with critical pressure.
+        self.enterContext(patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1))
+
     def test_egm_deadline_requires_a_current_wait_and_bounds_grace(self):
         def event(kind, **data):
             return {"type": kind, "sessionID": "parent", **data}
@@ -566,6 +571,153 @@ sys.exit(1)
             )
             self.assertEqual(res.status, "auth_error")
             self.assertEqual(res.error_detail, "authentication_error_detected")
+
+    def test_linux_memory_pressure_level_thresholds_and_guards(self):
+        from omb_runner.cli_runner import _linux_memory_pressure_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:   12000000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 1)
+
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    4096000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 2)
+
+            meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    2048000 kB\n", encoding="utf-8")
+            self.assertEqual(_linux_memory_pressure_level(3072, meminfo), 4)
+
+            meminfo.write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
+            self.assertIsNone(_linux_memory_pressure_level(3072, meminfo))
+
+            self.assertIsNone(_linux_memory_pressure_level(3072, root / "missing"))
+
+            sym = root / "meminfo_link"
+            sym.symlink_to(meminfo)
+            self.assertIsNone(_linux_memory_pressure_level(3072, sym))
+
+    def test_run_cli_defers_on_linux_critical_memory_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "spawned.txt"
+            mock_codex = _write_exec(
+                root / "mock-codex",
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+            )
+            cfg = RunnerConfig(
+                state_dir=root / "state",
+                db_path=root / "state" / "r.sqlite3",
+                codex_bin=mock_codex,
+                block_on_critical_memory_pressure=True,
+                linux_critical_mem_available_mb=3072,
+            )
+            with patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=4) as mock_pressure:
+                res = run_cli(
+                    CliRequest(
+                        run_id="r-mem-linux",
+                        step_name="exec",
+                        repo_root=str(root),
+                        executor="codex",
+                        model="gpt-6.2-sol",
+                        effort="high",
+                        prompt="hi",
+                    ),
+                    cfg,
+                )
+            mock_pressure.assert_called_once_with(3072)
+            self.assertEqual(res.status, "transient_error")
+            self.assertEqual(res.error_detail, "host_memory_pressure_critical")
+            self.assertEqual(res.retry_after_sec, 60)
+            self.assertFalse(marker.exists())
+            self.assertIn(
+                "[omb-runner] deferring spawn: host memory pressure critical (level=4)",
+                Path(res.stderr_log_path).read_text(encoding="utf-8"),
+            )
+
+    def test_cli_deadline_is_positive_and_independent_of_gate_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host = root / "host.env"
+            host.write_text("OMB_RUNNER_CLI_TIMEOUT_SEC=1800\nOMB_RUNNER_GATE_TIMEOUT_SEC=1200\n")
+            with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(host)}, clear=True):
+                cfg = RunnerConfig.from_env(state_dir=root)
+                self.assertEqual((cfg.default_cli_timeout_sec, cfg.default_gate_timeout_sec), (1800, 1200))
+                os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"] = "2400"
+                self.assertEqual(RunnerConfig.from_env(state_dir=root).default_cli_timeout_sec, 2400)
+                for invalid in ("0", "-1", "broken"):
+                    os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"] = invalid
+                    with self.subTest(value=invalid), self.assertRaises(ValueError):
+                        RunnerConfig.from_env(state_dir=root)
+                del os.environ["OMB_RUNNER_CLI_TIMEOUT_SEC"]
+                os.environ["OMB_IGNORE_HOST_ENV"] = "1"
+                self.assertEqual(RunnerConfig.from_env(state_dir=root).default_cli_timeout_sec, 900)
+
+    def test_host_env_defaults_and_override_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            host_env = root / "host.env"
+            host_env.write_text(
+                "# 32GB VM profile\n"
+                "export OMB_MAX_CONCURRENT_RUNS=3\n"
+                "OMB_MAX_PARALLEL_VERIFIERS=4\n"
+                "OMB_MAX_SUBPROCESS_RSS_MB='8192'\n"
+                "OMB_SUBPROCESS_NICE=0\n"
+                "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB=4096\n",
+                encoding="utf-8",
+            )
+            clean_keys = {
+                "OMB_HOST_ENV_FILE": str(host_env),
+                "OMB_IGNORE_HOST_ENV": "0",
+            }
+            with patch.dict(os.environ, clean_keys, clear=False):
+                for key in (
+                    "OMB_MAX_CONCURRENT_RUNS",
+                    "OMB_MAX_PARALLEL_VERIFIERS",
+                    "OMB_MAX_SUBPROCESS_RSS_MB",
+                    "OMB_SUBPROCESS_NICE",
+                    "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+                ):
+                    os.environ.pop(key, None)
+                cfg = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg.max_concurrent_runs, 3)
+                self.assertEqual(cfg.max_parallel_verifiers, 4)
+                self.assertEqual(cfg.max_subprocess_rss_mb, 8192)
+                self.assertEqual(cfg.subprocess_nice, 0)
+                self.assertEqual(cfg.linux_critical_mem_available_mb, 4096)
+
+                # Explicit os.environ overrides host.env
+                os.environ["OMB_MAX_PARALLEL_VERIFIERS"] = "2"
+                cfg_override = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg_override.max_parallel_verifiers, 2)
+                self.assertEqual(cfg_override.max_concurrent_runs, 3)
+
+            # Symlink host.env is rejected
+            sym = root / "host_link.env"
+            sym.symlink_to(host_env)
+            with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(sym), "OMB_IGNORE_HOST_ENV": "0"}, clear=False):
+                with self.assertRaises(OSError):
+                    RunnerConfig.from_env(state_dir=root / "state")
+
+            # Missing host.env preserves 8GB macOS defaults
+            with patch.dict(
+                os.environ,
+                {"OMB_HOST_ENV_FILE": str(root / "missing.env"), "OMB_IGNORE_HOST_ENV": "0"},
+                clear=False,
+            ):
+                for key in (
+                    "OMB_MAX_CONCURRENT_RUNS",
+                    "OMB_MAX_PARALLEL_VERIFIERS",
+                    "OMB_MAX_SUBPROCESS_RSS_MB",
+                    "OMB_SUBPROCESS_NICE",
+                    "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+                ):
+                    os.environ.pop(key, None)
+                cfg_default = RunnerConfig.from_env(state_dir=root / "state")
+                self.assertEqual(cfg_default.max_concurrent_runs, 1)
+                self.assertEqual(cfg_default.max_parallel_verifiers, 1)
+                self.assertEqual(cfg_default.max_subprocess_rss_mb, 2560)
+                self.assertEqual(cfg_default.subprocess_nice, 10)
+                self.assertEqual(cfg_default.linux_critical_mem_available_mb, 3072)
 
 
 if __name__ == "__main__":

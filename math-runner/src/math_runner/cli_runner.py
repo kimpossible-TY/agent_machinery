@@ -5,13 +5,14 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import time
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
 from .config import MathRunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
 TAIL_BYTES = 65536
 
@@ -75,36 +76,6 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         if size > max_bytes:
             stream.seek(size - max_bytes)
         return stream.read(max_bytes).decode("utf-8", errors="replace")
-
-
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
@@ -187,7 +158,7 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
-            exit_code = proc.wait(timeout=req.timeout_sec)
+            exit_code = _wait_group(proc, req.timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_group(proc)

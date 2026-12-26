@@ -70,14 +70,45 @@ def _resolve_cua_driver() -> str:
     return str(standalone)
 
 
+def _load_host_env_defaults() -> dict[str, str]:
+    """Load optional per-host OMB_* overrides from ~/.config/omb-runner/host.env."""
+    if os.environ.get("OMB_IGNORE_HOST_ENV", "").strip().lower() in ("1", "true", "yes", "on"):
+        return {}
+    raw_path = os.environ.get("OMB_HOST_ENV_FILE")
+    env_path = Path(raw_path).expanduser() if raw_path else (Path.home() / ".config" / "omb-runner" / "host.env")
+    if not env_path.exists() and not env_path.is_symlink():
+        return {}
+    if env_path.is_symlink() or not env_path.is_file():
+        raise OSError(f"refusing non-regular host env file: {env_path}")
+    loaded: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key.startswith("OMB_"):
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        loaded[key] = val
+    return loaded
+
+
 def _int_range_env(
     name: str,
     default: int,
     *,
     min_value: int,
     max_value: int | None = None,
+    env_map: dict[str, str] | None = None,
 ) -> int:
-    raw = os.environ.get(name)
+    raw = os.environ.get(name) if name in os.environ else (env_map.get(name) if env_map else None)
     if raw is None or not raw.strip():
         return default
     if min_value == 1 and max_value is None:
@@ -95,12 +126,17 @@ def _int_range_env(
     return value
 
 
-def _positive_int_env(name: str, default: int) -> int:
-    return _int_range_env(name, default, min_value=1)
+def _positive_int_env(name: str, default: int, *, env_map: dict[str, str] | None = None) -> int:
+    return _int_range_env(name, default, min_value=1, env_map=env_map)
 
 
-def _csv_tuple_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
-    raw = os.environ.get(name)
+def _csv_tuple_env(
+    name: str,
+    default: tuple[str, ...],
+    *,
+    env_map: dict[str, str] | None = None,
+) -> tuple[str, ...]:
+    raw = os.environ.get(name) if name in os.environ else (env_map.get(name) if env_map else None)
     if raw is None:
         return default
     return tuple(item.strip() for item in raw.split(",") if item.strip())
@@ -142,6 +178,7 @@ class RunnerConfig:
     subprocess_nice: int = 10
     max_subprocess_rss_mb: int = 2560
     block_on_critical_memory_pressure: bool = True
+    linux_critical_mem_available_mb: int = 3072
 
     def __post_init__(self) -> None:
         if type(self.max_concurrent_runs) is not int or self.max_concurrent_runs < 1:
@@ -170,13 +207,28 @@ class RunnerConfig:
             raise ValueError(
                 f"block_on_critical_memory_pressure must be a bool, got {self.block_on_critical_memory_pressure!r}"
             )
+        if type(self.linux_critical_mem_available_mb) is not int or self.linux_critical_mem_available_mb < 1:
+            raise ValueError(
+                "linux_critical_mem_available_mb must be a positive integer >= 1, "
+                f"got {self.linux_critical_mem_available_mb!r}"
+            )
 
     @classmethod
     def from_env(cls, *, state_dir: Path | None = None, db_path: Path | None = None) -> "RunnerConfig":
+        host_env = _load_host_env_defaults()
+
+        def _get_env(name: str, default: str | None = None) -> str | None:
+            if name in os.environ:
+                return os.environ[name]
+            if name in host_env:
+                return host_env[name]
+            return default
+
         hub = Path(os.environ.get("AGENT_MACHINERY_ROOT") or RUNNER_ROOT.parent).resolve()
         ms_root = Path(os.environ.get("OMB_MODEL_SELECTOR_ROOT", str(hub / "model-selector")))
         sdir = Path(state_dir or os.environ.get("OMB_RUNNER_STATE_DIR") or cls.state_dir)
         dpath = Path(db_path or os.environ.get("OMB_RUNNER_DB") or (sdir / "runner.sqlite3"))
+        block_pressure_raw = _get_env("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", "1") or "1"
         return cls(
             runner_root=RUNNER_ROOT,
             state_dir=sdir,
@@ -197,48 +249,68 @@ class RunnerConfig:
             agent_desktop_bin=os.environ.get("OMB_AGENT_DESKTOP_BIN", _resolve_agent_desktop()),
             cua_driver_bin=os.environ.get("OMB_CUA_DRIVER_BIN", _resolve_cua_driver()),
             cua_driver_socket=(os.environ.get("OMB_CUA_DRIVER_SOCKET") or "").strip() or None,
+            default_cli_timeout_sec=_positive_int_env(
+                "OMB_RUNNER_CLI_TIMEOUT_SEC",
+                cls.default_cli_timeout_sec,
+                env_map=host_env,
+            ),
             default_gui_timeout_sec=_positive_int_env(
                 "OMB_RUNNER_GUI_TIMEOUT_SEC",
                 cls.default_gui_timeout_sec,
+                env_map=host_env,
             ),
             default_gate_timeout_sec=_positive_int_env(
                 "OMB_RUNNER_GATE_TIMEOUT_SEC",
                 cls.default_gate_timeout_sec,
+                env_map=host_env,
             ),
             serialized_quota_groups=_csv_tuple_env(
                 "OMB_SERIALIZED_QUOTA_GROUPS",
                 cls.serialized_quota_groups,
+                env_map=host_env,
             ),
             max_concurrent_runs=_positive_int_env(
                 "OMB_MAX_CONCURRENT_RUNS",
                 cls.max_concurrent_runs,
+                env_map=host_env,
             ),
             max_parallel_verifiers=_positive_int_env(
                 "OMB_MAX_PARALLEL_VERIFIERS",
                 cls.max_parallel_verifiers,
+                env_map=host_env,
             ),
             max_timeout_fallbacks=_int_range_env(
                 "OMB_MAX_TIMEOUT_FALLBACKS",
                 cls.max_timeout_fallbacks,
                 min_value=0,
+                env_map=host_env,
             ),
             pr_review_budget_sec=_int_range_env(
-                "OMB_PR_REVIEW_BUDGET_SEC", cls.pr_review_budget_sec, min_value=0,
+                "OMB_PR_REVIEW_BUDGET_SEC",
+                cls.pr_review_budget_sec,
+                min_value=0,
+                env_map=host_env,
             ),
             subprocess_nice=_int_range_env(
                 "OMB_SUBPROCESS_NICE",
                 cls.subprocess_nice,
                 min_value=0,
                 max_value=20,
+                env_map=host_env,
             ),
             max_subprocess_rss_mb=_int_range_env(
                 "OMB_MAX_SUBPROCESS_RSS_MB",
                 cls.max_subprocess_rss_mb,
                 min_value=0,
                 max_value=1024 * 1024,
+                env_map=host_env,
             ),
             block_on_critical_memory_pressure=(
-                os.environ.get("OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE", "1").strip().lower()
-                not in ("0", "false", "no", "off")
+                block_pressure_raw.strip().lower() not in ("0", "false", "no", "off")
+            ),
+            linux_critical_mem_available_mb=_positive_int_env(
+                "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+                cls.linux_critical_mem_available_mb,
+                env_map=host_env,
             ),
         )

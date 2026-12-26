@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -18,6 +17,8 @@ from typing import BinaryIO
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
 TAIL_BYTES = 65536
 MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
@@ -141,70 +142,72 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         return stream.read(max_bytes).decode("utf-8", errors="replace")
 
 
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
     if nice_level > 0 and os.path.isfile(NICE_BIN) and os.access(NICE_BIN, os.X_OK):
         return [NICE_BIN, "-n", str(nice_level), *argv]
     return list(argv)
 
 
-def _host_memory_pressure_level() -> int | None:
-    """Return macOS kernel VM pressure level (1=normal, 2=warn, 4=critical) or None."""
-    if sys.platform != "darwin":
-        return None
+def _linux_memory_pressure_level(
+    critical_avail_mb: int = 3072,
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Return Linux memory pressure level (1=normal, 2=warn, 4=critical) from /proc/meminfo."""
     try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        val = ctypes.c_int(0)
-        size = ctypes.c_size_t(ctypes.sizeof(val))
-        rc = libc.sysctlbyname(
-            b"kern.memorystatus_vm_pressure_level",
-            ctypes.byref(val),
-            ctypes.byref(size),
-            None,
-            0,
-        )
-        if rc != 0:
+        if meminfo_path.is_symlink() or not meminfo_path.is_file():
             return None
-        return int(val.value)
-    except (OSError, AttributeError, ValueError):
+        with meminfo_path.open("rb") as fh:
+            raw = fh.read(16384).decode("utf-8", errors="replace")
+    except OSError:
         return None
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) < 2:
+                return None
+            try:
+                avail_kb = int(parts[1])
+            except ValueError:
+                return None
+            if avail_kb < 0:
+                return None
+            avail_mb = avail_kb / 1024.0
+            if avail_mb < critical_avail_mb:
+                return MEMORY_PRESSURE_CRITICAL_LEVEL
+            if avail_mb < critical_avail_mb * 1.5:
+                return 2
+            return 1
+    return None
+
+
+def _host_memory_pressure_level(linux_critical_mem_available_mb: int = 3072) -> int | None:
+    """Return host memory pressure level (1=normal, 2=warn, 4=critical) or None."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val = ctypes.c_int(0)
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            rc = libc.sysctlbyname(
+                b"kern.memorystatus_vm_pressure_level",
+                ctypes.byref(val),
+                ctypes.byref(size),
+                None,
+                0,
+            )
+            if rc != 0:
+                return None
+            return int(val.value)
+        except (OSError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        return _linux_memory_pressure_level(linux_critical_mem_available_mb)
+    return None
 
 
 def _process_group_rss_mb(pid: int) -> float | None:
     """Return aggregate resident memory (MB) across the process group of `pid`."""
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return None
+    # start_new_session makes the original PID the PGID even after leader exit.
+    pgid = pid
     try:
         completed = subprocess.run(
             ["/bin/ps", "-o", "rss=", "-g", str(pgid)],
@@ -242,7 +245,7 @@ def _wait_with_memory_guard(
     """
     if max_rss_mb <= 0 and report_ready is None:
         try:
-            return proc.wait(timeout=timeout_sec), None, None
+            return _wait_group(proc, timeout_sec), None, None
         except subprocess.TimeoutExpired:
             return None, "timeout", None
 
@@ -254,7 +257,7 @@ def _wait_with_memory_guard(
         if remaining <= 0:
             return None, "timeout", None
         try:
-            return proc.wait(timeout=min(step, remaining)), None, None
+            return _wait_group(proc, min(step, remaining)), None, None
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 return None, "timeout", None
@@ -450,7 +453,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     if config.block_on_critical_memory_pressure:
-        pressure = _host_memory_pressure_level()
+        pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
         if pressure is not None and pressure >= MEMORY_PRESSURE_CRITICAL_LEVEL:
             with stderr_path.open("ab") as err_f:
                 err_f.write(

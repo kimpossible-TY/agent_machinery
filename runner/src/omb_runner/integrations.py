@@ -5,10 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 
 from .config import RunnerConfig
+from .process_groups import terminate_process_group, wait_group
+from . import repo_profile
 
 
 class IntegrationError(RuntimeError):
@@ -300,24 +301,28 @@ def update_readiness(
     return _run_json_tool(argv, cwd=config.model_selector_root, env=_selector_env(config))
 
 
-def _resolve_shell_command(command: str) -> list[str]:
+def _resolve_shell_command(command: str, *, login=True) -> list[str]:
     for shell in ("/bin/zsh", "/bin/bash"):
         if os.path.isfile(shell) and os.access(shell, os.X_OK):
-            return [shell, "-lc", command]
+            return [shell, "-lc" if login else "-c", command]
     return ["/bin/sh", "-c", command]
 
 
 def run_verification_command(
     command: str, *, repo_root: str, log_path: Path, timeout_sec: int = 300,
-    env_overrides: dict[str, str] | None = None,
+    env_overrides: dict[str, str | None] | None = None, login: bool = True, posix_shell: bool = False,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {**repo_profile.clean_git_env(), "NO_COLOR": "1"}
+    for k, v in (env_overrides or {}).items():
+        if v is None:
+            env.pop(str(k), None)
+        else:
+            env[str(k)] = str(v)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1", **(env_overrides or {})}
-    with log_path.open("wb") as out_f:
+    with os.fdopen(fd, "wb") as out_f:
         proc = subprocess.Popen(
-            _resolve_shell_command(command),
+            ["/bin/sh", "-c", command] if posix_shell else _resolve_shell_command(command, login=login),
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
             stdout=out_f,
@@ -325,21 +330,16 @@ def run_verification_command(
             env=env,
             start_new_session=True,
         )
+
+        # Shared policy (process_groups.wait_group): the group outlives
+        # its leader when the command backgrounds work, so one deadline
+        # covers both the leader wait and the group-exit probe.
         try:
-            code = proc.wait(timeout=timeout_sec)
+            code = wait_group(proc, timeout_sec)
             return code, False
         except subprocess.TimeoutExpired:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait(timeout=5)
+            terminate_process_group(proc)
             return -1, True
+        except BaseException:
+            terminate_process_group(proc)
+            raise
