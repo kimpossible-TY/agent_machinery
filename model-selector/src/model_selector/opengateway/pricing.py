@@ -15,12 +15,36 @@ import time
 import urllib.error
 import urllib.request
 
+from ..catalog_schema import json_loads_bounded, reject_symlink_loops_in_family, reject_symlink_path
+
 OPENGATEWAY_MODELS_URL = "https://apis.opengateway.ai/v1/models"
 OPENGATEWAY_QUOTA_GROUP = "opengateway"
 OPENGATEWAY_MODEL_PREFIX = "opengateway/"
 DEFAULT_TTL_SEC = 900
 DEFAULT_TIMEOUT_SEC = 4.0
 MAX_CACHE_BYTES = 1_048_576
+# Calibrated from real OpenCode agentic runs (~1.62M input, ~0.62M output+reasoning, ~195M cache read).
+DEFAULT_WEIGHTS = (1.0, 0.4, 120.0)
+
+
+def effective_agent_cost(
+    entry: dict | None,
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
+) -> float | None:
+    """Compute weighted effective agent-loop cost for a model pricing entry."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        p_in = float(entry["prompt_per_1m"])
+        p_out = float(entry["completion_per_1m"])
+        p_cr = float(entry.get("cache_read_per_1m", p_in))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(x) and x >= 0.0 for x in (p_in, p_out, p_cr)):
+        return None
+    w_in, w_out, w_cr = weights
+    total = w_in * p_in + w_out * p_out + w_cr * p_cr
+    return total if math.isfinite(total) else None
 
 
 def _parse_iso_epoch(raw: str | None) -> int | None:
@@ -43,7 +67,7 @@ def _parse_per_1m(raw) -> float | None:
         return None
     try:
         val = float(raw) * 1_000_000.0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val < 0.0:
         return None
@@ -110,7 +134,7 @@ def parse_models_api_payload(
                 dval = float(disc)
                 if math.isfinite(dval):
                     entry["discount_percent"] = dval
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         until_epoch = _parse_iso_epoch(pricing.get("until"))
         if until_epoch is not None:
@@ -131,17 +155,19 @@ def is_cache_fresh(snapshot: dict | None, now: int, tracked_model_ids: set[str] 
     fetched_at = snapshot.get("fetched_at")
     ttl_sec = snapshot.get("ttl_sec", DEFAULT_TTL_SEC)
     models = snapshot.get("models")
-    if type(fetched_at) is not int or type(ttl_sec) is not int or not isinstance(models, dict):
+    if type(now) is not int or now < 0:
+        return False
+    if type(fetched_at) is not int or fetched_at < 0 or type(ttl_sec) is not int or ttl_sec < 0 or not isinstance(models, dict):
         return False
     if fetched_at + ttl_sec <= now:
         return False
     check_ids = tracked_model_ids if tracked_model_ids else set(models.keys())
     for mid in check_ids:
         entry = models.get(mid)
-        if not isinstance(entry, dict):
-            continue
+        if effective_agent_cost(entry) is None:
+            return False
         until_epoch = entry.get("until_epoch")
-        if type(until_epoch) is int and until_epoch <= now:
+        if until_epoch is not None and (type(until_epoch) is not int or until_epoch <= now):
             return False
     return True
 
@@ -162,8 +188,8 @@ def load_pricing_cache(path: Path) -> dict | None:
     if len(raw) > MAX_CACHE_BYTES:
         return None
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        parsed = json_loads_bounded(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) and parsed.get("schema_version") == 1 else None
 
@@ -179,7 +205,10 @@ def fetch_opengateway_pricing(
     req = urllib.request.Request(url, headers={"User-Agent": "model-selector/1.0"})
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         raw = resp.read(MAX_CACHE_BYTES * 4)
-    payload = json.loads(raw.decode("utf-8"))
+    try:
+        payload = json_loads_bounded(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError("invalid_opengateway_models_payload") from exc
     return parse_models_api_payload(payload, fetched_at=current_now, ttl_sec=ttl_sec, source_url=url)
 
 
@@ -198,7 +227,14 @@ def load_or_refresh_pricing(
 
     Fail-safe: returns stale cached snapshot (or None) on network/parse failure.
     """
-    current_now = int(time.time()) if now is None else int(now)
+    if now is not None and (type(now) is not int or now < 0):
+        raise ValueError("invalid_now")
+    current_now = int(time.time()) if now is None else now
+    cache_path = Path(cache_path)
+    # Refuse symlink targets and circular symlink parents/sidecars before
+    # even reading the cache or any external fetch/write.
+    reject_symlink_path(cache_path, "pricing_cache_symlink_rejected")
+    reject_symlink_loops_in_family(cache_path)
     tracked = collect_tracked_model_ids(catalog) if isinstance(catalog, dict) else None
     cached = load_pricing_cache(cache_path)
     if not force_refresh and is_cache_fresh(cached, current_now, tracked):
@@ -211,5 +247,5 @@ def load_or_refresh_pricing(
             except OSError:
                 pass
         return fresh
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, OverflowError, RecursionError):
         return cached

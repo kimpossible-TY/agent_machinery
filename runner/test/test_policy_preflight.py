@@ -334,8 +334,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
             code, result = self.review("--verify-spec", str(spec))
         self.assertEqual(code, 10, result)
         self.assertEqual(result["state"], "PAUSED_QUOTA")
-        model.assert_called_once()
-        self.assertEqual(model.call_args.args[0].quota_group, "opengateway")
+        self.assertEqual([call.args[0].quota_group for call in model.call_args_list],
+                         ["meta-api", "opengateway"])
 
         for profile in catalog["profiles"]:
             if profile["capability_tier"] == 2:

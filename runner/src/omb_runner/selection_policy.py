@@ -15,14 +15,14 @@ def eligible_profile(profile, *, environment=None, tools=(), blocked=(), disable
     """Use only resolved availability. A missing or provisional state cannot grant execution."""
     if not isinstance(profile, dict) or profile.get("availability") != "available":
         return False
-    if not all(isinstance(profile.get(k), str) and profile[k].strip() for k in PROFILE_FIELDS):
+    if not all(isinstance(profile.get(k), str) and profile[k].strip() and "\x00" not in profile[k] for k in PROFILE_FIELDS):
         return False
     if (environment and profile["environment"] != environment
             or profile["id"] in disabled or profile["quota_group"] in blocked
             or type(profile.get("fallback_only", False)) is not bool):
         return False
     supplied = profile.get("tools", [])
-    return (isinstance(supplied, list) and all(isinstance(t, str) and t.strip() for t in supplied)
+    return (isinstance(supplied, list) and all(isinstance(t, str) and t.strip() and "\x00" not in t for t in supplied)
             and set(tools).issubset(supplied))
 
 
@@ -40,17 +40,48 @@ def preference_key(profile, preference):
     return (usage + latency, priority, profile["id"])
 
 
+def _preference_rank(order_source):
+    """First occurrence wins; unlisted ids rank after ``len(order_source)``."""
+    rank = {}
+    for index, pid in enumerate(order_source):
+        rank.setdefault(pid, index)
+    return rank, len(order_source)
+
+
+def _validated_preference_list(value, name):
+    if (not isinstance(value, list)
+            or any(not isinstance(pid, str) or not pid.strip() or "\x00" in pid for pid in value)):
+        raise ValueError(f"invalid {name}")
+    return value
+
+
 def sort_candidates(candidates, task, catalog, *, review_only=False):
     """Preserve the generic review queue's soft Tier 2 preference after explicit intent."""
-    intent = task.get("routing_intent") or ("review" if review_only else None)
-    preferences = catalog.get("routing_preferences") or {}
-    preferred = preferences.get(intent, []) if intent else []
-    rank = {}
-    for index, pid in enumerate(preferred):
-        rank.setdefault(pid, index)
+    if not isinstance(task, dict):
+        raise ValueError("task must be an object")
+    if not isinstance(catalog, dict):
+        raise ValueError("catalog must be an object")
+    raw_intent = task.get("routing_intent")
+    # Malformed intents (unhashable, non-string, falsy "") must fail
+    # closed, not crash on ``intent in preferences`` or silently fall
+    # back to review/default ordering.
+    if raw_intent is not None and not (isinstance(raw_intent, str) and raw_intent.strip()
+                                       and "\x00" not in raw_intent):
+        raise ValueError("invalid routing_intent")
+    intent = raw_intent or ("review" if review_only else None)
+    preferences = catalog.get("routing_preferences")
+    if preferences is None:
+        preferred = []
+    elif not isinstance(preferences, dict):
+        raise ValueError("routing_preferences must be a mapping")
+    elif intent and intent in preferences:
+        preferred = _validated_preference_list(preferences[intent], "routing_preferences")
+    else:
+        preferred = []
+    rank, unlisted_rank = _preference_rank(preferred)
     candidates.sort(key=lambda p: (
         p.get("fallback_only", False),
-        rank.get(p["id"], len(preferred)),
+        rank.get(p["id"], unlisted_rank),
         review_only and p.get("capability_tier", 0) < 2,
         preference_key(p, task.get("preference", "balanced")),
     ))
@@ -73,7 +104,7 @@ def local_pool(catalog, *, tools, blocked=(), disabled=()):
     pool = []
     for profile in profiles:
         pid = profile.get("id") if isinstance(profile, dict) else None
-        if not isinstance(pid, str) or not pid.strip() or pid in seen:
+        if not isinstance(pid, str) or not pid.strip() or "\x00" in pid or pid in seen:
             raise ValueError("invalid or duplicate profile id")
         seen.add(pid)
         if eligible_profile(profile, environment="local", tools=tools, blocked=blocked, disabled=disabled):
@@ -88,13 +119,26 @@ def review_candidates(catalog, task, blocked, disabled):
 
 
 def math_candidates(catalog, pin, blocked, disabled):
+    if not isinstance(catalog, dict):
+        raise ValueError("catalog must be an object")
     pool = local_pool(catalog, tools=MATH_TOOLS, blocked=blocked, disabled=disabled)
     if pin:
         if any(type(p.get("capability_tier")) is not int or p["capability_tier"] < 0 for p in pool):
             raise ValueError("pin requires capability tiers")
         pool = pinned_pool(pool, pin)
-    order = {pid: i for i, pid in enumerate(DEFAULT_MATH_PROFILE_ORDER)}
-    pool.sort(key=lambda p: (p["id"] != pin, p.get("fallback_only", False), order.get(p["id"], len(order))))
+    prefs = catalog.get("routing_preferences")
+    if prefs is None:
+        order_source = DEFAULT_MATH_PROFILE_ORDER
+    elif not isinstance(prefs, dict):
+        raise ValueError("routing_preferences must be a mapping")
+    elif "math" not in prefs or prefs["math"] == []:
+        order_source = DEFAULT_MATH_PROFILE_ORDER
+    else:
+        # Present but malformed preferences fail closed (like validate_catalog);
+        # only an omitted or empty math list falls back to the default order.
+        order_source = _validated_preference_list(prefs["math"], "routing_preferences.math")
+    order, unlisted_rank = _preference_rank(order_source)
+    pool.sort(key=lambda p: (p["id"] != pin, p.get("fallback_only", False), order.get(p["id"], unlisted_rank)))
     return [candidate(p) for p in pool]
 
 

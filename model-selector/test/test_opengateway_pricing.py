@@ -61,8 +61,31 @@ def _api_payload(ergo_in, ergo_out, ergo_cr, ergo_until, ds_in="0.00000015", ds_
 
 
 class OpenGatewayPricingTests(unittest.TestCase):
+    def test_effective_agent_cost_lives_in_pricing_without_cycle(self):
+        from model_selector.opengateway.pricing import effective_agent_cost as pricing_cost
+        from model_selector.opengateway.switcher import effective_agent_cost as switcher_cost
+
+        self.assertIs(pricing_cost, switcher_cost)
+        self.assertEqual(pricing_cost({"prompt_per_1m": 1, "completion_per_1m": 2,
+                                       "cache_read_per_1m": 3}), 1 + 0.8 + 360.0)
+
+
     def setUp(self):
-        self.local_catalog = json.loads((ROOT / "config/catalog.local.json").read_text())
+        # Synthetic mixed-provider fixture: exercise price switching even when
+        # production only has one OpenGateway route.
+        source = json.loads((ROOT / "config/catalog.local.json").read_text())
+        profiles = {p["id"]: p for p in source["profiles"]}
+        template = profiles["opencode-deepseek-eco"]
+        mixed = [
+            profiles["opencode-ember"],
+            dict(template, id="opencode-deepseek-ultrafast", model="opengateway/deepseek/deepseek-v4.1-flash-ultrafast"),
+            dict(template, id="opencode-ergo-ultrafast", model="opengateway/amazon/ergo-1.0-ultrafast"),
+            profiles["codex-sol-62"],
+        ]
+        self.local_catalog = {
+            "version": "synthetic-price-fixture", "profiles": mixed,
+            "routing_preferences": {"implementation": [p["id"] for p in mixed]},
+        }
         self.base_task = json.loads((ROOT / "examples/task.json").read_text())
 
     def _activated(self, ids=None):
@@ -86,7 +109,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
         cat = self._activated()
         reordered = resolve_catalog(cat, None, pricing=promo_snap)
         impl = reordered["routing_preferences"]["implementation"]
-        self.assertEqual(impl[:4], ["opencode-ember", "opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-terra"])
+        self.assertEqual(impl[:4], ["opencode-ember", "opencode-ergo-ultrafast", "opencode-deepseek-ultrafast", "codex-sol-62"])
         self.assertIn("+ogprice:", reordered["version"])
 
         task = {**self.base_task, "routing_intent": "implementation"}
@@ -102,7 +125,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
         reverted = resolve_catalog(cat, None, pricing=post_promo_snap)
         self.assertEqual(
             reverted["routing_preferences"]["implementation"][:4],
-            ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-terra"],
+            ["opencode-ember", "opencode-deepseek-ultrafast", "opencode-ergo-ultrafast", "codex-sol-62"],
         )
         res_post = route(task, reverted, _decision_tier2())
         self.assertEqual(res_post["selection"]["id"], "opencode-ember")
@@ -113,7 +136,7 @@ class OpenGatewayPricingTests(unittest.TestCase):
             fetched_at=1000,
         )
         # Only deepseek-ultrafast is verified available (e.g. API key not yet scoped for Ergo).
-        cat = self._activated({"opencode-deepseek-ultrafast", "agy-hydrogen-high"})
+        cat = self._activated({"opencode-deepseek-ultrafast", "codex-sol-62"})
         reordered = resolve_catalog(cat, None, pricing=promo_snap)
         res = route({**self.base_task, "routing_intent": "implementation"}, reordered, _decision_tier2())
         self.assertEqual(res["selection"]["id"], "opencode-deepseek-ultrafast")
@@ -151,6 +174,25 @@ class OpenGatewayPricingTests(unittest.TestCase):
         self.assertEqual(impl[1], "opencode-ergo-ultrafast")
         self.assertEqual(impl[2], "opencode-deepseek-ultrafast")
         self.assertEqual(impl[-1], "opencode-deepseek-eco")
+
+    def test_incomplete_price_requires_refresh_before_expiry(self):
+        snapshot = {"schema_version": 1, "fetched_at": 1000, "ttl_sec": 900,
+                    "models": {"a": {"prompt_per_1m": 1}}}
+        with patch("model_selector.opengateway.pricing.load_pricing_cache", return_value=snapshot), \
+                patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+            load_or_refresh_pricing(Path("prices"), now=1001)
+            fetch.assert_called_once()
+
+    def test_symlink_cache_path_is_rejected_before_any_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "pricing.json"
+            target.write_text("{}", encoding="utf-8")
+            link = Path(directory) / "link.json"
+            link.symlink_to(target)
+            with patch("model_selector.opengateway.pricing.fetch_opengateway_pricing") as fetch:
+                with self.assertRaises(ValueError):
+                    load_or_refresh_pricing(link, force_refresh=True)
+            fetch.assert_not_called()
 
     def test_cache_invalidates_on_until_expiry_and_fails_safe_offline(self):
         snap = {

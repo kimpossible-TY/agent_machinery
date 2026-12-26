@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import time
 
+from .catalog_schema import is_valid_identifier, json_loads_bounded, json_text
 from .core import InvalidInput, eligible, route, validate
 from .credentials import read_api_key
 from .decision import evaluate
@@ -42,7 +43,7 @@ def verified_catalog(catalog, inventory, readiness, now):
         require(isinstance(item, dict) and set(item) == {"profile_id", "profile_sha256", "checks", "evidence_id"})
         require(isinstance(item["profile_id"], str) and item["profile_id"] not in evidence)
         require(isinstance(item["profile_sha256"], str))
-        require(isinstance(item["evidence_id"], str) and bool(item["evidence_id"].strip()))
+        require(is_valid_identifier(item["evidence_id"]))
         checks = item["checks"]
         require(isinstance(checks, dict) and set(checks) == {"authentication", "quota", "repository", "shell"})
         require(all(type(v) is bool for v in checks.values()))
@@ -98,7 +99,7 @@ def build_selector_review(review, catalog, inventory, readiness, body, *, live=F
     injected = provider is not None
     now = now or utc_now
     deadline = clock() + timeout_seconds
-    require(isinstance(body, str) and bool(body.strip()) and "\0" not in body)
+    require(is_valid_identifier(body))
     slots = review_slots(review)
     tasks = [(slot, role, item, selector_task(review, slot, role, item)) for slot, role, item in slots]
     for _, _, _, task in tasks:
@@ -167,7 +168,7 @@ def build_selector_review(review, catalog, inventory, readiness, body, *, live=F
             if isinstance(response.get("usage"), dict):
                 routing["decision_usage"] = {k: v for k, v in response["usage"].items()
                     if k in ("total_input_tokens", "total_output_tokens", "total_tokens") and type(v) is int and v >= 0}
-        except (ValueError, OSError, TypeError, KeyError) as error:
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError) as error:
             routing = error_result(task, error)
         if clock() >= deadline:
             routing = stopped(task, "timeout", "selector_deadline_exceeded")
@@ -200,15 +201,15 @@ def main(argv=None, *, provider=None, key_loader=None):
     parser.add_argument("--timeout-seconds", type=float, default=30)
     args = parser.parse_args(argv)
     try:
-        read = lambda path: json.loads(Path(path).read_bytes().decode("utf-8"))
+        read = lambda path: json_loads_bounded(Path(path).read_bytes().decode("utf-8"))
         result = build_selector_review(read(args.review), read(args.catalog), read(args.inventory),
             read(args.readiness), Path(args.body_file).read_bytes().decode("utf-8"), live=args.live,
             timeout_seconds=args.timeout_seconds, provider=provider, key_loader=key_loader)
-    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError):
+    except (InvalidInput, ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
         print(json.dumps({"status": "error", "reason_codes": ["invalid_selector_review_input"],
                           "execution_candidate": False, "execution_authorized": False, "dispatch_authorized": False}))
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json_text(result, indent=2))
     return 0 if result["status"] in ("selector_review_simulation", "selector_review_candidate") else 2
 
 

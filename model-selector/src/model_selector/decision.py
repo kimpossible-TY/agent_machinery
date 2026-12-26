@@ -3,6 +3,7 @@ import json
 import urllib.error
 import urllib.request
 
+from .catalog_schema import canonical_json_bytes, json_loads_bounded, json_text
 from .core import CLARIFICATION_QUESTIONS
 from .diagnostics import SPEC_GAP
 
@@ -16,7 +17,7 @@ def request_body(task):
     context = {k: task[k] for k in ("goal", "acceptance", "required_tools") if k in task}
     return {
         "model": MODEL,
-        "input": json.dumps(context, ensure_ascii=False),
+        "input": json_text(context),
         "questions": {
             "spec_sufficient": {"type": "noul", "instructions": SPEC_SUFFICIENT_INSTRUCTIONS},
             "complexity": {"type": "score", "instructions": "Assess reasoning complexity, not code length.", "criteria": ["Mechanical edit or single trivial command", "Local well-understood implementation or deterministic verification, packaging, or QA run", "Multiple modules, multi-step build or integration workflow, or nontrivial debugging", "Ambiguous root cause or architectural reasoning"]},
@@ -38,7 +39,7 @@ def evaluate(task, key, timeout=30):
 def send_request(payload, key, timeout):
     if not key or "\n" in key or "\r" in key:
         raise ValueError("GEMINI_API_KEY is missing or invalid")
-    body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+    body = canonical_json_bytes(payload, allow_nan=False)
     req = urllib.request.Request(ENDPOINT, data=body, method="POST", headers={"Content-Type": "application/json", "x-goog-api-key": key})
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -48,7 +49,10 @@ def send_request(payload, key, timeout):
             raw = response.read(1_000_001)
             if len(raw) > 1_000_000:
                 raise ValueError("decision response exceeds size limit")
-            return json.loads(raw)
+            try:
+                return json_loads_bounded(raw)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                raise ValueError("decision_invalid_response") from exc
     except urllib.error.HTTPError as e:
         # Never print upstream bodies, which could echo inputs or credentials.
         code = e.code

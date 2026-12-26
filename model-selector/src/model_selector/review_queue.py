@@ -5,8 +5,12 @@ import heapq
 import json
 import math
 import sqlite3
+from pathlib import Path
 
 from . import core, routing
+from .catalog_schema import (
+    ESCAPED_STORAGE_PREFIX, json_loads_bounded, reject_symlink_loops_in_family, safe_resolve_path,
+)
 
 
 def checksum(digest, result):
@@ -14,6 +18,9 @@ def checksum(digest, result):
     fields = (digest, result["task_id"], result["policy_version"], result["catalog_version"],
               result["decision_source"], result.get("simulation"), result["assessment"],
               result["selection"], result["fallbacks"], result.get("floor_policy"), result["decision_engine"])
+    for key in ("candidate_order", "deferred_fallbacks", "fallback_order", "quota_resets"):
+        if key in result:
+            fields += ((key, result[key]),)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -69,8 +76,12 @@ def review_queue(path, *, limit, fixtures=False, order="lower_mass"):
 
     def rows(db):
         for task_id, digest, raw in db.execute("SELECT task_id, digest, result FROM assignments"):
+            # Escaped non-UTF-8 rows are stored under a namespaced key; the
+            # assignment identity inside the result is the escaped task_id.
+            if isinstance(task_id, str) and task_id.startswith(ESCAPED_STORAGE_PREFIX):
+                task_id = task_id[len(ESCAPED_STORAGE_PREFIX):]
             try:
-                item = _row(task_id, digest, json.loads(raw), fixtures)
+                item = _row(task_id, digest, json_loads_bounded(raw), fixtures)
             except (ValueError, KeyError, AttributeError, TypeError, OverflowError, RecursionError):
                 counts["invalid"] += 1
                 continue
@@ -87,7 +98,11 @@ def review_queue(path, *, limit, fixtures=False, order="lower_mass"):
         score = -item["lower_mass"] if order == "lower_mass" else item["down_kl"]
         return score, item["task_id"]
 
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    state_path = Path(path)
+    reject_symlink_loops_in_family(state_path)
+    resolved_state = safe_resolve_path(state_path)
+    reject_symlink_loops_in_family(resolved_state)
+    with closing(sqlite3.connect(resolved_state.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         items = heapq.nsmallest(limit, rows(db), key=key)

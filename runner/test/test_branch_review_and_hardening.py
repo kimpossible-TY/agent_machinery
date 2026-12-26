@@ -458,7 +458,7 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
             root = Path(directory)
             state_dir = root / "state"
             db_path = state_dir / "runner.sqlite3"
-            readiness = _seed_readiness(root, ["codex-sol"])
+            readiness = _seed_readiness(root, ["codex-sol-62"])
             repo = root / "full-branch-repo"
             main_sha = _init_git_repo(repo)
             _git(repo, "checkout", "-q", "-b", "feat/swarm")
