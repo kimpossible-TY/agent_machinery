@@ -68,7 +68,7 @@
 
 ## 로컬에서 다시 확인
 
-저장소 루트에서 다음 명령으로 요청 해시, 응답 수, 문체 선택 방향을 검증한다. 완전한 확률 분포가 있는 두 결과는 같은 입력에 오프라인으로 재생한다. 검증 과정의 외부 호출은 0회다. 과거 사례 파일은 비공개다. 보유한 경우 `MATH_REVIEW_CASES`에 `cases.json`의 경로를 지정한다. 없으면 해당 요청의 해시 대조만 `unavailable_inputs`에 남긴다. `MATH_REVIEW_CASES`를 지정했는데 경로가 없거나 심볼릭 링크이면 조용히 건너뛰지 않고 중단한다.
+저장소 루트에서 다음 명령으로 요청 해시, 응답 수, 문체 선택 방향을 검증한다. 완전한 확률 분포가 있는 두 결과는 같은 입력에 오프라인으로 재생한다. 검증 과정의 외부 호출은 0회다. 다만 미리보기와 재생 요청은 설치된 `math-agent-linter`를 `math-runner`를 거쳐 호출하므로 실행 환경에 해당 바이너리가 있어야 하며, 경로는 `MATH_RUNNER_MATH_LINTER_BIN`으로 바꿀 수 있다. 과거 사례 파일은 비공개다. 보유한 경우 `MATH_REVIEW_CASES`에 `cases.json`의 경로를 지정한다. 없으면 해당 요청의 해시 대조만 `unavailable_inputs`에 남긴다. `MATH_REVIEW_CASES`를 지정했는데 경로가 없거나 심볼릭 링크이면 조용히 건너뛰지 않고 중단한다.
 
 ```sh
 python3 -B math-runner/validation/2026-12-13-math-review/verify.py

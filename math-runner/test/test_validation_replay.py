@@ -53,12 +53,54 @@ def write_editorial_archive(data, *, file_name="a.typ", runs=None, gz_name=None)
     return candidate
 
 
-def run_editorial(*extra, data):
+def run_editorial(*extra, data, env_extra=None):
     env = dict(os.environ, PYTHONUTF8="0", LC_ALL="C", LANG="C")
+    env.update(env_extra or {})
     return subprocess.run(
         [sys.executable, str(EDITORIAL / "replay.py"), "difference", "latest",
          "--data", str(data), "--repo-root", str(data), *extra],
         capture_output=True, text=True, env=env)
+
+
+FAKE_LINTER_SCRIPT = '''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+source_path = next((a for a in argv if a.endswith(".typ")), None)
+source = ""
+if source_path and os.path.isfile(source_path):
+    with open(source_path, encoding="utf-8") as handle:
+        source = handle.read()
+log = os.environ.get("FAKE_LINTER_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"argv": argv, "source": source}, ensure_ascii=False) + "\\n")
+mode = os.environ.get("FAKE_LINTER_MODE", "reader")
+if mode == "review":
+    print(json.dumps({"call_count": 0, "simulation": True, "status": "preview"}))
+else:
+    print(json.dumps({
+        "reader_tool_advisory": {
+            "paragraphs": [{"paragraph": "fake advisory \\u03b1"}],
+            "error": None, "cache_stats": {"hits": 0},
+        },
+        "scoped_passed": True,
+    }))
+'''
+
+
+def write_fake_linter(path):
+    """Write a real executable stand-in linter (not a subprocess mock).
+
+    The replay/verify scripts invoke the linter as an external program, so
+    exercising them against an actual executable file -- resolved through
+    MATH_RUNNER_MATH_LINTER_BIN and exec'd by the OS -- proves the live
+    invocation plumbing (argv, candidate file, output contract) without
+    calling a paid model. The stand-in honours only the JSON surface the
+    scripts consume; live model behaviour remains an operator-run action.
+    """
+    path.write_text(FAKE_LINTER_SCRIPT, encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 class EditorialReplayTest(unittest.TestCase):
@@ -159,6 +201,23 @@ class EditorialReplayTest(unittest.TestCase):
             self.assertEqual(module.main(), 0)
         self.assertEqual(calls[0][0][0], "/fake/linter with spaces")
         self.assertEqual(calls[0][1].get("timeout"), 240)
+
+    def test_live_subprocess_with_real_executable_linter(self):
+        write_editorial_archive(self.data)
+        fake = write_fake_linter(Path(self.tmp.name) / "fake-linter")
+        log = Path(self.tmp.name) / "linter-log.jsonl"
+        result = run_editorial("--live", data=self.data, env_extra={
+            "MATH_RUNNER_MATH_LINTER_BIN": str(fake),
+            "FAKE_LINTER_LOG": str(log), "FAKE_LINTER_MODE": "reader",
+            "PYTHONUTF8": "0", "LC_ALL": "C", "LANG": "C"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["argv"][0], "reader-check")
+        self.assertIn("--all-proof-paragraphs", entries[0]["argv"])
+        self.assertIn("--no-cache", entries[0]["argv"])
+        self.assertIn("NEW", entries[0]["source"])
+        self.assertNotIn("OLD", entries[0]["source"])
 
 
 def write_tool_archive(root):
@@ -389,6 +448,26 @@ class ToolIntroductionReplayTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("unrecognized arguments", result.stderr)
 
+    def test_live_subprocess_with_real_executable_linter_writes_output(self):
+        fake = write_fake_linter(self.root / "fake-linter")
+        log = self.root / "linter-log.jsonl"
+        output = self.root / "live-output.json"
+        env = dict(os.environ, MATH_RUNNER_MATH_LINTER_BIN=str(fake),
+                   FAKE_LINTER_LOG=str(log), FAKE_LINTER_MODE="reader")
+        result = subprocess.run(
+            [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
+             "--data", str(self.data), "--live", "--output", str(output)],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = json.loads(output.read_text(encoding="utf-8"))
+        # 5 cases x 2 repeats, through the real ThreadPool/run/write path.
+        self.assertEqual(len(records), 10)
+        self.assertTrue(all(r["advisory"]["paragraph"] == "fake advisory α" for r in records))
+        self.assertTrue(all(r["core_passed"] for r in records))
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 10)
+        self.assertTrue(all(e["argv"][0] == "reader-check" for e in entries))
+
     def test_live_with_missing_output_parent_fails_before_any_run(self):
         result = subprocess.run(
             [sys.executable, str(TOOL_INTRO / "replay.py"), "--study", str(self.study),
@@ -498,6 +577,32 @@ class MathReviewVerifyCasesTest(unittest.TestCase):
                 mock.patch.object(self.module, "command", fake_command):
             with self.assertRaisesRegex(ValueError, "calibration must not be skipped"):
                 self.module.verify()
+
+    def test_math_runner_bin_is_directly_executable_and_dispatches(self):
+        # verify.py execs math-runner/bin/math-runner directly, so its
+        # interpreter line must resolve on this platform. A stand-in linter
+        # executable proves the full dispatch chain (bin -> math-runner ->
+        # linter review) without a paid call or an installed linter.
+        fake = write_fake_linter(self.root / "fake-linter")
+        samples = ROOT / "math-runner" / "examples" / "review"
+        env = dict(os.environ, MATH_RUNNER_MATH_LINTER_BIN=str(fake),
+                   FAKE_LINTER_MODE="review", GEMINI_API_KEY="", GOOGLE_API_KEY="",
+                   PYTHONDONTWRITEBYTECODE="1")
+        result = subprocess.run(
+            [str(ROOT / "math-runner" / "bin" / "math-runner"), "review", "read",
+             "reader.typ", "--lines", "5:5", "--json", "--no-cache"],
+            cwd=str(samples), env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["call_count"], 0)
+        self.assertTrue(data["simulation"])
+        # The same real subprocess path through verify.command().
+        with mock.patch.dict(os.environ, {
+                "MATH_RUNNER_MATH_LINTER_BIN": str(fake), "FAKE_LINTER_MODE": "review",
+                "GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}):
+            data = self.module.command("reader", "read", "reader.typ", "--lines", "5:5")
+        self.assertEqual(data["call_count"], 0)
+        self.assertTrue(data["simulation"])
 
     def test_explicit_regular_file_is_usable(self):
         real = self.root / "cases.json"
