@@ -1,0 +1,457 @@
+import json
+import io
+from contextlib import closing, redirect_stdout
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from omb_runner import archive, cli, remote_vm as vm, store
+from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
+
+
+def _make_db(path: Path, run_ids: list[str]) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+    for rid in run_ids:
+        conn.execute("INSERT INTO runs VALUES (?)", (rid,))
+    conn.commit()
+    conn.close()
+
+
+class RemoteVmDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = RemoteVmConfig(enabled=True)
+
+    def test_no_implicit_cloud_target_or_credential_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "remote.json"
+            for text in ["{}", "broken", '{"enabled":"false","project":"test"}']:
+                cfg.write_text(text)
+                with self.assertRaises(ValueError), patch.object(vm.subprocess, "run") as command:
+                    vm.ensure_vm_running(vm.load_remote_config(cfg))
+                command.assert_not_called()
+            cfg.write_text('{"enabled":true,"project":"test","user":"operator"}')
+            enabled = vm.load_remote_config(cfg)
+            self.assertEqual(enabled.remote_worktrees_root, "/home/operator/worktrees")
+            with (patch.object(vm, "LOCAL_CM_DIR", root / "cm"),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_remote_checked") as remote,
+                  patch.object(vm.subprocess, "run") as command):
+                vm.sync_machinery_to_vm(enabled)
+            self.assertGreaterEqual(len(command.call_args_list), 3)
+            from omb_runner.bootstrap import BUILTIN_CHECKS
+            checks = {b"scripts/" + name.encode() for name in BUILTIN_CHECKS.values()}
+            sent = set()
+            for call in command.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[0], "rsync")
+                self.assertIn("StrictHostKeyChecking=yes", args[args.index("-e") + 1])
+                if "--files-from=-" in args:
+                    for item in call.kwargs["input"].split(b"\0"):
+                        sent.add(item)
+                        self.assertTrue(item in checks or item in (b"", b"common_tools.py", b"catalog.json") or
+                                        item.startswith((b"src/", b"bin/", b"config/")))
+                self.assertNotIn("auth.json", str(call))
+            self.assertTrue(checks <= sent)
+            self.assertIn(b"common_tools.py", sent)
+            self.assertNotIn("auth login", str(remote.call_args_list))
+
+    def test_dirty_sync_preserves_index_without_ignored_state_or_destructive_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "local"
+            local.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", local, *args], env=vm.repo_profile.clean_git_env())
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "test@example.org")
+            git("config", "user.name", "Test")
+            (local / ".gitignore").write_text("state/\n")
+            (local / "a").write_text("base\n")
+            (local / "gone").write_text("base\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("config", "diff.noprefix", "true")
+            origin = "https://example.invalid/team/project.git"
+            git("remote", "add", "origin", origin)
+            (local / "a").write_text("index\n")
+            git("add", "a")
+            (local / "a").write_text("working\n")
+            (local / "gone").unlink()
+            (local / "visible").write_text("new")
+            (local / "state").mkdir()
+            (local / "state/private.db").write_text("secret")
+            (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
+            cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(root / "tools"))
+
+            def offline_ssh(_cfg, _ip, command, **kwargs):
+                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{local}.insteadOf",
+                           GIT_CONFIG_VALUE_0=origin)
+                # Keep the remote's original origin string when checking its URL.
+                command = command.replace("remote get-url origin", "config remote.origin.url")
+                return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
+                                      env=env, capture_output=True)
+            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local)))
+                self.assertEqual((dst / "a").read_text(), "working\n")
+                self.assertEqual(subprocess.check_output(["git", "-C", dst, "show", ":a"]), b"index\n")
+                self.assertFalse((dst / "gone").exists())
+                self.assertFalse((dst / "state").exists())
+                self.assertEqual((dst / "visible").read_text(), "new")
+                (dst / "a").write_text("preserve")
+                git("commit", "-qm", "local-only")
+                new = vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+                self.assertNotEqual(dst, Path(new))
+                self.assertEqual((dst / "a").read_text(), "preserve")
+                (local / "auth.json").write_text("{}")
+                with self.assertRaises(ValueError):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local))
+
+    def test_mirror_never_extracts_links_or_parent_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, kind in [("../escape", tarfile.REGTYPE), ("bad", tarfile.SYMTYPE),
+                               ("bad", tarfile.LNKTYPE), ("/absolute", tarfile.REGTYPE)]:
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode="w:gz") as tf:
+                    info = tarfile.TarInfo(name)
+                    info.type = kind
+                    tf.addfile(info)
+                with self.assertRaises(ValueError):
+                    stream.seek(0)
+                    archive.extract_gzip_tar(stream, Path(tmp), roots={"bad"})
+
+    def test_explicit_db_and_local_only_commands_stay_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, [])
+            _make_db(mirror_db, ["vm-run-1"])
+
+            target, args = decide_dispatch(
+                ["--db", str(local_db), "work-item", "list", "--json"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(target, "local")
+            self.assertEqual(args[0], "--db")
+
+            target, _ = decide_dispatch(
+                ["doctor"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(target, "local")
+
+    def test_start_and_review_route_by_macos_and_remote_requirements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, [])
+            _make_db(mirror_db, [])
+
+            # Non-remote repo stays local
+            t, _ = decide_dispatch(
+                ["review", "--repo", str(root), "--base", "origin/main"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: False,
+            )
+            self.assertEqual(t, "local")
+
+            # Remote git repo routes to VM
+            t, _ = decide_dispatch(
+                ["review", "--repo", "/workspace/app", "--base", "origin/main"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "vm")
+
+            # --verify-gui-live stays local
+            t, _ = decide_dispatch(
+                ["review", "--repo", "/workspace/app", "--verify-gui-live"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+
+            # Plan touching apps/macos/** stays local (canonical task_id field)
+            plan_mac = root / "plan_mac.json"
+            plan_mac.write_text(
+                json.dumps({"tasks": [{"task_id": "T1", "write_paths": ["apps/macos/App.swift"]}]}),
+                encoding="utf-8",
+            )
+            t, _ = decide_dispatch(
+                ["start", "--plan", str(plan_mac), "--task-id", "T1", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+
+            # Plan touching reader routes to VM (also supports legacy id field)
+            plan_reader = root / "plan_reader.json"
+            plan_reader.write_text(
+                json.dumps({"tasks": [
+                    {"task_id": "T1", "write_paths": ["apps/macos/App.swift"]},
+                    {"id": "T2", "write_paths": ["tools/flow-reader/web/app.js"]},
+                ]}),
+                encoding="utf-8",
+            )
+            t, _ = decide_dispatch(
+                ["start", "--plan", str(plan_reader), "--task-id", "T2", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "vm")
+
+            # Explicit --local / --vm overrides strip flag
+            t, clean = decide_dispatch(
+                ["--local", "review", "--repo", "/workspace/app"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+                repo_has_remote_fn=lambda _: True,
+            )
+            self.assertEqual(t, "local")
+            self.assertNotIn("--local", clean)
+
+    def test_run_id_status_uses_mirror_and_mutations_route_to_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_db = root / "local.sqlite3"
+            mirror_db = root / "mirror.sqlite3"
+            _make_db(local_db, ["local-run-1"])
+            _make_db(mirror_db, ["vm-run-1"])
+
+            t, _ = decide_dispatch(
+                ["status", "--run-id", "local-run-1"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(t, "local")
+
+            meta = root / "mirror_meta.json"
+            meta.write_text(json.dumps({"target": ["some-other-project", self.cfg.zone, self.cfg.instance]}))
+            for command in ("status", "approve", "resume"):
+                t, _ = decide_dispatch([command, "--run-id", "vm-run-1"],
+                                       remote_cfg=self.cfg, local_db=local_db, mirror_db=mirror_db, env={})
+                self.assertEqual(t, "local")
+            meta.write_text(json.dumps({"target": self.cfg.target}))
+            from dataclasses import replace
+            for cfg in (replace(self.cfg, user="other"), replace(self.cfg, remote_machinery_root="/srv/other")):
+                t, _ = decide_dispatch(["approve", "--run-id", "vm-run-1"], remote_cfg=cfg,
+                                       local_db=local_db, mirror_db=mirror_db, env={})
+                self.assertEqual(t, "local")
+            for cmd, env, expected in (("approve", {"OMB_RUNNER_DB": str(local_db)}, "local"),
+                                       ("revoke-spec-successors", {}, "vm")):
+                t, _ = decide_dispatch([cmd, "--run-id", "vm-run-1"], remote_cfg=self.cfg,
+                                       local_db=local_db, mirror_db=mirror_db, env=env)
+                self.assertEqual(t, expected)
+
+            # Status uses the pinned snapshot regardless of cached power state.
+            t, clean = decide_dispatch(
+                ["status", "--run-id", "vm-run-1", "--history"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(t, "mirror_local")
+            self.assertEqual(clean[:2], ["--db", str(mirror_db)])
+
+            # Mutating approve for VM run routes to VM even when VM is TERMINATED
+            t, _ = decide_dispatch(
+                ["approve", "--run-id", "vm-run-1", "--run-now"],
+                remote_cfg=self.cfg,
+                local_db=local_db,
+                mirror_db=mirror_db,
+                env={},
+            )
+            self.assertEqual(t, "vm")
+
+    def test_explicit_routing_inputs_are_uploaded_for_both_flag_spellings(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flags = ("--catalog", "--readiness", "--decision-file")
+            files = [root / f"{flag[2:]}.json" for flag in flags]
+            for index, path in enumerate(files):
+                path.write_text(json.dumps({"value": index}))
+            args = ["deliver", flags[0], str(files[0]), f"{flags[1]}={files[1]}", flags[2], str(files[2])]
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_remote_checked") as uploads,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", return_value=CompletedProcess([], 0)) as ssh):
+                self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
+            remote_args = shlex.split(ssh.call_args.args[0][-1])
+            for flag, name, uploaded in zip(flags, files, uploads.call_args_list[1:]):
+                remote_file = remote_args[remote_args.index(flag) + 1]
+                self.assertIn(remote_file, uploaded.args[2])
+                self.assertEqual(uploaded.args[3], name.read_bytes())
+
+    def test_final_mirror_timeout_preserves_remote_runner_exit_status(self):
+        from contextlib import redirect_stderr
+        from subprocess import CompletedProcess, TimeoutExpired
+        for exit_code in (0, 10):
+            with (self.subTest(exit_code=exit_code),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm.subprocess, "run", return_value=CompletedProcess([], exit_code)),
+                  patch.object(vm, "pull_mirror", side_effect=TimeoutExpired("gcloud", 5)) as mirror,
+                  redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(vm.run_remote_omb(self.cfg, ["resume", "--due"]), exit_code)
+                mirror.assert_called_once_with(self.cfg, quiet=True, cache_ttl_sec=0)
+                self.assertIn("final mirror refresh failed", stderr.getvalue())
+
+    def test_mirror_snapshot_binds_the_database_to_the_exporting_vm(self):
+        from contextlib import redirect_stdout
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            remote = root / "remote"
+            cfg = replace(self.cfg, project="first-project", remote_machinery_root=str(remote))
+            state = Path(cfg.remote_state_dir)
+            state.mkdir(parents=True)
+            _make_db(state / "runner.sqlite3", ["remote-run"])
+            mirror = root / "mirror"
+            db = mirror / "runner.sqlite3"
+            running = {"target": cfg.target, "status": "RUNNING", "nat_ip": "192.0.2.1"}
+            stopped = {"status": "TERMINATED"}
+            with (patch.object(vm, "LOCAL_STATE_ROOT", root),
+                  patch.object(vm, "LOCAL_MIRROR_DIR", mirror),
+                  patch.object(vm, "LOCAL_MIRROR_DB", db),
+                  patch.object(vm, "LOCAL_PULL_LOCK", root / "mirror.lock"),
+                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "_describe_instance", return_value=running) as describe,
+                  patch.object(vm, "_ssh_base_args", return_value=["/bin/sh", "-c"])):
+                vm.LOCAL_PULL_LOCK.symlink_to(root / "unexpected")
+                with self.assertRaises(OSError):
+                    vm.pull_mirror(cfg)
+                self.assertFalse((root / "unexpected").exists())
+                vm.LOCAL_PULL_LOCK.unlink()
+                self.assertEqual(vm.pull_mirror(cfg), 0)
+                meta = json.loads((mirror / "mirror_meta.json").read_text())
+                self.assertEqual(meta["target"], cfg.target)
+                self.assertTrue(vm._run_id_in_sqlite(db, "remote-run"))
+                describe.return_value = stopped
+                for project, available in (("first-project", True), ("second-project", False)):
+                    out = io.StringIO()
+                    target = replace(cfg, project=project)
+                    with redirect_stdout(out):
+                        self.assertEqual(vm.cmd_status(target, as_json=True), 0)
+                    status = json.loads(out.getvalue())
+                    self.assertEqual(status["mirror_db_exists"], available)
+                    self.assertEqual(status["mirror_synced_at"], meta["synced_at"] if available else None)
+
+    def test_mirror_reception_rejects_oversize_output_before_extraction(self):
+        import sys
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'123456')"]
+        with (tempfile.TemporaryFile() as stream, patch.object(archive, "MAX_ARCHIVE_BYTES", 5),
+              patch.object(vm, "_ssh_base_args", return_value=command)):
+            with self.assertRaisesRegex(ValueError, "compressed"):
+                vm._receive_mirror(self.cfg, "192.0.2.1", "snapshot", stream)
+            self.assertLessEqual(stream.tell(), 5)
+
+    def test_offline_status_reads_pinned_generation_without_sqlite_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "runner.sqlite3"
+            fresh = root / "next.sqlite3"
+            meta = root / "mirror_meta.json"
+            for path, revision in ((db, "a" * 40), (fresh, "b" * 40)):
+                with closing(store.connect(path)) as conn:
+                    store.create_run(conn, run_id="vm-run", plan_id="plan", task_id="task",
+                                     repo_root=tmp, base_sha=revision, context={})
+                    conn.execute("PRAGMA journal_mode=DELETE")
+            meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 1}))
+            expected = fresh.read_bytes()
+            main = cli.main
+            def refresh_before_status(*args, **kwargs):
+                fresh.replace(db)
+                meta.write_text(json.dumps({"target": self.cfg.target, "snapshot_ns": 2}))
+                return main(*args, **kwargs)
+            out = io.StringIO()
+            with (patch.object(vm, "load_remote_config", return_value=self.cfg),
+                  patch.object(vm, "_read_instance_cache", return_value={}),
+                  patch.object(vm, "LOCAL_MIRROR_DB", db),
+                  patch.object(cli, "main", side_effect=refresh_before_status),
+                  patch.object(store, "connect", side_effect=AssertionError("writable SQLite open")),
+                  redirect_stdout(out)):
+                self.assertEqual(vm.main(["dispatch", "--", "status", "--run-id", "vm-run", "--history"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["base_sha"], "a" * 40)
+            self.assertEqual(db.read_bytes(), expected)
+            self.assertFalse(list(root.glob("runner.sqlite3-*")))
+
+    def test_mirror_archive_rejects_member_count_and_extracted_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w:gz") as tf:
+                for name in ("runner.sqlite3", "reports_index.json"):
+                    item = tarfile.TarInfo(name)
+                    item.size = 3
+                    tf.addfile(item, io.BytesIO(b"abc"))
+            for limit, value in (("MAX_ARCHIVE_MEMBERS", 1), ("MAX_EXTRACTED_BYTES", 5)):
+                dest = root / limit
+                dest.mkdir()
+                stream.seek(0)
+                with patch.object(archive, limit, value), self.assertRaisesRegex(ValueError, "limit"):
+                    archive.extract_gzip_tar(stream, dest, roots=set(vm._MIRROR_FILES))
+                self.assertFalse((dest / "reports_index.json").exists())
+
+    def test_rewrite_staged_file_copy_preserves_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "plan.json"
+            task = dict(goal="Compare /workspace/app and /workspace/app-sibling",
+                        verification=['test -d "/workspace/app/test" && test -d "/workspace/app sibling"'])
+            orig_text = json.dumps({"project_root": "/workspace/app", "tasks": [task]})
+            src.write_text(orig_text, encoding="utf-8")
+            stage = root / "stage"
+            stage.mkdir()
+            copied = _rewrite_staged_file_copy(
+                src,
+                stage,
+                {"/workspace": "/home/test/Developer", "/workspace/app": "/home/test/worktrees/lg-branch"},
+            )
+            self.assertEqual(src.read_text(encoding="utf-8"), orig_text)
+            plan = json.loads(copied.read_bytes())
+            self.assertEqual(plan["project_root"], "/home/test/worktrees/lg-branch")
+            self.assertEqual(plan["tasks"][0]["goal"], task["goal"])
+            self.assertEqual(plan["tasks"][0]["verification"],
+                ['test -d "/home/test/worktrees/lg-branch/test" && test -d "/home/test/Developer/app sibling"'])
+
+
+if __name__ == "__main__":
+    unittest.main()

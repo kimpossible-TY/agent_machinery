@@ -9,6 +9,10 @@ import shlex
 import time
 from typing import Any
 
+from .readiness_schema import note_auth_failure, record_readiness_event
+from .route_binding import (
+    _candidate_route, _reusable_resume_session, _retain_matching_sessions, _simulation, _simulation_pending,
+)
 from . import __version__
 from . import aci
 from .adapters import CliRequest
@@ -70,6 +74,125 @@ def _skill_paths(config: MathRunnerConfig) -> dict[str, str]:
         "math_writing_and_logic": str(mw),
         "my_typst_style": str(mt),
     }
+
+
+def _refresh_default_candidates(config, run_dir, ctx, now, *, target_file=None):
+    """Refresh automatic catalog choices without restarting an authoring or repair step."""
+    request = ctx["routing_request"]
+    path = request.get("catalog_path")
+    if not path or any(request.get(k) for k in ("cli", "profile_id", "live_selector", "decision_file")):
+        return
+    default = selector.DIRECT_CLI_DEFAULTS["codex"]
+    legacy = dict(default, id="codex-sol", model="gpt-6.1-sol")
+    selector._validate_catalog_path(path)
+    if not Path(path).exists():
+        if ctx.get("candidates") == [legacy]:
+            ctx["candidates"] = [dict(default)]
+            ctx["routing_migration"] = "catalogless_codex_default_6_2"
+            ctx["resume_sessions"] = {}
+            ctx["resume_session_routes"] = {}
+        return
+    fresh = selector.resolve_routing_candidates(
+        config, run_dir=run_dir,
+        target_file=target_file or request.get("target_file") or ctx.get("target_file") or "resume",
+        selector_state_path=request.get("selector_state_path"),
+        scope={}, has_authoring_prompt=False,
+        catalog_path=path, readiness_path=request.get("readiness_path"), now=now,
+        runtime_cooldowns=ctx.get("runtime_cooldowns"),
+    )
+    if fresh.get("error") == "selector_input_output_conflict":
+        raise RunnerError("selector_input_output_conflict")
+    if fresh["status"] not in ("assigned", "paused_quota"):
+        return
+    ctx["resolved_catalog_sha"] = fresh.get("resolved_catalog_sha")
+    old = ctx.get("candidates", []) + ctx.get("deferred_candidates", [])
+    # Refresh may omit a previously authorized worker during an auth outage.
+    # Bind readiness to the original route across refreshes, including outages.
+    for worker in old:
+        ctx.setdefault("prior_default_routes", {}).setdefault(worker["id"], worker)
+    ctx["prior_default_ids"] = sorted(set(ctx.get("prior_default_ids", [])) | {c["id"] for c in old})
+    prior = ctx.get("prior_default_routes", {})
+    active = [c for c in fresh.get("candidates", []) if prior.get(c["id"], c) == c]
+    deferred = [c for c in fresh.get("deferred_candidates", []) if prior.get(c["id"], c) == c]
+    _retain_matching_sessions(ctx, old, active + deferred)
+    ctx["candidate_order"] = fresh.get("candidate_order", [])
+    ctx["candidates"] = active or deferred
+    ctx["deferred_candidates"] = deferred if active else []
+
+
+def _restore_legacy_cooldowns(ctx):
+    if "runtime_cooldowns" in ctx:
+        return
+    groups = list(ctx.get("blocked_quota_groups", []))
+    resets = [t for t in ctx.get("quota_resets", []) if type(t) is int and t >= 0]
+    from .readiness_schema import legacy_cooldowns
+    ctx["runtime_cooldowns"] = legacy_cooldowns(groups, resets, (ctx.get("routing_request") or {}).get("readiness_path"))
+
+
+def _record_math_cooldown(ctx, group, until):
+    timers = ctx.setdefault("runtime_cooldowns", {})
+    timers[group] = max(timers.get(group, 0), until)
+    ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) | {group})
+
+
+def _pick_dispatch_candidate(config, run_dir, ctx, now, target_file=None):
+    _restore_legacy_cooldowns(ctx)
+    request = ctx.get("routing_request") or {}
+    # Legacy contexts did not persist the target document; the run row is
+    # its owner, so callers pass it explicitly for collision checks.
+    if target_file:
+        request = {**request, "target_file": target_file}
+    elif not request.get("target_file") and ctx.get("target_file"):
+        request = {**request, "target_file": ctx["target_file"]}
+    candidates = ctx.get("candidates") or []
+    if (ctx.get("routing_mode") == "profile" and not ctx.get("dispatch_assignment")
+            and request.get("profile_id") and request.get("catalog_path") and not request.get("cli")):
+        # Legacy pins authorize only the saved identity, never new fallback IDs.
+        ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assigned_fallback_ids": []}
+    # Older live fallbacks retained only the deterministic local candidate list.
+    if (ctx.get("routing_mode") == "selector_fallback" and not ctx.get("dispatch_assignment")
+            and request.get("live_selector") and not any(request.get(k) for k in ("profile_id", "decision_file", "cli"))):
+        ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assessment": {}}
+    if ctx.get("routing_mode") == "selector" and not ctx.get("dispatch_assignment"):
+        ctx["quota_resets"] = []
+        return None, None
+    if ctx.get("routing_mode") == "catalog_default" and "deferred_candidates" not in ctx:
+        _refresh_default_candidates(config, run_dir, ctx, now, target_file=target_file)
+        candidates = ctx.get("candidates") or []
+        ctx["active_candidate_idx"] = 0
+    # Recheck originally cooling peers without accepting a replacement model
+    # under a reused ID.
+    deferred = ctx.get("deferred_candidates") or []
+    timers = ctx.get("runtime_cooldowns", {})
+    permanent = set(ctx.get("blocked_quota_groups", [])) - set(timers)
+    allowed = [c for c in candidates + deferred
+               if c["quota_group"] not in permanent and c["id"] not in ctx.get("disabled_profiles", [])]
+    rank = {pid: i for i, pid in enumerate(ctx.get("candidate_order", []))}
+    allowed.sort(key=lambda c: rank.get(c["id"], len(rank)))
+    current, resets = selector.checked_math_candidates(
+        config, run_dir, request, allowed, now, assignment=ctx.get("dispatch_assignment"), runtime=timers,
+        preferred=ctx.get("question_worker"), disabled_profiles=ctx.get("disabled_profiles", []),
+        assigned_workers=[*ctx.get("prior_default_routes", {}).values(), *candidates, *deferred],
+        assigned_worker_ids=[*ctx.get("prior_default_ids", []), *(c["id"] for c in candidates + deferred)],
+    )
+    if deferred or ctx.get("candidate_order"):
+        candidates = [*candidates, *(c for c in deferred if c in current)]
+        candidates.sort(key=lambda c: rank.get(c["id"], len(rank)))
+        ctx["candidates"] = candidates
+        ctx["active_candidate_idx"] = 0
+        ctx["deferred_candidates"] = [c for c in deferred if c not in current]
+    expired = {group for group, until in timers.items() if until <= now}
+    if expired:
+        ctx["blocked_quota_groups"] = sorted(set(ctx.get("blocked_quota_groups", [])) - expired)
+        ctx["active_candidate_idx"] = 0
+    ctx["runtime_cooldowns"] = {g: t for g, t in timers.items() if t > now}
+    ctx["quota_resets"] = resets
+    positions = {c["id"]: i for i, c in enumerate(candidates)}
+    for candidate in current:
+        if candidate["id"] in positions and candidate["quota_group"] not in ctx.get("blocked_quota_groups", []):
+            ctx["active_candidate_idx"] = positions[candidate["id"]]
+            return ctx["active_candidate_idx"], candidate
+    return None, None
 
 
 def _load_lexicon_guidance(
@@ -341,6 +464,8 @@ def start_run(
     authorized: bool = False,
     now_fn=time.time,
 ) -> dict[str, Any]:
+    if live_selector and decision_file:
+        raise RunnerError("--live-selector and --decision-file are mutually exclusive")
     if prompt_text and prompt_file:
         raise RunnerError("Specify at most one of --prompt and --prompt-file")
     if max_retries < 0:
@@ -387,16 +512,17 @@ def start_run(
         stem = _safe_stem(str(resolved_target))
         eff_output_pdf = str((rdir / "reports" / f"{stem}_excerpt.pdf").resolve())
 
+    selector._validate_catalog_path(catalog_path or config.default_catalog)
     resolved_cat = str(Path(catalog_path).resolve()) if catalog_path else str(config.default_catalog)
     resolved_readiness = (
-        str(Path(readiness_path).resolve())
+        str(Path(readiness_path).absolute())
         if readiness_path
-        else (str(config.default_readiness) if config.default_readiness.is_file() else None)
+        else (str(config.default_readiness) if config.default_readiness.exists() or config.default_readiness.is_symlink() else None)
     )
     resolved_sel_state = (
         str(Path(selector_state_path).resolve())
         if selector_state_path
-        else str(config.default_selector_state)
+        else None
     )
 
     context: dict[str, Any] = {
@@ -426,6 +552,7 @@ def start_run(
             "catalog_path": resolved_cat,
             "readiness_path": resolved_readiness,
             "selector_state_path": resolved_sel_state,
+            "target_file": str(resolved_target),
             "decision_file": str(Path(decision_file).resolve()) if decision_file else None,
             "live_selector": bool(live_selector),
         },
@@ -435,6 +562,7 @@ def start_run(
         "blocked_quota_groups": [],
         "disabled_profiles": [],
         "quota_resets": [],
+        "runtime_cooldowns": {},
         "resume_sessions": {},
         "human_note": None,
         "pending_approval_step": None,
@@ -551,6 +679,7 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "model_select")
     rreq = ctx["routing_request"]
+    _restore_legacy_cooldowns(ctx)
 
     routing = selector.resolve_routing_candidates(
         config,
@@ -567,21 +696,36 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
         selector_state_path=rreq.get("selector_state_path"),
         decision_file=rreq.get("decision_file"),
         live_selector=bool(rreq.get("live_selector")),
-        blocked_quota_groups=ctx.get("blocked_quota_groups"),
+        blocked_quota_groups=sorted(set(ctx.get("blocked_quota_groups", [])) - set(ctx.get("runtime_cooldowns", {}))),
+        runtime_cooldowns=ctx.get("runtime_cooldowns"),
         now=now,
     )
 
+    ctx.pop("resolved_catalog_sha", None)
+    if routing.get("status") == "assigned" and (
+        _simulation(routing.get("selector_raw") or {}) or
+        (rreq.get("decision_file") and routing.get("routing_mode") != "cli")
+    ):
+        routing = {"status": "error", "error": "simulation_assignment_not_executable"}
     r_status = routing.get("status")
     if r_status == "assigned":
+        ctx["selection_simulated"] = False
+        _retain_matching_sessions(
+            ctx,
+            list(ctx.get("candidates") or []) + list(ctx.get("deferred_candidates") or []),
+            list(routing["candidates"]) + list(routing.get("deferred_candidates") or []),
+        )
+        ctx.pop("prior_default_ids", None)
+        ctx.pop("prior_default_routes", None)
         ctx["routing_mode"] = routing["routing_mode"]
+        ctx["dispatch_assignment"] = routing.get("dispatch_assignment")
         ctx["candidates"] = routing["candidates"]
         ctx["active_candidate_idx"] = 0
-        # Merge active cooldowns from readiness file so _pick_next_candidate skips cooling quota_groups
-        bg = list(ctx.get("blocked_quota_groups") or [])
-        for g in routing.get("blocked_quota_groups_from_readiness") or []:
-            if g not in bg:
-                bg.append(g)
-        ctx["blocked_quota_groups"] = bg
+        # Active runtime 429s stay separate from transient readiness snapshots.
+        ctx["deferred_candidates"] = routing.get("deferred_candidates", [])
+        ctx["candidate_order"] = routing.get("candidate_order", [])
+        if routing["routing_mode"] == "selector_fallback":
+            ctx["dispatch_assignment"] = {"standalone_minimum_tier": 0, "assessment": {}}
         qr = list(ctx.get("quota_resets") or [])
         for ts in routing.get("quota_resets") or []:
             if ts not in qr:
@@ -612,6 +756,8 @@ def _handle_scope_validated(conn, config: MathRunnerConfig, run: dict[str, Any],
                     "routing_mode": routing["routing_mode"],
                     "candidate_count": len(routing["candidates"]),
                     "primary": primary,
+                    **{k: v for k, v in (routing.get("selector_raw") or {}).items()
+                       if k in ("policy_version", "simulation")},
                 },
             ),
             now=now,
@@ -750,6 +896,52 @@ def _handle_model_selected(conn, config: MathRunnerConfig, run: dict[str, Any], 
     )
 
 
+def _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
+    """Record quota/auth readiness for a failed candidate and probe fallback.
+
+    Returns True when another dispatch candidate is available. Shared by
+    the authoring and ACI-repair paths so cooldown/auth bookkeeping and
+    fallback selection cannot drift between them.
+    """
+    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
+    if res.status == "quota_429":
+        cooldown = (
+            res.retry_after_sec
+            if (res.retry_after_sec and res.retry_after_sec > 0)
+            else config.default_quota_cooldown_sec
+        )
+        reset_ts = finished_at + cooldown
+        if readiness_path:
+            record_readiness_event(ctx, selector.update_readiness, config,
+                readiness_path=readiness_path,
+                event="quota_429",
+                quota_group=cand["quota_group"],
+                blocked_until=reset_ts,
+                source_run_id=run["run_id"],
+                now=finished_at,
+            )
+        _record_math_cooldown(ctx, cand["quota_group"], reset_ts)
+    elif res.status == "auth_error":
+        result = None
+        if readiness_path:
+            result = record_readiness_event(ctx, selector.update_readiness, config,
+                readiness_path=readiness_path,
+                event="auth_error",
+                profile_id=cand["id"],
+                now=finished_at,
+            )
+        note_auth_failure(ctx, readiness_path, cand["id"], finished_at, result=result)
+        disabled = list(ctx.get("disabled_profiles") or [])
+        if cand["id"] not in disabled:
+            disabled.append(cand["id"])
+        ctx["disabled_profiles"] = disabled
+    else:
+        return False
+    ctx["active_candidate_idx"] = 0
+    next_idx, _ = _pick_dispatch_candidate(config, rdir, ctx, finished_at, target_file=run["target_file"])
+    return next_idx is not None
+
+
 def _execute_cli_with_boundary(
     conn,
     config: MathRunnerConfig,
@@ -769,7 +961,7 @@ def _execute_cli_with_boundary(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_next_candidate(ctx)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now, target_file=run["target_file"])
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:
@@ -795,12 +987,10 @@ def _execute_cli_with_boundary(
         )
         return "committed", committed
 
+    ctx.pop("question_worker", None)
+    ctx["last_dispatched_candidate"] = dict(cand)
     attempt = store.next_attempt_number(conn, run_id, step_name)
-    resume_sid = (
-        (ctx.get("resume_sessions") or {}).get(cand["id"])
-        if allow_session_resume
-        else None
-    )
+    resume_sid = _reusable_resume_session(ctx, cand) if allow_session_resume else None
 
     snapshot = capture_workspace_snapshot(
         repo_path,
@@ -837,6 +1027,9 @@ def _execute_cli_with_boundary(
         sessions = dict(ctx.get("resume_sessions") or {})
         sessions[cand["id"]] = res.session_id
         ctx["resume_sessions"] = sessions
+        bound_routes = dict(ctx.get("resume_session_routes") or {})
+        bound_routes[cand["id"]] = _candidate_route(cand)
+        ctx["resume_session_routes"] = bound_routes
 
     if not boundary.ok:
         ctx["boundary_violation"] = boundary.to_dict()
@@ -848,6 +1041,7 @@ def _execute_cli_with_boundary(
             model=cand["model"],
             quota_group=cand["quota_group"],
             cli_session_id=res.session_id,
+            request_metadata=getattr(res, "request_metadata", ()),
             exit_code=res.exit_code,
             status="write_boundary_violation",
             stdout_log_path=res.stdout_log_path,
@@ -877,6 +1071,7 @@ def _execute_cli_with_boundary(
         model=cand["model"],
         quota_group=cand["quota_group"],
         cli_session_id=res.session_id,
+        request_metadata=getattr(res, "request_metadata", ()),
         exit_code=res.exit_code,
         status=res.status,
         stdout_log_path=res.stdout_log_path,
@@ -887,36 +1082,8 @@ def _execute_cli_with_boundary(
         finished_at=finished_at,
     )
 
-    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
-
     if res.status == "quota_429":
-        cooldown = (
-            res.retry_after_sec
-            if (res.retry_after_sec and res.retry_after_sec > 0)
-            else config.default_quota_cooldown_sec
-        )
-        reset_ts = finished_at + cooldown
-        if readiness_path:
-            selector.update_readiness(
-                config,
-                readiness_path=readiness_path,
-                event="quota_429",
-                quota_group=cand["quota_group"],
-                blocked_until=reset_ts,
-                source_run_id=run_id,
-                now=finished_at,
-            )
-        groups = list(ctx.get("blocked_quota_groups") or [])
-        if cand["quota_group"] not in groups:
-            groups.append(cand["quota_group"])
-        ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets") or [])
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
-        ctx["active_candidate_idx"] = idx + 1
-
-        next_idx, _ = _pick_next_candidate(ctx)
-        if next_idx is not None:
+        if _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
             committed = store.commit_step(
                 conn,
                 run_id,
@@ -928,37 +1095,24 @@ def _execute_cli_with_boundary(
             )
             return "committed", committed
 
-        ctx["paused_from_state"] = state_name
+        resume_after = min(ctx["quota_resets"], default=None)
+        if resume_after is not None:
+            ctx["paused_from_state"] = state_name
         committed = store.commit_step(
             conn,
             run_id,
-            next_state="PAUSED_QUOTA",
-            reason="quota_429_all_candidates_exhausted",
+            next_state="PAUSED_QUOTA" if resume_after is not None else "BLOCKED",
+            reason="quota_429_all_candidates_exhausted" if resume_after is not None else "no_eligible_candidate",
             context=ctx,
-            pause_reason="quota_exhausted",
-            resume_after=min(resets),
+            pause_reason="quota_exhausted" if resume_after is not None else None,
+            resume_after=resume_after,
             attempt_record=attempt_rec,
             now=finished_at,
         )
         return "committed", committed
 
     if res.status == "auth_error":
-        if readiness_path:
-            selector.update_readiness(
-                config,
-                readiness_path=readiness_path,
-                event="auth_error",
-                profile_id=cand["id"],
-                now=finished_at,
-            )
-        disabled = list(ctx.get("disabled_profiles") or [])
-        if cand["id"] not in disabled:
-            disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = idx + 1
-
-        next_idx, _ = _pick_next_candidate(ctx)
-        if next_idx is not None:
+        if _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at):
             committed = store.commit_step(
                 conn,
                 run_id,
@@ -970,11 +1124,16 @@ def _execute_cli_with_boundary(
             )
             return "committed", committed
 
+        resume_after = min(ctx["quota_resets"], default=None)
+        if resume_after is not None:
+            ctx["paused_from_state"] = state_name
         committed = store.commit_step(
             conn,
             run_id,
-            next_state="BLOCKED",
-            reason="all_candidates_auth_error",
+            next_state="PAUSED_QUOTA" if resume_after is not None else "BLOCKED",
+            reason="quota_exhausted_after_auth_error" if resume_after is not None else "all_candidates_auth_error",
+            pause_reason="quota_exhausted" if resume_after is not None else None,
+            resume_after=resume_after,
             context=ctx,
             attempt_record=attempt_rec,
             now=finished_at,
@@ -983,6 +1142,7 @@ def _execute_cli_with_boundary(
 
     if res.status == "needs_input":
         ctx["pending_approval_step"] = state_name
+        ctx["question_worker"] = cand["id"]
         ctx["question"] = (res.structured_output or {}).get("question")
         committed = store.commit_step(
             conn,
@@ -1109,7 +1269,7 @@ def _execute_aci_repair_step(
     target_path = Path(run["target_file"])
     repo_path = Path(run["repo_root"])
 
-    idx, cand = _pick_next_candidate(ctx)
+    idx, cand = _pick_dispatch_candidate(config, rdir, ctx, now, target_file=run["target_file"])
     if cand is None:
         resets = [r for r in (ctx.get("quota_resets") or []) if isinstance(r, int) and r > now]
         if resets:
@@ -1135,6 +1295,7 @@ def _execute_aci_repair_step(
 
     step_sub = ctx.get("active_repair_subsection") or "scope"
     step_name = f"{step_prefix}:{step_sub}"
+    ctx.pop("question_worker", None)
     attempt = store.next_attempt_number(conn, run_id, step_name)
 
     old_text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
@@ -1203,54 +1364,11 @@ def _execute_aci_repair_step(
 
     boundary = verify_and_rollback_if_violated(snapshot)
     res = outcome.cli_result
-    readiness_path = (ctx.get("routing_request") or {}).get("readiness_path")
-
     has_fallback = False
     reset_ts: int | None = None
-    if boundary.ok and res.status == "quota_429":
-        cooldown = (
-            res.retry_after_sec
-            if (res.retry_after_sec and res.retry_after_sec > 0)
-            else config.default_quota_cooldown_sec
-        )
-        reset_ts = finished_at + cooldown
-        if readiness_path:
-            selector.update_readiness(
-                config,
-                readiness_path=readiness_path,
-                event="quota_429",
-                quota_group=cand["quota_group"],
-                blocked_until=reset_ts,
-                source_run_id=run_id,
-                now=finished_at,
-            )
-        groups = list(ctx.get("blocked_quota_groups") or [])
-        if cand["quota_group"] not in groups:
-            groups.append(cand["quota_group"])
-        ctx["blocked_quota_groups"] = groups
-        resets = list(ctx.get("quota_resets") or [])
-        resets.append(reset_ts)
-        ctx["quota_resets"] = resets
-        ctx["active_candidate_idx"] = idx + 1
-        next_idx, _ = _pick_next_candidate(ctx)
-        has_fallback = next_idx is not None
-        reset_ts = min(resets)
-    elif boundary.ok and res.status == "auth_error":
-        if readiness_path:
-            selector.update_readiness(
-                config,
-                readiness_path=readiness_path,
-                event="auth_error",
-                profile_id=cand["id"],
-                now=finished_at,
-            )
-        disabled = list(ctx.get("disabled_profiles") or [])
-        if cand["id"] not in disabled:
-            disabled.append(cand["id"])
-        ctx["disabled_profiles"] = disabled
-        ctx["active_candidate_idx"] = idx + 1
-        next_idx, _ = _pick_next_candidate(ctx)
-        has_fallback = next_idx is not None
+    if boundary.ok and res.status in ("quota_429", "auth_error"):
+        has_fallback = _record_candidate_failure(config, rdir, ctx, run, cand, res, finished_at)
+        reset_ts = min(ctx["quota_resets"], default=None)
 
     structured = res.structured_output or {}
     is_legacy_noop = (
@@ -1295,6 +1413,7 @@ def _execute_aci_repair_step(
     )
 
     eff_used = getattr(outcome, "effective_effort", None) or effective_effort
+    ctx["last_dispatched_candidate"] = dict(cand, effort=eff_used)
     aci_meta = dict(outcome.to_dict())
     aci_meta["effective_effort"] = eff_used
     ctx["last_aci_outcome"] = aci_meta
@@ -1330,6 +1449,7 @@ def _execute_aci_repair_step(
         model=cand["model"],
         quota_group=cand["quota_group"],
         cli_session_id=res.session_id,
+        request_metadata=getattr(res, "request_metadata", ()),
         exit_code=res.exit_code,
         status=att_status,
         stdout_log_path=res.stdout_log_path,
@@ -1377,6 +1497,7 @@ def _execute_aci_repair_step(
             ctx["paused_from_state"] = state_name
         elif decision.next_state == "PAUSED_APPROVAL":
             ctx["pending_approval_step"] = state_name
+            ctx["question_worker"] = cand["id"]
             ctx["question"] = (res.structured_output or {}).get("question")
         cur_sha = boundary.target_sha256_after or run["current_sha256"]
         return store.commit_step(
@@ -1714,6 +1835,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         pending_subs = [sid for sid in live_scope.subsection_ids if sid not in completed]
 
         batch_compile_sha = None
+        batch_evidence = {}
         if pending_subs and (len(pending_subs) >= 2 or live_scope.document_stage or compile_options["check_compile"]):
             s1_ok, s1_defects, s1_targets, s1_summary = run_scope_stage1_preflight(
                 config,
@@ -1730,6 +1852,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 )
                 if sha256_file(target_path) != batch_compile_sha:
                     raise GateInputError("Target changed during compile verification.")
+                batch_evidence = {"compile_check": {"passed": not compile_defects, "target_sha256": batch_compile_sha}}
                 if compile_defects:
                     s1_ok = False
                     s1_defects, s1_targets = consolidate_defects_and_repair_targets(compile_defects)
@@ -1777,6 +1900,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         result_json={
                             "passed": False,
                             "failed_stage": s1_failed_stage,
+                            **batch_evidence,
                             "defect_count": len(s1_defects),
                             "repair_target_count": len(s1_targets),
                             "affected_subsections": s1_summary.get("affected_subsections") or [],
@@ -1888,6 +2012,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                             "failed_stage": None,
                             "defect_count": 0,
                             "parallel_scan": True,
+                            **batch_evidence,
                         },
                         evidence_sha256=cur_sha,
                         started_at=started_at,
@@ -1958,6 +2083,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                         "failed_stage": sub_gate["failed_stage"],
                         "defect_count": sub_gate["defect_count"],
                         "parallel_scan": True,
+                        **batch_evidence,
                     },
                     evidence_sha256=cur_sha,
                     started_at=started_at,
@@ -2065,6 +2191,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 result_json={
                     "subsection_id": sid,
                     "scoped_lines": sub_lines_arg,
+                    **batch_evidence,
                     "passed": sub_gate["passed"],
                     "failed_stage": sub_gate["failed_stage"],
                     "defect_count": sub_gate["defect_count"],
@@ -2176,6 +2303,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         )
         doc_sem_skipped = False
         s4_for_reducer: dict[str, Any] | None = None
+        document_evidence = {}
         if not s1_full["passed"]:
             deduped, rtargets = consolidate_defects_and_repair_targets(s1_defects)
             doc_passed = False
@@ -2193,6 +2321,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
         else:
             out_pdf = Path(ctx["output_pdf"]) if ctx.get("output_pdf") else (reports_dir / f"{_safe_stem(str(target_path))}_excerpt.pdf")
             out_dark = Path(ctx["output_dark_pdf"]) if ctx.get("output_dark_pdf") else None
+            document_sha = sha256_file(target_path)
             s4_summary, s4_defects, pdfs, _ = run_stage4_document_check(
                 config,
                 target_path,
@@ -2212,6 +2341,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
             deduped, rtargets = consolidate_defects_and_repair_targets(s4_defects)
             doc_passed = bool(s4_summary["passed"])
             compile_failed = bool(s4_summary.get("compile_error"))
+            document_evidence = {"compile_check": {"passed": not compile_failed, "target_sha256": document_sha}}
             failed_stage = None if doc_passed else ("typst-compile" if compile_failed else "document-check")
             # A Typst compile error is a mechanical, pre-semantic failure: route it through the
             # Stage-1-style retry budget so the semantic document-check budget stays intact.
@@ -2221,6 +2351,8 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
 
         finished_at = int(now_fn())
         cur_sha = sha256_file(target_path)
+        if document_evidence and cur_sha != document_sha:
+            raise GateInputError("Target changed during document verification.")
         ctx["document_result"] = doc_public
         ctx["output_pdfs"] = pdfs
         ctx["remaining_defects"] = [] if doc_passed else deduped
@@ -2237,6 +2369,7 @@ def _handle_gating(conn, config: MathRunnerConfig, run: dict[str, Any], now_fn) 
                 "failed_stage": failed_stage,
                 "defect_count": len(deduped),
                 "output_pdfs": pdfs,
+                **document_evidence,
             },
             evidence_sha256=cur_sha,
             started_at=started_at,
@@ -2388,7 +2521,10 @@ def drive(conn, config: MathRunnerConfig, run_id: str, *, now_fn=time.time) -> d
         st = run["state"]
         if st in store.TERMINAL_OR_PAUSED:
             return build_summary(conn, config, run_id)
-        if st == "INIT":
+        if st not in ("INIT", "SCOPE_VALIDATED") and _simulation_pending(conn, run):
+            store.commit_step(conn, run_id, next_state="BLOCKED", context=run["context"],
+                              reason="simulation_assignment_not_allowed_for_execution", now=int(now_fn()))
+        elif st == "INIT":
             _handle_init(conn, config, run, now_fn)
         elif st == "SCOPE_VALIDATED":
             _handle_scope_validated(conn, config, run, now_fn)
@@ -2420,10 +2556,14 @@ def approve_run(
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run {run_id} is in state {run['state']}, expected PAUSED_APPROVAL")
 
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
     ctx = dict(run["context"])
     ctx["dry_run"] = False
     if note is not None:
         ctx["human_note"] = note
+        if ctx.get("question_worker") and ctx.get("question"):
+            ctx["human_note"] = f"Worker question: {ctx['question']}\nOperator answer: {note}"
     ctx["question"] = None
     target_step = ctx.get("pending_approval_step") or "MODEL_SELECTED"
     if target_step not in (
@@ -2472,7 +2612,7 @@ def resume_run(
 
     ctx = dict(run["context"])
     rreq = dict(ctx.get("routing_request") or {})
-    override_routing = bool(cli or model or profile_id or readiness_path or live_selector)
+    override_routing = bool(cli or model or profile_id or live_selector)
     if cli is not None:
         rreq["cli"] = cli
     if model is not None:
@@ -2481,16 +2621,30 @@ def resume_run(
         rreq["profile_id"] = profile_id
         rreq["cli"] = None
     if readiness_path is not None:
-        rreq["readiness_path"] = str(Path(readiness_path).resolve())
+        rreq["readiness_path"] = str(Path(readiness_path).absolute())
+    if (live_selector or rreq.get("live_selector")) and rreq.get("decision_file"):
+        raise RunnerError("--live-selector conflicts with the saved --decision-file")
+    if _simulation_pending(conn, run):
+        raise RunnerError("simulation_assignment: start a new run without --decision-file")
     if live_selector:
         rreq["live_selector"] = True
         rreq["cli"] = None
     ctx["routing_request"] = rreq
 
+    from .readiness_schema import restore_verified_profiles
+    restore_verified_profiles(ctx, rreq.get("readiness_path"), now)
     # Refresh cooldown state on resume
-    ctx["blocked_quota_groups"] = []
+    _restore_legacy_cooldowns(ctx)
     ctx["quota_resets"] = []
+    ctx["runtime_cooldowns"] = {g: t for g, t in ctx.get("runtime_cooldowns", {}).items() if t > now}
+    ctx["blocked_quota_groups"] = sorted(ctx["runtime_cooldowns"])
     ctx["active_candidate_idx"] = 0
+
+    if not override_routing and ctx.get("routing_mode") == "catalog_default":
+        _refresh_default_candidates(config, _run_dir(config, run_id), ctx, now, target_file=run["target_file"])
+
+        if ctx.get("prior_default_routes") and not ctx.get("candidates"):
+            raise RunnerError("Assigned model identity changed. Restore the catalog or specify an explicit routing override.")
 
     if override_routing or not ctx.get("candidates"):
         next_state = "SCOPE_VALIDATED"
@@ -2587,10 +2741,11 @@ def build_summary(
     rdir = config.state_dir / "runs" / run_id
     step_rows = store.list_step_attempts(conn, run_id)
 
-    idx, active_cand = _pick_next_candidate(ctx)
-    if active_cand is None and ctx.get("candidates"):
-        cands = ctx["candidates"]
-        active_cand = cands[min(int(ctx.get("active_candidate_idx") or 0), len(cands) - 1)]
+    idx = ctx.get("active_candidate_idx")
+    candidates = ctx.get("candidates") or []
+    active_cand = None
+    if run["state"] not in {"PAUSED_QUOTA", "BLOCKED"} and isinstance(idx, int) and 0 <= idx < len(candidates):
+        active_cand = candidates[idx]
 
     concise_attempts = [
         {
@@ -2624,12 +2779,14 @@ def build_summary(
         "routing": {
             "mode": ctx.get("routing_mode"),
             "active_candidate": active_cand,
+            "last_dispatched_candidate": ctx.get("last_dispatched_candidate"),
             "candidate_count": len(ctx.get("candidates") or []),
             "blocked_quota_groups": ctx.get("blocked_quota_groups") or [],
         },
         "pause_reason": run["pause_reason"],
         "resume_after": run["resume_after"],
         "question": ctx.get("question"),
+        "readiness_write_failures": ctx.get("readiness_write_failures", []),
         "retry_count": run["retry_count"],
         "max_retries": run["max_retries"],
         "completed_subsections": ctx.get("completed_subsections") or [],

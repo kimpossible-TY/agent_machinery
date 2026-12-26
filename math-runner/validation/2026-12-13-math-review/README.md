@@ -68,7 +68,7 @@
 
 ## 로컬에서 다시 확인
 
-저장소 루트에서 다음 명령으로 요청 해시, 응답 수, 문체 선택 방향을 검증한다. 완전한 확률 분포가 있는 두 결과는 같은 입력에 오프라인으로 재생한다. 검증 과정의 외부 호출은 0회다. 과거 사례 파일이 없는 환경에서는 해당 요청의 해시 대조만 `unavailable_inputs`에 남긴다.
+저장소 루트에서 다음 명령으로 요청 해시, 응답 수, 문체 선택 방향을 검증한다. 완전한 확률 분포가 있는 두 결과는 같은 입력에 오프라인으로 재생한다. 검증 과정의 외부 호출은 0회다. 과거 사례 파일은 비공개다. 보유한 경우 `MATH_REVIEW_CASES`에 `cases.json`의 경로를 지정한다. 없으면 해당 요청의 해시 대조만 `unavailable_inputs`에 남긴다.
 
 ```sh
 python3 -B math-runner/validation/2026-12-13-math-review/verify.py
@@ -78,8 +78,6 @@ math-runner wiki impact --repo-root "$d/changed" --baseline "$d/book/rules/math-
   --decision-file "$v/reports/contradiction.json"
 math-runner review read "$d/reader.typ" --prior "$d/prior.typ" --lines 5:5 \
   --check prerequisites --decision-file "$v/reports/prior.json"
-math-runner review calibrate-style --seed 20261213 \
-  --cases math-runner/validation/2026-12-12-editorial-feedback/cases.json
 ```
 
 실제 PDE 원고는 로컬에서만 추가 점검했다. 현재 카드 6개의 진술문 변경은 0건이었다. 탐색 경로를 검증하기 위해 임시 기준본의 진술문만 바꿔 Typst 파일 1,354개에서 전역 참조 24곳과 별칭 후보 52곳을 네 페이지로 나눠 확인했다. 76곳은 시험을 위해 수집한 후보이며 실제 오류 건수와 무관하다. 원고와 위키에는 쓰지 않았다.

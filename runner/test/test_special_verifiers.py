@@ -9,6 +9,7 @@ import tempfile
 import sys
 import unittest
 
+from test_state_machine import stub_selector
 from omb_runner import state_machine as sm
 from omb_runner import store
 from omb_runner.cli import main as runner_main
@@ -250,18 +251,10 @@ print(json.dumps({"conversation_id": "c", "structured_output": out}))
             root = Path(directory)
             repo = root / "repo"
             _init_git_repo(repo)
-            # Both profiles available; quality picks codex-sol first, fallback is agy-neon-high
-            rpath = _seed_readiness(root, ["codex-sol", "agy-neon-high"], now=1000)
+            # Both profiles available; quality picks codex-sol-62 first, fallback is agy-neon-high
+            rpath = _seed_readiness(root, ["codex-sol-62", "agy-neon-high"], now=1000)
 
-            decision_path = root / "decision.json"
-            decision_path.write_text(json.dumps({
-                "answers": {
-                    "spec_sufficient": {"type": "noul", "noul": 0.95, "confidence": 0.95},
-                    "needs_visual": {"type": "noul", "noul": 0.05, "confidence": 0.95},
-                    "complexity": {"type": "score", "score": 2.0, "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0}, "confidence": 0.9},
-                    "impact": {"type": "score", "score": 1.0, "probabilities": {"0": 0.0, "1": 1.0, "2": 0.0, "3": 0.0}, "confidence": 0.9},
-                }
-            }), encoding="utf-8")
+            stub_selector(self)
 
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps({
@@ -295,9 +288,10 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 out_path = Path(args[args.index("-o") + 1])
-if "Finder 2" in prompt:
-    sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 400\\n")
-    sys.exit(1)
+if "Synthesizer" in prompt.splitlines()[0]:
+    out_path.write_text(json.dumps({"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}))
+elif "Finder 2" in prompt.splitlines()[0]:
+    out_path.write_text(json.dumps({"role": "finder2", "verdict": "pass", "findings": ["NIT: minor"], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}))
 elif "Finder 1" in prompt:
     out_path.write_text(json.dumps({"role": "finder1", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}))
 else:
@@ -321,12 +315,10 @@ first_line = prompt.splitlines()[0] if prompt else ""
 if "독립 코드 리뷰어 Finder 1" in first_line:
     raise AssertionError("Finder 1 already completed on codex and must NOT re-run on fallback!")
 elif "독립 코드 리뷰어 Finder 2" in first_line:
-    out = {{"role": "finder2", "verdict": "pass", "findings": ["NIT: minor"], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
-elif "종합기(Synthesizer)" in first_line:
-    out = {{"role": "code-reviewer", "verdict": "pass", "findings": [], "checked_sha": None, "evidence": ["ok"], "unverified_items": [], "next_action": None}}
+    sys.stderr.write("HTTP 429 rate limit exceeded. Retry-After: 400\\n")
+    sys.exit(1)
 else:
     raise AssertionError(f"Unexpected agy prompt header: {{first_line}}")
-print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
 """,
             )
             old_codex = os.environ.get("OMB_CODEX_BIN")
@@ -341,7 +333,7 @@ print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
                     "--db", str(db_path), "--state-dir", str(sdir),
                     "start", "--plan", str(plan_path), "--task-id", "t1", "--repo", str(repo),
                     "--readiness", str(rpath), "--selector-state", str(root / "sel.sqlite3"),
-                    "--decision-file", str(decision_path), "--verify-deep-code", "--dry-run", "--run-id", "run-d429",
+                    "--verify-deep-code", "--dry-run", "--run-id", "run-d429",
                 ], now_val=1000)
                 self.assertEqual(c0, 11)
                 c1, r1 = self._run_cli([
@@ -350,11 +342,12 @@ print(json.dumps({{"conversation_id": "conv-a", "structured_output": out}}))
                 ], now_val=1000)
                 self.assertEqual(c1, 0, msg=r1)
                 self.assertEqual(r1["state"], "DONE")
-                # Only Finder 2 and Synthesizer ran on agy (Finder 1 did NOT re-run!)
-                acalls = agy_calls.read_text().splitlines()
-                self.assertEqual(len(acalls), 2)
-                self.assertIn("Finder 2", acalls[0])
-                self.assertIn("Synthesizer", acalls[1])
+                with closing(store.connect(db_path)) as conn:
+                    attempts = store.list_step_attempts(conn, "run-d429")
+                actual = [(a["step_name"].split(":")[-1], a["executor"], a["status"])
+                          for a in attempts if a["step_name"].startswith("verify:code-reviewer:")]
+                self.assertCountEqual(actual, [("finder1", "codex", "ok"), ("finder2", "agy", "quota_429"),
+                                               ("finder2", "codex", "ok"), ("synth", "codex", "ok")])
             finally:
                 if old_codex is None:
                     os.environ.pop("OMB_CODEX_BIN", None)

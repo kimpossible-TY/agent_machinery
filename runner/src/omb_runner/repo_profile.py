@@ -33,6 +33,7 @@ def clean_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     for key in GIT_REPO_ENV_VARS:
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -368,10 +369,51 @@ def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | 
     return load_repo_profile(config, repo)
 
 
+def load_review_contract(repo, profile, changed_files, *, base=None):
+    """Use only regular files from the trusted Git tree for protected reviews."""
+    blobs = None
+    if base is not None:
+        if len(base) not in (40, 64) or any(c not in "0123456789abcdef" for c in base):
+            raise ValueError("invalid review contract base")
+        if not profile or not (profile.get("review_context_files") or profile.get("review_spec_context_rules")):
+            return "", ""
+        tree = subprocess.check_output(
+            ["git", "-C", repo, "ls-tree", "-rz", "--full-tree", base],
+            env=clean_git_env(), timeout=30,
+        )
+        blobs = {}
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            info, name = entry.split(b"\t", 1)
+            mode, kind, oid = info.split()
+            if mode in (b"100644", b"100755") and kind == b"blob":
+                blobs[os.fsdecode(name)] = oid.decode("ascii")
+    return (load_review_context_excerpt(repo, profile, blobs=blobs),
+            load_review_spec_context_excerpt(repo, profile, changed_files, blobs=blobs))
+
+
+def _contract_text(repo, rel, blobs):
+    if blobs is not None:
+        if rel not in blobs:
+            return ""
+        return subprocess.check_output(
+            ["git", "-C", repo, "cat-file", "blob", blobs[rel]],
+            env=clean_git_env(), timeout=30, text=True, encoding="utf-8", errors="replace",
+        )
+    try:
+        resolved = _safe_resolve_repo_rel_file(repo, rel)
+        return _read_regular_file_nofollow(resolved[1]) if resolved else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def load_review_context_excerpt(
     repo_root: Path,
     profile: dict | None,
     max_chars_per_file: int = 4000,
+    *,
+    blobs=None,
 ) -> str:
     """Safely load concise file-headed excerpts from profile review_context_files."""
     if not profile or max_chars_per_file <= 0:
@@ -394,28 +436,7 @@ def load_review_context_excerpt(
         if norm_rel in seen:
             continue
 
-        cur = repo_resolved
-        symlink_hit = False
-        for part in rel_posix.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                symlink_hit = True
-                break
-        if symlink_hit or not cur.is_file():
-            continue
-
-        try:
-            resolved = cur.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_relative_to(repo_resolved):
-            continue
-
-        try:
-            text = _read_regular_file_nofollow(cur)
-        except (OSError, ValueError):
-            continue
-
+        text = _contract_text(repo_resolved, norm_rel, blobs)
         excerpt = text[:max_chars_per_file]
         if not excerpt.strip():
             continue
@@ -508,6 +529,7 @@ def load_review_spec_context_excerpt(
     *,
     max_chars_per_file: int = 4000,
     max_total_chars: int = 24000,
+    blobs=None,
 ) -> str:
     """Safely load path-scoped OpenSpec excerpts matched by `review_spec_context_rules`."""
     if not profile or not touched_paths or max_chars_per_file <= 0 or max_total_chars <= 0:
@@ -521,7 +543,7 @@ def load_review_spec_context_excerpt(
         return ""
 
     repo_resolved = Path(repo_root).resolve()
-    matched_files: list[tuple[str, Path, int]] = []
+    matched_files: list[tuple[str, int]] = []
     seen: set[str] = set()
     effective_total_cap = max_total_chars
 
@@ -540,11 +562,17 @@ def load_review_spec_context_excerpt(
         for pat in spec_paths:
             if not isinstance(pat, str) or not pat.strip():
                 continue
-            for rel_posix, fpath in _expand_safe_spec_glob(repo_resolved, pat):
+            if blobs is None:
+                matches = (rel for rel, _ in _expand_safe_spec_glob(repo_resolved, pat))
+            else:
+                if pat.strip().startswith("/") or {"..", ".git"}.intersection(PurePosixPath(pat.strip()).parts):
+                    continue
+                matches = (rel for rel in blobs if match_posix_glob(rel, [pat]))
+            for rel_posix in matches:
                 if rel_posix in seen:
                     continue
                 seen.add(rel_posix)
-                matched_files.append((rel_posix, fpath, per_file_cap))
+                matched_files.append((rel_posix, per_file_cap))
 
     if not matched_files:
         return ""
@@ -553,11 +581,8 @@ def load_review_spec_context_excerpt(
     omitted: list[str] = []
     used_chars = 0
 
-    for rel_posix, fpath, per_file_cap in matched_files:
-        try:
-            text = _read_regular_file_nofollow(fpath)
-        except (OSError, ValueError):
-            continue
+    for rel_posix, per_file_cap in matched_files:
+        text = _contract_text(repo_resolved, rel_posix, blobs)
         if not text.strip():
             continue
 

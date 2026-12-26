@@ -30,27 +30,14 @@ def _collab(name: str, default):
 def _git_name_only_paths(repo_root: str | Path, git_args: list[str]) -> list[str]:
     """Run a NUL-delimited, unquoted git `--name-only -z` query and return repo-relative paths."""
     _subprocess = _collab("subprocess", subprocess)
-    _repo_profile = _collab("repo_profile", repo_profile)
-    proc = _subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "--no-replace-objects",
-            "-c",
-            "core.quotePath=false",
-            "-C",
-            str(repo_root),
-            *git_args,
-        ],
-        capture_output=True,
-        text=True,
-        env=_repo_profile.clean_git_env(),
-        timeout=30,
-        check=False,
-    )
+    with integrations.review_git_env(repo_root) as env:
+        proc = _subprocess.run(
+            ["git", "--no-optional-locks", "--no-replace-objects", "-c", "core.quotePath=false", "-C", str(repo_root), *git_args],
+            capture_output=True, env=env, timeout=30, check=False,
+        )
     if proc.returncode != 0 or not proc.stdout:
         return []
-    return [entry for entry in proc.stdout.split("\0") if entry]
+    return [os.fsdecode(entry) for entry in proc.stdout.split(b"\0") if entry]
 
 
 def _git_modified_or_deleted_paths(
@@ -89,7 +76,7 @@ def _compute_spec_change_fingerprint(
     root = Path(repo_root)
     git_env = _repo_profile.clean_git_env()
     for rel in sorted(paths):
-        h.update(rel.encode("utf-8") + b"\0")
+        h.update(rel.encode("utf-8", errors="surrogateescape") + b"\0")
         if commit_sha is None:
             p = root / rel
             if p.is_symlink():

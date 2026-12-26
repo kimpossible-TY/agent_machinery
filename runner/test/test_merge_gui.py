@@ -1,4 +1,5 @@
 """Exercise the installed-style entry point with isolated repositories and test keys."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -6,8 +7,10 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from test_github_merge_gate import GATE
+from omb_runner import deliver, state_machine, store
+from omb_runner.config import RunnerConfig
 
+import test_deliver_loop as delivery_fixtures
 import test_merge_policy_gate as fixtures
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,13 +122,51 @@ class MergeGuiTest(unittest.TestCase):
         self.assertEqual((code, out.get("state")), (0, "DONE"), out)
         self.assertTrue(out["gate_summary"]["passed"])
         self.assertEqual(out["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]["checked_sha"], self.sha)
-        candidate = GATE.Candidate(self.base_sha, self.sha, self.sha)
-        with patch.object(GATE, "command", return_value=subprocess.CompletedProcess([], 0, json.dumps(out))):
-            status, _ = GATE.verify(ROOT, self.state, self.repo, candidate, out["merge_candidate"]["policy_sha256"])
-            self.assertEqual(status, "success")
         (self.folder / "results.json").write_text(json.dumps(self.report, indent=2))
         self.assertEqual(self.blocked(self.sha), "untrusted_gui_evidence")
         self.blocked(self.commit("docs/next.md", "new SHA"))
+
+    def test_shared_publisher_requires_signed_gui_evidence_for_the_exact_merge_candidate(self):
+        remote = self.state / "github-fixture"
+        remote.mkdir()
+        github = delivery_fixtures.FakeGitHubFixture(remote)
+        origin = f"https://github.com/{github.repository}.git"
+        deliver.clean_git(github.bare, "fetch", str(self.repo),
+                          f"+{self.base_sha}:refs/heads/main", f"+{self.sha}:refs/heads/feature/pr14")
+        candidate = github._compute_merge_sha()
+        config = RunnerConfig.from_env(state_dir=self.state, db_path=self.state / "delivery.sqlite3")
+
+        def local_transport(repo, *args, **kwargs):
+            return deliver.clean_git(repo, *(str(github.bare) if arg == origin else arg for arg in args), **kwargs)
+
+        # The signed result for the PR head cannot authorize publication for the merge candidate.
+        self.sign(self.report)
+        with (closing(store.connect(config.db_path)) as conn,
+              delivery_fixtures.fake_docker(remote / "bin"),
+              patch.object(deliver, "authenticated_git", side_effect=local_transport),
+              patch.object(deliver, "github_api", side_effect=github.fake_github_api)):
+            opts = dict(pr=github.pr, github_repo=github.repository, no_fix=True, authorize=True)
+            rejected = state_machine.start_deliver_run(conn, config, run_id="gui-rejected", **opts)
+            self.assertEqual(rejected["state"], "BLOCKED", rejected)
+            self.assertFalse(github.statuses)
+
+            candidate_folder = self.folder.parents[1] / candidate / "dogfood-eater"
+            candidate_folder.mkdir(parents=True)
+            artifact = self.report["artifact_id"]
+            (candidate_folder / "artifact-id").write_text(artifact)
+            bound_plan = remote / "bound.json"
+            bound_plan.write_text(json.dumps(dict(self.plan, stage="bound", revision=candidate, artifact_id=artifact)))
+            checked = subprocess.check_output([ROOT / "common-tools/bin/omb-common", "acceptance-check",
+                                               "--plan", bound_plan])
+            contract = json.loads(checked)["result"]["case_contract_sha256"]["open"]
+            case = dict(self.report["cases"][0], revision=candidate, contract_sha256=contract)
+            with patch.object(self, "folder", candidate_folder):
+                self.sign(dict(self.report, revision=candidate, cases=[case]))
+            published = state_machine.start_deliver_run(conn, config, run_id="gui-published", **opts)
+
+        self.assertEqual(published["state"], "DONE", published)
+        self.assertEqual(published["deliver_publication"]["published_shas"], [candidate])
+        self.assertEqual([entry["state"] for entry in github.statuses], ["success"])
 
     def test_restored_evidence_retries_only_the_changed_evidence_failure(self):
         from omb_runner import merge_gui
@@ -160,6 +201,39 @@ class MergeGuiTest(unittest.TestCase):
         signers.write_text(original)
         (self.folder / "artifact-id").write_text("sha256:" + "c" * 64)
         self.assertEqual(self.blocked(self.sha), "gui_artifact_id_mismatch")
+
+    def test_mirror_cannot_supply_its_own_trust_anchor(self):
+        from omb_runner import merge_gui
+        from omb_runner.config import RunnerConfig
+
+        self.sign(self.report)
+        trust = self.state.parent / "local"
+        (trust / "merge-gui").mkdir(parents=True)
+        spec = dict(role="dogfood-eater", strategy="gui-external", acceptance_plan_path="plan.json")
+        def verify():
+            checks = merge_gui.check(None, RunnerConfig.from_env(state_dir=self.state), str(self.repo),
+                                     dict(base_sha=self.base_sha, candidate_sha=self.sha), {}, [spec],
+                                     trusted_state_dir=trust, deliver_repo_root=self.repo)
+            return checks["dogfood-eater"]
+
+        self.assertEqual(verify()["reason"], "missing_gui_evidence")
+        signers = (self.state / "merge-gui/allowed_signers").read_text()
+        (trust / "merge-gui/allowed_signers").write_text(signers.replace("dogfood-eater", "other"))
+        self.assertEqual(verify()["reason"], "untrusted_gui_evidence")
+        (trust / "merge-gui/allowed_signers").write_text(signers)
+        self.assertEqual(verify()["verdict"], "pass")
+        spec["strategy"] = "gui-design"
+        self.assertEqual(verify()["reason"], "invalid_base_gui_contract")
+        spec["strategy"] = "gui-external"
+        for name, size in (("artifact-id", 1025), ("results.json", 2**21 + 1), ("results.json.sig", 65537)):
+            path = self.folder / name
+            original = path.read_bytes()
+            with path.open("r+b") as file:
+                file.truncate(size)
+            self.assertEqual(verify()["reason"], "unverifiable_gui_evidence", name)
+            path.write_bytes(original)
+        spec["runner_gui_profile"] = "test"
+        self.assertEqual(verify()["reason"], "untrusted_gui_mirror")
 
     def test_signed_but_incomplete_or_wrong(self):
         row = self.report["cases"][0]
@@ -240,8 +314,11 @@ print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui
         catalog = self.state / "catalog.json"
         catalog.write_text(json.dumps({"profiles": [dict(id="agy-neon-high", executor="agy", model="mock",
             effort="high", environment="local", quota_group="mock", tools=["repository","shell"], availability="available")]}))
-        with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state)}):
-            code, review = self.runner("review", "--repo", str(self.repo), "--base", self.base_sha,
+        linked = self.state / "linked-review"
+        self.git("worktree", "add", "--detach", str(linked), sha)
+        with patch.dict(os.environ, {"OMB_AGY_BIN": agy, "OMB_AGENT_DESKTOP_BIN": gui._make_mock_agent_desktop(self.state),
+                                     "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": "0"}):
+            code, review = self.runner("review", "--repo", str(linked), "--base", self.base_sha,
                 "--catalog", str(catalog), "--run-id", "separate-review", "--verify-gui-background",
                 "--gui-backend", "agent-desktop", "--gui-artifact-path", str(binary),
                 "--acceptance-plan", str(self.repo / "plan.json"))
@@ -251,6 +328,15 @@ print(json.dumps(dict(conversation_id="fixture",structured_output=dict(role="gui
         self.assertEqual((code, result.get("state")), (0, "DONE"), result)
         self.assertEqual(result["merge_candidate"]["policy_commit"], policy_commit)
         proof = result["gate_summary"]["checks"]["merge_gui"]["dogfood-eater"]
+        from omb_runner import merge_gui
+        candidate = self.state / "candidate"
+        subprocess.run(["git", "clone", "-q", "--no-local", self.repo, candidate], check=True)
+        config = RunnerConfig.from_env(state_dir=self.state)
+        with closing(store.connect(self.state / "db")) as conn:
+            specs = profile["verification_policy"]["stages"]["merge"]["verifiers"]
+            args = conn, config, str(candidate), result["merge_candidate"], profile, specs
+            self.assertEqual(merge_gui.check(*args), {"dogfood-eater": {"reason": "unverifiable_gui_evidence"}})
+            self.assertEqual(merge_gui.check(*args, deliver_repo_root=str(self.repo.resolve())), {"dogfood-eater": proof})
         report = Path(proof["evidence"][0])
         shot = report.parent / "gui-artifacts/gui-background/open.png"
         before = shot.read_bytes()

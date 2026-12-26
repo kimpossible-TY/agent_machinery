@@ -138,7 +138,7 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
             for k, v in os.environ.items()
             if k not in ("OMB_MAX_CONCURRENT_RUNS", "OMB_MAX_PARALLEL_VERIFIERS", "OMB_SUBPROCESS_NICE")
         }
-        with patch.dict(os.environ, clean_env, clear=True):
+        with patch.dict(os.environ, {**clean_env, "OMB_IGNORE_HOST_ENV": "1"}, clear=True):
             cfg = RunnerConfig.from_env(state_dir=self.root / "state")
             self.assertEqual(cfg.max_concurrent_runs, 1)
             self.assertEqual(cfg.max_parallel_verifiers, 1)
@@ -207,6 +207,30 @@ class ResourceThrottlingConfigTests(unittest.TestCase):
 
 
 class GlobalRunSlotThrottlingTests(unittest.TestCase):
+    def test_custom_vm_root_controls_admission_even_with_private_state(self):
+        cfg = RunnerConfig(state_dir=self.state_dir, runner_root=self.root / "installed")
+        with patch.object(Path, "is_file", return_value=True), patch.dict(os.environ, OMB_REMOTE_MACHINERY_ROOT=str(self.root)):
+            self.assertEqual(state_machine._vm_state_dir(cfg), self.root / "runner/state")
+            del os.environ["OMB_REMOTE_MACHINERY_ROOT"]
+            self.assertEqual(state_machine._vm_state_dir(cfg), cfg.runner_root / "state")
+
+    def test_publisher_and_custom_state_share_vm_shutdown_fence(self):
+        vm = self.state_dir / "vm"
+        with patch.object(state_machine, "_vm_state_dir", return_value=vm):
+            for state in (vm / "github-merge-gate", self.state_dir / "other"):
+                with state_machine._run_admission(RunnerConfig(state_dir=state)):
+                    with (vm / "locks/admission.lock").open("r+b") as service:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (vm / "locks/admission.lock").open("r+b") as service:
+                fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                service.write(b"boot\n")
+            with (patch.object(Path, "is_file", return_value=True),
+                  patch.object(Path, "read_bytes", return_value=b"boot\n"),
+                  self.assertRaisesRegex(state_machine.RunnerError, "vm_shutdown_pending"),
+                  state_machine._run_admission(RunnerConfig(state_dir=vm / "github-merge-gate"))):
+                self.fail("admitted during shutdown")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -398,6 +422,7 @@ class GlobalRunSlotThrottlingTests(unittest.TestCase):
 
             # Also refuse symlink locks directory itself.
             (locks_dir / "run-slot-0.lock").unlink()
+            (locks_dir / "admission.lock").unlink()
             locks_dir.rmdir()
             decoy_dir = self.root / "decoy-dir"
             decoy_dir.mkdir()
@@ -741,6 +766,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-10",
             db_path=self.root / "state-10" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
         )
         self.assertEqual(cfg_nice.subprocess_nice, 10)
         captured_argvs: list[list[str]] = []
@@ -763,6 +789,7 @@ print(json.dumps({{"type": "thread.started", "thread_id": "thr-nice"}}))
             state_dir=self.root / "state-0",
             db_path=self.root / "state-0" / "r.sqlite3",
             codex_bin=mock_codex,
+            block_on_critical_memory_pressure=False,
             subprocess_nice=0,
         )
         with patch.object(cli_runner.subprocess, "Popen", side_effect=spy_popen):

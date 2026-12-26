@@ -69,6 +69,245 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
 
+    def test_mirror_file_replaced_with_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            _init_git_repo(mirror)
+            path = repo / "src/app.py"
+            path.unlink()
+            path.mkdir()
+            (path / "child").write_text("new")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "src/app.py/child").read_text(), "new")
+
+    def test_mirror_directory_replaced_with_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            _init_git_repo(mirror)
+            (repo / "src/app.py").unlink()
+            (repo / "src").rmdir()
+            (repo / "src").write_text("replacement")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "src").read_text(), "replacement")
+
+    def test_ignored_tree_does_not_follow_nested_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            (repo / "tools").mkdir(parents=True)
+            mirror.mkdir()
+            link = repo / "tools/link"
+            link.symlink_to("helper")
+            verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
+            self.assertEqual((mirror / "tools/link").readlink(), Path("helper"))
+            link.unlink()
+            link.symlink_to("../../external")
+            with self.assertRaises(ValueError):
+                verifiers._mirror_ignored_paths(repo, mirror, ["tools"])
+
+    def test_failed_worktree_creation_removes_partial_registration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            run = subprocess.run
+
+            def timeout_after_creation(argv, **kwargs):
+                result = run(argv, **kwargs)
+                if "worktree" in argv and "add" in argv:
+                    raise subprocess.TimeoutExpired(argv, 60)
+                return result
+
+            with patch.object(subprocess, "run", side_effect=timeout_after_creation):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    verifiers._create_isolated_worktree(repo, mirror, base)
+            self.assertFalse(mirror.exists())
+            self.assertNotIn(str(mirror.resolve()), _git(repo, "worktree", "list").stdout)
+
+    def test_isolated_checkout_never_replaces_an_existing_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            mirror.mkdir()
+            (mirror / "keep").write_text("owned elsewhere")
+            with self.assertRaises(RuntimeError):
+                verifiers._create_isolated_worktree(repo, mirror, base)
+            self.assertEqual((mirror / "keep").read_text(), "owned elsewhere")
+
+    def test_isolated_index_matches_staged_rename_and_partial_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            base = _init_git_repo(repo)
+            _git(repo, "mv", "src/app.py", "moved.py")
+            (repo / "added.py").write_text("staged")
+            _git(repo, "add", "added.py")
+            (repo / "added.py").write_text("unstaged")
+            (repo / "intent.py").write_text("intent")
+            _git(repo, "add", "-N", "intent.py")
+            _git(repo, "update-index", "--assume-unchanged", "moved.py")
+            (repo / "moved.py").write_text("hidden edit")
+            try:
+                verifiers._create_isolated_worktree(repo, mirror, base)
+                for args in (("write-tree",), ("ls-files", "--stage"), ("diff", "--cached"), ("diff",)):
+                    self.assertEqual(_git(repo, *args).stdout, _git(mirror, *args).stdout)
+                self.assertEqual(_git(mirror, "show", ":added.py").stdout, "staged")
+                self.assertEqual((mirror / "added.py").read_text(), "unstaged")
+                self.assertEqual((mirror / "moved.py").read_text(), "hidden edit")
+            finally:
+                verifiers._cleanup_isolated_worktree(repo, mirror)
+
+    def test_mirror_staged_delete_and_rename_with_replacements(self):
+        for rename in (False, True):
+            with self.subTest(rename=rename), tempfile.TemporaryDirectory() as directory:
+                repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+                _init_git_repo(repo)
+                _init_git_repo(mirror)
+                path = repo / "src/app.py"
+                if rename:
+                    _git(repo, "mv", "src/app.py", "moved.py")
+                    path.parent.mkdir(exist_ok=True)
+                    path.mkdir()
+                    (path / "child").write_text("new")
+                else:
+                    _git(repo, "rm", "src/app.py")
+                    path.parent.mkdir(exist_ok=True)
+                    (repo / ".gitignore").write_text("src/app.py\n")
+                    path.write_text("local")
+                verifiers._mirror_dirty_working_tree(repo, mirror)
+                if rename:
+                    self.assertEqual((mirror / "src/app.py/child").read_text(), "new")
+                else:
+                    self.assertFalse((mirror / "src/app.py").exists())
+
+    def test_staged_directory_link_does_not_delete_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+            for checkout in (repo, mirror):
+                _init_git_repo(checkout)
+                (checkout / "other").mkdir()
+                (checkout / "other/app.py").write_text("keep")
+                _git(checkout, "add", "other")
+                _git(checkout, "commit", "-m", "target")
+            _git(repo, "rm", "src/app.py")
+            (repo / "src").symlink_to("other")
+            _git(repo, "add", "-A")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertTrue((mirror / "src").is_symlink())
+            self.assertEqual((mirror / "other/app.py").read_text(), "keep")
+
+    def test_snapshot_detects_directory_link_retargeting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            link = root / "link"
+            for name in ("first", "second"):
+                (root / name).mkdir()
+                link.symlink_to(name)
+                self.assertEqual(verifiers._snapshot_worktree_files(root), {"link": "symlink:" + name})
+                link.unlink()
+            self.assertEqual(verifiers._snapshot_worktree_files(root), {})
+
+    def test_mirror_relative_link_without_following_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, mirror = root / "repo", root / "mirror"
+            _init_git_repo(repo)
+            mirror.mkdir()
+            (repo / "link").symlink_to("a.txt")
+            (mirror / "link").symlink_to("old")
+            (repo / "dirlink").symlink_to("src")
+            self.assertEqual(verifiers._snapshot_worktree_files(repo)["dirlink"], "symlink:src")
+            verifiers._mirror_dirty_working_tree(repo, mirror)
+            self.assertEqual((mirror / "link").readlink(), Path("a.txt"))
+            (repo / "link").unlink()
+            (repo / "link").symlink_to("../external")
+            with self.assertRaises(ValueError):
+                verifiers._mirror_dirty_working_tree(repo, mirror)
+
+    def test_merge_rejects_hidden_edits_and_isolation_sees_them(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                repo, mirror = Path(directory) / "repo", Path(directory) / "mirror"
+                base = _init_git_repo(repo)
+                _git(repo, "update-index", flag, "src/app.py")
+                self.assertTrue(state_machine._check_merge_checkout(str(repo), base))
+                (repo / "src/app.py").write_text("not committed")
+                self.assertFalse(state_machine._check_merge_checkout(str(repo), base))
+                try:
+                    verifiers._create_isolated_worktree(repo, mirror, base)
+                    self.assertEqual((mirror / "src/app.py").read_text(), "not committed")
+                finally:
+                    verifiers._cleanup_isolated_worktree(repo, mirror)
+
+    def test_index_only_edit_in_review_patch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            base = _init_git_repo(repo)
+            path = repo / "src/app.py"
+            before = path.read_bytes()
+            path.write_text("staged only")
+            _git(repo, "add", "src/app.py")
+            path.write_bytes(before)
+            run = {"repo_root": str(repo), "base_sha": base, "context": {"task_snapshot": {}}}
+            bundle = verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            self.assertEqual(bundle["changed_files"], ["src/app.py"])
+            self.assertIn("staged only", bundle["inline_excerpt"])
+
+    def test_assumed_file_edits_change_review_diff_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            base = _init_git_repo(repo)
+            _git(repo, "update-index", "--assume-unchanged", "src/app.py")
+            run = {"repo_root": str(repo), "base_sha": base, "context": {"task_snapshot": {}}}
+            original = verifiers.integrations.policy_snapshot(str(repo), base)
+            (repo / "src/app.py").write_text("local edit")
+            changed = verifiers.integrations.policy_snapshot(str(repo), base)
+            self.assertIsNotNone(changed)
+            self.assertNotEqual(original, changed)
+            bundle = verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            self.assertEqual(bundle["changed_files"], ["src/app.py"])
+            self.assertIn("local edit", bundle["inline_excerpt"])
+            self.assertEqual(state_machine._policy_paths(str(repo), base), ["src/app.py"])
+            (repo / "src/app.py").write_text("later edit")
+            self.assertNotEqual(changed, verifiers.integrations.policy_snapshot(str(repo), base))
+            self.assertTrue(_git(repo, "ls-files", "-v", "src/app.py").stdout.startswith("h "))
+
+    def test_diff_preserves_link_and_bounds_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            (root / "external").write_text("not included")
+            (repo / "link").symlink_to("../external")
+            run = {"repo_root": str(repo), "base_sha": sha, "context": {"task_snapshot": {}}}
+            def capture():
+                return verifiers._capture_diff_bundle(RunnerConfig(), run, {"role": "review"}, root / "run")
+            link = capture()
+            self.assertEqual(link["changed_files"], ["link"])
+            self.assertIn("../external", link["inline_excerpt"])
+            self.assertNotIn("not included", link["inline_excerpt"])
+            (repo / "doc").write_text("한글" * 400)
+            with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 1500), patch.object(verifiers, "MAX_INLINE_DIFF_BYTES", 201):
+                bundle = capture()
+            self.assertTrue(bundle["file_truncated"] and bundle["inline_truncated"])
+            self.assertLessEqual(bundle["diff_path"].stat().st_size, 1500)
+            self.assertLessEqual(len(bundle["inline_excerpt"].encode()), 201)
+
+    def test_diff_command_failure_is_unverified(self):
+        from omb_runner.verifiers.common import capture_review_diff
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = {"repo_root": str(root), "base_sha": "base", "current_sha": "candidate"}
+            ctx = {}
+            with patch.object(subprocess, "check_output", side_effect=[b"stat", b"file", subprocess.CalledProcessError(1, "git")]):
+                self.assertIsNone(capture_review_diff(RunnerConfig(), run, ctx, {"role": "review"}, root))
+            self.assertEqual(ctx["verification_results"]["review"]["verdict"], "unverified")
+            self.assertFalse(list((root / "logs").glob("*.patch")))
+
     def test_diff_bundle_preserves_over_64kib_includes_untracked_and_emits_truncation_banner(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,6 +319,8 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             # Create >70 KiB tracked diff + an untracked new regular file
             big_payload = "".join(f"LINE_{i:04d} = '{'x' * 70}'\n" for i in range(900))
             cur_sha = _commit_file(repo, "src/big_module.py", big_payload, "add large module")
+            (repo / "image.bin").write_bytes(b"\0" + bytes(range(256)) * 250)
+            _git(repo, "add", "image.bin")
             (repo / "src" / "new_untracked.py").write_text("NEW_UNTRACKED_SENTINEL = True\n", encoding="utf-8")
 
             run = {
@@ -99,13 +340,23 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
 
             patch_path = Path(bundle["diff_path"])
             self.assertTrue(patch_path.is_file())
+            self.assertEqual(json.loads(bundle["paths_file"].read_text()), bundle["changed_files"])
             patch_text = patch_path.read_text(encoding="utf-8")
+            self.assertNotIn("GIT binary patch", patch_text)
+            self.assertIn("image.bin", patch_text)
             # Must NOT silently truncate at 64 KiB!
             self.assertGreater(len(patch_text), 70 * 1024)
             # Untracked new file must be included alongside tracked diffs
             self.assertIn("src/big_module.py", bundle["changed_files"])
             self.assertIn("src/new_untracked.py", bundle["changed_files"])
             self.assertIn("NEW_UNTRACKED_SENTINEL = True", patch_text)
+            from omb_runner.verifiers.common import review_fingerprint
+            fingerprint = review_fingerprint(run, run_dir, config)
+            self.assertIsNotNone(fingerprint)
+            (repo / "src/new_untracked.py").chmod(0o755)
+            self.assertNotEqual(fingerprint, review_fingerprint(run, run_dir, config))
+            executable = verifiers._capture_diff_bundle(config, run, {"role": "code-reviewer"}, run_dir)
+            self.assertIn("new file mode 100755", Path(executable["diff_path"]).read_text())
             self.assertIn("src/big_module.py", bundle["diff_stat"])
             # Explicit truncation banner emitted for >24 KiB inline excerpt
             self.assertTrue(bundle["inline_truncated"])
@@ -182,6 +433,12 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
             spec = {"role": "code-reviewer", "strategy": "code-review-deep", "use_jscpd": False}
             ctx = dict(run["context"])
+            with patch.object(verifiers, "_capture_diff_bundle") as capture:
+                _, unavailable, _ = verifiers._run_code_review_deep(
+                    conn, config, run, ctx, spec, pick_candidate_fn=lambda *_: None,
+                    next_attempt_fn=store.next_attempt_number, now_fn=lambda: 1000)
+                self.assertEqual(unavailable, "no_candidate")
+                capture.assert_not_called()
             with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
                 _, outcome, _ = verifiers._run_code_review_deep(
                     conn,
@@ -200,7 +457,10 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertEqual(vr["review_base_sha"], main_sha)
             self.assertEqual(vr["changed_files_count"], 3)
 
-            expected_patch = str(state_dir / "runs" / "rev-branch" / "logs" / "code-review-diff.patch")
+            patches = list((state_dir / "runs" / "rev-branch" / "logs").glob("code-review-diff-*.patch"))
+            self.assertEqual(len(patches), 1)
+            expected_patch = str(patches[0])
+            self.assertIn("SERVER_ROW_0449", patches[0].read_text(encoding="utf-8"))
             for step in ("verify:code-reviewer:finder1", "verify:code-reviewer:finder2", "verify:code-reviewer:synth"):
                 prompt = captured_prompts[step]
                 self.assertIn(f"{main_sha}..{c3}", prompt)
@@ -209,6 +469,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                 self.assertIn("src/client.js", prompt)
                 self.assertIn("tests/test_e2e.py", prompt)
                 self.assertIn("INLINE DIFF TRUNCATED", prompt)
+                self.assertFalse("SERVER_ROW_0449" in prompt, f"{step} received patch content beyond the excerpt")
 
             # Check S1–S5 specific audit directives
             self.assertIn("503", captured_prompts["verify:code-reviewer:finder1"])
@@ -217,7 +478,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             self.assertIn("중복", captured_prompts["verify:code-reviewer:finder2"])
             self.assertIn("OpenSpec", captured_prompts["verify:code-reviewer:finder2"])
 
-            report = (state_dir / "runs" / "rev-branch" / "reports" / "code-review-deep.md").read_text(encoding="utf-8")
+            report = next(Path(e) for e in vr["evidence"] if e.endswith("code-review-deep.md")).read_text(encoding="utf-8")
             self.assertIn(f"review_revision={main_sha}..{c3}", report)
             self.assertIn("changed_files_count=3", report)
 
@@ -457,7 +718,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
             root = Path(directory)
             state_dir = root / "state"
             db_path = state_dir / "runner.sqlite3"
-            readiness = _seed_readiness(root, ["codex-sol"])
+            readiness = _seed_readiness(root, ["codex-sol-62"])
             repo = root / "full-branch-repo"
             main_sha = _init_git_repo(repo)
             _git(repo, "checkout", "-q", "-b", "feat/swarm")
@@ -537,7 +798,7 @@ class BranchReviewAndHardeningTests(unittest.TestCase):
                         "role": "code-reviewer",
                         "verdict": "pass",
                         "findings": [],
-                        "checked_sha": c2,
+                        "checked_sha": _git(repo, "rev-parse", "HEAD").stdout.strip(),
                         "evidence": ["full branch ok"],
                         "unverified_items": [],
                         "next_action": None,

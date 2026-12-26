@@ -1,13 +1,17 @@
 """Deep multi-pass code review strategy (`code-review-deep`)."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import subprocess
 import sys
+from typing import Callable
 
 from ..config import RunnerConfig
+from .common import _matches_revision, capture_review_diff, report_directory, review_fingerprint, retry_provider
 from ..preflight import review_evidence_lines
-from .. import store
+from ..review_locations import has_actionable_findings
+from .. import review_capture, store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
     MAX_CLI_PROMPT_BYTES,
@@ -88,7 +92,9 @@ def _record_incomplete_deep_review(
     incomplete_reason: str | None = None,
 ) -> None:
     run_dir = config.state_dir / "runs" / run["run_id"]
-    reports_dir = run_dir / "reports"
+    specs = ctx.get("verification_specs") or []
+    current_spec = next((item for item in specs if item.get("role") == role), {"role": role})
+    reports_dir = report_directory(run_dir, run, current_spec)
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
     merge = ctx.get("merge_candidate")
@@ -127,6 +133,11 @@ def _record_incomplete_deep_review(
         report_path,
         f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
     )
+    # A blocked run can exit at the coordinator without normal verifier publication.
+    roles = [item["role"] for item in specs if item.get("strategy") == "code-review-deep"]
+    owner = "code-reviewer" if "code-reviewer" in roles else (roles[0] if roles else role)
+    if role == owner:
+        _write_text_atomic(run_dir / "reports" / report_path.name, report_path.read_text(encoding="utf-8"))
     results = dict(ctx.get("verification_results") or {})
     entry = {
         "role": role,
@@ -209,7 +220,41 @@ def preserve_exhausted_deep_reviews(
             next_action=next_action,
         )
 
-def _run_code_review_deep(
+
+_FINDERS = ("finder1", "finder2")
+
+
+def _normalize_review_verdict(result):
+    report = result.structured_output or {}
+    if result.status == "ok" and report.get("verdict") == "pass" and has_actionable_findings(report):
+        return replace(result, structured_output={**report, "verdict": "fail"})
+    return result
+
+
+@dataclass(frozen=True)
+class PreparedReview:
+    report_path: Path
+    effective_base_sha: str
+    review_base_ref: str | None
+    candidates: dict
+    finders_done: dict
+    diff_bundle: dict
+    review_context: str | None
+    review_spec_context: str | None
+    inputs_changed: Callable[[], bool]
+    binding: review_capture.Binding | None
+
+
+def _changed_checkout(run, ctx, role, records):
+    ctx.setdefault("verification_results", {})[role] = {
+        "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+        "findings": ["review snapshot changed or unavailable"], "evidence": [],
+        "unverified_items": [role], "next_action": "verify checkout and retry",
+    }
+    return records, "done", None
+
+
+def prepare_deep_review(
     conn,
     config: RunnerConfig,
     run: dict,
@@ -217,20 +262,21 @@ def _run_code_review_deep(
     spec: dict,
     *,
     pick_candidate_fn,
-    next_attempt_fn,
-    now_fn,
-) -> tuple[list[store.AttemptRecord], str, str | None]:
+    now,
+) -> PreparedReview | tuple[list[store.AttemptRecord], str, str | None]:
+    """Prepare the normal verifier inputs and freeze observations on the coordinator."""
     run_id = run["run_id"]
     role = spec["role"]
-    task = ctx["task_snapshot"]
     run_dir = config.state_dir / "runs" / run_id
-    reports_dir = run_dir / "reports"
+    reports_dir = report_directory(run_dir, run, spec)
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {"finders": {}})
-    finders_done = dict(sub.get("finders") or {})
+    # Merge enforcement must see the original submitted SHA and any defect, even if stale.
+    finders_done = {key: report for key, report in (sub.get("finders") or {}).items()
+                    if isinstance(report, dict) and (ctx.get("merge_candidate") or _matches_revision(report, run, ctx))}
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -267,15 +313,28 @@ def _run_code_review_deep(
         return [], "done", None
 
     ctx["review_base_sha"] = effective_base_sha
+    # Do not recapture an immutable review while the next provider is cooling down.
+    candidates = {}
+    if pick_candidate_fn is not None and (not merge or finders_done):
+        candidates = {key: pick_candidate_fn(ctx, {**spec, "substep": key})
+                      for key in _FINDERS if key not in finders_done}
+        if any(cand is None for cand in candidates.values()):
+            return [], "no_candidate", None
+        if not candidates and pick_candidate_fn(ctx, {**spec, "substep": "synth"}) is None:
+            return [], "no_candidate", None
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None:
+        return _changed_checkout(run, ctx, role, [])
+    capture_spec = spec if any(k not in finders_done for k in _FINDERS) else dict(spec, use_jscpd=False)
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
     reason = None
     try:
         diff_bundle = _pkg()._capture_diff_bundle(
-            config, run, spec, run_dir, diff_base_sha=effective_base_sha, merge=bool(merge),
+            config, run, capture_spec, run_dir, diff_base_sha=effective_base_sha, merge=bool(merge),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         if not merge:
-            raise
+            return _changed_checkout(run, ctx, role, [])
         reason = "merge_review_diff_incomplete"
     else:
         if merge and diff_bundle.get("file_truncated"):
@@ -301,6 +360,73 @@ def _run_code_review_deep(
             incomplete_reason=reason,
         )
         return [], "done", None
+    changed_files = diff_bundle["changed_files"]
+
+    def contract_excerpts():
+        repo = Path(run["repo_root"])
+        merge = ctx.get("merge_candidate")
+        return _pkg().repo_profile.load_review_contract(
+            repo, profile, changed_files, base=merge["base_sha"] if merge else None,
+        )
+
+    review_context, review_spec_context = contract_excerpts()
+
+    def inputs_changed():
+        return (review_fingerprint(run, run_dir, config) != fingerprint
+                or contract_excerpts() != (review_context, review_spec_context))
+
+    # The identity is persisted in ctx (SQLite checkpoint): store the
+    # manifest-escaped paths, not raw surrogateescape Git paths, so the
+    # checkpoint binding cannot fail and bytes stay recoverable.
+    identity = [effective_base_sha, run["current_sha"], fingerprint,
+                _pkg().integrations.canonical_digest([review_context, review_spec_context]),
+                diff_bundle["diff_sha256"], diff_bundle["patch_sha256"],
+                _pkg().escape_paths(diff_bundle["changed_files"])]
+    if sub.get("review_identity") != identity:
+        finders_done = {}
+        sub = {"review_identity": identity, "finders": finders_done}
+    for key in ("jscpd_note", "jscpd_summary"):
+        if capture_spec.get("use_jscpd"):
+            sub[key] = diff_bundle.get(key)
+        elif spec.get("use_jscpd") and key in sub:
+            diff_bundle[key] = sub[key]
+    substeps[role] = sub
+    ctx["verifier_substeps"] = substeps
+    # If the identity changed, reselect any formerly completed finders.
+    for key in _FINDERS:
+        if key not in finders_done and key not in candidates:
+            if pick_candidate_fn is None:
+                return [], "no_candidate", None
+            candidates[key] = pick_candidate_fn(ctx, {**spec, "substep": key})
+            if candidates[key] is None:
+                return [], "no_candidate", None
+
+    binding = review_capture.freeze(conn, config, run, ctx, spec, diff_bundle, identity, now)
+    return PreparedReview(report_path, effective_base_sha, review_base_ref, candidates, finders_done,
+                          diff_bundle, review_context, review_spec_context, inputs_changed, binding)
+
+
+def _run_code_review_deep(
+    conn, config: RunnerConfig, run: dict, ctx: dict, spec: dict, *,
+    pick_candidate_fn, next_attempt_fn, now_fn, prepared=None,
+) -> tuple[list[store.AttemptRecord], str, str | None]:
+    if prepared is None:
+        # Standalone verifier callers have no coordinating checkpoint.
+        prepared = prepare_deep_review(None, config, run, ctx, spec, pick_candidate_fn=pick_candidate_fn, now=None)
+    if not isinstance(prepared, PreparedReview):
+        return prepared
+    run_id, role = run["run_id"], spec["role"]
+    task = ctx["task_snapshot"]
+    substeps = dict(ctx["verifier_substeps"])
+    sub = dict(substeps[role])
+    report_path, inputs_changed = prepared.report_path, prepared.inputs_changed
+    effective_base_sha, review_base_ref = prepared.effective_base_sha, prepared.review_base_ref
+    candidates, finders_done = prepared.candidates, prepared.finders_done
+    review_context, review_spec_context = prepared.review_context, prepared.review_spec_context
+    diff_bundle = prepared.diff_bundle
+    merge = ctx.get("merge_candidate")
+    run_dir = config.state_dir / "runs" / run_id
+    review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
     diff_path = diff_bundle["diff_path"]
     changed_files_path = diff_bundle.get("changed_files_path")
     diff_stat_path = diff_bundle.get("diff_stat_path")
@@ -354,12 +480,15 @@ def _run_code_review_deep(
     )
     inline_diff_stat = _format_inline_diff_stat(diff_stat, MAX_INLINE_DIFF_STAT_BYTES, diff_stat_path)
 
-    review_context = _pkg().repo_profile.load_review_context_excerpt(Path(run["repo_root"]), profile)
+    contract_source = (
+        f"기존 계약 원문은 git show {ctx['merge_candidate']['base_sha']}:경로 로 확인하고 후보의 문서 변경은 diff로 검토하라.\n"
+        if ctx.get("merge_candidate") else ""
+    )
     review_context_path = _artifact_path("context", "txt")
     review_context_block = None
     if review_context:
         review_context_block, _ = _format_inline_text_block(
-            "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
+            contract_source + "저장소 설계·운영 불변식(review_context) — 아래 문서는 이 저장소의 권위 있는 설계·운영 불변식이다. "
             "이 불변식을 위반하거나 뒤집는 변경을 절대 요구하지 말고, 반대로 변경 사항이 이 문서의 필수 규칙(예: OpenSpec 변경, 계약/보안 경계)을 빠뜨렸는지는 반드시 점검할 것:",
             review_context,
             review_context_path,
@@ -367,16 +496,11 @@ def _run_code_review_deep(
             tag="REVIEW CONTEXT",
         )
 
-    review_spec_context = _pkg().repo_profile.load_review_spec_context_excerpt(
-        Path(run["repo_root"]),
-        profile,
-        changed_files,
-    )
     review_spec_context_path = _artifact_path("spec-context", "txt")
     review_spec_context_block = None
     if review_spec_context:
         review_spec_context_block, _ = _format_inline_text_block(
-            "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
+            contract_source + "관련 OpenSpec 계약(review_spec_context) — 아래 OpenSpec 명세는 변경된 파일 영역에 적용되는 기존 요구사항 및 설계 철학 계약이다. "
             "승인된 명세 변경 없이 코드 변경이 아래 OpenSpec 계약이나 설계 철학을 위반·모순하는 경우, 단순 참고가 아닌 반드시 BLOCKER로 보고하고 해당 OpenSpec 파일·조항을 근거로 인용할 것:",
             review_spec_context,
             review_spec_context_path,
@@ -402,12 +526,14 @@ def _run_code_review_deep(
     if jscpd_clipped:
         jscpd_text += " ... [JSCPD SUMMARY TRUNCATED]"
 
-    pending_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
+    pending_finders = [k for k in _FINDERS if k not in finders_done]
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     if pending_finders:
-        cand = pick_candidate_fn(ctx, spec)
-        if cand is None:
+        for key in pending_finders:
+            if key not in candidates:
+                candidates[key] = pick_candidate_fn(ctx, {**spec, "substep": key})
+        if any(cand is None for cand in candidates.values()):
             return attempt_records, "no_candidate", None
 
         shared_diff_entries: list[tuple[str, bool, Path | None, str | None]] = [
@@ -491,7 +617,7 @@ def _run_code_review_deep(
         max_workers = max(1, min(config.max_parallel_verifiers, len(jobs)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [
-                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", cand, pr, att, now_fn))
+                (fkey, att, pool.submit(_pkg()._run_fresh_verifier_cli, config, run, f"verify:{role}:{fkey}", candidates[fkey], pr, att, now_fn))
                 for fkey, att, pr in jobs
             ]
             raw_outcomes = [(fkey, att, fut.result()) for fkey, att, fut in futs]
@@ -499,11 +625,16 @@ def _run_code_review_deep(
         needs_retry = False
         failed_finders: list[tuple[str, str]] = []
         for fkey, att, (st, fn, res) in raw_outcomes:
-            attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res))
+            res = _normalize_review_verdict(res)
+            cand = candidates[fkey]
+            attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:{fkey}", att, cand, st, fn, res,
+                                                               review=prepared.binding))
             if res.status == "ok":
-                finders_done[fkey] = sanitize_utf8_value(res.structured_output)
-            elif res.status in ("quota_429", "auth_error"):
-                _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+                if isinstance(res.structured_output, dict) and (merge or _matches_revision(res.structured_output, run, ctx)):
+                    finders_done[fkey] = sanitize_utf8_value(res.structured_output)
+                else:
+                    failed_finders.append((fkey, "checked_sha_mismatch"))
+            elif retry_provider(config, run_id, ctx, role, cand, res, fn):
                 needs_retry = True
             else:
                 failed_finders.append((fkey, res.error_detail or res.status))
@@ -550,6 +681,8 @@ def _run_code_review_deep(
         and not (f2.get("unverified_items") or [])
     )
     if unanimous_clean_pass:
+        if inputs_changed():
+            return _changed_checkout(run, ctx, role, attempt_records)
         merged_ev: list[str] = []
         extra_ev = [diff_bundle["jscpd_note"]] if diff_bundle.get("jscpd_note") else []
         for item in [*(f1.get("evidence") or []), *(f2.get("evidence") or []), *extra_ev, str(report_path)]:
@@ -589,8 +722,12 @@ def _run_code_review_deep(
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
+    # Persist completed work and refresh live routes before synthesis.
+    if attempt_records and ("selection" in spec or ctx.get("readiness_path") or ctx.get("catalog_path")):
+        return attempt_records, "retry", None
+
     # Otherwise run Parent Synthesizer
-    cand = pick_candidate_fn(ctx, spec)
+    cand = pick_candidate_fn(ctx, {**spec, "substep": "synth"})
     if cand is None:
         return attempt_records, "no_candidate", None
 
@@ -656,14 +793,15 @@ def _run_code_review_deep(
         synth_entries, max_bytes=MAX_CLI_PROMPT_BYTES, overflow_path=_artifact_path("prompt-synth", "txt"),
     )
     st, fn, res = _pkg()._run_fresh_verifier_cli(config, run, f"verify:{role}:synth", cand, synth_prompt, synth_att, now_fn)
-    attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res))
+    res = _normalize_review_verdict(res)
+    attempt_records.append(_pkg()._make_attempt_record(f"verify:{role}:synth", synth_att, cand, st, fn, res,
+                                                       review=prepared.binding))
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
+    if retry_provider(config, run_id, ctx, role, cand, res, fn):
         return attempt_records, "retry", None
 
-    if res.status != "ok":
-        err = res.error_detail or res.status
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
+        err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
         _record_incomplete_deep_review(
             config,
             run,
@@ -681,6 +819,8 @@ def _run_code_review_deep(
         )
         return attempt_records, "done", None
 
+    if inputs_changed():
+        return _changed_checkout(run, ctx, role, attempt_records)
     results = dict(ctx.get("verification_results") or {})
 
     synth_out = dict(sanitize_utf8_value(res.structured_output))

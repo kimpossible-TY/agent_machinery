@@ -35,12 +35,20 @@ def _init_repo(repo: Path) -> tuple[str, str]:
 
 
 class VerifierSpeedupTests(unittest.TestCase):
+    def test_parallel_transient_retries_exclude_both_profiles_then_reset(self):
+        self._exercise_parallel(transient=True)
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
     def test_parallel_specialized_verifiers_run_concurrently_and_merge_results(self):
+        self._exercise_parallel(transient=False)
+
+    def _exercise_parallel(self, *, transient):
+        from omb_runner.verifiers.common import retry_provider
+        from types import SimpleNamespace
         repo = self.root / "repo"
         base, head = _init_repo(repo)
         db_path = self.root / "state" / "runner.sqlite3"
@@ -52,7 +60,12 @@ class VerifierSpeedupTests(unittest.TestCase):
             role = spec["role"]
             # Both specs must enter concurrently to pass the barrier.
             barrier.wait()
+            if transient:
+                error = SimpleNamespace(status="transient_error")
+                self.assertTrue(retry_provider(cfg, "par-spec-1", local_ctx, role, {"id": "p1"}, error, 1001))
+                return [], "retry", None
             ran_roles.append(role)
+            local_ctx.setdefault("readiness_write_failures", []).append({"role": role})
             vmap = dict(local_ctx.get("verification_results") or {})
             vmap[role] = {"role": role, "verdict": "pass", "findings": [], "checked_sha": head}
             local_ctx["verification_results"] = vmap
@@ -68,6 +81,7 @@ class VerifierSpeedupTests(unittest.TestCase):
                 base_sha=base,
                 max_retries=1,
                 context={
+                    "readiness_write_failures": [{"role": "earlier"}],
                     "task_snapshot": {"goal": "g", "write_paths": ["app.py"], "acceptance": ["ok"], "verification": []},
                     "candidates": [{"id": "p1", "executor": "agy", "model": "m1", "effort": "high", "environment": "local", "quota_group": "g1"}],
                     "verification_specs": [
@@ -82,8 +96,22 @@ class VerifierSpeedupTests(unittest.TestCase):
 
             with patch.object(verifiers, "run_specialized_verifier", side_effect=fake_specialized):
                 after = state_machine._handle_verifying(conn, cfg, run, lambda: 1001)
+                if transient:
+                    self.assertEqual(after["state"], "VERIFYING")
+                    self.assertEqual(after["context"]["verifier_transient_retries"],
+                                     {"code-reviewer:p1": 1, "code-tester:p1": 1})
+                    again = state_machine._handle_verifying(conn, cfg, after, lambda: 1002)
+                    ctx = again["context"]
+                    self.assertEqual(ctx["verifier_exclusions"], {"code-reviewer": ["p1"], "code-tester": ["p1"]})
+                    ctx["verifier_timeout_fallbacks"] = {"code-tester": 1}
+                    state_machine._reset_verifier_round(ctx)
+                    for key in ("verifier_exclusions", "verifier_transient_retries", "verifier_timeout_fallbacks"):
+                        self.assertNotIn(key, ctx)
+                    return
 
             self.assertEqual(after["state"], "GATING")
+            self.assertCountEqual([f["role"] for f in after["context"]["readiness_write_failures"]],
+                                  ["earlier", "code-reviewer", "code-tester"])
             self.assertEqual(set(ran_roles), {"code-reviewer", "code-tester"})
             self.assertEqual(set(after["context"]["verification_results"].keys()), {"code-reviewer", "code-tester"})
 
@@ -216,6 +244,150 @@ class VerifierSpeedupTests(unittest.TestCase):
         self.assertEqual(verifiers._scope_unittest_discover_commands(cmd, ["other/test_x.py"]), [cmd])
         # Non-unittest commands are left untouched.
         self.assertEqual(verifiers._scope_unittest_discover_commands("pytest -q", ["test/test_new.py"]), ["pytest -q"])
+
+
+class NonUtf8PathTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_non_utf8_paths_survive_untracked_and_dirty_mirroring(self):
+        # APFS rejects non-UTF-8 filenames, so feed Git's NUL-separated byte
+        # stream directly through the real collection/mirroring code paths.
+        import os
+        from types import SimpleNamespace
+
+        from omb_runner.verifiers import common
+        from omb_runner.verifiers.common import _collect_untracked_files, _mirror_dirty_working_tree
+
+        bad_b, good_b = b"bad-\xff.py", b"good.py"
+        with patch("subprocess.check_output", return_value=bad_b + b"\0" + good_b + b"\0"):
+            collected = _collect_untracked_files(self.root)
+        self.assertEqual([os.fsencode(p) for p in collected], [bad_b, good_b])
+
+        repo = self.root / "repo"
+        worktree = self.root / "isolated"
+        repo.mkdir()
+        worktree.mkdir()
+        copied = []
+        fake = SimpleNamespace(stdout=b" M " + bad_b + b"\0", returncode=0)
+        with patch("subprocess.run", return_value=fake), \
+             patch("os.path.lexists", return_value=True), \
+             patch.object(common, "_copy_isolated_entry",
+                          lambda src, dst, *_a: copied.append((src, dst))):
+            _mirror_dirty_working_tree(repo, worktree)
+        self.assertEqual(len(copied), 1)
+        self.assertEqual(os.fsencode(copied[0][0]), os.path.join(os.fsencode(repo), bad_b))
+
+    def test_non_utf8_paths_are_escaped_recoverably_for_json_and_prompts(self):
+        import os
+
+        from omb_runner.verifiers.common import escape_path_text, escape_paths
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        escaped = escape_paths([bad, "good.py", "한국어.py"])
+        blob = json.dumps(escaped, ensure_ascii=False, indent=2).encode("utf-8")
+        decoded = json.loads(blob.decode("utf-8"))
+        self.assertEqual(decoded, escaped)
+        # Original bytes recover exactly from the escaped form.
+        recovered = decoded[0].encode("ascii").decode("unicode_escape").encode("latin-1")
+        self.assertEqual(recovered, b"bad-\xff.py")
+        # Prompt encoding must not fail on the escaped lists.
+        prompt = "files: " + json.dumps(escaped, ensure_ascii=False)
+        prompt.encode("utf-8")
+        self.assertEqual(escape_path_text("한국어.py"), "한국어.py")
+        # Literal backslashes are escaped too, so a valid path can never
+        # collide with the escaped form of a non-UTF-8 byte path.
+        self.assertEqual(escape_path_text("a\\b"), "a\\\\b")
+        literal = escape_path_text("bad-\\xff.py")
+        self.assertNotEqual(literal, escape_path_text(bad))
+        self.assertEqual(
+            literal.encode("ascii").decode("unicode_escape").encode("latin-1"),
+            b"bad-\\xff.py",
+        )
+
+    def test_write_json_atomic_and_report_text_survive_non_utf8_paths(self):
+        import os, tempfile
+        from pathlib import Path as _Path
+        from omb_runner.catalog_schema import escape_id_text, write_json_atomic
+        from omb_runner.verifiers.common import escape_nonutf8_text, escape_paths
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        with tempfile.TemporaryDirectory() as directory:
+            out = _Path(directory) / "input.json"
+            payload = {"task_id": f"task:{bad}", "goal": f"edit {bad}", "paths": [bad]}
+            write_json_atomic(out, payload)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), payload)
+        self.assertEqual(escape_id_text(f"task:{bad}"), "task:bad-\\xff.py")
+        self.assertEqual(escape_paths([bad]), ["bad-\\xff.py"])
+        report = f"illegal={bad}\nfindings: {', '.join(escape_paths([bad]))}"
+        report_path_text = escape_nonutf8_text(report)
+        report_path_text.encode("utf-8")  # human report must be writable as UTF-8
+        self.assertNotIn(bad, report_path_text)
+
+    def test_shared_path_escape_and_json_helpers_are_reused(self):
+        import os
+
+        from omb_runner import catalog_schema as shared
+        from omb_runner import store as runner_store
+        from omb_runner.verifiers import common
+
+        self.assertIs(common.escape_path_text, shared.escape_id_text)
+        self.assertIs(runner_store.json_text, shared.json_text)
+        bad = os.fsdecode(b"bad-\xff.py")
+        payload = {"path": bad, "valid": "한국어.py"}
+        parsed = json.loads(shared.json_text(payload))
+        self.assertEqual(parsed, payload)
+        self.assertEqual(shared.json_text(payload).encode("utf-8").decode("utf-8"),
+                         shared.json_text(payload))
+
+    def test_gui_handoff_json_survives_non_utf8_repo_root(self):
+        import os
+
+        from omb_runner.verifiers import gui
+
+        bad_root = os.fsdecode(b"/tmp/repo-\xff")
+        with tempfile.TemporaryDirectory() as directory:
+            config = RunnerConfig(state_dir=Path(directory) / "state")
+            run = {"run_id": "run-bad", "task_id": "task", "repo_root": bad_root,
+                   "current_sha": "a" * 40}
+            ctx = {"acceptance_plan_path": None}
+            recs, outcome, reason = gui._run_gui_external(
+                config, run, ctx, {"role": "gui-review", "resources": []})
+            self.assertEqual((recs, outcome), ([], "paused_approval"))
+            self.assertEqual(reason, "awaiting_external_gui_verification")
+            handoff = config.state_dir / "runs" / "run-bad" / "reports" / "gui-handoff.json"
+            loaded = json.loads(handoff.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["repo_root"], bad_root)
+            self.assertEqual(loaded["acceptance_plan_path"], None)
+            # Sibling gui-live handoff path also uses write_json_atomic.
+            bad_plan = os.fsdecode(b"/tmp/plan-\xff.json")
+            recs2, outcome2, reason2 = gui._run_gui_verify(
+                None, config, run,
+                {"task_snapshot": {}, "acceptance_plan_path": bad_plan},
+                {"role": "gui-live", "strategy": "gui-live", "resources": []},
+                pick_candidate_fn=lambda: None,
+                next_attempt_fn=lambda _step: 1,
+                now_fn=lambda: 1000,
+            )
+            self.assertEqual((recs2, outcome2), ([], "paused_approval"))
+            self.assertEqual(reason2, "awaiting_live_gui_authorization")
+            live_handoff = config.state_dir / "runs" / "run-bad" / "reports" / "gui-live-handoff.json"
+            loaded_live = json.loads(live_handoff.read_text(encoding="utf-8"))
+            self.assertEqual(loaded_live["repo_root"], bad_root)
+            self.assertEqual(loaded_live["acceptance_plan_path"], str(Path(bad_plan).resolve()))
+
+    def test_canonical_digest_accepts_non_utf8_git_paths(self):
+        import os
+
+        from omb_runner.integrations import canonical_digest
+
+        bad = os.fsdecode(b"bad-\xff.py")
+        digest = canonical_digest({"read_paths": [bad]})
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, canonical_digest({"read_paths": [bad]}))
+        self.assertNotEqual(digest, canonical_digest({"read_paths": ["bad-\\xff.py"]}))
 
 
 if __name__ == "__main__":

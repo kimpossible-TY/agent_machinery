@@ -1,7 +1,10 @@
 """Isolated code testing strategy (`code-test-isolated`)."""
-import difflib
-import json
+from contextlib import ExitStack
+import stat
+import tempfile
+import uuid
 import os
+import json
 from pathlib import Path, PurePosixPath
 import re
 import shlex
@@ -10,7 +13,9 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
-from .. import store
+from .common import _matches_revision, _populate_isolated_worktree, capture_review_diff, report_directory, review_fingerprint, ignored_snapshot
+from .. import deliver, store
+from .common import retry_provider
 from .common import (
     MAX_CLI_PROMPT_BYTES,
     MAX_INLINE_CHANGED_FILES_BYTES,
@@ -29,37 +34,94 @@ def _pkg():
 def _is_allowed_test_path(rel_posix: str, patterns: list[str]) -> bool:
     return _pkg().repo_profile.match_posix_glob(rel_posix, patterns)
 
-def _export_unified_test_patch(
-    before_texts: dict[str, str],
-    worktree_dir: Path,
-    touched_test_paths: list[str],
-    patch_path: Path,
-) -> bool:
-    chunks: list[str] = []
-    for rel in touched_test_paths:
-        old_text = before_texts.get(rel)
-        target = worktree_dir / rel
-        new_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
-        old_lines = old_text.splitlines(keepends=True) if old_text is not None else []
-        new_lines = new_text.splitlines(keepends=True) if new_text is not None else []
-        fromfile = f"a/{rel}" if old_text is not None else "/dev/null"
-        tofile = f"b/{rel}" if new_text is not None else "/dev/null"
-        diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=tofile))
-        if diff_lines:
-            header = [f"diff --git a/{rel} b/{rel}\n"]
-            if old_text is None and new_text is not None:
-                header.append("new file mode 100644\n")
-            elif old_text is not None and new_text is None:
-                header.append("deleted file mode 100644\n")
-            body = "".join(header) + "".join(diff_lines)
-            if not body.endswith("\n"):
-                body += "\n\\ No newline at end of file\n"
-            chunks.append(body)
-    if not chunks:
-        patch_path.unlink(missing_ok=True)
-        return False
-    patch_path.write_text("".join(chunks), encoding="utf-8")
-    return True
+def _report_state(root, rel):
+    """Inspect declared reports even in cache directories skipped by the broad scan."""
+    path = root
+    try:
+        for part in PurePosixPath(rel).parts:
+            path = path / part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                return "unsafe"
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_nlink != 1:
+            return "unsafe"
+        return _pkg().integrations.sha256_file(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unsafe"
+
+
+def _unsafe_test_links(root, repo, paths, snapshot):
+    unsafe = []
+    for rel in paths:
+        if not snapshot.get(rel, "").startswith("symlink:"):
+            continue
+        try:
+            target = Path(os.readlink(root / rel))
+            if target.is_absolute():
+                raise ValueError("absolute_test_link")
+            for base in (root, repo):
+                path = (base / rel).parent / target
+                try:
+                    resolved = path.resolve(strict=True)
+                except FileNotFoundError:
+                    resolved = path.resolve()
+                resolved.relative_to(base.resolve())
+        except (OSError, ValueError, RuntimeError):
+            unsafe.append(rel)
+    return unsafe
+
+
+def _test_entry(path: Path):
+    if path.is_symlink():
+        return ("link", os.readlink(path))
+    if path.is_file():
+        return ("executable" if path.stat().st_mode & 0o100 else "file", path.read_bytes())
+    return None
+
+
+def _export_unified_test_patch(before_entries, worktree_dir, touched_test_paths, patch_path):
+    """Let Git encode file modes, links, binary data and missing final newlines."""
+    patch_path.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for side in ("a", "b"):
+            (root / side).mkdir()
+        for rel in touched_test_paths:
+            path = worktree_dir / rel
+            if not path.is_relative_to(worktree_dir) or ".." in Path(rel).parts:
+                raise ValueError("invalid_test_path")
+            # A directory may have been replaced by a link or a regular file.
+            replaced = any(parent.is_symlink() or parent.is_file()
+                           for parent in path.parents if parent != worktree_dir and parent.is_relative_to(worktree_dir))
+            after = None if replaced else _test_entry(path)
+            for side, entry in (("a", before_entries.get(rel)), ("b", after)):
+                if entry is None:
+                    continue
+                dest = root / side / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                kind, data = entry
+                if kind == "link":
+                    dest.symlink_to(data)
+                else:
+                    dest.write_bytes(data)
+                    dest.chmod(0o755 if kind == "executable" else 0o644)
+        diff = subprocess.run(
+            ["git", "diff", "--no-index", "--no-color", "--no-prefix", "--no-ext-diff", "--no-textconv",
+             "--binary", "--no-renames", "--", "a", "b"], cwd=root, capture_output=True,
+            env=_pkg().repo_profile.clean_git_env(), timeout=30,
+        )
+        if diff.returncode == 0:
+            return False
+        if diff.returncode != 1 or not diff.stdout:
+            raise RuntimeError("test_patch_export_failed")
+        subprocess.run(["git", "apply", "--check", "-"], cwd=root / "a", input=diff.stdout,
+                       env=_pkg().repo_profile.clean_git_env(), timeout=30,
+                       capture_output=True, check=True)
+        patch_path.write_bytes(diff.stdout)
+        return True
+
 
 def _run_isolated_tester_cli(
     config: RunnerConfig,
@@ -89,7 +151,10 @@ def _run_isolated_tester_cli(
             log_dir=str(log_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
+            env_overrides=(tuple(deliver.masked_subprocess_env_overrides(config.state_dir).items())
+                           if run.get("context", {}).get("deliver_mode") else ()),
         ),
         config,
     )
@@ -135,8 +200,8 @@ def _run_code_test_isolated(
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
-    reports_dir = run_dir / "reports"
-    logs_dir = run_dir / "logs"
+    reports_dir = report_directory(run_dir, run, spec)
+    logs_dir = reports_dir / "logs"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-test-report.md"
@@ -165,7 +230,52 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return [], "done", None
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    def changed_checkout(records):
+        patch_path.unlink(missing_ok=True)
+        report_path.write_text("test_status=incomplete: checkout changed or unavailable\n", encoding="utf-8")
+        ctx.setdefault("verification_results", {})[role] = {
+            "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+            "findings": ["checkout_changed_or_unavailable"], "evidence": [str(report_path)],
+            "unverified_items": [role], "next_action": "verify checkout and retry",
+        }
+        return records, "done", None
+
+    ignored = spec.get("copy_ignored_paths") or []
+
+    def index_entries(root):
+        def read(*args):
+            return subprocess.check_output(["git", *args], cwd=root,
+                                           env=_pkg().repo_profile.clean_git_env(), timeout=30)
+        # Verbose mode includes skip-worktree and assume-unchanged. Cached
+        # diff distinguishes intent-to-add from a staged empty blob.
+        return (read("ls-files", "--stage", "-v", "-z"),
+                read("diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+                     "--no-ext-diff", "--ita-invisible-in-index", "-z", "--"))
+
+    def at_candidate():
+        try:
+            head = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=worktree_dir,
+                env=_pkg().repo_profile.clean_git_env(), timeout=30, text=True,
+            )
+            return (head.strip() == run["current_sha"]
+                    and index_entries(repo_root) == expected_index == index_entries(worktree_dir))
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return False
+
+    def inputs(root):
+        try:
+            return ignored_snapshot(root, ignored)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    expected = inputs(repo_root)
+    fingerprint = review_fingerprint(run, run_dir, config)
+    if fingerprint is None or expected is None:
+        return changed_checkout([])
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir, diff_base_sha=effective_base_sha)
+    if diff_bundle is None:
+        return [], "done", None
     diff_path = diff_bundle["diff_path"]
     diff_excerpt = diff_bundle["inline_excerpt"]
     changed_files = diff_bundle["changed_files"]
@@ -177,24 +287,55 @@ def _run_code_test_isolated(
     configured_cmds = list(spec["test_commands"]) if spec.get("test_commands") else list(task.get("verification") or [])
 
     att = next_attempt_fn(conn, run_id, f"verify:{role}:isolated")
-    worktree_dir = run_dir / "worktrees" / f"{role}-attempt-{att}"
+    worktrees = run_dir / "worktrees"
+    if worktrees.is_symlink() or worktrees.resolve().parent != run_dir.resolve():
+        return changed_checkout([])
+    worktree_dir = worktrees / uuid.uuid4().hex
+    owned = None
+    checkout = ExitStack()
+    deliver_mode = bool(ctx.get("deliver_mode"))
     attempt_records: list[_pkg().store.AttemptRecord] = []
 
     try:
-        _pkg()._create_isolated_worktree(
-            repo_root,
-            worktree_dir,
-            run["current_sha"],
-            copy_ignored_paths=spec.get("copy_ignored_paths") or [],
-        )
+        try:
+            expected_index = index_entries(repo_root)
+            if deliver_mode:
+                worktree_dir = checkout.enter_context(deliver.candidate_test_checkout(repo_root, run["current_sha"]))
+                _populate_isolated_worktree(repo_root, worktree_dir, ignored)
+            else:
+                _pkg()._create_isolated_worktree(
+                    repo_root, worktree_dir, run["current_sha"], copy_ignored_paths=ignored,
+                )
+                owned = worktree_dir.lstat()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            ctx.setdefault("verification_results", {})[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [f"isolated_checkout_failed: {exc}"], "evidence": [],
+                "unverified_items": [role], "next_action": "check worktree inputs and retry",
+            }
+            return [], "done", None
+        if (not at_candidate() or review_fingerprint(run, run_dir, config) != fingerprint
+                or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
+            return changed_checkout(attempt_records)
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
+        declared = spec.get("report_paths", [])
+        initial_reports = {rel: _report_state(worktree_dir, rel) for rel in declared}
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
-        before_test_texts: dict[str, str] = {}
-        for rel in before_snap:
-            if _pkg()._is_allowed_test_path(rel, test_paths):
-                fp = worktree_dir / rel
-                if fp.is_file():
-                    before_test_texts[rel] = fp.read_text(encoding="utf-8", errors="replace")
+        before_entries = {rel: _test_entry(worktree_dir / rel) for rel in before_snap
+                          if _pkg()._is_allowed_test_path(rel, test_paths)}
+
+        # Only newly created, explicitly declared ignored XML reports may appear.
+        reports = set()
+        for rel in declared:
+            if (rel in before_snap or initial_reports[rel] is not None
+                    or _pkg()._is_allowed_test_path(rel, test_paths)):
+                continue
+            ignored_report = subprocess.run(
+                ["git", "check-ignore", "-q", "--", rel], cwd=worktree_dir,
+                env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+            )
+            if ignored_report.returncode == 0:
+                reports.add(rel)
 
         write_paths_list = list(task.get("write_paths") or [])
         write_paths_snapshot = logs_dir / f"code-test-attempt-{att}-write-paths.json"
@@ -274,17 +415,41 @@ def _run_code_test_isolated(
             _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, fn)
             return attempt_records, "retry", None
 
+        observed = inputs(worktree_dir)
+        if not at_candidate() or observed is None:
+            return changed_checkout(attempt_records)
         after_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         changed_or_added = {p for p, h in after_snap.items() if before_snap.get(p) != h}
         deleted = {p for p in before_snap if p not in after_snap}
-        all_touched = sorted(changed_or_added | deleted)
+        invalid_reports = set()
+        for rel in declared:
+            state = _report_state(worktree_dir, rel)
+            if state == "unsafe" or (rel not in reports and state != initial_reports[rel]):
+                invalid_reports.add(rel)
+        all_touched = sorted((changed_or_added | deleted) - reports)
         illegal_product_changes = [p for p in all_touched if not _pkg()._is_allowed_test_path(p, test_paths)]
+        illegal_product_changes = sorted(set(illegal_product_changes) | invalid_reports | {
+            str(path) for path in expected.keys() | observed.keys() if expected.get(path) != observed.get(path)
+        })
         tester_test_changes = [p for p in all_touched if _pkg()._is_allowed_test_path(p, test_paths)]
 
         results = dict(ctx.get("verification_results") or {})
 
+        unsafe_links = _unsafe_test_links(worktree_dir, repo_root, tester_test_changes, after_snap)
+        if unsafe_links:
+            patch_path.unlink(missing_ok=True)
+            reason = f"unsafe_test_links: {', '.join(_pkg().escape_paths(unsafe_links))}"
+            report_path.write_text(reason + "\n", encoding="utf-8")
+            results[role] = {
+                "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                "findings": [reason], "evidence": [str(report_path)],
+                "unverified_items": [f"{role}:test_patch"], "next_action": "use repository-local relative links",
+            }
+            ctx["verification_results"] = results
+            return attempt_records, "done", None
+
         # Physical product-source immutability gate
-        if illegal_product_changes:
+        def reject_product_changes(illegal_product_changes):
             patch_path.unlink(missing_ok=True)
             _write_text_atomic(
                 report_path,
@@ -295,7 +460,7 @@ def _run_code_test_isolated(
                     "product_source_immutability=VIOLATED",
                     f"task_id={run['task_id']}",
                     f"revision={run['base_sha']}..{run['current_sha']}",
-                    f"illegal_product_changes={json.dumps(illegal_product_changes, ensure_ascii=False)}",
+                    f"illegal_product_changes={json.dumps(_pkg().escape_paths(illegal_product_changes), ensure_ascii=False)}",
                     "",
                     "The isolated Code Tester modified files outside allowed test_paths. Results are rejected.",
                 ]) + "\n",
@@ -303,7 +468,7 @@ def _run_code_test_isolated(
             results[role] = {
                 "role": role,
                 "verdict": "unverified",
-                "findings": [f"tester_modified_product_source: {', '.join(illegal_product_changes)}"],
+                "findings": [f"tester_modified_product_source: {', '.join(_pkg().escape_paths(illegal_product_changes))}"],
                 "checked_sha": run["current_sha"],
                 "evidence": [str(report_path)],
                 "unverified_items": [f"{role}:source_immutability"],
@@ -312,9 +477,15 @@ def _run_code_test_isolated(
             ctx["verification_results"] = results
             return attempt_records, "done", None
 
-        if res.status != "ok":
+        if illegal_product_changes:
+            return reject_product_changes(illegal_product_changes)
+
+        if res.status == "transient_error" and retry_provider(config, run_id, ctx, role, cand, res, fn):
+            return attempt_records, "retry", None
+
+        if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
             patch_path.unlink(missing_ok=True)
-            err = res.error_detail or res.status
+            err = (res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"
             _write_text_atomic(
                 report_path,
                 "\n".join([
@@ -341,7 +512,18 @@ def _run_code_test_isolated(
 
         patch_written = False
         if spec.get("export_test_patch", True) and tester_test_changes:
-            patch_written = _pkg()._export_unified_test_patch(before_test_texts, worktree_dir, tester_test_changes, patch_path)
+            try:
+                patch_written = _pkg()._export_unified_test_patch(before_entries, worktree_dir, tester_test_changes, patch_path)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                patch_path.unlink(missing_ok=True)
+                report_path.write_text("test_patch_export_failed\n", encoding="utf-8")
+                results[role] = {
+                    "role": role, "verdict": "unverified", "checked_sha": run["current_sha"],
+                    "findings": ["test_patch_export_failed"], "evidence": [str(report_path)],
+                    "unverified_items": [f"{role}:test_patch"], "next_action": "inspect test diff and retry",
+                }
+                ctx["verification_results"] = results
+                return attempt_records, "done", None
         if not patch_written:
             patch_path.unlink(missing_ok=True)
 
@@ -364,39 +546,27 @@ def _run_code_test_isolated(
             test_dirs = sorted({PurePosixPath(p).parent.as_posix() for p in touched_py_tests if PurePosixPath(p).parts})
             py_prefix = "PYTHONPATH=src " if (worktree_dir / "src").is_dir() else ""
             for tdir in test_dirs:
-                commands_to_run.append(f"{py_prefix}{config.python_bin} -B -m unittest discover -s {shlex.quote(tdir)} -v")
+                python = "python3" if deliver_mode else config.python_bin
+                commands_to_run.append(f"{py_prefix}{python} -B -m unittest discover -s {shlex.quote(tdir)} -v")
 
         # Independently re-execute commands inside isolated worktree
         cmd_results: list[dict] = []
         det_failures: list[str] = []
         det_unverified: list[str] = []
-        cmd_env = dict(os.environ)
-        cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
+        if deliver_mode and not commands_to_run:
+            det_unverified.append(f"{role}:no_deterministic_tests")
+            det_failures.append("No deterministic test command was available for isolated execution.")
+        run_test = deliver.run_candidate_test if deliver_mode else _pkg().integrations.run_verification_command
+        shell_options = ({"report_paths": sorted(reports)} if reports else {}) if deliver_mode else {"posix_shell": True}
         for idx, cmd in enumerate(commands_to_run):
             cmd_log_path = logs_dir / f"code-tester-attempt-{att}-cmd-{idx}.log"
-            try:
-                cproc = subprocess.run(
-                    cmd,
-                    shell=True,
-                    cwd=str(worktree_dir),
-                    env=cmd_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=config.default_gate_timeout_sec,
-                    check=False,
-                )
-                c_code = cproc.returncode
-                c_out = (cproc.stdout or "") + ("\n" + cproc.stderr if cproc.stderr else "")
-                timed_out = False
-            except subprocess.TimeoutExpired as exc:
-                c_code = 124
-                out_b = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                err_b = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                c_out = out_b + "\n" + err_b
-                timed_out = True
-            _write_text_atomic(cmd_log_path, c_out)
-
+            c_code, timed_out = run_test(
+                cmd, repo_root=str(worktree_dir), log_path=cmd_log_path, **shell_options,
+                timeout_sec=config.default_gate_timeout_sec,
+                env_overrides={"PYTHONDONTWRITEBYTECODE": "1", "OMB_DIFF_BASE": effective_base_sha},
+            )
+            if not at_candidate():
+                return changed_checkout(attempt_records)
             rec: dict = {
                 "command": cmd,
                 "exit_code": c_code,
@@ -405,6 +575,9 @@ def _run_code_test_isolated(
                 "test_log": None,
             }
             if c_code != 0 or timed_out:
+                with cmd_log_path.open("rb") as stream:
+                    stream.seek(max(0, cmd_log_path.stat().st_size - 4096))
+                    c_out = stream.read(4096).decode("utf-8", "replace")
                 tail_excerpt = c_out.strip()[-400:] if c_out.strip() else f"exit_code={c_code}"
                 det_failures.append(f"deterministic_test_failed ({cmd}, exit={c_code}): {tail_excerpt}")
             else:
@@ -419,10 +592,28 @@ def _run_code_test_isolated(
                         det_unverified.append(f"{role}:{log_fmt}_log_unverified:{idx}")
                         det_failures.append(f"{log_fmt}_log_unverified ({cmd}): {json.dumps(tl_out, ensure_ascii=False)}")
             cmd_results.append(rec)
+            current = _pkg()._snapshot_worktree_files(worktree_dir)
+            modified = sorted(path for path in after_snap.keys() | current.keys()
+                              if after_snap.get(path) != current.get(path)
+                              and not (path in reports and current.get(path, "").startswith("100644:")))
+            for rel in declared:
+                state = _report_state(worktree_dir, rel)
+                if state == "unsafe" or (rel not in reports and state != initial_reports[rel]):
+                    return reject_product_changes([rel])
+            if modified:
+                tests_changed = [path for path in modified if _pkg()._is_allowed_test_path(path, test_paths)]
+                if tests_changed:
+                    return changed_checkout(attempt_records)
+                return reject_product_changes(modified)
+            if inputs(worktree_dir) != expected:
+                return changed_checkout(attempt_records)
 
         if not commands_to_run:
             det_unverified.append(f"{role}:no_test_commands")
 
+        if (not at_candidate() or review_fingerprint(run, run_dir, config) != fingerprint
+                or inputs(repo_root) != expected or inputs(worktree_dir) != expected):
+            return changed_checkout(attempt_records)
         out = dict(res.structured_output)
         llm_verdict = out.get("verdict", "unverified")
         findings = list(out.get("findings") or [])
@@ -457,7 +648,7 @@ def _run_code_test_isolated(
             f"diff_chars={diff_bundle['total_chars']}",
             f"changed_files_count={len(changed_files)}",
             f"verdict={final_verdict}",
-            f"tester_test_files={json.dumps(tester_test_changes, ensure_ascii=False)}",
+            f"tester_test_files={json.dumps(_pkg().escape_paths(tester_test_changes), ensure_ascii=False)}",
             f"test_patch_path={str(patch_path) if patch_written else 'none'}",
             "",
             "## Deterministic Re-execution Results",
@@ -474,7 +665,7 @@ def _run_code_test_isolated(
         if unverified_items:
             report_lines.extend(["", "## Unverified Items"])
             report_lines.extend([f"- {u}" for u in unverified_items])
-        _write_text_atomic(report_path, "\n".join(report_lines) + "\n")
+        _write_text_atomic(report_path, _pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"))
 
         results[role] = {
             "role": role,
@@ -490,4 +681,7 @@ def _run_code_test_isolated(
         ctx["verification_results"] = results
         return attempt_records, "done", None
     finally:
-        _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)
+        checkout.close()
+        if (owned is not None and not worktrees.is_symlink() and worktree_dir.exists()
+                and os.path.samestat(owned, worktree_dir.lstat())):
+            _pkg()._cleanup_isolated_worktree(repo_root, worktree_dir)

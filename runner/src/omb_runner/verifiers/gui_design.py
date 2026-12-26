@@ -7,6 +7,7 @@ import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
+from .common import capture_review_diff, _matches_revision, gui_attempt_status
 from .. import store
 
 def _pkg():
@@ -101,6 +102,8 @@ def _run_gui_design(
     run_id = run["run_id"]
     role = spec["role"]
     safe_role = _pkg()._safe_gui_token(role)
+    if safe_role != role:
+        safe_role += "-" + hashlib.sha256(role.encode()).hexdigest()[:16]
     task = ctx["task_snapshot"]
     repo_root = Path(run["repo_root"])
     canonical_root = Path(ctx.get("canonical_repo_root") or repo_root)
@@ -111,7 +114,8 @@ def _run_gui_design(
     for d in (reports_dir, logs_dir, artifacts_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    report_path = reports_dir / "gui-design-review.md"
+    report_path = reports_dir / ("gui-design-review.md" if role == "gui-design-reviewer"
+                                 else f"gui-design-review-{safe_role}.md")
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
@@ -203,8 +207,13 @@ def _run_gui_design(
     env_pairs: list[tuple[str, str]] = list(session.env_overrides) if session is not None else [("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir))]
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
+    if ctx.get("deliver_mode"):
+        from .. import deliver
+        env_pairs.extend(deliver.masked_subprocess_env_overrides(config.state_dir).items())
 
-    diff_bundle = _pkg()._capture_diff_bundle(config, run, {"use_jscpd": False}, run_dir)
+    diff_bundle = capture_review_diff(config, run, ctx, {"role": role, "use_jscpd": False}, run_dir)
+    if diff_bundle is None:
+        return [], "done", None
     changed_files = diff_bundle["changed_files"]
     launch_cmd = spec.get("launch_cmd") or gui_cfg.get("launch_cmd")
 
@@ -222,7 +231,7 @@ def _run_gui_design(
         f"- Title: {task.get('title')}",
         f"- Goal: {task.get('goal')}",
         f"- Revision SHA: {run['current_sha']}",
-        f"- Changed files ({len(changed_files)}): {', '.join(changed_files[:30]) or '(working tree snapshot)'}",
+        f"- Changed files ({len(changed_files)}): {', '.join(_pkg().escape_paths(changed_files[:30])) or '(working tree snapshot)'}",
     ]
     if launch_cmd:
         prompt_lines.extend(["", "## Isolated Launch Command (if additional state captures are needed)", f"- `{launch_cmd}`"])
@@ -280,6 +289,7 @@ def _run_gui_design(
             log_dir=str(logs_dir),
             attempt=attempt,
             result_kind="verifier",
+            require_final_report=True,
             quota_group=cand.get("quota_group"),
             env_overrides=tuple(env_pairs),
         ),
@@ -289,34 +299,26 @@ def _run_gui_design(
     after_snap = _pkg()._snapshot_worktree_files(repo_root)
     attempt_records = [_pkg()._make_attempt_record(step_name, attempt, cand, started_at, finished_at, res)]
 
-    if res.status in ("quota_429", "auth_error"):
-        _pkg()._record_quota_or_auth(config, run_id, ctx, cand, res, finished_at)
-        return attempt_records, "retry", None
-    if res.status == "transient_error":
-        transient_retries = dict(ctx.get("verifier_transient_retries", {}))
-        key = f"{role}:{cand['id']}"
-        prev_retries = int(transient_retries.get(key, 0))
-        if prev_retries < 1:
-            transient_retries[key] = prev_retries + 1
-            ctx["verifier_transient_retries"] = transient_retries
-        else:
-            disabled = list(ctx.get("disabled_profiles", []))
-            if cand["id"] not in disabled:
-                disabled.append(cand["id"])
-            ctx["disabled_profiles"] = disabled
+    modified_repo_paths, retry = gui_attempt_status(
+        config, run_id, ctx, role, cand, res, finished_at, before_snap, after_snap)
+    if retry:
         return attempt_records, "retry", None
 
-    if res.status != "ok" or not isinstance(res.structured_output, dict):
+    if res.status != "ok" or not _matches_revision(res.structured_output, run, ctx):
         results = dict(ctx.get("verification_results") or {})
         results[role] = {
             "role": role,
             "verdict": "blocked",
-            "findings": [res.error_detail or res.status],
+            "findings": [(res.error_detail or res.status) if res.status != "ok" else "checked_sha_mismatch"],
             "checked_sha": run["current_sha"],
             "evidence": [p for p in (res.stdout_log_path, res.stderr_log_path) if p],
             "unverified_items": [role],
             "next_action": "inspect GUI design reviewer CLI logs",
         }
+        if modified_repo_paths:
+            results[role]["verdict"] = "unverified"
+            results[role]["findings"].append(f"gui_design_reviewer_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
+            results[role]["unverified_items"].append(f"{role}:repo_immutability")
         ctx["verification_results"] = results
         return attempt_records, "done", None
 
@@ -326,14 +328,10 @@ def _run_gui_design(
     evidence = list(out.get("evidence") or [])
     final_verdict = out.get("verdict", "unverified")
 
-    modified_repo_paths = [
-        rel for rel in sorted(set(before_snap.keys()) | set(after_snap.keys()))
-        if before_snap.get(rel) != after_snap.get(rel)
-    ]
     hard_unverified = False
     if modified_repo_paths:
         hard_unverified = True
-        findings.append(f"gui_design_reviewer_modified_repo:{', '.join(modified_repo_paths[:20])}")
+        findings.append(f"gui_design_reviewer_modified_repo:{', '.join(_pkg().escape_paths(modified_repo_paths[:20]))}")
         unverified_items.append(f"{role}:repo_immutability")
 
     trace_audit = backend.audit_trace(session) if (backend is not None and session is not None) else None
@@ -390,7 +388,7 @@ def _run_gui_design(
     ]
     if unverified_items:
         report_lines.extend(["", "## Unverified Items", *[f"- {u}" for u in unverified_items]])
-    report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    report_path.write_text(_pkg().escape_nonutf8_text("\n".join(report_lines) + "\n"), encoding="utf-8")
 
     results = dict(ctx.get("verification_results") or {})
     results[role] = {

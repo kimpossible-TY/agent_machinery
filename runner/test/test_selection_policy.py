@@ -90,8 +90,10 @@ class SelectionPolicyTest(unittest.TestCase):
         self.assertEqual(self.review(), ([], "review_catalog_invalid"))
         self.assertEqual(self.math()["status"], "error")
         self.catalog(profile("primary"))
-        with patch.object(selector, "resolve_catalog", return_value=(1, {}, "invalid")):
-            self.assertEqual(self.math(readiness_path=str(self.path))["error"], "readiness_resolution_failed")
+        invalid = self.root / "readiness.json"
+        invalid.write_text("{", encoding="utf-8")
+        invalid.chmod(0o600)
+        self.assertEqual(self.math(readiness_path=str(invalid))["error"], "invalid_readiness_or_catalog")
         for change, reason in (({"simulation": True}, "simulation_assignment_not_executable"),
                                ({"selection": profile("primary", model="other")}, "ineligible_selector_assignment"),
                                ({"fallbacks": [profile("stale")]}, "ineligible_selector_assignment")):

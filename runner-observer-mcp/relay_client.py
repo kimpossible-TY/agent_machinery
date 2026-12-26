@@ -6,7 +6,7 @@ import time
 from approval_relay import TTL, encode, valid
 from dispatch import current_hint
 from dots_gateway import NAME, FILTER
-from reader import ObserverError
+from reader import APPROVAL_FIELDS, ObserverError
 
 
 class MacPublisher:
@@ -60,7 +60,7 @@ def matches_current_wait(event, get_run, clock=time.time):
     sha = item.get("current_sha")
     if not sha or sha != item.get("candidate_sha"):
         return False
-    if pause.get("action") == "approve_spec_change":
-        pending = pause.get("pending_spec") or {}
+    if field := APPROVAL_FIELDS.get(pause.get("action")):
+        pending = pause.get(field) or {}
         return pending.get("sha") == sha and bool(pending.get("fingerprint"))
     return True

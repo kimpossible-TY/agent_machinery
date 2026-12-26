@@ -7,7 +7,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-from . import work_items
+from . import evolution, harness_capture, review_capture, work_items
+from .catalog_schema import json_text
 from .repo_profile import resolve_canonical_repo_root
 from .utf8_safe import sanitize_utf8_text, sanitize_utf8_value
 
@@ -19,6 +20,31 @@ def _safe_str(value: str | None) -> str | None:
 def _safe_json(value) -> str:
     return json.dumps(sanitize_utf8_value(value), ensure_ascii=False)
 
+
+def _safe_context(context: dict) -> dict:
+    """Preserve byte-exact review identities and GUI evidence covered by the gate digest."""
+    safe = sanitize_utf8_value(context)
+    if "merge_gui" in context:
+        safe["merge_gui"] = context["merge_gui"]
+    checks = (context.get("gate_summary") or {}).get("checks") or {}
+    if "merge_gui" in checks:
+        safe["gate_summary"]["checks"]["merge_gui"] = checks["merge_gui"]
+    steps = context.get("verifier_substeps")
+    if isinstance(steps, dict):
+        for role, step in steps.items():
+            identity = step.get("review_identity") if isinstance(step, dict) else None
+            if not isinstance(identity, list) or role not in safe["verifier_substeps"]:
+                continue
+            for index, value in enumerate(identity):
+                if isinstance(value, str):
+                    try:
+                        value.encode("utf-8", "surrogateescape")
+                    except UnicodeEncodeError:
+                        continue
+                    safe["verifier_substeps"][role]["review_identity"][index] = value
+    return safe
+
+
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 PAUSED_STATES = frozenset({"PAUSED_QUOTA", "PAUSED_APPROVAL"})
 TERMINAL_OR_PAUSED = TERMINAL_STATES | PAUSED_STATES
@@ -26,22 +52,28 @@ ACTIVE_STATES = frozenset({
     "INIT",
     "PLAN_VALIDATED",
     "MODEL_SELECTED",
+    "DELIVER_SYNC",
+    "DELIVER_PUSH",
     "EXECUTING",
     "VERIFYING",
     "GATING",
+    "DELIVER_PUBLISH",
     "FIX_LOOP",
 })
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "INIT":            {"PLAN_VALIDATED", "BLOCKED", "FAILED", "CANCELLED"},
-    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "MODEL_SELECTED":  {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "EXECUTING":       {"EXECUTING", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "VERIFYING":       {"VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
-    "GATING":          {"DONE", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "PLAN_VALIDATED":  {"MODEL_SELECTED", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "MODEL_SELECTED":  {"DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_SYNC":    {"VERIFYING", "FIX_LOOP", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "EXECUTING":       {"EXECUTING", "DELIVER_PUSH", "VERIFYING", "GATING", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUSH":    {"DELIVER_SYNC", "GATING", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "VERIFYING":       {"VERIFYING", "GATING", "DELIVER_SYNC", "PAUSED_QUOTA", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "GATING":          {"DONE", "DELIVER_PUBLISH", "FIX_LOOP", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
+    "DELIVER_PUBLISH": {"DONE", "DELIVER_SYNC", "PAUSED_APPROVAL", "BLOCKED", "FAILED", "CANCELLED"},
     "FIX_LOOP":        {"EXECUTING", "BLOCKED", "FAILED", "CANCELLED"},
-    "PAUSED_QUOTA":    {"EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
-    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING", "GATING", "CANCELLED"},
+    "PAUSED_QUOTA":    {"PLAN_VALIDATED", "DELIVER_SYNC", "EXECUTING", "VERIFYING", "PAUSED_APPROVAL", "CANCELLED"},
+    "PAUSED_APPROVAL": {"PLAN_VALIDATED", "MODEL_SELECTED", "DELIVER_SYNC", "DELIVER_PUSH", "EXECUTING", "VERIFYING", "GATING", "DELIVER_PUBLISH", "CANCELLED"},
 }
 
 SCHEMA_SQL = """
@@ -180,6 +212,8 @@ class AttemptRecord:
     stderr_log_path: str | None = None
     result_json: dict | None = None
     evidence_sha256: str | None = None
+    request_metadata: tuple[dict, ...] = ()
+    review: review_capture.Binding | None = None
 
 
 def _sanitize_attempt_record(rec: AttemptRecord) -> AttemptRecord:
@@ -199,6 +233,8 @@ def _sanitize_attempt_record(rec: AttemptRecord) -> AttemptRecord:
         stderr_log_path=_safe_str(rec.stderr_log_path),
         result_json=sanitize_utf8_value(rec.result_json) if rec.result_json is not None else None,
         evidence_sha256=_safe_str(rec.evidence_sha256),
+        request_metadata=tuple(sanitize_utf8_value(row) for row in rec.request_metadata),
+        review=rec.review,
     )
 
 
@@ -258,6 +294,13 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         )
 
 
+def connect_snapshot(db_path: Path) -> sqlite3.Connection:
+    """Open an exported, atomically replaced snapshot without a journal or sidecars."""
+    conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     if db_path.is_symlink():
         raise StoreError("refusing symlink database path")
@@ -274,8 +317,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(SCHEMA_SQL + work_items.SCHEMA)
+    conn.executescript(SCHEMA_SQL + harness_capture.SCHEMA + work_items.SCHEMA + evolution.SCHEMA)
     _migrate_schema(conn)
+    review_capture.install(conn)
     return conn
 
 
@@ -336,20 +380,23 @@ def register_work_item(
         )
 
 
-def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str) -> None:
+def link_work_item(conn: sqlite3.Connection, work_item_id: str, run_id: str, *, now=None) -> None:
     """Attach an explicitly identified run, including shared verification runs."""
     safe_item = sanitize_utf8_text(work_item_id)
     safe_run_id = sanitize_utf8_text(run_id)
     if not conn.in_transaction:
         with transaction(conn):
-            link_work_item(conn, safe_item, safe_run_id)
+            link_work_item(conn, safe_item, safe_run_id, now=now)
         return
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO work_item_runs (work_item_id, run_id) VALUES (?, ?) "
         "ON CONFLICT(work_item_id, run_id) DO NOTHING",
         (safe_item, safe_run_id),
     )
     work_items.bind(conn, safe_item, safe_run_id)
+    if inserted.rowcount:
+        harness_capture.append(conn, "work_item.linked", int(time.time()) if now is None else now,
+                               {"work_item_id": harness_capture.label(safe_item)}, run_id=safe_run_id)
 
 
 def create_run(
@@ -367,19 +414,33 @@ def create_run(
     now: int | None = None,
 ) -> dict:
     ts = int(time.time()) if now is None else now
+    if not run_id or run_id in (".", "..") or Path(run_id).name != run_id or "\0" in run_id:
+        raise StoreError("invalid_run_id")
     safe_run_id = sanitize_utf8_text(run_id)
     safe_plan_id = sanitize_utf8_text(plan_id)
     safe_task_id = sanitize_utf8_text(task_id)
     safe_repo_root = sanitize_utf8_text(repo_root)
     safe_base_sha = sanitize_utf8_text(base_sha)
     safe_work_item_id = _safe_str(work_item_id)
-    safe_context = sanitize_utf8_value(context)
+    safe_context = _safe_context(context)
     canonical_repo_root = sanitize_utf8_text(_resolve_run_canonical_repo_root(repo_root, safe_context))
     with transaction(conn):
+        if safe_context.get("deliver_mode"):
+            # A paused delivery can still be approved or resumed. Its short-lived
+            # resource lease alone cannot prevent a second billable review.
+            existing = conn.execute("""
+                SELECT run_id FROM runs WHERE state NOT IN ('DONE','BLOCKED','FAILED','CANCELLED')
+                  AND json_extract(context_json,'$.deliver_mode') = 1
+                  AND json_extract(context_json,'$.deliver_repository') = ?
+                  AND json_extract(context_json,'$.deliver_pr') = ?
+                LIMIT 1
+            """, (safe_context["deliver_repository"], safe_context["deliver_pr"])).fetchone()
+            if existing:
+                raise StoreError(f"delivery_already_pending:{existing['run_id']}")
         if safe_work_item_id is not None:
             display = work_items.bind_display(conn, safe_work_item_id, work_items.planner_display(safe_context))
-            safe_context = sanitize_utf8_value({**safe_context, **display})
-        encoded = json.dumps(safe_context, ensure_ascii=False)
+            safe_context = _safe_context({**safe_context, **display})
+        encoded = json_text(safe_context)
         conn.execute(
             """
             INSERT INTO runs (
@@ -404,9 +465,42 @@ def create_run(
                 ts,
             ),
         )
+        harness_capture.created(conn, safe_run_id, safe_context, ts, canonical_repo_root, safe_base_sha,
+                                authorized=authorized, max_retries=max_retries, task=safe_task_id, plan=safe_plan_id)
+        if proposal := safe_context.get("evolution_proposal_id"):
+            claimed = conn.execute("""
+                UPDATE evolution_proposals SET status='approved',delivery_run_id=?,updated_at=?
+                WHERE proposal_id=? AND status IN ('ready','approved')
+                  AND (delivery_run_id IS NULL OR delivery_run_id IN (
+                      SELECT run_id FROM runs WHERE state IN ('FAILED','CANCELLED','BLOCKED')))
+            """, (safe_run_id, ts, proposal))
+            if not claimed.rowcount:
+                raise StoreError("proposal_not_available")
         if safe_work_item_id is not None:
-            link_work_item(conn, safe_work_item_id, safe_run_id)
+            link_work_item(conn, safe_work_item_id, safe_run_id, now=ts)
     return load_run(conn, safe_run_id)
+
+
+def record_worker_selection(conn: sqlite3.Connection, run_id: str, index: int) -> None:
+    """Publish the rechecked worker before entering the blocking CLI call."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=json_set(context_json, '$.active_candidate_idx', ?) "
+            "WHERE run_id=? AND state='EXECUTING'", (index, run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("worker no longer executing")
+
+
+def record_deliver_base_sync(conn: sqlite3.Connection, run_id: str, context: dict) -> None:
+    """Persist a trusted push intent or confirmation before waiting for the merge ref."""
+    with transaction(conn):
+        changed = conn.execute(
+            "UPDATE runs SET context_json=? WHERE run_id=? AND state='DELIVER_SYNC'",
+            (json_text(context), run_id),
+        )
+        if changed.rowcount != 1:
+            raise InvalidTransitionError("delivery no longer synchronizing")
 
 
 def load_run(conn: sqlite3.Connection, run_id: str) -> dict:
@@ -556,6 +650,7 @@ def commit_step(
     attempt_records: list[AttemptRecord] | None = None,
     selector_task_id=_UNSET,
     bead_id=_UNSET,
+    repo_root=_UNSET,
     base_sha=_UNSET,
     current_sha=_UNSET,
     resolved_catalog_sha=_UNSET,
@@ -569,8 +664,8 @@ def commit_step(
     safe_run_id = sanitize_utf8_text(run_id)
     safe_next_state = sanitize_utf8_text(next_state)
     safe_reason = sanitize_utf8_text(reason)
-    safe_context = sanitize_utf8_value(context)
-    encoded_ctx = json.dumps(safe_context, ensure_ascii=False)
+    safe_context = _safe_context(context)
+    encoded_ctx = json_text(safe_context)
     with transaction(conn):
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
         if row is None:
@@ -586,7 +681,7 @@ def commit_step(
         if attempt_records:
             records.extend(_sanitize_attempt_record(r) for r in attempt_records)
 
-        attempt_id = None
+        attempt_ids = []
         for rec in records:
             cur = conn.execute(
                 """
@@ -615,14 +710,14 @@ def commit_step(
                     rec.finished_at,
                 ),
             )
-            attempt_id = cur.lastrowid
+            attempt_ids.append(cur.lastrowid)
 
         event = conn.execute(
             """
             INSERT INTO transition_events (run_id, at, from_state, to_state, reason, attempt_id)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (safe_run_id, ts, from_state, safe_next_state, safe_reason, attempt_id),
+            (safe_run_id, ts, from_state, safe_next_state, safe_reason, attempt_ids[-1] if attempt_ids else None),
         )
 
         if spec_grant is not None:
@@ -632,6 +727,7 @@ def commit_step(
             )
         new_selector_task_id = _safe_str(row["selector_task_id"] if selector_task_id is _UNSET else selector_task_id)
         new_bead_id = _safe_str(row["bead_id"] if bead_id is _UNSET else bead_id)
+        new_repo_root = _safe_str(row["repo_root"] if repo_root is _UNSET else str(Path(repo_root).resolve()))
         new_base_sha = _safe_str(row["base_sha"] if base_sha is _UNSET else base_sha)
         new_current_sha = _safe_str(row["current_sha"] if current_sha is _UNSET else current_sha)
         new_resolved_sha = _safe_str(row["resolved_catalog_sha"] if resolved_catalog_sha is _UNSET else resolved_catalog_sha)
@@ -652,6 +748,7 @@ def commit_step(
             UPDATE runs SET
               selector_task_id = ?,
               bead_id = ?,
+              repo_root = ?,
               base_sha = ?,
               current_sha = ?,
               resolved_catalog_sha = ?,
@@ -669,6 +766,7 @@ def commit_step(
             (
                 new_selector_task_id,
                 new_bead_id,
+                new_repo_root,
                 new_base_sha,
                 new_current_sha,
                 new_resolved_sha,
@@ -685,6 +783,11 @@ def commit_step(
             ),
         )
 
+        harness_capture.transition(
+            conn, safe_run_id, safe_context, ts, event.lastrowid, from_state, safe_next_state, safe_reason, records, attempt_ids,
+            candidate=new_current_sha, retries=new_retry_count, catalog=new_resolved_sha,
+            selector_task=new_selector_task_id, authorized=new_authorized,
+        )
         if from_state == "VERIFYING" and safe_context.get("verification_results"):
             results = work_items.eligible_results(safe_context, new_current_sha)
             if results:
@@ -692,7 +795,12 @@ def commit_step(
                 work_items.record_results(conn, safe_run_id, new_current_sha, records, results, previous, ts)
         if safe_next_state in TERMINAL_OR_PAUSED:
             conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (safe_run_id,))
+        if safe_next_state == "DONE" and safe_context.get("evolution_proposal_id"):
+            conn.execute("UPDATE evolution_proposals SET status='delivered', updated_at=? "
+                         "WHERE delivery_run_id=? AND proposal_id=?", (ts, safe_run_id, safe_context["evolution_proposal_id"]))
 
+    review_capture.record_step(conn, safe_run_id, safe_context, records, attempt_ids, event.lastrowid, ts,
+                               safe_next_state in TERMINAL_STATES)
     return load_run(conn, safe_run_id)
 
 
@@ -705,6 +813,9 @@ def claim_run_owner(
 ) -> None:
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
+        current = conn.execute("SELECT owner_pid FROM runs WHERE run_id=?", (sanitize_utf8_text(run_id),)).fetchone()
+        if current and is_pid_alive(current["owner_pid"]):
+            raise StoreError("run_already_active")
         conn.execute(
             "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
             (int(pid), ts, sanitize_utf8_text(run_id)),
@@ -721,16 +832,16 @@ def touch_run_heartbeat(
     ts = int(time.time()) if now is None else int(now)
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = ?, heartbeat_at = ? WHERE run_id = ?",
-            (int(pid), ts, sanitize_utf8_text(run_id)),
+            "UPDATE runs SET heartbeat_at = ? WHERE run_id = ? AND owner_pid = ?",
+            (ts, sanitize_utf8_text(run_id), int(pid)),
         )
 
 
 def clear_run_owner(conn: sqlite3.Connection, run_id: str) -> None:
     with transaction(conn):
         conn.execute(
-            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ?",
-            (sanitize_utf8_text(run_id),),
+            "UPDATE runs SET owner_pid = NULL, heartbeat_at = NULL WHERE run_id = ? AND owner_pid = ?",
+            (sanitize_utf8_text(run_id), os.getpid()),
         )
 
 

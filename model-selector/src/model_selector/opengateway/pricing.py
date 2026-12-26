@@ -135,13 +135,14 @@ def is_cache_fresh(snapshot: dict | None, now: int, tracked_model_ids: set[str] 
         return False
     if fetched_at + ttl_sec <= now:
         return False
+    from .switcher import effective_agent_cost
     check_ids = tracked_model_ids if tracked_model_ids else set(models.keys())
     for mid in check_ids:
         entry = models.get(mid)
-        if not isinstance(entry, dict):
-            continue
+        if effective_agent_cost(entry) is None:
+            return False
         until_epoch = entry.get("until_epoch")
-        if type(until_epoch) is int and until_epoch <= now:
+        if until_epoch is not None and (type(until_epoch) is not int or until_epoch <= now):
             return False
     return True
 
@@ -203,6 +204,10 @@ def load_or_refresh_pricing(
     cached = load_pricing_cache(cache_path)
     if not force_refresh and is_cache_fresh(cached, current_now, tracked):
         return cached
+    if Path(cache_path).is_symlink():
+        # Refuse before any external fetch: write_atomic would reject
+        # this target only after the lookup already happened.
+        raise ValueError("pricing_cache_symlink_rejected")
     try:
         fresh = fetch_opengateway_pricing(now=current_now, ttl_sec=ttl_sec, url=url, timeout_sec=timeout_sec)
         if write_atomic is not None:

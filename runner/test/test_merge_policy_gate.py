@@ -197,6 +197,14 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertEqual(second["merge_candidate"]["base_sha"], newer_base)
         self.assertEqual(self.test_marker.read_text(encoding="utf-8"), "xx")
 
+    def test_merge_finders_must_identify_the_candidate(self):
+        from omb_runner.verifiers.code_review import _matches_revision
+        run = {"current_sha": "candidate"}
+        ctx = {"merge_candidate": {"candidate_sha": "candidate"}}
+        for report in ({}, {"checked_sha": None}, {"checked_sha": "base"}):
+            self.assertFalse(_matches_revision(report, run, ctx))
+        self.assertTrue(_matches_revision({"checked_sha": "candidate"}, run, ctx))
+
     def run_deep_review(self, candidate, response=None, *, check_reuse=True):
         self.test_marker.unlink(missing_ok=True)
         catalog = self.state.parent / "catalog.json"
@@ -438,7 +446,7 @@ class MergePolicyGateTest(unittest.TestCase):
             config, run, {"use_jscpd": False}, self.state, diff_base_sha=self.base_sha, merge=False,
         )
         self.assertNotEqual(merge_bundle["diff_path"], working_bundle["diff_path"])
-        self.assertEqual(working_bundle["diff_path"].name, "code-review-diff.patch")
+        self.assertRegex(working_bundle["diff_path"].name, r"^code-review-diff-[0-9a-f]{64}-[0-9a-f]{64}\.patch$")
         self.assertTrue(merge_bundle["diff_path"].name.startswith("merge-review-diff-"))
         self.assertEqual(merge_bundle["diff_path"].read_bytes(), merge_patch_before)
         self.assertNotIn(b"999", merge_bundle["diff_path"].read_bytes())
@@ -605,8 +613,48 @@ class MergePolicyGateTest(unittest.TestCase):
         run = {"repo_root": str(self.repo), "base_sha": self.base_sha, "current_sha": candidate}
         bundle = verifiers._capture_diff_bundle(None, run, {}, self.state, merge=True)
         with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", bundle["total_chars"]):
-            limited = verifiers._capture_diff_bundle(None, run, {}, self.state, merge=True)
+            limited = verifiers._capture_diff_bundle(None, run, {}, self.state / "limited", merge=True)
         self.assertTrue(limited["file_truncated"])
+
+    def test_merge_uses_two_specialties_from_trusted_tier_three_pool(self):
+        profile = self.profile()
+        policy = profile["verification_policy"]
+        del policy["merge_review_profile"]
+        policy["merge_review_selection"] = {"allowed_tiers": [3], "required_tools": ["shell", "repository"]}
+        base = self.commit(".omb-runner.json", json.dumps(profile))
+        candidate = self.commit("src/changed.py", "value = 2")
+        source = Path(__file__).resolve().parents[2] / "model-selector/config/catalog.local.json"
+        catalog = json.loads(source.read_text())
+        for item in catalog["profiles"]:
+            item["availability"] = "available"
+        path = self.state.parent / "catalog.json"
+        path.write_text(json.dumps(catalog))
+
+        def verify(request, config):
+            self.assertEqual(self.test_marker.read_text(), "x")
+            self.assertTrue(request.read_only)
+            return CliResult("ok", 0, None, {
+                "role": "code-reviewer", "verdict": "pass", "findings": [],
+                "checked_sha": candidate, "evidence": ["src/changed.py: verified callers and tests"],
+                "unverified_items": [], "next_action": None,
+            }, "", "", None, None)
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "unused")}), patch.object(
+            verifiers, "run_cli", side_effect=verify,
+        ) as launch:
+            code, _ = self.merge_review(candidate, "--routing-intent", "routine", base=base)
+            self.assertEqual(code, 2)
+            launch.assert_not_called()
+            code, result = self.merge_review(candidate, "--catalog", str(path),
+                                             "--goal", "Analyze the repository", base=base)
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("routing_intent", result["verifier_selections"]["code-reviewer"])
+        self.assertCountEqual([(call.args[0].step_name, call.args[0].model) for call in launch.call_args_list], [
+            ("verify:code-reviewer:finder1", "gpt-6.2-sol"),
+            ("verify:code-reviewer:finder2", "gemini-4-neon-xhigh"),
+            ("verify:code-reviewer:synth", "gpt-6.2-sol"),
+        ])
+        self.assertFalse(result["verification_results"]["code-reviewer"].get("synthesizer_skipped", False))
 
     def test_candidate_mutation_by_a_passing_test_blocks_before_model(self):
         self.git("switch", "-q", "main")
@@ -733,6 +781,7 @@ class MergePolicyGateTest(unittest.TestCase):
         # 3. Git path collection failure in GATING must block rather than silently skip companion rules.
         self.git("switch", "-q", "main")
         self.git("switch", "-q", "-C", "candidate")
+        self.git("-c", "protocol.file.allow=always", "submodule", "update", "--init", "--", "sub")
         doc_candidate = self.commit("docs/plain.md", "# Plain doc\n")
         original_gating = state_machine.HANDLERS["GATING"]
 
@@ -1558,8 +1607,8 @@ class MergePolicyGateTest(unittest.TestCase):
             )
 
         with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(self.state / "readiness-korean-bounds.json")}), \
-             patch.object(verifiers.repo_profile, "load_review_context_excerpt", return_value=big_korean_context), \
-             patch.object(verifiers.repo_profile, "load_review_spec_context_excerpt", return_value=big_korean_spec), \
+             patch.object(verifiers.repo_profile, "load_review_contract",
+                          return_value=(big_korean_context, big_korean_spec)), \
              patch.object(verifiers.code_review, "review_evidence_lines", return_value=big_preflight), \
              patch.object(verifiers, "run_cli", side_effect=fake_cli):
             code, res = self.merge_review(cand, "--catalog", str(catalog))
@@ -3084,10 +3133,16 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertIn("diff --git a/src/rename_dst.py b/src/rename_dst.py", diff_body)
         self.assertNotIn("rename from ", diff_body)
 
-        # Preserve non-merge fallback to [] when git diff fails on an invalid base revision.
+        # A failed Git command must not certify an empty review.
         bad_run = dict(run, base_sha="0" * 40)
-        bad_bundle = verifiers._capture_diff_bundle(cfg, bad_run, {"use_jscpd": False}, run_dir, merge=False)
-        self.assertEqual(bad_bundle["changed_files"], [])
+        ctx = {}
+        failed = verifiers.common.capture_review_diff(
+            cfg, bad_run, ctx, {"role": "code-reviewer", "use_jscpd": False}, run_dir, merge=False,
+        )
+        self.assertIsNone(failed)
+        review = ctx["verification_results"]["code-reviewer"]
+        self.assertEqual(review["verdict"], "unverified")
+        self.assertIn("diff_capture_failed", review["findings"][0])
 
     def test_surrogate_session_ids_and_incomplete_review_results_persist_to_sqlite(self):
         """Regression for surrogate-safety: lone UTF-16 surrogates in session IDs and incomplete reviews persist cleanly."""
@@ -3351,10 +3406,10 @@ class MergePolicyGateTest(unittest.TestCase):
                 context=init_ctx, current_sha=sha_val, now=ts_val,
             )
 
-        # Case 1: Serial specialized sibling (gui-background before code-reviewer) exhausts candidates -> preserves pending code-reviewer.
-        gui_spec = {
-            "role": "gui-tester",
-            "strategy": "gui-background",
+        # Case 1: Serial specialized sibling (code-test-isolated before code-reviewer) exhausts candidates -> preserves pending code-reviewer.
+        serial_test_spec = {
+            "role": "code-tester",
+            "strategy": "code-test-isolated",
             "read_only": True,
             "resources": [],
             "profile": "codex-sol-62",
@@ -3368,9 +3423,9 @@ class MergePolicyGateTest(unittest.TestCase):
                 repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
                 context={
                     "task_snapshot": {"task_id": "T-S1", "verification": []},
-                    "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [gui_spec, deep_spec], "test_commands": []},
-                    "verification_specs": [gui_spec, deep_spec],
-                    "verification_roles": ["gui-tester", "code-reviewer"],
+                    "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [serial_test_spec, deep_spec], "test_commands": []},
+                    "verification_specs": [serial_test_spec, deep_spec],
+                    "verification_roles": ["code-tester", "code-reviewer"],
                     "verification_results": {},
                     "verifier_substeps": {"code-reviewer": {"finders": {"finder1": finder1_stale}}},
                     "merge_candidate": {"base_sha": self.base_sha, "head_sha": cand, "candidate_sha": cand, "merge_findings_version": state_machine.MERGE_FINDINGS_VERSION},
@@ -3771,7 +3826,6 @@ class MergePolicyGateTest(unittest.TestCase):
 
     def test_code_test_isolated_bounds_prompt_under_max_cli_prompt_bytes_on_1200_files(self):
         """Regression for cli-prompt-bounds: code-test-isolated shares common prompt-bounding and stays <= 96 KiB on 1,200-file diffs."""
-        from types import SimpleNamespace
         from omb_runner.verifiers.common import MAX_CLI_PROMPT_BYTES as COMMON_MAX_CLI_PROMPT_BYTES
 
         self.assertEqual(MAX_CLI_PROMPT_BYTES, COMMON_MAX_CLI_PROMPT_BYTES)
@@ -3845,15 +3899,13 @@ class MergePolicyGateTest(unittest.TestCase):
                 retry_after_sec=None,
             )
 
-        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
-            wt_dir.mkdir(parents=True, exist_ok=True)
+        def fake_command(*args, log_path, **kwargs):
+            log_path.write_text("Ran 1 test in 0.01s\n\nOK\n", encoding="utf-8")
+            return 0, False
 
-        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
-             patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
-             patch.object(verifiers, "_cleanup_isolated_worktree"), \
-             patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
-             patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
-             patch.object(verifiers.code_test.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.01s\n\nOK\n", stderr="")):
+        with (patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle),
+              patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli),
+              patch.object(verifiers.integrations, "run_verification_command", side_effect=fake_command)):
             _, outcome, _ = verifiers._run_code_test_isolated(
                 None,
                 cfg,
@@ -3871,6 +3923,7 @@ class MergePolicyGateTest(unittest.TestCase):
         self.assertLessEqual(len(prompt.encode("utf-8")), COMMON_MAX_CLI_PROMPT_BYTES)
         self.assertIn(str(cf_path), prompt)
         self.assertIn(str(ds_path), prompt)
+        logs_dir = verifiers.report_directory(run_dir, run, spec) / "logs"
         self.assertTrue((logs_dir / "code-test-attempt-1-write-paths.json").is_file())
         self.assertTrue((logs_dir / "code-test-attempt-1-goal.txt").is_file())
 
@@ -4006,15 +4059,13 @@ class MergePolicyGateTest(unittest.TestCase):
                 retry_after_sec=None,
             )
 
-        def fake_create_wt(_repo, wt_dir, _sha, copy_ignored_paths=None):
-            wt_dir.mkdir(parents=True, exist_ok=True)
+        def fake_command(*args, log_path, **kwargs):
+            log_path.write_text("Ran 1 test in 0.01s\n\nOK\n", encoding="utf-8")
+            return 0, False
 
-        with patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle), \
-             patch.object(verifiers, "_create_isolated_worktree", side_effect=fake_create_wt), \
-             patch.object(verifiers, "_cleanup_isolated_worktree"), \
-             patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
-             patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli), \
-             patch.object(verifiers.code_test.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="Ran 1 test in 0.01s\n\nOK\n", stderr="")):
+        with (patch.object(verifiers, "_capture_diff_bundle", return_value=fake_bundle),
+              patch.object(verifiers, "_run_isolated_tester_cli", side_effect=fake_tester_cli),
+              patch.object(verifiers.integrations, "run_verification_command", side_effect=fake_command)):
             _, outcome, _ = verifiers._run_code_test_isolated(
                 None,
                 cfg,
@@ -4027,6 +4078,7 @@ class MergePolicyGateTest(unittest.TestCase):
             )
 
         self.assertEqual(outcome, "done")
+        logs_dir = verifiers.report_directory(cfg.state_dir / "runs" / run_id, run, spec) / "logs"
         cmds_snap = logs_dir / "code-test-attempt-1-commands.json"
         self.assertTrue(cmds_snap.is_file())
         self.assertEqual(json.loads(cmds_snap.read_text(encoding="utf-8")), [oversized_cmd])
@@ -4085,6 +4137,8 @@ class MergePolicyGateTest(unittest.TestCase):
         fake_bundle = {
             "diff_base_sha": self.base_sha,
             "diff_path": str(self.state / "d.patch"),
+            "diff_sha256": "a" * 64,
+            "patch_sha256": "b" * 64,
             "changed_files_path": str(self.state / "cf.json"),
             "diff_stat_path": str(self.state / "ds.txt"),
             "diff_stat": " runner/src/app.py | 2 +-\n",

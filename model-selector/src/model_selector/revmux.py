@@ -21,7 +21,7 @@ UPSTREAM_STOPS = {"needs_review", "needs_clarification", "needs_decision", "unav
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                     allow_nan=False).encode()).hexdigest()
+                                     allow_nan=False).encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def require(condition):

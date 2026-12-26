@@ -1,113 +1,34 @@
 """Process-isolated CLI runner with timeout group kill and 429/auth classification."""
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import replace
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import time
 
+from . import harness_capture
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import normalize_worker_result
+from .adapters.opencode import worker_output
+from .opencode_stream import INCOMPLETE_LOG
+from .opencode_stream import diagnostic_tail as _diagnostic_tail, read_tail as _read_tail
 from .config import MathRunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
+from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
-TAIL_BYTES = 65536
-
-QUOTA_429_RE = re.compile(
-    r"(?:\b429\b|rate[_ -]?limit|too many requests|quota(?: exceeded| exhausted)?|usage[_ ]limit|limit[_ ]reset)",
-    re.IGNORECASE,
-)
-AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired token|authentication failed|auth(?:entication)? required)",
-    re.IGNORECASE,
-)
-RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
-    re.IGNORECASE,
-)
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})", re.IGNORECASE)
-RESET_DATE_RE = re.compile(
-    r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
-    re.IGNORECASE,
-)
-
-
-def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
-    current = int(time.time()) if now is None else now
-    epoch_match = RESET_EPOCH_RE.search(text)
-    if epoch_match:
-        raw = int(epoch_match.group(1))
-        if raw > 10_000_000_000:
-            raw //= 1000
-        if raw > current:
-            return raw - current
-    date_match = RESET_DATE_RE.search(text)
-    if date_match:
-        cleaned = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", date_match.group(1), flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s+", " ", cleaned.strip())
-        for fmt in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d, %Y %I:%M%p", "%B %d, %Y %I:%M%p"):
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                ts = int(dt.timestamp())
-                if ts > current:
-                    return ts - current
-            except ValueError:
-                continue
-    dur_match = RETRY_DURATION_RE.search(text)
-    if dur_match:
-        qty = int(dur_match.group(1))
-        unit = (dur_match.group(2) or "s").lower()
-        if unit.startswith("h"):
-            return qty * 3600
-        if unit.startswith("m"):
-            return qty * 60
-        return qty
-    return None
-
-
-def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
-    if not path.is_file():
-        return ""
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        if size > max_bytes:
-            stream.seek(size - max_bytes)
-        return stream.read(max_bytes).decode("utf-8", errors="replace")
-
-
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> CliResult:
+    meta = harness_capture.request_metadata(req)
+    result = _run_cli(req, config, meta, now_fn)
+    meta.update(status=result.status, exit_code=result.exit_code)
+    return replace(result, request_metadata=(meta,))
+
+
+def _run_cli(req: CliRequest, config: MathRunnerConfig, meta: dict, now_fn) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -183,20 +104,28 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         try:
             if cmd.stdin_text is not None and proc.stdin is not None:
                 try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8"))
+                    proc.stdin.write(cmd.stdin_text.encode("utf-8", "surrogateescape"))
                     proc.stdin.close()
                 except BrokenPipeError:
                     pass
-            exit_code = proc.wait(timeout=req.timeout_sec)
+            exit_code = _wait_group(proc, req.timeout_sec)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate_process_group(proc)
             exit_code = proc.returncode
 
     stdout_tail = _read_tail(stdout_path)
+    harness_capture.observe_usage(meta, req.executor, stdout_path, interrupted=timed_out or exit_code != 0)
     stderr_tail = _read_tail(stderr_path)
     combined_tail = f"{stderr_tail}\n{stdout_tail}"
+    parent = failure = None
+    if req.executor == "opencode":
+        parent, stdout_tail, failure = (
+            (req.resume_session_id, "", None) if timed_out else
+            worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+        )
     session_id, raw_structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+    session_id = parent or session_id
     structured = normalize_worker_result(raw_structured) if raw_structured is not None else None
 
     if timed_out:
@@ -212,37 +141,40 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
         )
 
     now_ts = int(now_fn())
-    if exit_code != 0:
-        if QUOTA_429_RE.search(combined_tail):
+    if req.executor == "opencode" and exit_code != 0:
+        plain = _diagnostic_tail(stdout_path)
+        combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
+    if req.executor == "opencode" and exit_code == 0 and structured is None:
+        diagnostic = _diagnostic_tail(stdout_path) + "\n" + stderr_tail
+        if provider_failure(diagnostic, now=now_ts):
+            failure = (failure or "") + "\n" + diagnostic
+    if exit_code == 0 and structured is not None:
+        failure = None
+    if failure and exit_code == 0:
+        combined_tail = failure + "\n" + stderr_tail
+        structured = None
+    if exit_code != 0 or failure:
+        if diagnosis := provider_failure(combined_tail, now=now_ts):
+            status, detail, retry_after = diagnosis
             return CliResult(
-                status="quota_429",
+                status=status,
                 exit_code=exit_code,
                 session_id=session_id,
                 structured_output=structured,
                 stdout_log_path=str(stdout_path),
                 stderr_log_path=str(stderr_path),
-                error_detail="quota_or_rate_limit_detected",
-                retry_after_sec=parse_retry_after_sec(combined_tail, now=now_ts),
-            )
-        if AUTH_ERR_RE.search(combined_tail):
-            return CliResult(
-                status="auth_error",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="authentication_error_detected",
-                retry_after_sec=None,
+                error_detail=detail,
+                retry_after_sec=retry_after,
             )
         return CliResult(
-            status="nonzero_exit",
+            status="nonzero_exit" if exit_code else "invalid_output",
             exit_code=exit_code,
             session_id=session_id,
             structured_output=structured,
             stdout_log_path=str(stdout_path),
             stderr_log_path=str(stderr_path),
-            error_detail=f"cli_exited_{exit_code}",
+            error_detail=INCOMPLETE_LOG if failure == INCOMPLETE_LOG else (
+                f"cli_exited_{exit_code}" if exit_code else "invalid_provider_response"),
             retry_after_sec=None,
         )
 

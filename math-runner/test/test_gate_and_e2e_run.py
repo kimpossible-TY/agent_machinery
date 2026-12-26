@@ -1,10 +1,12 @@
 """End-to-end unittest suite for `math-runner` CLI (`gate`, `run`, `SCOPED_FIX_LOOP`, quota/approval, boundaries)."""
 from __future__ import annotations
 
+from contextlib import closing
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import textwrap
 from unittest import mock
@@ -313,6 +315,18 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(sum_done["target_sha256"], sum_done["verified_gate_sha256"])
         self.assertNotEqual(sum_done["target_sha256"], orig_sha)
         self.assertEqual(sum_done["retry_count"], 1)
+        with closing(sqlite3.connect(self.state_dir / "math_runner.sqlite3")) as db:
+            events = [json.loads(row[0]) for row in db.execute(
+                "SELECT data_json FROM harness_events WHERE source='math' AND run_id=? ORDER BY cursor",
+                ("mrun-e2e-01",))]
+        self.assertEqual(events[0]["mode"], "repair")
+        self.assertEqual(events[0]["selection_request"]["executor"], "codex")
+        self.assertIn("approval", [event.get("signal") for event in events])
+        self.assertEqual(events[-1]["verified_revision"], sum_done["target_sha256"])
+        repairs = [a for event in events for a in event.get("attempts", []) if a["role"] == "repair"]
+        self.assertTrue(repairs)
+        self.assertFalse(repairs[0]["requests"][0]["resumed"])
+        self.assertNotIn(str(self.case_dir), json.dumps(events))
         self.assertEqual(sum_done["remaining_defects"], [])
         self.assertTrue(Path(sum_done["output_pdfs"]["light"]).is_file())
         self.assertTrue(Path(sum_done["output_pdfs"]["dark"]).is_file())
@@ -499,6 +513,8 @@ class GateAndEndToEndRunTests(unittest.TestCase):
         self.assertEqual(rc_q, 10)
         sum_q = json.loads(out_q)
         self.assertEqual(sum_q["state"], "PAUSED_QUOTA")
+        self.assertIsNone(sum_q["routing"]["active_candidate"])
+        self.assertIsNotNone(sum_q["routing"]["last_dispatched_candidate"])
         self.assertEqual(sum_q["pause_reason"], "quota_exhausted")
         self.assertEqual(sum_q["resume_after"], 1_700_000_120)
         # Readiness file automatically created/updated by model-selector
