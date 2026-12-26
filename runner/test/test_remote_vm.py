@@ -965,6 +965,56 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     vm.run_remote_omb(self.cfg, ["start", "--plan", str(link)])
                 start.assert_not_called()
 
+    def test_sync_repo_main_validates_local_repo_before_starting_vm(self):
+        from dataclasses import replace
+        cfg = replace(self.cfg, project="test-project")
+        # Nonexistent path must fail before ensure_vm_running (no billing).
+        with (patch.object(vm, "load_remote_config", return_value=cfg),
+              patch.object(vm, "ensure_vm_running") as start):
+            with self.assertRaises(FileNotFoundError):
+                vm.main(["sync-repo", "/nonexistent/omb-test-repo"])
+            start.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*a):
+                return subprocess.check_output(["git", "-C", str(repo), *a],
+                                               env=vm.repo_profile.clean_git_env())
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "test@example.org")
+            git("config", "user.name", "Test")
+            (repo / "a").write_text("x")
+            git("add", "a")
+            git("commit", "-qm", "base")
+            # Invalid (local-path) origin must also fail pre-start.
+            git("remote", "add", "origin", "/local/path")
+            with (patch.object(vm, "load_remote_config", return_value=cfg),
+                  patch.object(vm, "ensure_vm_running") as start):
+                with self.assertRaises(ValueError):
+                    vm.main(["sync-repo", str(repo)])
+                start.assert_not_called()
+            # Subdirectory of a repo must fail pre-start as well.
+            sub = repo / "sub"
+            sub.mkdir()
+            with (patch.object(vm, "load_remote_config", return_value=cfg),
+                  patch.object(vm, "ensure_vm_running") as start):
+                with self.assertRaises(ValueError):
+                    vm.main(["sync-repo", str(sub)])
+                start.assert_not_called()
+            # Valid repo: validation passes, then VM starts and sync runs.
+            git("remote", "set-url", "origin", "https://example.invalid/team/project.git")
+            out = io.StringIO()
+            with (patch.object(vm, "load_remote_config", return_value=cfg),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1") as start,
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  redirect_stdout(out)):
+                self.assertEqual(vm.main(["sync-repo", str(repo)]), 0)
+            start.assert_called_once_with(cfg)
+            sync.assert_called_once_with(cfg, "192.0.2.1", str(repo))
+            self.assertIn("/work/current", out.getvalue())
+
     def test_ensure_vm_running_starts_vm_that_finishes_stopping(self):
         from subprocess import CompletedProcess
         seq = [

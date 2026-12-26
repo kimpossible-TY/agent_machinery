@@ -1196,6 +1196,10 @@ def main(argv: list[str] | None = None) -> int:
         if not rest:
             print("Usage: omb-vm sync-repo <local_repo_path>", file=sys.stderr)
             return 2
+        # Validate the local repo before starting (and billing) the VM,
+        # mirroring run_remote_omb's prestart validation. sync_repo_to_vm
+        # re-validates via the same single owner, but only after this gate.
+        _validate_local_repo(rest[0])
         ip = ensure_vm_running(cfg)
         print(sync_repo_to_vm(cfg, ip, rest[0]))
         return 0
