@@ -1,10 +1,12 @@
 import importlib.util
+import io
 import json
 import os
 import shlex
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -54,9 +56,106 @@ class ReviewVerification(unittest.TestCase):
             path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
             with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
                 with self.assertRaises(ValueError) as caught:
-                    check_review.check(root, tmp)
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
             self.assertIn("expected Lean 4.25.0", str(caught.exception))
             self.assertEqual(log.read_text().splitlines(), ["--version"])
+
+    def _prepare_generator_binding(self, base, *, tamper_generator, oracle_prefix):
+        root = base / "candidate"
+        trusted = base / "trusted"
+        tmp = base / "compile"
+        fake_bin = base / "bin"
+        shutil.copytree(VERIFICATION, root)
+        trusted.mkdir()
+        tmp.mkdir()
+        fake_bin.mkdir()
+        for name in ("review-theorems.json", "lean-toolchain", "GenerateReview.lean"):
+            shutil.copyfile(VERIFICATION / name, trusted / name)
+        if tamper_generator:
+            with (root / "GenerateReview.lean").open("a") as handle:
+                handle.write("\n-- CANDIDATE_GENERATOR_MARKER\n")
+        (root / "oracle" / "eligibility.csv").write_bytes(
+            f"{oracle_prefix}-eligibility\n".encode() * check_review.TABLES["eligibility.csv"]
+        )
+        (root / "oracle" / "repair_traces.jsonl").write_bytes(
+            f"{oracle_prefix}-repair_traces\n".encode() * check_review.TABLES["repair_traces.jsonl"]
+        )
+        log = base / "lean.log"
+        audit_lines = "\n".join(
+            f"printf '%s\\n' \"'Review.{name}' does not depend on any axioms\""
+            for names in check_review.EXPECTED.values()
+            for name in names
+        )
+        lean = fake_bin / "lean"
+        lean.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            "if [ \"$1\" = \"--version\" ]; then\n"
+            "  echo 'Lean (version 4.24.0, fake, commit 0)'\n"
+            "  exit 0\n"
+            "fi\n"
+            "for a in \"$@\"; do last=$a; done\n"
+            "case \"$*\" in\n"
+            "  *--run*)\n"
+            "    if grep -q CANDIDATE_GENERATOR_MARKER GenerateReview.lean; then prefix=candidate; else prefix=trusted; fi\n"
+            "    if [ \"$last\" = eligibility ]; then n=257; else n=3124; fi\n"
+            "    i=0\n"
+            "    while [ \"$i\" -lt \"$n\" ]; do printf '%s\\n' \"$prefix-$last\"; i=$((i + 1)); done\n"
+            "    ;;\n"
+            "  *Audit.lean*)\n"
+            f"{audit_lines}\n"
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        lean.chmod(0o755)
+        path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+        return root, trusted, tmp, log, path
+
+    def test_candidate_generator_and_fixed_output_are_never_executed(self):
+        # Before the fix the checker copied the candidate generator, so a
+        # candidate-supplied generator emitting fixed bytes matching its own
+        # oracle tables passed without the trusted generator being bound.
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp), tamper_generator=True, oracle_prefix="candidate"
+            )
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("GenerateReview.lean differs", str(caught.exception))
+            self.assertNotIn("--run", log.read_text())
+
+    def test_differing_candidate_generator_is_not_silently_verified(self):
+        # Even when the candidate tables match the trusted generator output,
+        # a differing (checker-owned) generator must fail explicitly rather
+        # than pass silently.
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp), tamper_generator=True, oracle_prefix="trusted"
+            )
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("GenerateReview.lean differs", str(caught.exception))
+            self.assertNotIn("--run", log.read_text())
+
+    def test_trusted_generator_reproduces_candidate_tables(self):
+        # Success boundary: identical trusted generator + tables reproduced
+        # by it (from the candidate Model/Proofs compiled above) passes.
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp), tamper_generator=False, oracle_prefix="trusted"
+            )
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with redirect_stdout(io.StringIO()):
+                    check_review.check(root, tmp)
+            logged = log.read_text()
+            self.assertIn("--run GenerateReview.lean eligibility", logged)
+            self.assertIn("--run GenerateReview.lean repair_traces", logged)
 
 
 if __name__ == "__main__":

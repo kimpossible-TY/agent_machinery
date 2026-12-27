@@ -18,6 +18,8 @@ python3 -I -B runner/verification/check_review.py
 (cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_decision test_review_decision_oracle)
 ```
 
-[검사기](check_review.py)는 빈 임시 디렉터리에서 Specs, Model, Proofs를 차례로 컴파일한다. [정리별 타입](review-theorems.json)을 확인하고 `#print axioms`에서 `propext`, `Classical.choice`, `Quot.sound` 외 의존성을 거부한다. [생성기](GenerateReview.lean)를 실행해 참조표를 바이트 단위로 대조한다. Python은 각 입력을 한 번씩 읽어 판정, 잔량, 사용량, 마지막 상태를 비교한다.
+[검사기](check_review.py)는 빈 임시 디렉터리에서 Specs, Model, Proofs를 차례로 컴파일한다. [정리별 타입](review-theorems.json)을 확인하고 `#print axioms`에서 `propext`, `Classical.choice`, `Quot.sound` 외 의존성을 거부한다. 검사기 소유의 [생성기](GenerateReview.lean)만 실행해 후보가 컴파일한 Model·Proofs로부터 참조표를 다시 만들어 바이트 단위로 대조한다. Python은 각 입력을 한 번씩 읽어 판정, 잔량, 사용량, 마지막 상태를 비교한다.
 
 명제·검사기·컴파일러 변경은 별도 검토 대상이다. `--source`에 후보의 verification 디렉터리를 지정하면 검사기를 실행한 쪽의 정리 목록과 도구 고정값을 기준으로 검사한다. 이 기능은 소스를 컴파일하고 생성기를 실행하므로 신뢰한 코드 또는 격리한 검증 환경에서 사용한다. 참조표만 바꾸어 검사 실패를 없애지 않는다.
+
+생성기 소유권: `GenerateReview.lean`은 검사기 소유이므로 후보가 `--source`로 제공한 생성기는 실행하지 않는다. 후보 생성기가 검사기 쪽 생성기와 바이트 단위로 다르면 그 차이를 무시하지 않고 명시적으로 검증을 실패시킨다. 일치하더라도 실행은 검사기 쪽 복사본으로 하며, 그 출력이 후보 참조표와 다르면 참조표 불일치로 실패한다. 따라서 후보가 생성기와 참조표를 함께 맞추어 고정 출력을 내는 식으로는 모델·증명을 거치지 않고 검증을 통과할 수 없다.

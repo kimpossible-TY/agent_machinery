@@ -90,7 +90,9 @@ def check(root, tmp):
     verify_axioms(lean("-DwarningAsError=true", "Audit.lean").decode(), set().union(*EXPECTED.values()))
     print(f"{sum(map(len, EXPECTED.values()))} theorem contracts and axiom lists checked")
 
-    shutil.copyfile(root / "GenerateReview.lean", tmp / "GenerateReview.lean")
+    if (root / "GenerateReview.lean").read_bytes() != (HERE / "GenerateReview.lean").read_bytes():
+        raise ValueError("GenerateReview.lean differs from trusted baseline (checker-owned generator)")
+    shutil.copyfile(HERE / "GenerateReview.lean", tmp / "GenerateReview.lean")
     for file, count in TABLES.items():
         output = lean("-DwarningAsError=true", "--run", "GenerateReview.lean", Path(file).stem)
         if len(output.splitlines()) != count or output != (root / "oracle" / file).read_bytes():
