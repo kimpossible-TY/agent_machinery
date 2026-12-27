@@ -2720,6 +2720,15 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     now=now,
                 )
 
+        # Tell the GUI verifier whether the foreground lease is actually
+        # held for this dispatch. Its own background-skip re-check may see
+        # different evidence than the lease decision above (e.g. the
+        # background results file vanished); without this signal a live
+        # dispatch could proceed unleased. The marker is transient: it is
+        # removed before any context commit below.
+        is_gui_live = spec.get("strategy") == "gui-live"
+        if is_gui_live:
+            ctx["gui_live_foreground_lease_held"] = bool(needs_lease)
         try:
             attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
                 conn,
@@ -2732,6 +2741,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 now_fn=now_fn,
             )
         finally:
+            if is_gui_live:
+                ctx.pop("gui_live_foreground_lease_held", None)
             if res_keys:
                 store.release_resource_keys(conn, run_id, res_keys)
 

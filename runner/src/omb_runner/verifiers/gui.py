@@ -495,7 +495,11 @@ def _run_gui_verify(
         return [], "done", None
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
-    if skip_live_after_background(ctx, spec):
+    # Capture the decision once: background evidence checked again later
+    # (e.g. when merging passed cases) may have vanished in between, and a
+    # live dispatch decided here must not fall through without lease held.
+    live_skip = mode == "live" and skip_live_after_background(ctx, spec)
+    if live_skip:
         bg_res = ctx.get("gui_background_results_path")
         report_path.write_text(
             "\n".join([
@@ -560,6 +564,14 @@ def _run_gui_verify(
             encoding="utf-8",
         )
         return [], "paused_approval", "awaiting_live_gui_authorization"
+
+    # The dispatcher may have skipped the foreground lease based on an
+    # earlier background-skip check. If that evidence has since vanished
+    # (live_skip is false here), never enter the live backend unleased:
+    # retry so the dispatcher re-evaluates and acquires the lease first.
+    # Callers that do not set the marker keep the legacy direct-call path.
+    if mode == "live" and ctx.get("gui_live_foreground_lease_held") is False:
+        return [], "retry", "gui_live_foreground_lease_required"
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,

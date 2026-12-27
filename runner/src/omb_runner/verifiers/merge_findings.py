@@ -39,18 +39,37 @@ _BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\
 # A location, cause, or other description of a candidate defect remains review evidence.
 _BLOCKING_LABEL = r"(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*"
 _MERGE_STATUS_EN = r"(?:`?omb-runner/merge`? status(?: publication)?|merge status(?: publication)?|status publication)"
-_DELIVERY_STEP_EN = rf"(?:{_MERGE_STATUS_EN}|PR(?: #\d+)?(?: merge)?|final gate (?:verdict|decision))"
-_DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태 게시|PR 병합|최종 게이트 판정)"
-_OLD_DELIVERY_OUTCOME = re.compile(
-    rf"{_BLOCKING_LABEL}(?:"
-    rf"(?:(?:the |this run's )?{_DELIVERY_STEP_EN}(?:(?:, | and ){_DELIVERY_STEP_EN})* "
+_DELIVERY_STEP_EN = rf"(?:{_MERGE_STATUS_EN}|PR(?: #\d+)?(?:'s merge| merge)?|final gate (?:verdict|decision))"
+# A clause is a delivery step plus a completion predicate. Compound findings
+# repeat clauses (or share one predicate) instead of naming one step only.
+_EN_PRED = (
     r"(?:(?:(?:is|was|are|were) (?:still )?)?(?:pending|incomplete|unverified|missing)"
     r"|(?:is|was|are|were|has|have) not (?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed)"
-    rf")|(?:could not|unable to) (?:verify|confirm) (?:the )?{_DELIVERY_STEP_EN})"
+    r"|(?:is|was|are|were) never (?:published|posted|merged|completed|verified|confirmed))"
+)
+_EN_JOIN = r"(?:, and | and |, |; )"
+_EN_CLAUSE = rf"(?:the |this run's )?{_DELIVERY_STEP_EN} {_EN_PRED}"
+_EN_OUTCOME = (
+    rf"(?:{_EN_CLAUSE}(?:{_EN_JOIN}{_EN_CLAUSE}(?: (?:for|in) this (?:run|review))?)*"
+    rf"|(?:the |this run's )?{_DELIVERY_STEP_EN}(?:{_EN_JOIN}{_DELIVERY_STEP_EN})* {_EN_PRED}"
+    rf"|(?:could not|unable to) (?:verify|confirm)(?: whether)? (?:the )?{_DELIVERY_STEP_EN}(?:{_EN_JOIN}{_DELIVERY_STEP_EN})*)"
     r"(?: (?:for|in) this (?:run|review))?"
-    rf"|(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:(?:와 |과 |, | 및 ){_DELIVERY_STEP_KO})*"
-    r"(?:[이가은는])? (?:미완료|미확인|미검증|(?:완료(?: 여부)?[를을]? )?(?:확인|검증)하지 못함"
-    r"|(?:아직 |실제로 )?(?:완료|게시|병합)되지 (?:않음|않았다)))\s*[.]?",
+)
+_DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태(?: 게시)?|PR(?: #\d+)?(?: 병합)?|병합|최종 게이트 판정)"
+_KO_PRED = (
+    r"(?:미완료|미확인|미검증"
+    r"|(?:완료(?: 여부)?[를을]?\s*)?(?:확인|검증)하지 못함"
+    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*않(?:음|았다|았))"
+)
+_KO_CLAUSE = rf"(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:[이가은는])? {_KO_PRED}"
+_KO_JOIN = r"(?:고\s+|,\s*|;\s*|\s+및\s+)"
+_KO_OUTCOME = (
+    rf"(?:{_KO_CLAUSE}(?:{_KO_JOIN}{_KO_CLAUSE})*"
+    rf"|(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:(?:와\s+|과\s+|,\s*|\s+및\s+){_DELIVERY_STEP_KO})*"
+    rf"(?:[이가은는])? {_KO_PRED})"
+)
+_OLD_DELIVERY_OUTCOME = re.compile(
+    rf"{_BLOCKING_LABEL}(?:{_EN_OUTCOME}|{_KO_OUTCOME})\s*[.]?",
     re.I,
 )
 

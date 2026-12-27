@@ -302,6 +302,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
         # its own prior evidence; only another role's dispatch must preserve it.
         from types import SimpleNamespace
         from unittest.mock import patch
+        from omb_runner.preflight import verifier_scope_id
         from omb_runner.verifiers.gui import _run_gui_verify
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(
@@ -315,7 +316,10 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             ctx.update(
                 verification_results={},
                 gui_background_completed=True,
-                gui_background_scope="previous-scope",
+                # Same scope as the current run, so discard_stale_* cannot
+                # clear the state first: only the owning-role branch at
+                # gui.py (gui_background_owner == role) may clear it here.
+                gui_background_scope=verifier_scope_id(ctx),
                 gui_background_role="gui-background",
                 gui_background_results_path="/tmp/old-results.json",
                 gui_passed_cases={"open": {"id": "open", "status": "passed"}},
@@ -332,6 +336,67 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             self.assertEqual(ctx["gui_passed_cases"], {})
             self.assertEqual(ctx["gui_deferred_cases"], [])
             self.assertIsNone(ctx["gui_background_results_path"])
+
+    def test_live_without_foreground_lease_retries_instead_of_entering_backend(self):
+        # Lease race regression: the dispatcher may skip acquiring
+        # os:foreground-focus because the background results file existed
+        # at its check, then the file vanishes before _run_gui_verify
+        # re-checks. The dispatcher signals lease_held=False; the live
+        # verifier must retry for re-dispatch (which acquires the lease)
+        # instead of resolving/entering a live backend unleased. The
+        # skippable case (file still present) must still auto-skip.
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.preflight import verifier_scope_id
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            repo_profile, "load_run_profile", return_value={},
+        ), patch.object(
+            gui_backends, "resolve_gui_backend",
+            side_effect=AssertionError("live backend entered without foreground lease"),
+        ):
+            _, ctx = self._deliver_ctx()
+            sha = ctx["merge_candidate"]["candidate_sha"]
+            run = dict(run_id="review-lease-race", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = SimpleNamespace(state_dir=Path(tmp))
+            spec = dict(role="gui-live", strategy="gui-live", required=False)
+
+            # File vanished since the dispatcher's skip check: no lease.
+            ctx.update(
+                verification_results={},
+                live_gui_authorized=True,
+                gui_live_foreground_lease_held=False,
+                gui_background_completed=True,
+                gui_background_scope=verifier_scope_id(ctx),
+                gui_background_results_path=str(Path(tmp) / "gone.json"),
+                gui_deferred_cases=[],
+            )
+            result = _run_gui_verify(
+                None, cfg, run, ctx, spec,
+                pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+            )
+            self.assertEqual(result, ([], "retry", "gui_live_foreground_lease_required"))
+            self.assertNotIn("gui-live", ctx["verification_results"])
+
+            # Unauthorized still pauses for approval (never reaches backend).
+            ctx["live_gui_authorized"] = False
+            result = _run_gui_verify(
+                None, cfg, run, ctx, spec,
+                pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+            )
+            self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+
+            # File still present: the auto-skip branch needs no lease.
+            present = Path(tmp) / "present.json"
+            present.write_text("{}", encoding="utf-8")
+            ctx.update(live_gui_authorized=True, gui_background_results_path=str(present))
+            result = _run_gui_verify(
+                None, cfg, run, ctx, spec,
+                pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+            )
+            self.assertEqual(result, ([], "done", None))
+            self.assertEqual(ctx["verification_results"]["gui-live"]["verdict"], "pass")
 
     def _deliver_ctx(self):
         aggregate = "All --stage merge tests and verifiers pass for PR #38 against main"

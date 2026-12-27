@@ -664,6 +664,16 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             ("finder", "SHOULD_FIX [publication]: omb-runner/merge status is never published when the API times out", True),
             ("synth", "BLOCKER: runner/bin/omb-github-merge-gate:34: omb-runner/merge status is not published.", True),
             ("synth", "BLOCKER [runner/bin/omb-github-merge-gate:34]: omb-runner/merge status is not published.", True),
+            # Compound downstream outcomes (several steps, one predicate each
+            # or a shared verify/confirm failure) are still pure stale status.
+            ("finder", "SHOULD_FIX: omb-runner/merge status was not published and PR #38 was not merged.", False),
+            ("synth", "SHOULD_FIX: Could not verify omb-runner/merge status and PR #38 merge.", False),
+            ("finder", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않았고 PR #38이 병합되지 않음", False),
+            ("synth", "BLOCKER: PR #38이 병합되지 않았고 omb-runner/merge 상태가 게시되지 않음", False),
+            # Mixed status+cause / implementation defects must be preserved.
+            ("finder", "SHOULD_FIX: omb-runner/merge status was not published because runner/bin/merge-gate.py:34 drops the status update", True),
+            ("synth", "SHOULD_FIX: Could not verify omb-runner/merge status because the publication code in runner/bin/merge-gate.py times out", True),
+            ("finder", "SHOULD_FIX: omb-runner/merge 상태 게시 구현이 PR #38 병합을 깨뜨림", True),
         )
         for index, (source, finding, defect) in enumerate(cases):
             with self.subTest(source=source, finding=finding):
