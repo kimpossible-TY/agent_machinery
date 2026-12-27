@@ -179,6 +179,57 @@ def _to_round(row: ShadowRound) -> Round:
     )
 
 
+def _replay_candidates(candidates):
+    """Interval metrics over candidate order, mirroring ``progress``.
+
+    ``candidates`` are the latest accepted ``Round`` per (base, head) key in
+    first-report order.  Replaying them from scratch restores stall and
+    recurrence accounting at the candidate that originally dropped each
+    obligation, so a late supplement neither becomes the last candidate nor
+    recounts a repair, closure or reopening.
+    """
+    intervals = []
+    closed = set()
+    ever_closed = set()
+    previous = None
+    flat = 0
+    total_new = 0
+    total_recurrences = 0
+    for row in candidates:
+        if previous is None:
+            new_count = len(row.open_ids)
+            verified_count = len(row.verified_closed)
+            recurrent_ids = frozenset()
+            net_decrease = None
+            flat_after = 0
+        else:
+            recurrent_ids = closed & row.open_ids
+            new_count = len(row.open_ids - previous.open_ids - closed)
+            verified_count = len(row.verified_closed)
+            if row.base != previous.base:
+                flat = 0
+            elif row.repair_id is not None and row.head != previous.head:
+                if (previous.open_ids or row.open_ids) and len(row.open_ids) >= len(previous.open_ids):
+                    flat += 1
+                else:
+                    flat = 0
+            elif not row.open_ids or len(row.open_ids) < len(previous.open_ids):
+                flat = 0
+            flat_after = flat
+            net_decrease = (
+                len(previous.open_ids) - len(row.open_ids)
+                if row.repair_id is not None and row.base == previous.base
+                else None
+            )
+        intervals.append((new_count, verified_count, len(recurrent_ids), net_decrease, flat_after))
+        total_new += new_count
+        total_recurrences += len(recurrent_ids)
+        closed = (closed - recurrent_ids) | row.verified_closed
+        ever_closed |= row.verified_closed
+        previous = row
+    return intervals, total_new, total_recurrences, len(ever_closed), flat
+
+
 def _budget_regressed(previous: Budget, current: Budget) -> str | None:
     if current.reservations < previous.reservations:
         return "reservation_lost"
@@ -214,24 +265,22 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
 
     policy_id = rounds[0].policy_id
     seen_round_ids: dict[str, ShadowRound] = {}
-    seen_keys: dict[tuple[str, str], ShadowRound] = {}
     repair_heads: dict[str, str] = {}
     prefix: list[Round] = []
     previous: ShadowRound | None = None
-    previous_distinct: ShadowRound | None = None
-    closed_cumulative: set[str] = set()
-    ever_closed: set[str] = set()
-    flat = 0
-    total_new = 0
-    total_recurrences = 0
     tainted = False
-    # Mirror ``progress``'s pending set: obligations that vanished from
-    # the previous candidate without closure evidence, tied to the
-    # candidate that dropped them.  Provisional while a complete,
-    # otherwise identical retransmission of that same candidate can
-    # still cure them; permanent once anything else follows.
-    pending: set[str] = set()
-    pending_key = None
+    # Mirror ``progress``'s candidate resolution: first reports establish
+    # candidate order, each (base, head) key keeps its first position when
+    # a supplement updates it, and obligations that vanished without
+    # closure evidence stay pending *per candidate* until that same
+    # candidate's complete monotonic supplement cures them -- whenever in
+    # arrival order it turns up.  Pending is provisional, never a
+    # permanent taint by itself.
+    candidate_order: list[tuple[str, str]] = []
+    candidate_latest: dict[tuple[str, str], ShadowRound] = {}
+    accepted: set[tuple] = set()
+    pending: dict[tuple[str, str], frozenset[str]] = {}
+    previous_first_open: frozenset[str] = frozenset()
 
     for index, row in enumerate(rounds):
         own: list[str] = []
@@ -264,178 +313,124 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
                 flag(regressed)
         if row.round_id in seen_round_ids and seen_round_ids[row.round_id] != row:
             flag("round_conflict")
-        # Identical redelivery of the immediately preceding distinct round
-        # (same base+head+content) is skipped by ``progress`` and counts
-        # nothing new.  Re-observing the same (base, head) key with any
-        # other content conflicts, exactly as ``progress`` rejects it.
-        duplicate = (
-            previous_distinct is not None
-            and previous_distinct.candidate_id == row.candidate_id
-            and previous_distinct.base_id == row.base_id
-            and previous_distinct.open_ids == row.open_ids
-            and previous_distinct.verified_closed == row.verified_closed
-            and previous_distinct.repair_id == row.repair_id
-            and previous_distinct.verification_status == row.verification_status
+        # Classify this delivery exactly as ``progress`` resolves reports
+        # into candidates: an exact redelivery of an already accepted
+        # report is skipped wherever it arrives; the first report for a
+        # (base, head) key establishes that candidate; a repeat report is
+        # a supplement only while that key is pending, with the same
+        # repair id and open set and strictly more verified closures.
+        # Anything else on a known key conflicts, as ``progress`` rejects
+        # it.  Supplements may arrive after intervening candidates or a
+        # base refresh; they update the original candidate in place.
+        key = (row.base_id, row.candidate_id)
+        decision_report = (
+            row.base_id, row.candidate_id, row.open_ids, row.verified_closed,
+            row.verification_status is VerificationStatus.COMPLETE, row.repair_id,
         )
-        # A supplementary delivery for the pending candidate -- same
-        # base/head/repair/open set and a superset of the verified
-        # closures already delivered for it, completely verified --
-        # is the same candidate completed, not a conflict.  Partial
-        # supersets stay pending; anything else on that key conflicts.
+        redelivery = decision_report in accepted
+        known = candidate_latest.get(key)
+        previous_first = candidate_latest[candidate_order[-1]] if candidate_order else None
         valid_supplementary = (
-            bool(pending)
-            and pending_key == (row.candidate_id, row.base_id)
-            and previous_distinct is not None
-            and (previous_distinct.candidate_id, previous_distinct.base_id) == pending_key
-            and row.repair_id == previous_distinct.repair_id
-            and row.open_ids == previous_distinct.open_ids
-            and previous_distinct.verified_closed <= row.verified_closed
+            known is not None
+            and not redelivery
+            and key in pending
+            and row.repair_id == known.repair_id
+            and row.open_ids == known.open_ids
+            and known.verified_closed < row.verified_closed
             and row.verification_status is VerificationStatus.COMPLETE
-            and not duplicate
         )
-        same_pending_key = (
-            bool(pending)
-            and pending_key == (row.candidate_id, row.base_id)
-            and previous_distinct is not None
-            and (previous_distinct.candidate_id, previous_distinct.base_id) == pending_key
-        )
-        if (row.candidate_id, row.base_id) in seen_keys and not duplicate and not valid_supplementary:
+        if known is not None and not redelivery and not valid_supplementary:
             flag("candidate_conflict")
-        if row.repair_id is not None and row.repair_id in repair_heads and not duplicate and not valid_supplementary:
+        if row.repair_id is not None and row.repair_id in repair_heads and not redelivery and not valid_supplementary:
             # Reusing a repair id is only the base-refresh case: the
-            # immediately preceding distinct round is the same real head
-            # on a different base, and the id was spent on that head.
-            # Reuse on a different head, on the same base, or after an
-            # intervening different head conflicts.
+            # preceding candidate in candidate order is the same real
+            # head on a different base, and the id was spent on that head.
             legit_refresh = (
-                previous_distinct is not None
-                and previous_distinct.candidate_id == row.candidate_id
-                and previous_distinct.base_id != row.base_id
+                previous_first is not None
+                and previous_first.candidate_id == row.candidate_id
+                and previous_first.base_id != row.base_id
                 and repair_heads[row.repair_id] == row.candidate_id
             )
             if not legit_refresh:
                 flag("repair_reused")
 
         if own:
-            taint_all = own
-            for code in taint_all:
+            for code in own:
                 taint(code)
             tainted = True
-        if pending and not duplicate and not valid_supplementary:
-            # ``progress`` can only cure pending from the candidate that
-            # dropped the obligations while it is still the previous
-            # round.  Moving to another candidate, or a contradictory /
-            # non-monotonic retransmission of the same key, abandons it.
-            if not same_pending_key or (row.candidate_id, row.base_id) in seen_keys:
-                taint("unexplained_disappearance")
-                if not same_pending_key:
-                    taint("progress_unknown")
-                tainted = True
 
-        # Per-interval metrics over the previous *distinct* candidate round.
+        # Update candidate state (never on a redelivery or a conflict).
+        supplement_delta = frozenset()
+        if not redelivery and known is None:
+            missing = previous_first_open - row.open_ids - row.verified_closed
+            if missing:
+                pending[key] = missing
+            previous_first_open = row.open_ids
+            candidate_order.append(key)
+            candidate_latest[key] = row
+            accepted.add(decision_report)
+            if row.repair_id is not None:
+                repair_heads.setdefault(row.repair_id, row.candidate_id)
+        elif valid_supplementary:
+            supplement_delta = row.verified_closed - known.verified_closed
+            missing = pending[key] - row.verified_closed
+            if missing:
+                pending[key] = missing
+            else:
+                del pending[key]
+            candidate_latest[key] = row
+            accepted.add(decision_report)
+        pending_after_update = bool(pending)
+
+        # Per-delivery metrics.  A first report is the interval ending at
+        # its candidate in candidate order; a curing supplement reports
+        # only the closures it newly delivered; a redelivery reports
+        # nothing.  While any candidate is pending (or the history is
+        # tainted) this snapshot stays undetermined with no metrics, and
+        # a later cure never rewrites it.
         new_count = verified_count = recurrent_count = None
         net_decrease = None
-        flat_after = flat
-        if not tainted and not duplicate:
+        flat_observation = None
+        if not tainted and not pending_after_update and not redelivery:
+            replayed = [_to_round(candidate_latest[k]) for k in candidate_order]
+            intervals, _, _, _, replay_flat = _replay_candidates(replayed)
             if valid_supplementary:
-                # Same candidate completed, not a new repair interval:
-                # reflect only the newly delivered closures, without
-                # recounting repair, stall or recurrence.  A partial
-                # supplement stays pending (metrics stay None); a full
-                # cure reports just the delta delivered on this round.
-                delta = row.verified_closed - previous_distinct.verified_closed
-                pending -= row.verified_closed
-                if not pending:
-                    pending_key = None
-                    new_count = 0
-                    verified_count = len(delta)
-                    recurrent_count = 0
-                closed_cumulative |= delta
-                ever_closed |= delta
-                flat_after = flat
-            elif previous_distinct is None:
-                # An initial verified closure seeds the closed set just as
-                # ``progress`` seeds it, so a later reopening of that id
-                # counts as recurrence instead of a brand-new obligation.
-                new_count = len(row.open_ids)
-                verified_count = len(row.verified_closed)
+                new_count = 0
+                verified_count = len(supplement_delta)
                 recurrent_count = 0
-                total_new += new_count
-                closed_cumulative |= row.verified_closed
-                ever_closed |= row.verified_closed
-                flat_after = 0
+                flat_observation = replay_flat
             else:
-                disappeared = previous_distinct.open_ids - row.open_ids - row.verified_closed
-                # Mirror ``progress``'s closed set: reopenings leave
-                # it, every verified closure on this candidate (seen
-                # open before or not) enters it.
-                recurrent_ids = closed_cumulative & row.open_ids
-                interval_new = len(row.open_ids - previous_distinct.open_ids - closed_cumulative)
-                same_base = row.base_id == previous_distinct.base_id
-                # Consecutive-flat counting mirrors ``progress``: a
-                # base change or a decrease resets it, a real fix on
-                # a new head with no decrease increments it (counting
-                # an empty front facing a non-empty candidate, but not
-                # empty-to-empty), and an interval without a new repair
-                # leaves it unchanged.
-                if not same_base:
-                    flat_after = 0
-                elif row.new_fix and row.candidate_id != previous_distinct.candidate_id:
-                    if (previous_distinct.open_ids or row.open_ids) and len(row.open_ids) >= len(previous_distinct.open_ids):
-                        flat_after = flat + 1
-                    else:
-                        flat_after = 0
-                elif not row.open_ids or len(row.open_ids) < len(previous_distinct.open_ids):
-                    flat_after = 0
-                else:
-                    flat_after = flat
-                if disappeared:
-                    # Provisional, not yet permanent: this round stays
-                    # undetermined, but its interval is accrued exactly
-                    # once so a later same-candidate cure reflects it
-                    # without recounting or rewriting this round.
-                    pending |= disappeared
-                    pending_key = (row.candidate_id, row.base_id)
-                    total_new += interval_new
-                    total_recurrences += len(recurrent_ids)
-                    closed_cumulative = (closed_cumulative - recurrent_ids) | row.verified_closed
-                    ever_closed |= row.verified_closed
-                else:
-                    new_count = interval_new
-                    verified_count = len(row.verified_closed)
-                    recurrent_count = len(recurrent_ids)
-                    total_new += new_count
-                    total_recurrences += recurrent_count
-                    closed_cumulative = (closed_cumulative - recurrent_ids) | row.verified_closed
-                    ever_closed |= row.verified_closed
-                    if row.new_fix and same_base:
-                        net_decrease = len(previous_distinct.open_ids) - len(row.open_ids)
-            flat = flat_after
+                new_count, verified_count, recurrent_count, net_decrease, flat_observation = intervals[-1]
 
         prefix.append(_to_round(row))
         round_progress = Progress.UNKNOWN if tainted else progress(tuple(prefix))
-        if round_progress is Progress.UNKNOWN and not tainted and not pending:
-            flag("progress_unknown")
+        if round_progress is Progress.UNKNOWN and not tainted and not pending_after_update:
+            # ``progress`` rejects this prefix for a reason the shadow
+            # checks above did not name; taint permanently rather than
+            # presenting metrics or a proposal from it.
             taint("progress_unknown")
             tainted = True
+            new_count = verified_count = recurrent_count = None
+            net_decrease = None
+            flat_observation = None
 
-        # Redelivery of the same candidate still gets a comparison, but its
-        # interval produced no metrics above, so nothing is double-counted.
-        # While pending closures remain, this prefix is undetermined and
-        # proposes nothing; a full cure on this round clears pending, so
-        # its own proposal uses only information available by now.
-        proposed = None if (tainted or pending) else decide(
+        # A redelivery or supplement still gets a comparison against the
+        # reconstructed candidate-order progress, but produced no new
+        # interval metrics above, so nothing is double-counted.  While
+        # any candidate stays pending this prefix is undetermined and
+        # proposes nothing; the round that clears the last pending entry
+        # proposes from the evidence available on that delivery.
+        proposed = None if (tainted or pending_after_update) else decide(
             row.evidence, row.budget, round_progress,
             authorized=row.authorized, no_fix=row.no_fix, repairable=row.repairable,
         )
 
         # Snapshot at this round only: a later cure never rewrites this
         # observation, and a cured round no longer carries the reason.
-        pending_after = bool(pending)
         snapshot_reasons = tuple(reasons)
-        if pending_after and "unexplained_disappearance" not in snapshot_reasons:
+        if pending_after_update and "unexplained_disappearance" not in snapshot_reasons:
             snapshot_reasons += ("unexplained_disappearance",)
-        undetermined = tainted or bool(own) or pending_after
+        undetermined = tainted or bool(own) or pending_after_update
         observations.append(
             ShadowRoundObservation(
                 sequence=row.sequence,
@@ -447,7 +442,7 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
                 verified_closed_count=verified_count,
                 recurrent_count=recurrent_count,
                 net_decrease_per_fix=net_decrease,
-                consecutive_flat_fixes=None if (tainted or duplicate or pending_after) else flat,
+                consecutive_flat_fixes=flat_observation,
                 progress=round_progress,
                 legacy_action=row.legacy_action,
                 proposed_action=proposed,
@@ -461,26 +456,32 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
         )
 
         seen_round_ids.setdefault(row.round_id, row)
-        seen_keys.setdefault((row.candidate_id, row.base_id), row)
-        if row.repair_id is not None:
-            repair_heads.setdefault(row.repair_id, row.candidate_id)
-        if not duplicate:
-            previous_distinct = row
         previous = row
 
     determinate = not tainted and not pending
     report_reasons = tuple(reasons)
-    if pending and "unexplained_disappearance" not in report_reasons:
-        report_reasons += ("unexplained_disappearance",)
+    if pending:
+        if "unexplained_disappearance" not in report_reasons:
+            report_reasons += ("unexplained_disappearance",)
+        if "progress_unknown" not in report_reasons:
+            report_reasons += ("progress_unknown",)
+    # Cumulative totals are reconstructed once over candidate order from
+    # the latest accepted report per candidate, so late supplements are
+    # counted at their original candidate and never twice.
+    if determinate:
+        replayed = [_to_round(candidate_latest[k]) for k in candidate_order]
+        _, total_new, total_recurrences, cumulative_closed, _ = _replay_candidates(replayed)
+    else:
+        total_new = total_recurrences = cumulative_closed = None
     last = rounds[-1]
     return ShadowReport(
         scope=scope,
         observations=tuple(observations),
         determinate=determinate,
         undetermined_reasons=report_reasons,
-        cumulative_new_obligations=total_new if determinate else None,
-        cumulative_verified_closed=len(ever_closed) if determinate else None,
-        cumulative_recurrences=total_recurrences if determinate else None,
+        cumulative_new_obligations=total_new,
+        cumulative_verified_closed=cumulative_closed,
+        cumulative_recurrences=total_recurrences,
         latest_run_remaining=last.budget.run_remaining,
         latest_pr_remaining=last.budget.pr_remaining,
     )

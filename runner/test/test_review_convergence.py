@@ -784,6 +784,177 @@ class ReviewConvergence(unittest.TestCase):
                     Progress.STALLED if rows is histories[-1] else Progress.ACTIVE,
                 )
 
+    def test_late_and_replayed_supplements_match_decision_without_recounting(self):
+        # #27 / 785ca72 contract: a partial supplement, then the full
+        # supplement, then a replay of an already accepted report (the
+        # partial, or the gap itself) must not change the reconstructed
+        # candidate-order history or recount closures/repairs.
+        rows = (
+            rnd(0, "h1", "AB", new_fix=False),
+            rnd(1, "h2", ""),
+            rnd(2, "h2", "", "A"),
+            rnd(3, "h2", "", "AB"),
+            rnd(4, "h2", "", "A"),
+            rnd(5, "h2", ""),
+            rnd(6, "h2", "", "AB"),
+        )
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.UNKNOWN, Progress.ACTIVE,
+             Progress.ACTIVE, Progress.ACTIVE, Progress.ACTIVE],
+        )
+        # Gap/partial snapshots are not rewritten by the later cure.
+        for obs in report.observations[1:3]:
+            self.assertTrue(obs.undetermined)
+            self.assertIsNone(obs.verified_closed_count)
+            self.assertIsNone(obs.proposed_action)
+        # The full supplement reports only its delta over the partial;
+        # replays report nothing and propose from their own delivery.
+        self.assertEqual(report.observations[3].verified_closed_count, 1)
+        for obs in report.observations[4:]:
+            self.assertFalse(obs.undetermined)
+            self.assertIsNone(obs.new_obligations)
+            self.assertIsNone(obs.verified_closed_count)
+            self.assertIsNone(obs.recurrent_count)
+            self.assertIsNone(obs.consecutive_flat_fixes)
+            self.assertEqual(obs.proposed_action, Action.REPAIR)
+        self.assertEqual(report.cumulative_new_obligations, 2)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+
+        # Replays interleaved with a base-refreshed same-head candidate
+        # also preserve the final candidate (replay history from
+        # test_review_decision, adapted to ShadowRound deliveries).
+        rows = (
+            rnd(0, "h1", "AB", new_fix=False),
+            rnd(1, "h2", ""),
+            rnd(2, "h2", "", "A"),
+            rnd(3, "h2", "", "AB"),
+            rnd(4, "h2", "", base="base-2"),
+            rnd(5, "h1", "AB", new_fix=False),
+            rnd(6, "h2", "", "A"),
+            rnd(7, "h2", ""),
+            rnd(8, "h2", "", "AB"),
+        )
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(report.observations[-1].progress, Progress.ACTIVE)
+        self.assertEqual(report.cumulative_new_obligations, 2)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+
+    def test_late_closure_after_base_refresh_only_cures_the_original_gap(self):
+        # Mirrors test_review_decision's refreshed-base history through
+        # the real ShadowRound delivery path.
+        history = (
+            rnd(0, "h1", "AB", new_fix=False),
+            rnd(1, "h2", ""),
+            rnd(2, "h2", "", base="base-2"),
+            rnd(3, "h2", "", "A"),
+        )
+        report = observe(SCOPE, history)
+        self.assert_matches_decision_per_prefix(history, report)
+        self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
+
+        full = rnd(4, "h2", "", "AB")
+        for invalid in (
+            replace(full, base_id="base-2"),
+            replace(full, repair_id="other"),
+            rnd(4, "h2", "B", "A"),
+            replace(full, verification_status=VerificationStatus.UNVERIFIED),
+        ):
+            with self.subTest(invalid=(invalid.base_id, invalid.repair_id,
+                                       sorted(invalid.open_ids),
+                                       invalid.verification_status)):
+                for rows in ((*history, invalid),
+                             (*history, invalid, replace(full, sequence=5, round_id="round-5"))):
+                    report = observe(SCOPE, rows)
+                    self.assert_matches_decision_per_prefix(rows, report)
+                    self.assertFalse(report.determinate)
+                    self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
+                    self.assertIsNone(report.observations[-1].proposed_action)
+                    self.assertIsNone(report.cumulative_verified_closed)
+
+        rows = (*history, full, rnd(5, "h2", "", "A"), rnd(6, "h2", "", base="base-2"))
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(report.observations[-1].progress, Progress.ACTIVE)
+        self.assertEqual(report.cumulative_new_obligations, 2)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+        # A previously unaccepted subset is still a contradictory report.
+        rows = (*rows, rnd(7, "h2", "", "B"))
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertFalse(report.determinate)
+        self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
+        self.assertIsNone(report.observations[-1].proposed_action)
+
+    def test_late_closure_counts_recurrence_at_the_original_candidate(self):
+        # The cure for h2 arrives after h3/h4/h5.  It must be credited
+        # at h2 in candidate order (so both later reopenings are
+        # recurrences), not at its arrival position, and neither the
+        # intervening snapshots nor the totals may recount it.
+        rows = (
+            rnd(0, "h1", "A", new_fix=False),
+            rnd(1, "h2", ""),
+            rnd(2, "h3", "A", base="base-2"),
+            rnd(3, "h4", "", "A", base="base-2"),
+            rnd(4, "h5", "A", base="base-2"),
+            rnd(5, "h2", "", "A"),
+            rnd(6, "h2", "", "A"),
+        )
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.UNKNOWN, Progress.UNKNOWN,
+             Progress.UNKNOWN, Progress.RECURRENT, Progress.RECURRENT],
+        )
+        for obs in report.observations[1:5]:
+            self.assertTrue(obs.undetermined)
+            self.assertIsNone(obs.new_obligations)
+            self.assertIsNone(obs.verified_closed_count)
+            self.assertIsNone(obs.recurrent_count)
+            self.assertIsNone(obs.proposed_action)
+        cure = report.observations[5]
+        self.assertFalse(cure.undetermined)
+        self.assertEqual(cure.verified_closed_count, 1)
+        self.assertEqual(cure.proposed_action, Action.REPLAN)
+        # The duplicate late delivery counts nothing again.
+        self.assertIsNone(report.observations[6].verified_closed_count)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(report.cumulative_new_obligations, 1)
+        self.assertEqual(report.cumulative_verified_closed, 1)
+        self.assertEqual(report.cumulative_recurrences, 2)
+
+        # Two gaps cured in reverse arrival order: each supplement is
+        # bound to its own candidate, the first late cure leaves the
+        # other pending, and totals count each closure once.
+        rows = (
+            rnd(0, "h1", "AB", new_fix=False),
+            rnd(1, "h2", "B"),
+            rnd(2, "h3", "C"),
+            rnd(3, "h2", "B", "A"),
+            rnd(4, "h3", "C", "B"),
+        )
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.UNKNOWN,
+             Progress.UNKNOWN, Progress.ACTIVE],
+        )
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(report.cumulative_new_obligations, 3)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+
     def test_coexists_with_separate_finder_shadow_module(self):
         # Regression guard for the #14/#27 path collision.  When #14 lands,
         # a completely different Finder-ranking observer occupies the old
