@@ -1115,6 +1115,48 @@ print(json.dumps({{
                 path.write_text(json.dumps(envelope, indent=2))
                 self.assertIn("429", worker_output(path, failed=True)[2])
 
+    def test_chunked_text_without_step_finish_stays_incomplete(self):
+        # Regression for the finish_m1 accommodation in
+        # test_worker_session_and_error_are_bound_to_parent: direct
+        # OpencodeAdapter calls require a matching step_finish (reason
+        # "stop") to certify chunk-assembled output. The pre-existing
+        # incomplete input -- the same chunks/same-message stream with
+        # NO step_finish -- must stay rejected (not relaxed), while the
+        # finished stream remains valid; a "length" finish also fails.
+        from omb_runner.adapters.opencode import OpencodeAdapter
+        result = {"status": "completed", "changed_files": [], "commit_sha": None,
+                  "test_summary": "parent", "remaining_issues": [], "question": None}
+        direct = dict(result, status="needs_input", question="Continue?")
+        req = CliRequest(run_id="r", step_name="work", repo_root=".", executor="opencode",
+                         model="opencode/test", effort="default", prompt="test")
+        start = {"type": "step_start", "sessionID": "parent"}
+        chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
+        messages = [dict(type="text", sessionID="parent",
+                         part=dict(messageID=str(int(i > 0)), text=t))
+                    for i, t in enumerate(chunks)]
+        same_message = dict(type="text", sessionID="parent",
+                            part=dict(messageID="1", text=json.dumps(direct)))
+        finish_stop = dict(type="step_finish", sessionID="parent",
+                           part=dict(messageID="1", reason="stop"))
+        finish_length = dict(type="step_finish", sessionID="parent",
+                             part=dict(messageID="1", reason="length"))
+
+        def stream(*events):
+            return "\n".join(json.dumps(event) for event in events)
+
+        adapter = OpencodeAdapter()
+        # Incomplete predecessor inputs: no step_finish -> rejected.
+        self.assertIsNone(adapter.parse_output(req, stream(start, *messages), None)[1])
+        self.assertIsNone(adapter.parse_output(req, stream(start, *messages, same_message), None)[1])
+        # Valid finished inputs: matching step_finish certifies them.
+        self.assertEqual(
+            adapter.parse_output(req, stream(start, *messages, finish_stop), None)[1], result)
+        self.assertEqual(
+            adapter.parse_output(req, stream(start, *messages, same_message, finish_stop), None)[1],
+            direct)
+        # Non-stop finish does not certify completion.
+        self.assertIsNone(adapter.parse_output(req, stream(start, *messages, finish_length), None)[1])
+
     def test_single_text_envelope_and_startup_diagnostics_are_not_completed(self):
         from omb_runner.adapters.opencode import read_review_progress
         from omb_runner.opencode_stream import worker_output

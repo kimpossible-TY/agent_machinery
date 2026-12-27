@@ -1,8 +1,8 @@
 """Codex CLI adapter (`codex exec` and `codex exec resume`)."""
-import json
 from pathlib import Path
 
 from ..config import RunnerConfig
+from ..envelope import iter_jsonl_objects
 from ..utf8_safe import sanitize_utf8_value
 from .base import (
     AdapterCommand,
@@ -61,19 +61,13 @@ class CodexAdapter:
         fallback_struct: dict | None = None
         saw_turn_protocol = False
         turn_open = False
-        for raw_line in stdout_tail.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("{"):
-                fallback_struct = None
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                fallback_struct = None
-                continue
-            if not isinstance(event, dict):
+        # Shared "\n" JSONL framing + safe decode (envelope owner):
+        # split("\n") never splits unescaped U+2028/U+2029 inside JSON
+        # strings, CRLF is stripped per line, and malformed /
+        # deeply-nested (RecursionError) lines yield None so they
+        # reset -- never resurrect -- any prior candidate.
+        for event in iter_jsonl_objects(stdout_tail):
+            if event is None:
                 fallback_struct = None
                 continue
             sid = extract_session_id_from_obj(event)

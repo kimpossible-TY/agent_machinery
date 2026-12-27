@@ -17,6 +17,7 @@ from omb_runner.adapters.base import (
     extract_expected_from_envelope,
     parse_terminal_json_output,
 )
+from omb_runner.adapters.codex import CodexAdapter
 from omb_runner.adapters.cursor import CursorAdapter
 from omb_runner.adapters.opencode import (
     OpencodeAdapter,
@@ -216,6 +217,64 @@ class JsonlFramingTests(unittest.TestCase):
     def test_deeply_nested_line_fails_closed_not_crash(self):
         nested = '{"result": ' + "[" * 5000 + "]" * 5000 + "}"
         self.assertEqual(parse_terminal_json_output(nested, ("result",)), (None, None))
+
+    @staticmethod
+    def _codex_stream(payload, sep="\n"):
+        events = [
+            {"type": "thread.started", "thread_id": "thr-1"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {
+                "type": "agent_message",
+                "text": json.dumps(payload, ensure_ascii=False)}},
+            {"type": "turn.completed"},
+        ]
+        return sep.join(json.dumps(e, ensure_ascii=False) for e in events)
+
+    def test_codex_u2028_u2029_inside_json_string_does_not_split(self):
+        # Regression [jsonl-framing-divergence]: CodexAdapter used
+        # splitlines(), which splits valid JSON strings containing
+        # unescaped U+2028/U+2029 and returned None where the other
+        # adapters (via the shared "\n" framing) succeed.
+        payload = dict(WORKER, test_summary="a\u2028b\u2029c")
+        sid, parsed = CodexAdapter().parse_output(req(), self._codex_stream(payload), None)
+        self.assertEqual(sid, "thr-1")
+        self.assertEqual(parsed, payload)
+
+    def test_codex_crlf_and_ordinary_json_jsonl_framing(self):
+        adapter = CodexAdapter()
+        # CRLF-framed JSONL keeps per-record ownership.
+        sid, parsed = adapter.parse_output(
+            req(), self._codex_stream(WORKER, sep="\r\n") + "\r\n", None)
+        self.assertEqual((sid, parsed), ("thr-1", WORKER))
+        # Ordinary single JSON and typeless JSONL envelopes.
+        self.assertEqual(adapter.parse_output(req(), json.dumps(WORKER), None), (None, WORKER))
+        self.assertEqual(
+            adapter.parse_output(req(), json.dumps({"result": WORKER}), None), (None, WORKER))
+        first = dict(WORKER, test_summary="first")
+        second = dict(WORKER, test_summary="second")
+        tail = json.dumps(first) + "\n" + json.dumps(second)
+        self.assertEqual(adapter.parse_output(req(), tail, None), (None, second))
+
+    def test_codex_deep_and_malformed_lines_fail_closed_without_resurrecting(self):
+        adapter = CodexAdapter()
+        valid = self._codex_stream(WORKER)
+        # Deeply nested line raises RecursionError in a bare json.loads;
+        # the shared safe decoder must yield None, reset the candidate,
+        # and never resurrect the earlier completed response.
+        nested = '{"item": ' + "[" * 20000 + "]" * 20000 + "}"
+        self.assertEqual(adapter.parse_output(req(), valid + "\n" + nested, None),
+                         ("thr-1", None))
+        self.assertEqual(adapter.parse_output(req(), nested, None), (None, None))
+        # Malformed / non-JSON adjacency likewise resets (no stale success).
+        self.assertEqual(adapter.parse_output(req(), valid + "\nnot-json", None),
+                         ("thr-1", None))
+        # A later non-terminal item must not resurrect the agent message.
+        tool_tail = valid + "\n" + json.dumps(
+            {"type": "item.completed", "item": {"type": "command_execution", "output": "ok"}})
+        self.assertEqual(adapter.parse_output(req(), tool_tail, None), ("thr-1", None))
+        # Unclosed turn stays incomplete (not promoted to completed).
+        unclosed = "\n".join(self._codex_stream(WORKER).split("\n")[:-1])
+        self.assertEqual(adapter.parse_output(req(), unclosed, None), ("thr-1", None))
 
 
 class LayeringAndVerifierFallbackTests(unittest.TestCase):
