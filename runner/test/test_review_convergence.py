@@ -1,3 +1,7 @@
+import ast
+import importlib
+import sys
+import types
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -246,41 +250,145 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIn("decide(", source)
         self.assertIn("progress(", source)
 
-    def test_old_shadow_paths_absent_and_new_module_importable(self):
-        # Regression guard for the #14/#27 path collision: the convergence
-        # module must live only under its new names, with no file, symlink
-        # or importable alias left at the old review_shadow paths.
-        import importlib.util
+    def test_coexists_with_separate_finder_shadow_module(self):
+        # Regression guard for the #14/#27 path collision.  When #14 lands,
+        # a completely different Finder-ranking observer occupies the old
+        # shadow name.  The convergence module must therefore NOT depend on
+        # that name being absent: it must not import or alias it, must not
+        # hijack its role, and must keep observing correctly whether the
+        # Finder module is present or not.  No file is created at the old
+        # paths; coexistence is simulated with an in-memory stub only.
+        import omb_runner.review_convergence as convergence
 
         runner_root = Path(__file__).resolve().parents[1]
-        for old in (
-            runner_root / "src/omb_runner/review_shadow.py",
-            runner_root / "test/test_review_shadow.py",
-            runner_root / "REVIEW_SHADOW.md",
-        ):
-            self.assertFalse(old.exists() or old.is_symlink(), old)
+        source_path = runner_root / "src/omb_runner/review_convergence.py"
         for new in (
-            runner_root / "src/omb_runner/review_convergence.py",
+            source_path,
             runner_root / "test/test_review_convergence.py",
             runner_root / "REVIEW_CONVERGENCE.md",
         ):
             self.assertTrue(new.is_file() and not new.is_symlink(), new)
-        self.assertIsNone(importlib.util.find_spec("omb_runner.review_shadow"))
-        self.assertIsNotNone(importlib.util.find_spec("omb_runner.review_convergence"))
-
-        # The rename preserves the public API and the documented paths.
-        import omb_runner.review_convergence as convergence
-
         self.assertEqual(
             convergence.__all__,
             ["ShadowReport", "ShadowRound", "ShadowRoundObservation",
              "TrustScope", "VerificationStatus", "observe"],
         )
-        contract = (runner_root / "REVIEW_CONVERGENCE.md").read_text(encoding="utf-8")
-        self.assertIn("(src/omb_runner/review_convergence.py)", contract)
-        self.assertIn("test_review_convergence", contract)
-        self.assertNotIn("review_shadow.py", contract)
-        self.assertNotIn("test_review_shadow", contract)
+
+        # Dependency boundary, checked on the AST (not doc text): the only
+        # first-party import is review_decision, and nothing imports,
+        # aliases or reaches for the Finder module under its own name.
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    imported.add("." * node.level + (node.module or ""))
+                elif node.module:
+                    imported.add(node.module)
+                imported.update(
+                    "." * node.level + (node.module or "") + "." + alias.name
+                    for alias in node.names
+                )
+        self.assertIn(".review_decision", imported)
+        self.assertNotIn("review_shadow", imported)
+        self.assertNotIn("omb_runner.review_shadow", imported)
+        self.assertFalse(
+            any("review_shadow" in name for name in imported), imported)
+
+        # Plant a hostile, unrelated Finder-shaped stub under the old name:
+        # its observe raises and its report/round types are sentinels.  If
+        # convergence imported, aliased or delegated to that name, the
+        # assertions below (and the fresh reload) would trip over it.
+        sentinel = object()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("convergence delegated to the Finder module")
+
+        finder = types.ModuleType("omb_runner.review_shadow")
+        finder.observe = forbidden
+        finder.ShadowReport = sentinel
+        finder.ShadowRound = sentinel
+        finder.rank_findings = forbidden
+
+        shadow_key = "omb_runner.review_shadow"
+        convergence_key = "omb_runner.review_convergence"
+        saved_shadow = sys.modules.get(shadow_key)
+        saved_convergence = sys.modules.get(convergence_key, convergence)
+        package = sys.modules[convergence_key].__package__  # omb_runner
+        pkg_module = sys.modules[package]
+        saved_pkg_shadow = getattr(pkg_module, "review_shadow", None)
+        saved_pkg_convergence = getattr(pkg_module, "review_convergence", None)
+
+        def restore():
+            if saved_shadow is None:
+                sys.modules.pop(shadow_key, None)
+            else:
+                sys.modules[shadow_key] = saved_shadow
+            sys.modules[convergence_key] = saved_convergence
+            if saved_pkg_shadow is None:
+                if hasattr(pkg_module, "review_shadow"):
+                    delattr(pkg_module, "review_shadow")
+            else:
+                pkg_module.review_shadow = saved_pkg_shadow
+            pkg_module.review_convergence = saved_pkg_convergence or saved_convergence
+
+        self.addCleanup(restore)
+        sys.modules[shadow_key] = finder
+        pkg_module.review_shadow = finder
+
+        # A fresh import under the Finder module's presence must resolve to
+        # the convergence module itself (its own file/API), never the stub.
+        sys.modules.pop(convergence_key, None)
+        fresh = importlib.import_module(convergence_key)
+        self.assertIsNot(fresh, finder)
+        self.assertEqual(fresh.__name__, convergence_key)
+        self.assertTrue(fresh.__file__.endswith("review_convergence.py"), fresh.__file__)
+        self.assertIsNot(fresh.observe, forbidden)
+        self.assertIsNot(fresh.ShadowReport, sentinel)
+        self.assertIsNot(fresh.ShadowRound, sentinel)
+        self.assertIs(pkg_module.review_convergence, fresh)
+        self.assertIs(pkg_module.review_shadow, finder)
+
+        # Real convergence behaviour is preserved verbatim alongside the
+        # Finder module.  Build rounds through the fresh module's own
+        # classes so isinstance checks exercise the reloaded code path.
+        def fresh_rnd(sequence, candidate, opened="", *, new_fix=True):
+            return fresh.ShadowRound(
+                sequence=sequence,
+                round_id=f"round-{sequence}",
+                candidate_id=candidate,
+                base_id="base-1",
+                policy_id="policy-1",
+                run_id="run-1",
+                scope=repl_scope,
+                verification_status=fresh.VerificationStatus.COMPLETE,
+                legacy_action=Action.REPAIR,
+                evidence=FIX,
+                budget=Budget(2, 2),
+                authorized=True,
+                no_fix=False,
+                repairable=True,
+                new_fix=new_fix,
+                repair_id=f"fix-{candidate}" if new_fix else None,
+                open_ids=frozenset(opened),
+                verified_closed=frozenset(),
+                history_complete=True,
+            )
+
+        repl_scope = fresh.TrustScope("repo-a", "pr-27")
+        report = fresh.observe(repl_scope, (
+            fresh_rnd(0, "a", "123", new_fix=False),
+            fresh_rnd(1, "b", "123"),
+            fresh_rnd(2, "c", "1234"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual([o.net_decrease_per_fix for o in report.observations], [None, 0, -1])
+        self.assertEqual(report.observations[-1].consecutive_flat_fixes, 2)
+        self.assertEqual(report.observations[-1].progress, Progress.STALLED)
+        self.assertEqual(report.observations[-1].proposed_action, Action.REPLAN)
+        self.assertEqual(report.cumulative_new_obligations, 4)
 
 
 if __name__ == "__main__":
