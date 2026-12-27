@@ -60,8 +60,10 @@ _EN_OUTCOME = (
 _DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태(?: 게시)?|PR(?: #\d+)?(?: 병합)?|병합|최종 게이트 판정)"
 _KO_PRED = (
     r"(?:미완료|미확인|미검증"
-    r"|(?:완료(?: 여부)?[를을]?\s*)?(?:확인|검증)하지 못(?:함|했(?:음|다)?)"
-    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*(?:않(?:음|았다|았음|았)|못(?:함|했(?:음|다)?)))"
+    r"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*못(?:함|했(?:음|다)?)"
+    r"|할\s*수\s*없(?:음|다|었음|었다|었))"
+    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*"
+    r"(?:않(?:았음|았다|아서|았|아|으며|어서|어|으므로|으니까|는다|음|고|다)|못(?:함|했(?:음|다)?)))"
 )
 _KO_RUN_PREFIX = r"(?:(?:이|이번|해당) (?:실행|검수)(?:의|에서(?:는)?)\s+)?"
 _KO_CLAUSE = rf"{_KO_RUN_PREFIX}{_DELIVERY_STEP_KO}(?:[이가은는을를])? {_KO_PRED}"
@@ -71,15 +73,19 @@ _KO_OUTCOME = (
     rf"|{_KO_RUN_PREFIX}{_DELIVERY_STEP_KO}(?:(?:와\s+|과\s+|,\s*|\s+및\s+){_DELIVERY_STEP_KO})*"
     rf"(?:[이가은는을를])? {_KO_PRED})"
 )
-_OLD_DELIVERY_OUTCOME = re.compile(
-    rf"{_BLOCKING_LABEL}(?:{_EN_OUTCOME}|{_KO_OUTCOME})\s*[.]?",
-    re.I,
-)
+_OUTCOME_TEXT = rf"(?:{_EN_OUTCOME}|{_KO_OUTCOME})\s*[.]?"
+_OLD_DELIVERY_OUTCOME = re.compile(rf"{_BLOCKING_LABEL}{_OUTCOME_TEXT}", re.I)
+_OLD_DELIVERY_OUTCOME_TEXT = re.compile(_OUTCOME_TEXT, re.I)
 
 
 def is_stale_delivery_outcome_finding(item) -> bool:
     """Recognize an old finding limited to the execution's own gate, status, or merge."""
     return isinstance(item, str) and item.splitlines() == [item] and bool(_OLD_DELIVERY_OUTCOME.fullmatch(item.strip()))
+
+
+def is_stale_delivery_outcome_text(item) -> bool:
+    """Recognize a plain stale downstream-outcome note (e.g. an old unverified item)."""
+    return isinstance(item, str) and item.splitlines() == [item] and bool(_OLD_DELIVERY_OUTCOME_TEXT.fullmatch(item.strip()))
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:
@@ -418,6 +424,22 @@ def collect_unverified_items(results_by_role) -> list[str]:
                 seen.add(text)
                 items.append(text)
     return items
+
+
+def _is_runner_unverified_marker(text: str) -> bool:
+    if text == "merge_review_diff_incomplete" or text.startswith("review_status=incomplete:"):
+        return True
+    prefix, sep, suffix = text.rpartition(":")
+    return bool(sep and suffix in ("finder1", "finder2", "synth")
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
+
+
+def collect_preserved_unverified_items(results_by_role) -> list[str]:
+    """Collect concrete old-review unverified omissions, dropping stale runner/outcome markers."""
+    return [
+        item for item in collect_unverified_items(results_by_role)
+        if not _is_runner_unverified_marker(item) and not is_stale_delivery_outcome_text(item)
+    ]
 
 
 def collect_merge_finder_defects(

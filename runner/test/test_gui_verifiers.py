@@ -981,6 +981,145 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
         self.assertIn("Verify the candidate diff against main for PR #38", prompts[0])
 
 
+    def test_gui_design_rejects_captures_from_previous_scope_or_candidate(self):
+        """Regression for stale-gui-capture: reused captures must match current candidate and scope."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.preflight import verifier_scope_id
+        from omb_runner.verifiers.gui import _run_gui_verify
+        from omb_runner.verifiers.gui_design import _run_gui_design
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, old_ctx = self._deliver_ctx()
+            sha = old_ctx["merge_candidate"]["candidate_sha"]
+            run = dict(run_id="design-capture-scope", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+            reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            shot = reports / "gui-artifacts" / "gui-background" / "old.png"
+
+            bg_backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(
+                    policy_violations=(), total_calls=1, observation_calls=1, action_calls=0, raw_events=(),
+                ),
+            )
+
+            def bg_cli(request, config):
+                shot.parent.mkdir(parents=True, exist_ok=True)
+                shot.write_bytes(b"old capture")
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                    error_detail=None, retry_after_sec=None,
+                    structured_output={"verdict": "pass", "checked_sha": sha, "evidence": [str(shot)]},
+                )
+
+            cand = {"id": "fake", "executor": "codex", "model": "m", "effort": None, "quota_group": "q"}
+            bg_spec = dict(role="gui-background", strategy="gui-background", required=True)
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(bg_backend, None, None)), \
+                    patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "run_cli", side_effect=bg_cli):
+                _, outcome, _ = _run_gui_verify(
+                    None, cfg, run, old_ctx, bg_spec, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(old_ctx["verification_results"]["gui-background"]["verdict"], "pass")
+            self.assertTrue(shot.is_file())
+            self.assertTrue((shot.parent / ".omb-gui-captures.json").is_file())
+            self.assertIn(str(shot.resolve()),
+                          verifiers._discover_scoped_gui_screenshots(reports, run=run, ctx=old_ctx))
+
+            design_spec = dict(role="gui-design-reviewer", strategy="gui-design", required=True)
+            readiness = SimpleNamespace(reason="no backend", next_step=None, details={})
+            calls = []
+
+            def design_cli(request, config):
+                calls.append(request)
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                    error_detail=None, retry_after_sec=None,
+                    structured_output={
+                        "verdict": "pass", "checked_sha": run["current_sha"],
+                        "findings": [], "evidence": [str(shot)], "unverified_items": [],
+                    },
+                )
+
+            # Same candidate, old prompt scope: capture must not be reused.
+            _, new_scope_ctx = self._deliver_ctx()
+            new_scope_ctx["merge_candidate"]["candidate_sha"] = sha
+            new_scope_ctx["task_snapshot"]["acceptance"].append("changed verifier prompt scope")
+            self.assertNotEqual(verifier_scope_id(new_scope_ctx), verifier_scope_id(old_ctx))
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_design_skill_docs", return_value=([], [])), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(None, readiness, None)), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "run_cli", side_effect=design_cli):
+                _, outcome, _ = _run_gui_design(
+                    None, cfg, run, new_scope_ctx, design_spec, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(new_scope_ctx["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
+            self.assertEqual(calls, [])
+
+            # Same scope, old candidate: capture must not be reused either.
+            _, new_cand_ctx = self._deliver_ctx()
+            new_cand_ctx["merge_candidate"]["candidate_sha"] = "b" * 40
+            run_candidate = dict(run, current_sha="b" * 40)
+            self.assertEqual(verifier_scope_id(new_cand_ctx), verifier_scope_id(old_ctx))
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_design_skill_docs", return_value=([], [])), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(None, readiness, None)), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "run_cli", side_effect=design_cli):
+                _, outcome, _ = _run_gui_design(
+                    None, cfg, run_candidate, new_cand_ctx, design_spec, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(new_cand_ctx["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
+            self.assertEqual(calls, [])
+
+            # Backend exists but records no GUI call and creates no capture; old capture
+            # must not satisfy the post-run visual-evidence check.
+            _, backend_ctx = self._deliver_ctx()
+            backend_ctx["merge_candidate"]["candidate_sha"] = sha
+            backend_ctx["task_snapshot"]["acceptance"].append("changed verifier prompt scope")
+            no_call_backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(
+                    policy_violations=(), total_calls=0, observation_calls=0, action_calls=0, raw_events=(),
+                ),
+            )
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_design_skill_docs", return_value=([], [])), \
+                    patch.object(gui_backends, "resolve_gui_backend",
+                                 return_value=(no_call_backend, None, None)), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "run_cli", side_effect=design_cli):
+                _, outcome, _ = _run_gui_design(
+                    None, cfg, run, backend_ctx, design_spec, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+            self.assertEqual(outcome, "done")
+            result = backend_ctx["verification_results"]["gui-design-reviewer"]
+            self.assertEqual(result["verdict"], "unverified")
+            self.assertTrue(any("gui_design_no_visual_evidence" in f for f in result["findings"]))
+            self.assertEqual(len(calls), 1)
+
     def test_agent_desktop_background_shim_blocks_headed_and_physical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

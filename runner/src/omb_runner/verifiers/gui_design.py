@@ -73,20 +73,11 @@ def _resolve_design_skill_docs(
         })
     return loaded, missing
 
-def _discover_existing_gui_screenshots(reports_dir: Path) -> list[str]:
-    base = reports_dir / "gui-artifacts"
-    if not base.is_dir():
+def _discover_existing_gui_screenshots(reports_dir: Path, *, run: dict | None = None, ctx: dict | None = None) -> list[str]:
+    """Return only captures bound to the current candidate and verifier prompt scope."""
+    if not isinstance(run, dict) or not isinstance(ctx, dict):
         return []
-    exts = (".png", ".jpg", ".jpeg", ".webp")
-    found: list[str] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix.lower() in exts:
-            try:
-                if p.stat().st_size > 0:
-                    found.append(str(p.resolve()))
-            except OSError:
-                continue
-    return found
+    return _pkg()._discover_scoped_gui_screenshots(reports_dir, run=run, ctx=ctx)
 
 def _run_gui_design(
     conn,
@@ -149,7 +140,7 @@ def _run_gui_design(
         ctx["verification_results"] = results
         return [], "done", None
 
-    reused_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir)
+    reused_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir, run=run, ctx=ctx)
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or "auto"
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -280,6 +271,7 @@ def _run_gui_design(
     prompt = "\n".join(prompt_lines)
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
+    before_artifacts = _pkg()._snapshot_gui_screenshots(artifacts_dir)
     started_at = int(now_fn())
     res = _pkg().run_cli(
         CliRequest(
@@ -360,7 +352,15 @@ def _run_gui_design(
             findings.append(f"gui_policy_violation:{viol}")
         unverified_items.append(f"{role}:policy_violation")
 
-    new_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir)
+    captured_screenshots = _pkg()._changed_gui_screenshots(artifacts_dir, before_artifacts)
+    if not hard_unverified:
+        try:
+            _pkg()._write_gui_capture_manifest(artifacts_dir, run, ctx, captured_screenshots)
+        except OSError as exc:
+            hard_unverified = True
+            findings.append(f"gui_capture_manifest_failed:{exc}")
+            unverified_items.append(f"{role}:capture_manifest")
+    new_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir, run=run, ctx=ctx)
     if (
         not reused_screenshots
         and not new_screenshots

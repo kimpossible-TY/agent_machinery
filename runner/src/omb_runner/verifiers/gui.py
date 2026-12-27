@@ -8,6 +8,7 @@ from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import gui_backends, store
 from ..preflight import verification_result_current, verifier_scope_id, verifier_scope_required, verifier_task
+from .common import _write_text_atomic
 
 def _pkg():
     return sys.modules[__package__]
@@ -164,6 +165,179 @@ def _prepare_bound_acceptance_plan(
     return effective_path, bound_plan, {str(k): str(v) for k, v in contracts.items()}, None
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+_GUI_CAPTURE_MANIFEST = ".omb-gui-captures.json"
+
+
+def _gui_capture_scope(ctx):
+    return verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
+
+
+def _iter_gui_image_files(artifacts_dir: Path):
+    if not artifacts_dir.is_dir():
+        return []
+    base = artifacts_dir.resolve()
+    found = []
+    try:
+        entries = sorted(artifacts_dir.rglob("*"))
+    except OSError:
+        return []
+    for path in entries:
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if not resolved.is_relative_to(base):
+            continue
+        found.append((resolved.relative_to(base).as_posix(), resolved))
+    return found
+
+
+def _snapshot_gui_screenshots(artifacts_dir: Path) -> dict[str, str]:
+    snapshot: dict[str, str] = {}
+    for rel, path in _iter_gui_image_files(artifacts_dir):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if data:
+            snapshot[rel] = hashlib.sha256(data).hexdigest()
+    return snapshot
+
+
+def _changed_gui_screenshots(artifacts_dir: Path, before: dict[str, str]) -> list[str]:
+    changed: list[str] = []
+    for rel, path in _iter_gui_image_files(artifacts_dir):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if not data:
+            continue
+        if before.get(rel) != hashlib.sha256(data).hexdigest():
+            changed.append(str(path))
+    return changed
+
+
+def _read_gui_capture_manifest(artifacts_dir: Path) -> dict | None:
+    path = artifacts_dir / _GUI_CAPTURE_MANIFEST
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return None
+    return data
+
+
+def _write_gui_capture_manifest(
+    artifacts_dir: Path,
+    run: dict,
+    ctx: dict,
+    captures,
+) -> None:
+    scope = _gui_capture_scope(ctx)
+    candidate_sha = run.get("current_sha")
+    existing = _read_gui_capture_manifest(artifacts_dir)
+    entries: dict[str, dict] = {}
+    if (
+        isinstance(existing, dict)
+        and existing.get("candidate_sha") == candidate_sha
+        and existing.get("verifier_scope") == scope
+        and isinstance(existing.get("captures"), dict)
+    ):
+        for rel, meta in existing["captures"].items():
+            if isinstance(rel, str) and isinstance(meta, dict):
+                entries[rel] = meta
+    base = artifacts_dir.resolve()
+    for raw in captures or []:
+        try:
+            path = Path(raw).resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if (
+            not path.is_relative_to(base)
+            or not path.is_file()
+            or path.suffix.lower() not in _IMAGE_EXTS
+        ):
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if not data:
+            continue
+        entries[path.relative_to(base).as_posix()] = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+    payload = {
+        "schema_version": 1,
+        "run_id": run.get("run_id"),
+        "candidate_sha": candidate_sha,
+        "verifier_scope": scope,
+        "captures": dict(sorted(entries.items())),
+    }
+    _write_text_atomic(
+        artifacts_dir / _GUI_CAPTURE_MANIFEST,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _discover_scoped_gui_screenshots(reports_dir: Path, *, run: dict, ctx: dict) -> list[str]:
+    if not isinstance(run, dict) or not isinstance(ctx, dict):
+        return []
+    candidate_sha = run.get("current_sha")
+    if not isinstance(candidate_sha, str) or not candidate_sha:
+        return []
+    scope = _gui_capture_scope(ctx)
+    base = reports_dir / "gui-artifacts"
+    if not base.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        role_dirs = sorted(p for p in base.iterdir() if p.is_dir() and not p.is_symlink())
+    except OSError:
+        return []
+    for role_dir in role_dirs:
+        manifest = _read_gui_capture_manifest(role_dir)
+        if not manifest:
+            continue
+        if manifest.get("candidate_sha") != candidate_sha or manifest.get("verifier_scope") != scope:
+            continue
+        captures = manifest.get("captures")
+        if not isinstance(captures, dict):
+            continue
+        role_base = role_dir.resolve()
+        for rel, meta in sorted(captures.items()):
+            if not isinstance(rel, str) or not isinstance(meta, dict):
+                continue
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                continue
+            try:
+                path = (role_dir / rel_path).resolve(strict=True)
+            except (OSError, ValueError):
+                continue
+            if (
+                not path.is_relative_to(role_base)
+                or not path.is_file()
+                or path.suffix.lower() not in _IMAGE_EXTS
+            ):
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if not data or hashlib.sha256(data).hexdigest() != meta.get("sha256"):
+                continue
+            path_str = str(path)
+            if path_str not in found:
+                found.append(path_str)
+    return sorted(found)
 
 
 def capture_digest(rows, artifacts_dir):
@@ -781,6 +955,7 @@ def _run_gui_verify(
     )
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
+    before_artifacts = _snapshot_gui_screenshots(artifacts_dir)
     frontmost_before = _pkg().gui_backends.probe_frontmost_app()
 
     started_at = int(now_fn())
@@ -842,6 +1017,7 @@ def _run_gui_verify(
         return attempt_records, "done", None
 
     out = dict(res.structured_output)
+    captured_screenshots = _changed_gui_screenshots(artifacts_dir, before_artifacts)
     findings = list(out.get("findings") or [])
     unverified_items = list(out.get("unverified_items") or [])
     evidence = list(out.get("evidence") or [])
@@ -1017,6 +1193,14 @@ def _run_gui_verify(
 
     if hard_unverified:
         final_verdict = "fail" if failed_case_ids else "unverified"
+    else:
+        try:
+            _write_gui_capture_manifest(artifacts_dir, run, ctx, captured_screenshots)
+        except OSError as exc:
+            findings.append(f"gui_capture_manifest_failed:{exc}")
+            unverified_items.append(f"{role}:capture_manifest")
+            if final_verdict == "pass":
+                final_verdict = "unverified"
 
     for ev_path in (
         report_path,

@@ -65,6 +65,7 @@ from .verifiers.merge_findings import (
     collect_blocking_findings,
     collect_merge_finder_defects,
     is_stale_delivery_outcome_finding,
+    is_stale_delivery_outcome_text,
 )
 
 
@@ -100,7 +101,10 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
         audit = role_sub.get("stale_finder_defects") if isinstance(role_sub, dict) else None
         audit = audit if isinstance(audit, dict) else {}
         audited_findings = audit.get("findings") or []
-        if audit.get("unverified_items") or any(
+        audited_unverified = audit.get("unverified_items") or []
+        if any(
+            not is_stale_delivery_outcome_text(item) for item in audited_unverified
+        ) or any(
             not is_stale_delivery_outcome_finding(item) for item in audited_findings
         ):
             return False

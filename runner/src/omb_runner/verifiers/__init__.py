@@ -71,12 +71,16 @@ from .gui import (
     background_failure_blocks_live,
     skip_live_after_background,
     _build_gui_verifier_prompt,
+    _changed_gui_screenshots,
+    _discover_scoped_gui_screenshots,
     _merge_acceptance_results,
     _prepare_bound_acceptance_plan,
     _resolve_gui_plan_source,
     _run_gui_external,
     _run_gui_verify,
+    _snapshot_gui_screenshots,
     _verify_gui_evidence_files,
+    _write_gui_capture_manifest,
 )
 from .gui_design import (
     MAX_DESIGN_SKILL_CHARS,

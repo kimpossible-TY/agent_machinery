@@ -697,6 +697,11 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             ("synth", "BLOCKER: runner/bin/omb-github-merge-gate:34: 이 실행에서 omb-runner/merge 상태 게시를 확인하지 못함.", True),
             ("finder", "SHOULD_FIX: 이 실행에서 omb-runner/merge 상태 게시 구현이 예외를 삼킴.", True),
             ("synth", "SHOULD_FIX: The omb-runner/merge status has not yet been published yet.", True),
+            # Korean causal/possibility phrasing of the same downstream outcome.
+            ("finder", "SHOULD_FIX [merge]: `omb-runner/merge` 상태가 아직 게시되지 않아 PR 병합 완료를 확인할 수 없음", False),
+            ("synth", "BLOCKER: omb-runner/merge 상태가 게시되지 않아서 PR #38 병합 여부를 확인할 수 없음.", False),
+            ("finder", "SHOULD_FIX: omb-runner/merge 상태 게시가 완료되지 않아 PR 병합을 확인할 수 없음", False),
+            ("synth", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않아 PR 병합이 실패함", True),
         )
         for index, (source, finding, defect) in enumerate(cases):
             with self.subTest(source=source, finding=finding):
@@ -736,6 +741,69 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     code, retry = self.run_deep_review(cand)
                     self.assertEqual(code, 0, retry)
                     self.assertNotEqual(retry["run_id"], first["run_id"])
+
+    def test_stale_finder_and_synth_unverified_omissions_survive_diff_retry_block(self):
+        """Regression for lost-required-evidence: stale finders/synth keep concrete unverified omissions."""
+        stale_outcome = "omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함"
+        real_omission = "missing API caller regression evidence for src/stale_unverified.py callers"
+        for source in ("finder", "synth", "synth_with_current_finders"):
+            with self.subTest(source=source):
+                cand = self.commit("src/stale_unverified.py", f"source = {source!r}\n")
+                good_evidence = ["src/stale_unverified.py: checked callers directly"]
+
+                def seed(ctx, cand=cand, source=source):
+                    stale_result = self.legacy_review(
+                        cand,
+                        verdict="pass",
+                        findings=[],
+                        evidence=good_evidence,
+                        unverified_items=[stale_outcome, real_omission],
+                    )
+                    if source == "finder":
+                        ctx["verifier_substeps"] = {
+                            "code-reviewer": {"finders": {"finder1": stale_result}},
+                        }
+                    elif source == "synth":
+                        ctx["verification_results"] = {
+                            "code-reviewer": {**stale_result, "verifier_scope": "previous-scope"},
+                        }
+                    else:
+                        fresh = self.legacy_review(cand, verdict="pass", findings=[], evidence=good_evidence,
+                                                   unverified_items=[])
+                        ctx["verifier_substeps"] = {
+                            "code-reviewer": {
+                                "verifier_scope": verifier_scope_id(ctx),
+                                "finders": {"finder1": dict(fresh), "finder2": dict(fresh)},
+                            },
+                        }
+                        ctx["verification_results"] = {
+                            "code-reviewer": {**stale_result, "verifier_scope": "previous-scope"},
+                        }
+
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle",
+                    side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(cand)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                entry = first["verification_results"]["code-reviewer"]
+                self.assertIn("merge_review_diff_incomplete", entry["findings"])
+                self.assertIn(real_omission, entry["unverified_items"])
+                self.assertNotIn(stale_outcome, entry["unverified_items"])
+                report = Path(entry["evidence"][-1]).read_text(encoding="utf-8")
+                self.assertIn(real_omission, report)
+                self.assertNotIn(stale_outcome, report)
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    saved = store.load_run(conn, first["run_id"])
+                self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(saved))
+                with patch.object(
+                    verifiers, "run_cli",
+                    side_effect=AssertionError("preserved stale unverified omission must block retry"),
+                ):
+                    code_cached, cached = self.merge_review(cand)
+                self.assertEqual(code_cached, 1, cached)
+                self.assertEqual(cached["run_id"], first["run_id"])
 
     def test_resumed_scope_discards_unstamped_background_even_without_an_owner(self):
         for roles in ((), ("audit.native", "audit-native")):
