@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -355,6 +356,114 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             self.assertNotIn("Cases already PASSED", prompt)
             unified = json.loads((reports / "acceptance-results.json").read_text())
             self.assertEqual([row["id"] for row in unified["cases"]], ["select"])
+
+    def test_new_gui_attempt_requires_its_own_valid_results_at_the_same_sha(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.preflight import verifier_scope_id
+        from omb_runner.verifiers.gui import skip_live_after_background
+
+        cases = [{"id": "open", "feature_id": "app", "task_ref": "deliver-pr-38",
+                  "role": "tester", "mode": "native_interaction", "preconditions": ["App installed"],
+                  "steps": ["Open the app"], "expected": ["Window appears"]}]
+        features = [{"id": "app", "required_modes": ["native_interaction"]}]
+        fixtures = ("missing", "malformed", "non_object", "invalid_cases", "invalid_evidence",
+                    "wrong_revision", "fresh", "reset_error")
+        for role in ("gui-background", "gui-live"):
+            for fixture in fixtures:
+                with self.subTest(role=role, fixture=fixture), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _, old_ctx = self._deliver_ctx()
+                    _, ctx = self._deliver_ctx()
+                    ctx["task_snapshot"]["acceptance"].append("Open under the new prompt scope")
+                    self.assertNotEqual(verifier_scope_id(ctx), verifier_scope_id(old_ctx))
+                    sha = old_ctx["merge_candidate"]["candidate_sha"]
+                    run = dict(run_id="review", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+                    cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+                    reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+                    tier = reports / f"gui-{role}-acceptance-results.json"
+                    unified = reports / "acceptance-results.json"
+                    plan = _make_design_acceptance_plan(root, cases, features)
+                    cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
+                    live = dict(role="gui-live", strategy="gui-live", required=False)
+                    spec = dict(role=role, strategy=role, required=False)
+                    backend = SimpleNamespace(
+                        name="fake",
+                        prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                        build_tool_instructions=lambda *a, **k: "tools",
+                        audit_trace=lambda session: SimpleNamespace(policy_violations=(), total_calls=1,
+                                                                    observation_calls=1, action_calls=0),
+                    )
+
+                    def fake_cli(request, config):
+                        submission = fixture if request.attempt == 2 else "fresh"
+                        path = Path(re.search(r"Write your acceptance results JSON to: `([^`]+)`", request.prompt)[1])
+                        shot = reports / "gui-artifacts" / role / f"attempt-{request.attempt}.png"
+                        shot.write_bytes(b"fake screenshot")
+                        bound = json.loads((reports / "gui-bound-acceptance-plan.json").read_text())
+                        contract = re.search(r"contract_sha256='([a-f0-9]{64})'", request.prompt)[1]
+                        result = {k: bound[k] for k in (
+                            "schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id",
+                        )}
+                        result["cases"] = [dict(
+                            id="open", owner=bound["cases"][0]["owner"], mode="native_interaction",
+                            revision=sha, artifact_id=bound["artifact_id"], status="passed",
+                            assignment_ref="assignment", result_ref=f"attempt-{request.attempt}",
+                            observed_at="2026-12-06T20:47:00+09:00", observed="Window appeared",
+                            evidence=[] if submission == "invalid_evidence" else [shot.name],
+                            contract_sha256=contract,
+                        )]
+                        if submission == "invalid_cases":
+                            result["cases"] = 1
+                        if submission == "wrong_revision":
+                            result["revision"] = "b" * 40
+                        if submission != "missing":
+                            path.write_text({"malformed": "{", "non_object": "[]"}.get(submission, json.dumps(result)))
+                        return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                                         stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                                         structured_output={"verdict": "pass", "checked_sha": sha})
+
+                    with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                            patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                            patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                            patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                            patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                            patch.object(verifiers, "run_cli", side_effect=fake_cli) as run_cli:
+                        for attempt, attempt_ctx in enumerate((old_ctx, ctx), 1):
+                            if attempt == 2 and fixture == "reset_error":
+                                tier.unlink()
+                                tier.mkdir()
+                            attempt_ctx.update(acceptance_plan_path=str(plan), live_gui_authorized=True)
+                            _, outcome, _ = verifiers._run_gui_verify(
+                                None, cfg, run, attempt_ctx, spec, pick_candidate_fn=lambda *_: cand,
+                                next_attempt_fn=lambda *_: attempt, now_fn=lambda: 100,
+                            )
+                            self.assertEqual(outcome, "done")
+                            expected = "pass" if attempt == 1 or fixture == "fresh" else "unverified"
+                            if attempt == 2 and fixture == "reset_error":
+                                expected = "blocked"
+                            result = attempt_ctx["verification_results"][role]
+                            self.assertEqual(result["verdict"], expected, result)
+
+                    if fixture == "fresh":
+                        self.assertIn(str(tier), result["evidence"])
+                        self.assertIn(str(unified), result["evidence"])
+                        self.assertEqual(json.loads(tier.read_text())["cases"][0]["result_ref"], "attempt-2")
+                        if role == "gui-background":
+                            self.assertEqual(ctx["gui_background_scope"], verifier_scope_id(ctx))
+                            self.assertEqual(list(ctx["gui_passed_cases"]), ["open"])
+                            self.assertTrue(skip_live_after_background(ctx, live))
+                    else:
+                        if fixture == "missing":
+                            self.assertFalse(tier.exists())
+                        if fixture == "reset_error":
+                            self.assertEqual(run_cli.call_count, 1)
+                        if fixture != "invalid_evidence":
+                            self.assertNotIn(str(unified), result["evidence"])
+                        self.assertFalse(ctx.get("gui_passed_cases"))
+                        self.assertFalse(skip_live_after_background(ctx, live))
 
     def test_gui_design_prompt_uses_scoped_merge_goal(self):
         from types import SimpleNamespace

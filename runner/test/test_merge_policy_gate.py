@@ -620,6 +620,42 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         self.assertEqual(code, 0, retry)
         self.assertNotEqual(first["run_id"], retry["run_id"])
 
+    def test_stale_interruption_header_allows_diff_retry_only_without_real_findings(self):
+        marker = "review_status=incomplete: finder2 failed (cli_error)"
+        for defects in ([], ["BLOCKER: broken caller"], ["SHOULD_FIX [audit]: missing validation"]):
+            with self.subTest(defects=defects):
+                cand = self.commit("src/interrupted.py", f"defects = {defects!r}\n")
+
+                def seed(ctx):
+                    ctx["verification_results"] = {
+                        "code-reviewer": self.legacy_review(
+                            cand, verifier_scope="previous-scope", findings=[marker, *defects],
+                            unverified_items=["code-reviewer:finder2"],
+                        ),
+                    }
+
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(cand)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                self.assertEqual(first["verification_results"]["code-reviewer"]["findings"],
+                                 ["merge_review_diff_incomplete", *defects])
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    saved = store.load_run(conn, first["run_id"])
+                audit = saved["context"]["verifier_substeps"].get("code-reviewer", {}).get("stale_finder_defects", {})
+                self.assertEqual(audit.get("findings", []), defects)
+                self.assertEqual(state_machine._is_retryable_diff_incomplete_merge(saved), not defects)
+                if defects:
+                    code, retry = self.merge_review(cand)
+                    self.assertEqual(code, 1, retry)
+                    self.assertEqual(retry["run_id"], first["run_id"])
+                else:
+                    code, retry = self.run_deep_review(cand)
+                    self.assertEqual(code, 0, retry)
+                    self.assertNotEqual(retry["run_id"], first["run_id"])
+
     def test_resumed_verifier_discards_only_state_owned_by_the_stale_result(self):
         for stale_role in ("gui-live", "gui-design", "gui-background"):
             with self.subTest(stale_role=stale_role):

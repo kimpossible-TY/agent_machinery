@@ -476,9 +476,10 @@ def _run_gui_verify(
         return [], "done", None
 
     if mode == "background":
-        # This run recomputes the failure flag; never let a previous scope's
-        # failure survive into it (completion below re-sets it on failure).
-        ctx["gui_background_failed"] = False
+        # Recompute background state whenever the role is dispatched again.
+        ctx.update(gui_background_completed=False, gui_background_scope=None,
+                   gui_background_failed=False, gui_background_results_path=None,
+                   gui_passed_cases={}, gui_deferred_cases=[])
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
@@ -631,6 +632,24 @@ def _run_gui_verify(
     if cand is None:
         return [], "no_candidate", None
 
+    # The published path is stable, so clear it before each actual invocation.
+    # A matching revision alone cannot distinguish output from a prior attempt.
+    try:
+        tier_results_path.unlink(missing_ok=True)
+    except OSError as exc:
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "blocked",
+            "findings": [f"gui_acceptance_results_reset_failed:{exc}"],
+            "checked_sha": run["current_sha"],
+            "evidence": [],
+            "unverified_items": [f"{role}:acceptance_results"],
+            "next_action": "restore a writable GUI results path and re-run",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
     session = backend.prepare_session(
@@ -776,6 +795,7 @@ def _run_gui_verify(
     final_verdict = llm_verdict
     acceptance_check_ok: bool | None = None
     tier_data: dict | None = None
+    unified_results_written = False
     failed_case_ids: list[str] = []
     deferred_case_ids: list[str] = []
 
@@ -791,17 +811,25 @@ def _run_gui_verify(
         if tier_results_path.is_file():
             try:
                 loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_tier, dict):
-                    tier_data = loaded_tier
+                if not isinstance(loaded_tier, dict) or not isinstance(loaded_tier.get("cases"), list):
+                    raise ValueError("expected an object with a cases array")
+                if not all(isinstance(row, dict) for row in loaded_tier["cases"]):
+                    raise ValueError("expected case objects")
             except (OSError, ValueError) as exc:
                 findings.append(f"gui_acceptance_results_invalid_json:{exc}")
                 hard_unverified = True
+            else:
+                if loaded_tier.get("revision") == run["current_sha"]:
+                    tier_data = loaded_tier
+                else:
+                    findings.append("acceptance_results_revision_mismatch")
+                    hard_unverified = True
         else:
             findings.append(f"gui_acceptance_results_missing:{tier_results_path}")
             hard_unverified = True
 
         if tier_data is not None:
-            tier_cases = [c for c in (tier_data.get("cases") or []) if isinstance(c, dict)]
+            tier_cases = tier_data["cases"]
             ev_errors = _pkg()._verify_gui_evidence_files(tier_cases, artifacts_dir)
             if ev_errors:
                 hard_unverified = True
@@ -829,29 +857,19 @@ def _run_gui_verify(
                     elif is_req:
                         deferred_case_ids.append(cid)
 
-                ctx["gui_background_completed"] = True
-                # Bind background state to this scope and clear any failure flag
-                # left by a discarded old-scope run before recording this run's
-                # outcome below; a passing re-run must not keep the old failure.
-                ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
-                ctx["gui_background_failed"] = False
-                ctx["gui_background_results_path"] = str(tier_results_path)
-                ctx["gui_passed_cases"] = passed_map
-                ctx["gui_deferred_cases"] = deferred_case_ids
-
                 if not deferred_case_ids and not failed_case_ids:
                     # All required cases passed in Tier 1 -> run full acceptance-check immediately.
                     unified_results_path.write_text(
                         json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
                         encoding="utf-8",
                     )
+                    unified_results_written = True
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
                         str(unified_results_path),
                     )
-                    rev_ok = tier_data.get("revision") == run["current_sha"]
-                    acceptance_check_ok = (rc_ac == 0 and rev_ok)
+                    acceptance_check_ok = rc_ac == 0
                     if not acceptance_check_ok:
                         hard_unverified = True
                         findings.append(
@@ -860,7 +878,6 @@ def _run_gui_verify(
                         unverified_items.append(f"{role}:acceptance_check")
                 elif failed_case_ids:
                     final_verdict = "fail"
-                    ctx["gui_background_failed"] = True
                     findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
                 elif has_pending_gui_live and not hard_unverified:
                     # Cleanly defer remaining background-blocked/headed cases to Tier 2 (`gui-live`).
@@ -874,6 +891,14 @@ def _run_gui_verify(
                     findings.append(f"gui_cases_unresolved_in_background:{', '.join(deferred_case_ids)}")
                     for cid in deferred_case_ids:
                         unverified_items.append(f"{role}:unresolved:{cid}")
+
+                if not hard_unverified or failed_case_ids:
+                    ctx["gui_background_completed"] = True
+                    ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
+                    ctx["gui_background_failed"] = bool(failed_case_ids)
+                    ctx["gui_background_results_path"] = str(tier_results_path)
+                    ctx["gui_passed_cases"] = passed_map
+                    ctx["gui_deferred_cases"] = deferred_case_ids
             else:
                 # Tier 2 (`gui-live`): merge background passed cases + newly executed live cases and run full acceptance-check.
                 merged = _pkg()._merge_acceptance_results(
@@ -887,6 +912,7 @@ def _run_gui_verify(
                     json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
+                unified_results_written = True
                 for row in merged.get("cases") or []:
                     if isinstance(row, dict) and row.get("status") == "failed":
                         failed_case_ids.append(str(row.get("id")))
@@ -895,8 +921,7 @@ def _run_gui_verify(
                     str(bound_plan_path),
                     str(unified_results_path),
                 )
-                rev_ok = merged.get("revision") == run["current_sha"]
-                acceptance_check_ok = (rc_ac == 0 and rev_ok)
+                acceptance_check_ok = rc_ac == 0
                 if failed_case_ids:
                     final_verdict = "fail"
                     findings.append(f"gui_cases_failed:{', '.join(failed_case_ids)}")
@@ -916,7 +941,7 @@ def _run_gui_verify(
         report_path,
         session.audit_log_path,
         tier_results_path if tier_results_path.is_file() else None,
-        unified_results_path if unified_results_path.is_file() else None,
+        unified_results_path if unified_results_written else None,
         build_log_path,
     ):
         if ev_path is not None and str(ev_path) not in evidence:

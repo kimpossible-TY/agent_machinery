@@ -319,8 +319,8 @@ def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) 
 
     Used when an old-scope synthesizer result is discarded: defects only the
     synthesizer reported must survive in the stale-finder audit so an
-    interrupted re-review preserves them. Generic verdict and incomplete-diff
-    markers provide no independent evidence of a candidate defect.
+    interrupted re-review preserves them. Runner-generated status markers
+    provide no independent evidence of a candidate defect.
     """
     if not isinstance(result, dict):
         return []
@@ -336,6 +336,8 @@ def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) 
                             for role in ("finder1", "finder2", "synth"))
     for index, item in enumerate(result.get("findings") or [], 1):
         if item == "merge_review_diff_incomplete" or item in verdict_markers:
+            continue
+        if isinstance(item, str) and item.startswith("review_status=incomplete: "):
             continue
         entry = _format_finder_blocking_entry("synth", index, item, sha_label=sha_label)
         if not entry or entry in seen:
