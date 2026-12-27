@@ -82,11 +82,11 @@ class VerifierTaskTests(unittest.TestCase):
         task = {
             "task_id": BRANCH_REVIEW_TASK_ID,
             "title": "Branch-wide verification",
-            "goal": "verify branch \ud800",
-            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE],
+            "goal": "verify branch",
+            "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check surrogate \ud800"],
         }
         ctx = {"task_snapshot": task, "merge_candidate": {"candidate_sha": "a" * 40}}
-        safe = {"task_snapshot": {**task, "goal": "verify branch ?"},
+        safe = {"task_snapshot": {**task, "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check surrogate ?"]},
                 "merge_candidate": {"candidate_sha": "a" * 40}}
         scope = verifier_scope_id(ctx)
         self.assertRegex(scope, r"^[a-f0-9]{64}$")
@@ -231,11 +231,15 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertEqual(status, 0, summary)
         self.assertEqual(summary["verification_results"]["gui-design-reviewer"]["verdict"], "pass")
         self.assertEqual(len(prompts), 1)
-        self.assertIn(goal, prompts[0])
+        self.assertNotIn(goal, prompts[0])
+        self.assertIn(f"Verify the candidate diff against {base}", prompts[0])
         self.assertIn("이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행", prompts[0])
         self.assertIn("실제 필수 검증 누락은 unverified_items에 남긴다", prompts[0])
         self.assertIn("변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다", prompts[0])
         self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompts[0])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            stored = store.load_run(conn, summary["run_id"])
+        self.assertEqual(stored["context"]["task_snapshot"]["goal"], goal)
 
     def test_review_without_policy_checks_matching_invariants_before_finders(self):
         profiles = self.state / "repo-profiles"

@@ -29,7 +29,13 @@ def verifier_task(ctx):
         goal = f"Verify the candidate diff against {base} for {task['title']}"
     elif task.get("task_id") == BRANCH_REVIEW_TASK_ID:
         aggregate = BRANCH_REVIEW_AGGREGATE_ACCEPTANCE
-        goal = task["goal"]
+        base = (
+            ctx.get("review_base_ref")
+            or ctx.get("review_base_sha")
+            or (ctx["merge_candidate"].get("base_sha") if isinstance(ctx.get("merge_candidate"), dict) else None)
+            or "base"
+        )
+        goal = f"Verify the candidate diff against {base} for {task.get('title') or BRANCH_REVIEW_TASK_ID}"
     else:
         return task
 

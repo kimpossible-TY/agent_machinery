@@ -531,6 +531,166 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     self.assertEqual(code, 1, second)
                     self.assertEqual(second["run_id"], first["run_id"])
 
+    def test_stale_outcome_matcher_is_linear_time_on_non_matching_korean_clauses(self):
+        import time
+
+        for clause in (
+            "omb-runner/merge 상태가 게시되지 않았고 ",
+            "상태 게시가 완료되지 않았으며 ",
+            "PR 병합이 완료되지 않아서 ",
+        ):
+            payload = "BLOCKER: " + (clause * 40) + "fail"
+            started = time.monotonic()
+            self.assertFalse(is_stale_delivery_outcome_finding(payload))
+            self.assertFalse(is_stale_delivery_outcome_text(payload.removeprefix("BLOCKER: ")))
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.25, f"slow match ({elapsed:.3f}s) for {clause!r}")
+
+    def test_generic_verification_omissions_are_not_filtered_as_stale_outcomes(self):
+        for text in (
+            "PR #38 was not verified",
+            "PR #38 was not verified.",
+            "PR #38 is unverified",
+            "PR #38 is pending",
+            "PR #38 has not been confirmed yet.",
+            "상태 미검증",
+            "상태 미확인",
+            "상태가 확인되지 않았습니다",
+            "상태가 검증되지 않음",
+            "PR #38 미검증",
+            "PR #38이 확인되지 않음",
+            "PR #38과 상태가 확인되지 않았습니다",
+            "PR #38 및 상태가 게시되지 않았습니다",
+            "Could not verify PR #38",
+            "Unable to confirm PR #38.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(is_stale_delivery_outcome_text(text))
+                self.assertFalse(is_stale_delivery_outcome_finding(f"BLOCKER: {text}"))
+
+        # Explicit downstream merge/publication statements remain recognized.
+        for text in (
+            "PR #38 was not merged.",
+            "PR #38 has not been merged yet.",
+            "PR #38 merge was not verified.",
+            "PR #38이 병합되지 않았습니다",
+            "상태가 게시되지 않았습니다",
+            "omb-runner/merge status was not verified.",
+        ):
+            with self.subTest(positive=text):
+                self.assertTrue(is_stale_delivery_outcome_text(text))
+                self.assertTrue(is_stale_delivery_outcome_finding(f"SHOULD_FIX: {text}"))
+
+    def test_malformed_containers_and_substep_entries_block_retry_and_cache_replacement(self):
+        base_ctx = {
+            "merge_candidate": {"candidate_sha": "a" * 40},
+            "verification_plan": {"changed_paths": ["src/a.py"]},
+            "gate_summary": {"failures": [{"gate": "verifying", "role": "code-reviewer"}]},
+            "verification_results": {"code-reviewer": {
+                "verdict": "unverified",
+                "incomplete_reason": "merge_review_diff_incomplete",
+                "findings": ["merge_review_diff_incomplete"],
+                "unverified_items": ["merge_review_diff_incomplete"],
+            }},
+            "verifier_substeps": {},
+        }
+        mutations = [
+            ("ctx_empty_list", {"context": []}),
+            ("ctx_empty_str", {"context": ""}),
+            ("ctx_false", {"context": False}),
+            ("substeps_empty_list", {"context": {**base_ctx, "verifier_substeps": []}}),
+            ("substeps_empty_str", {"context": {**base_ctx, "verifier_substeps": ""}}),
+            ("substeps_false", {"context": {**base_ctx, "verifier_substeps": False}}),
+            ("substep_entry_str", {"context": {**base_ctx, "verifier_substeps": {"code-reviewer": "corrupt"}}}),
+            ("substep_entry_list", {"context": {**base_ctx, "verifier_substeps": {"code-reviewer": []}}}),
+            ("finders_empty_list", {"context": {**base_ctx, "verifier_substeps": {"code-reviewer": {"finders": []}}}}),
+            ("finders_empty_str", {"context": {**base_ctx, "verifier_substeps": {"code-reviewer": {"finders": ""}}}}),
+            ("vr_empty_list", {"context": {**base_ctx, "verification_results": []}}),
+            ("vr_entry_str", {"context": {**base_ctx, "verification_results": {"code-reviewer": "corrupt"}}}),
+            ("vr_findings_str", {"context": {**base_ctx, "verification_results": {
+                "code-reviewer": {
+                    "verdict": "unverified",
+                    "incomplete_reason": "merge_review_diff_incomplete",
+                    "findings": "BLOCKER: real",
+                    "unverified_items": [],
+                },
+            }}}),
+        ]
+        for label, patch_fields in mutations:
+            with self.subTest(case=label):
+                previous = {"state": "BLOCKED", "current_sha": "a" * 40, **patch_fields}
+                self.assertTrue(state_machine._merge_finder_evidence_blocks_retry(previous))
+                self.assertFalse(state_machine._is_retryable_diff_incomplete_merge(previous))
+                self.assertFalse(state_machine._cached_merge_is_stale(previous, base_ctx))
+
+    def test_synth_only_defect_or_omission_survives_stale_scope_diff_interruption(self):
+        cases = [
+            (
+                "synth_blocker",
+                {"findings": ["BLOCKER: src/synth_carry.py:12 drops validation guard"], "unverified_items": []},
+                "findings",
+                "BLOCKER: src/synth_carry.py:12 drops validation guard",
+            ),
+            (
+                "synth_omission",
+                {"findings": [], "unverified_items": ["code-reviewer: missing grounded evidence for src/synth_carry.py"]},
+                "unverified_items",
+                "code-reviewer: missing grounded evidence for src/synth_carry.py",
+            ),
+        ]
+        for label, overrides, field, expected_entry in cases:
+            with self.subTest(case=label):
+                cand = self.commit("src/synth_carry.py", f"case = {label!r}\n")
+                clean_finder = {
+                    "verdict": "pass",
+                    "checked_sha": cand,
+                    "findings": [],
+                    "unverified_items": [],
+                    "evidence": ["src/synth_carry.py: verified callers and edge cases"],
+                }
+                code, initial = self.run_deep_review(cand, check_reuse=False)
+                self.assertEqual(code, 0, initial)
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    ctx = dict(store.load_run(conn, initial["run_id"])["context"])
+                    ctx["verifier_substeps"] = {
+                        "code-reviewer": {
+                            "finders": {"finder1": clean_finder, "finder2": clean_finder},
+                            "verifier_scope": ctx["verification_results"]["code-reviewer"]["verifier_scope"],
+                        },
+                    }
+                    ctx["verification_results"]["code-reviewer"] = {
+                        **ctx["verification_results"]["code-reviewer"],
+                        "verdict": "fail" if field == "findings" else "unverified",
+                        "verifier_scope": "old-scope",
+                        "merge_findings_version": 1,
+                        **overrides,
+                    }
+                    with store.transaction(conn):
+                        conn.execute(
+                            "UPDATE runs SET state='BLOCKED', context_json=? WHERE run_id=?",
+                            (json.dumps(ctx, ensure_ascii=False), initial["run_id"]),
+                        )
+
+                with patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, superseded = self.merge_review(cand)
+                self.assertEqual(code, 1, superseded)
+                self.assertNotEqual(superseded["run_id"], initial["run_id"])
+                entry = superseded["verification_results"]["code-reviewer"]
+                self.assertIn(expected_entry, entry[field])
+                report = (self.state / "runs" / superseded["run_id"] / "reports" / "code-review-deep.md").read_text()
+                self.assertIn(expected_entry, report)
+
+                # Subsequent retry must stay blocked on the preserved synthesis defect/omission.
+                with patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ) as capture:
+                    code, again = self.merge_review(cand)
+                self.assertEqual(code, 1, again)
+                self.assertEqual(again["run_id"], superseded["run_id"])
+                capture.assert_not_called()
+
     def test_present_formal_korean_delivery_outcomes_are_stale_only_when_pure(self):
         positives = [
             "이번 실행에서 최종 게이트 판정, omb-runner/merge 상태 게시 및 PR 병합 완료 여부를 확인하지 못합니다.",

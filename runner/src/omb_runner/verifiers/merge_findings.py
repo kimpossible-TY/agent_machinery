@@ -35,58 +35,225 @@ _NESTED_LEVEL = re.compile(
 )
 _BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
-# Match standalone observations about the previous run's downstream outcomes.
+# Match standalone observations about the previous run's downstream outcomes
+# in strict O(n) time without nested-quantifier backtracking.
 # A location, cause, or other description of a candidate defect remains review evidence.
-_BLOCKING_LABEL = r"(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*"
-_MERGE_STATUS_EN = r"(?:`?omb-runner/merge`? status(?: publication)?|merge status(?: publication)?|status publication)"
-_DELIVERY_STEP_EN = rf"(?:{_MERGE_STATUS_EN}|PR(?: #\d+)?(?:'s merge| merge)?|final gate (?:verdict|decision))"
-# A clause is a delivery step plus a completion predicate. Compound findings
-# repeat clauses (or share one predicate) instead of naming one step only.
-_EN_PRED = (
+_BLOCKING_LABEL_RE = re.compile(
+    r"^(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*",
+    re.I,
+)
+_TRAILING_DOT_RE = re.compile(r"\s*\.\s*$")
+
+_EN_ARTICLE = r"(?:(?:the|this run's) )?"
+_EN_EXPLICIT_STEP = (
+    rf"{_EN_ARTICLE}"
+    r"(?:`?omb-runner/merge`? status(?: publication)?"
+    r"|merge status(?: publication)?"
+    r"|status publication"
+    r"|PR(?: #\d+)?(?:'s merge| merge)"
+    r"|final gate (?:verdict|decision))"
+)
+_EN_PR_ONLY_STEP = rf"{_EN_ARTICLE}PR(?: #\d+)?"
+_EN_GENERAL_PRED = (
     r"(?:(?:(?:is|was|are|were) (?:still )?)?(?:pending|incomplete|unverified|missing)"
     r"|(?:is|was|are|were|has|have) not (?:(?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed)"
     r"|(?:been )?(?:published|posted|merged|completed|verified|confirmed) yet))"
 )
-_EN_JOIN = r"(?:, and | and |, |; )"
-# Every step in a compound may carry its own article ("the X and the Y").
-_EN_STEP = rf"(?:(?:the |this run's )?{_DELIVERY_STEP_EN})"
-_EN_CLAUSE = rf"{_EN_STEP} {_EN_PRED}"
-_EN_OUTCOME = (
-    rf"(?:{_EN_CLAUSE}(?:{_EN_JOIN}{_EN_CLAUSE}(?: (?:for|in) this (?:run|review))?)*"
-    rf"|{_EN_STEP}(?:{_EN_JOIN}{_EN_STEP})* {_EN_PRED}"
-    rf"|(?:could not|unable to|failed to) (?:verify|confirm)(?: whether)? {_EN_STEP}(?:{_EN_JOIN}{_EN_STEP})*)"
-    r"(?: (?:for|in) this (?:run|review))?"
+_EN_MERGE_PRED = (
+    r"(?:(?:(?:is|was|are|were) (?:still )?)?unmerged"
+    r"|(?:is|was|are|were|has|have) not (?:(?:yet )?(?:been )?merged|(?:been )?merged yet))"
 )
-_DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태(?: 게시)?|PR(?: #\d+)?(?: 병합)?|병합|최종 게이트 판정)"
-_KO_COULD_NOT = r"못(?:함|합니다|한다|했(?:습니다|음|다)?)"
-_KO_PRED = (
-    r"(?:미완료|미확인|미검증"
-    rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT}"
-    r"|할\s*수\s*없(?:음|다|습니다|었음|었다|었습니다|었))"
-    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*"
-    rf"(?:않(?:았(?:음|다|어|고|으며|어서|으므로|으니까|습니다)?|습니다|음|다|는다|고|아(?:서)?|어(?:서)?|으며|으므로|으니까)|{_KO_COULD_NOT}))"
+_EN_RUN_SUFFIX = r"(?: (?:for|in) this (?:run|review))?"
+_EN_JOIN_RE = re.compile(r"\s*;\s*|\s*,\s+and\s+|\s+and\s+|\s*,\s+", re.I)
+_EN_EXPLICIT_STEP_RE = re.compile(_EN_EXPLICIT_STEP, re.I)
+_EN_CLAUSE_RE = re.compile(
+    rf"(?:{_EN_EXPLICIT_STEP} {_EN_GENERAL_PRED}|{_EN_PR_ONLY_STEP} {_EN_MERGE_PRED}){_EN_RUN_SUFFIX}",
+    re.I,
 )
-_KO_RUN_PREFIX = r"(?:(?:이|이번|해당) (?:실행|검수)(?:의|에서(?:는)?)\s+)?"
-_KO_CLAUSE = rf"(?:아직\s+)?{_KO_RUN_PREFIX}{_DELIVERY_STEP_KO}(?:[이가은는을를])? {_KO_PRED}"
-_KO_JOIN = r"(?:고,?\s*|으며\s*|며\s+|,\s*|;\s*|\s+및\s+|\s+)"
-_KO_OUTCOME = (
-    rf"(?:{_KO_CLAUSE}(?:{_KO_JOIN}{_KO_CLAUSE})*"
-    rf"|(?:아직\s+)?{_KO_RUN_PREFIX}{_DELIVERY_STEP_KO}(?:(?:와\s+|과\s+|,\s*|\s+및\s+){_DELIVERY_STEP_KO})*"
-    rf"(?:[이가은는을를])? {_KO_PRED})"
+_EN_SHARED_PRED_RE = re.compile(rf"^(.*?) ({_EN_GENERAL_PRED}){_EN_RUN_SUFFIX}$", re.I)
+_EN_SHARED_MERGE_PRED_RE = re.compile(rf"^(.*?) ({_EN_MERGE_PRED}){_EN_RUN_SUFFIX}$", re.I)
+_EN_ANY_STEP_RE = re.compile(rf"(?:{_EN_EXPLICIT_STEP}|{_EN_PR_ONLY_STEP})", re.I)
+_EN_VERIFY_PREFIX_RE = re.compile(
+    r"^(?:could not|unable to|failed to) (?:verify|confirm)(?: whether)? ",
+    re.I,
 )
-_OUTCOME_TEXT = rf"(?:{_EN_OUTCOME}|{_KO_OUTCOME})\s*[.]?"
-_OLD_DELIVERY_OUTCOME = re.compile(rf"{_BLOCKING_LABEL}{_OUTCOME_TEXT}", re.I)
-_OLD_DELIVERY_OUTCOME_TEXT = re.compile(_OUTCOME_TEXT, re.I)
+
+
+def _is_en_stale_outcome(text: str) -> bool:
+    if not text.isascii() and "`" not in text:
+        return False
+    m_prefix = _EN_VERIFY_PREFIX_RE.match(text)
+    if m_prefix:
+        rest = text[m_prefix.end():]
+        tail_m = re.search(rf"{_EN_RUN_SUFFIX}$", rest, re.I)
+        if tail_m and tail_m.start() < len(rest):
+            rest = rest[:tail_m.start()]
+        parts = _EN_JOIN_RE.split(rest)
+        return bool(parts) and all(_EN_EXPLICIT_STEP_RE.fullmatch(part) for part in parts)
+
+    parts = _EN_JOIN_RE.split(text)
+    if parts and all(_EN_CLAUSE_RE.fullmatch(part) for part in parts):
+        return True
+
+    # Shared predicate form: "the X and the Y were not verified/merged".
+    for pred_re, step_re in (
+        (_EN_SHARED_PRED_RE, _EN_EXPLICIT_STEP_RE),
+        (_EN_SHARED_MERGE_PRED_RE, _EN_ANY_STEP_RE),
+    ):
+        sm = pred_re.match(text)
+        if sm:
+            subj_parts = _EN_JOIN_RE.split(sm.group(1))
+            if subj_parts and all(step_re.fullmatch(part) for part in subj_parts):
+                return True
+    return False
+
+
+_KO_RUN_PREFIX_RE = re.compile(r"(?:아직\s+)?(?:(?:이|이번|해당)\s+(?:실행|검수)(?:의|에서(?:는)?)\s+)?")
+_KO_EXPLICIT_STEP_STR = (
+    r"(?:`?omb-runner/merge`?\s+상태(?:\s*게시)?"
+    r"|상태\s*게시"
+    r"|PR(?:\s*#\d+)?\s+병합"
+    r"|병합"
+    r"|최종\s+게이트\s+판정)"
+)
+_KO_BARE_STATUS_STR = r"상태"
+_KO_BARE_PR_STR = r"PR(?:\s*#\d+)?"
+_KO_STEP_UNIT_RE = re.compile(rf"(?:{_KO_EXPLICIT_STEP_STR}|{_KO_BARE_PR_STR}|{_KO_BARE_STATUS_STR})")
+_KO_SUBJ_JOIN_RE = re.compile(r"(?:와\s+|과\s+|,\s*|\s+및\s+)")
+_KO_PARTICLE_RE = re.compile(r"[이가은는을를]?\s+")
+
+_KO_TERM_END = r"(?:았(?:습니다|음|다)|습니다|음|다|는다)"
+_KO_CONN_END = r"(?:았(?:고,?|으며|어서|으므로|으니까|어|아)|고,?|으며|어서|으므로|으니까|어|아서|아)"
+_KO_COULD_NOT_TERM = r"못(?:함|합니다|한다|했(?:습니다|음|다)?)"
+_KO_COULD_NOT_CONN = r"못(?:해(?:서)?|하(?:고|며|여|여서)|했(?:고|으며|어서|어))"
+_KO_CANNOT_TERM = r"없(?:습니다|음|다|었(?:습니다|음|다))"
+_KO_CANNOT_CONN = r"없(?:고|으며|어서|어|었(?:고|으며|어서|어))"
+
+
+def _ko_pred_re(verb: str, *, terminal: bool) -> re.Pattern[str]:
+    if terminal:
+        return re.compile(
+            rf"(?:미완료|미확인|미검증"
+            rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_TERM}|할\s*수\s*{_KO_CANNOT_TERM})"
+            rf"|(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_TERM_END}|{_KO_COULD_NOT_TERM}))"
+        )
+    return re.compile(
+        rf"(?:(?:미완료|미확인|미검증)(?:이며|이고|,|\s*;)"
+        rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_CONN}|할\s*수\s*{_KO_CANNOT_CONN})"
+        rf"|(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_CONN_END}|{_KO_COULD_NOT_CONN}))"
+    )
+
+
+def _ko_restricted_pred_re(verb: str, *, terminal: bool) -> re.Pattern[str]:
+    if terminal:
+        return re.compile(rf"(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_TERM_END}|{_KO_COULD_NOT_TERM})")
+    return re.compile(rf"(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_CONN_END}|{_KO_COULD_NOT_CONN})")
+
+
+_KO_EXPLICIT_TERM_RE = _ko_pred_re(r"게시|병합|완료|확인|검증", terminal=True)
+_KO_EXPLICIT_CONN_RE = _ko_pred_re(r"게시|병합|완료|확인|검증", terminal=False)
+_KO_MERGE_TERM_RE = _ko_restricted_pred_re(r"병합", terminal=True)
+_KO_MERGE_CONN_RE = _ko_restricted_pred_re(r"병합", terminal=False)
+_KO_PUBLISH_TERM_RE = _ko_restricted_pred_re(r"게시", terminal=True)
+_KO_PUBLISH_CONN_RE = _ko_restricted_pred_re(r"게시", terminal=False)
+_KO_INTER_CLAUSE_WS_RE = re.compile(r"\s+")
+
+
+def _match_ko_subjects(text: str, pos: int) -> tuple[int, str] | None:
+    """Parse one or more Korean delivery steps and return (end_pos, requirement_kind)."""
+    needs: set[str] = set()
+    cur = pos
+    count = 0
+    while cur < len(text):
+        m = _KO_STEP_UNIT_RE.match(text, cur)
+        if not m:
+            return None
+        token = m.group(0)
+        if token == "상태":
+            needs.add("publish")
+        elif re.fullmatch(_KO_BARE_PR_STR, token):
+            needs.add("merge")
+        else:
+            needs.add("explicit")
+        cur = m.end()
+        count += 1
+        jm = _KO_SUBJ_JOIN_RE.match(text, cur)
+        if jm and _KO_STEP_UNIT_RE.match(text, jm.end()):
+            cur = jm.end()
+            continue
+        break
+    if count == 0:
+        return None
+    pm = _KO_PARTICLE_RE.match(text, cur)
+    if not pm:
+        return None
+    cur = pm.end()
+    # A mixed subject list with a bare step requires the predicate to name that
+    # bare step's downstream action; multiple different bare kinds cannot share one.
+    bare = needs - {"explicit"}
+    if len(bare) > 1:
+        return None
+    return cur, (next(iter(bare)) if bare else "explicit")
+
+
+def _is_ko_stale_outcome(text: str) -> bool:
+    pos = 0
+    n = len(text)
+    clauses = 0
+    while pos < n:
+        prev = pos
+        rm = _KO_RUN_PREFIX_RE.match(text, pos)
+        if rm:
+            pos = rm.end()
+        subj = _match_ko_subjects(text, pos)
+        if subj is None:
+            return False
+        pos, kind = subj
+        if kind == "merge":
+            term_re, conn_re = _KO_MERGE_TERM_RE, _KO_MERGE_CONN_RE
+        elif kind == "publish":
+            term_re, conn_re = _KO_PUBLISH_TERM_RE, _KO_PUBLISH_CONN_RE
+        else:
+            term_re, conn_re = _KO_EXPLICIT_TERM_RE, _KO_EXPLICIT_CONN_RE
+
+        cm = conn_re.match(text, pos)
+        if cm:
+            next_pos = cm.end()
+            ws = _KO_INTER_CLAUSE_WS_RE.match(text, next_pos)
+            if not ws or ws.end() >= n:
+                return False
+            pos = ws.end()
+            clauses += 1
+            if pos <= prev:
+                return False
+            continue
+
+        tm = term_re.match(text, pos)
+        if tm and tm.end() == n:
+            return True
+        return False
+    return clauses > 0
 
 
 def is_stale_delivery_outcome_finding(item) -> bool:
     """Recognize an old finding limited to the execution's own gate, status, or merge."""
-    return isinstance(item, str) and item.splitlines() == [item] and bool(_OLD_DELIVERY_OUTCOME.fullmatch(item.strip()))
+    if not isinstance(item, str) or item.splitlines() != [item]:
+        return False
+    stripped = item.strip()
+    m = _BLOCKING_LABEL_RE.match(stripped)
+    if not m:
+        return False
+    return is_stale_delivery_outcome_text(stripped[m.end():])
 
 
 def is_stale_delivery_outcome_text(item) -> bool:
     """Recognize a plain stale downstream-outcome note (e.g. an old unverified item)."""
-    return isinstance(item, str) and item.splitlines() == [item] and bool(_OLD_DELIVERY_OUTCOME_TEXT.fullmatch(item.strip()))
+    if not isinstance(item, str) or item.splitlines() != [item]:
+        return False
+    text = _TRAILING_DOT_RE.sub("", item.strip())
+    if not text:
+        return False
+    return _is_en_stale_outcome(text) or _is_ko_stale_outcome(text)
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:

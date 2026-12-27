@@ -362,9 +362,9 @@ def _run_gui_design(
             findings.append(f"gui_policy_violation:{viol}")
         unverified_items.append(f"{role}:policy_violation")
 
-    captured_screenshots = _pkg()._changed_gui_screenshots(artifacts_dir, before_artifacts)
     if not hard_unverified:
         try:
+            captured_screenshots = _pkg()._changed_gui_screenshots(artifacts_dir, before_artifacts)
             _pkg()._write_gui_capture_manifest(artifacts_dir, run, ctx, captured_screenshots)
         except OSError as exc:
             hard_unverified = True
