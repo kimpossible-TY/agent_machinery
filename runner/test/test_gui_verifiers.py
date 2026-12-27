@@ -198,6 +198,51 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                      pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
             self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
 
+    def test_stale_background_failed_flag_does_not_skip_required_live(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.preflight import verifier_scope_id
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        _, base_ctx = self._deliver_ctx()
+        for stale_ctx in (
+            dict(base_ctx, gui_background_failed=True),
+            dict(base_ctx, gui_background_failed=True, gui_background_scope="old-scope"),
+        ):
+            with self.subTest(stale_ctx=stale_ctx.get("gui_background_scope")):
+                with tempfile.TemporaryDirectory() as tmp, patch.object(
+                    repo_profile, "load_run_profile", return_value={},
+                ):
+                    run = dict(run_id="review-stale-bg", task_id="deliver-pr-38",
+                               current_sha="a" * 40, repo_root=tmp)
+                    ctx = dict(stale_ctx, verification_results={})
+                    result = _run_gui_verify(
+                        None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                        dict(role="gui-live", strategy="gui-live", required=True),
+                        pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+                    )
+                    self.assertEqual(result, ([], "paused_approval", "awaiting_live_gui_authorization"))
+                    self.assertNotIn("gui-live", ctx["verification_results"])
+
+        # A failure recorded under the current scope still skips live.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            repo_profile, "load_run_profile", return_value={},
+        ):
+            run = dict(run_id="review-current-bg", task_id="deliver-pr-38",
+                       current_sha="a" * 40, repo_root=tmp)
+            ctx = dict(base_ctx, verification_results={}, gui_background_failed=True,
+                       gui_background_scope=verifier_scope_id(base_ctx))
+            result = _run_gui_verify(
+                None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                dict(role="gui-live", strategy="gui-live", required=True),
+                pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+            )
+            self.assertEqual(result, ([], "done", None))
+            self.assertEqual(
+                ctx["verification_results"]["gui-live"]["findings"],
+                ["gui_live_skipped_due_to_gui_background_failure"],
+            )
+
     def _deliver_ctx(self):
         aggregate = "All --stage merge tests and verifiers pass for PR #38 against main"
         task = {"task_id": "deliver-pr-38", "title": "PR #38", "goal": "Deliver PR #38 cleanly into main",

@@ -455,6 +455,104 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     self.assertEqual(code, 0, second)
                     self.assertNotEqual(second["run_id"], first["run_id"])
 
+    def test_stale_cached_done_and_blocked_merge_runs_are_superseded_on_new_request(self):
+        # A cached DONE whose stored review is stale (older merge-findings
+        # version) must be superseded by a fresh review on a new request,
+        # not rejected with stale_merge_review.
+        cand = self.commit("src/cache_stale_done.py", "value = 1\n")
+        code, done = self.run_deep_review(cand, check_reuse=False)
+        self.assertEqual(code, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        with closing(store.connect(config.db_path)) as conn:
+            row = store.load_run(conn, done["run_id"])
+            ctx = dict(row["context"])
+            ctx["verification_results"]["code-reviewer"]["merge_findings_version"] = 1
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET context_json=? WHERE run_id=?",
+                    (json.dumps(ctx, ensure_ascii=False), done["run_id"]),
+                )
+        code, rerun = self.run_deep_review(cand, check_reuse=False)
+        self.assertEqual(code, 0, rerun)
+        self.assertEqual(rerun["state"], "DONE")
+        self.assertNotEqual(rerun["run_id"], done["run_id"])
+
+        # A cached BLOCKED run whose stored review carries an old scope stamp
+        # must likewise be superseded, not returned as the cached summary.
+        cand2 = self.commit("src/cache_stale_blocked.py", "value = 2\n")
+        code, blocked = self.run_deep_review(
+            cand2,
+            lambda step: {"unverified_items": ["missing caller coverage"]} if step == "synth" else {},
+            check_reuse=False,
+        )
+        self.assertEqual(code, 1, blocked)
+        self.assertEqual(blocked["state"], "BLOCKED")
+        with closing(store.connect(config.db_path)) as conn:
+            row = store.load_run(conn, blocked["run_id"])
+            ctx = dict(row["context"])
+            ctx["verification_results"]["code-reviewer"]["verifier_scope"] = "old-scope"
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET context_json=? WHERE run_id=?",
+                    (json.dumps(ctx, ensure_ascii=False), blocked["run_id"]),
+                )
+        code, rerun2 = self.run_deep_review(cand2, check_reuse=False)
+        self.assertEqual(code, 0, rerun2)
+        self.assertEqual(rerun2["state"], "DONE")
+        self.assertNotEqual(rerun2["run_id"], blocked["run_id"])
+
+    def test_unknown_changed_paths_preserves_finder_evidence_defect_and_blocks_retry(self):
+        cand = self.commit("src/evidence_unknown.py", "value = 1\n")
+
+        def seed(ctx):
+            ctx["verification_plan"].pop("changed_paths", None)
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {"finder1": self.legacy_review(cand, evidence=[])}},
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+        ):
+            code, first = self.merge_review(cand)
+        self.assertEqual(code, 1, first)
+        self.assertEqual(first["state"], "BLOCKED")
+        entry = first["verification_results"]["code-reviewer"]
+        self.assertIn("BLOCKER: finder1: missing grounded evidence for <changed_files>", entry["findings"])
+        self.assertIn("finder1: missing grounded evidence for <changed_files>", entry["unverified_items"])
+        # The preserved evidence defect is not a transient diff failure: a
+        # repeat request returns the same BLOCKED run instead of retrying.
+        code, second = self.merge_review(cand)
+        self.assertEqual(code, 1, second)
+        self.assertEqual(second["run_id"], first["run_id"])
+        self.assertEqual(second["state"], "BLOCKED")
+
+    def test_stale_synth_only_blocking_defect_survives_interrupted_rereview(self):
+        cand = self.commit("src/synth_only.py", "value = 1\n")
+        synth_finding = "BLOCKER: synth-only defect in synth_only.py"
+
+        def seed(ctx):
+            ctx["verification_specs"][0]["selection"] = {"required_tools": ["repository", "shell"]}
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {"finder1": self.legacy_review(cand)}},
+            }
+            ctx["verification_results"] = {
+                "code-reviewer": self.legacy_review(
+                    cand, verdict="fail", findings=[synth_finding], merge_findings_version=2,
+                ),
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            state_machine.integrations, "verifier_candidates", return_value=(1, None, "selector_down"),
+        ), patch.object(verifiers, "run_cli", side_effect=AssertionError("selector failed")):
+            code, result = self.merge_review(cand)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        entry = result["verification_results"]["code-reviewer"]
+        self.assertIn(synth_finding, entry["findings"])
+        report = (self.state / "runs" / result["run_id"] / "reports" / "code-review-deep.md").read_text()
+        self.assertIn(synth_finding, report)
+
     def test_standard_and_isolated_verifier_prompts_use_scoped_merge_task(self):
         from types import SimpleNamespace
         BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"

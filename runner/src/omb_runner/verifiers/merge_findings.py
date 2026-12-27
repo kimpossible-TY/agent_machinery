@@ -310,6 +310,35 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
     return preserved
 
 
+def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) -> list[str]:
+    """Return a synthesizer result's blocking findings in original severity.
+
+    Used when an old-scope synthesizer result is discarded: defects only the
+    synthesizer reported must survive in the stale-finder audit so an
+    interrupted re-review cannot silently drop them. The transient
+    diff-incomplete marker is not a defect and is excluded.
+    """
+    if not isinstance(result, dict):
+        return []
+    stale = expected_sha is not None and result.get("checked_sha") != expected_sha
+    raw_sha = result.get("checked_sha")
+    sha_label = (
+        (raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else "missing")
+        if stale else None
+    )
+    preserved: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(result.get("findings") or [], 1):
+        if item == "merge_review_diff_incomplete":
+            continue
+        entry = _format_finder_blocking_entry("synth", index, item, sha_label=sha_label)
+        if not entry or entry in seen:
+            continue
+        seen.add(entry)
+        preserved.append(entry)
+    return preserved
+
+
 def collect_unverified_items(results_by_role) -> list[str]:
     """Collect deduplicated concrete unverified_items across reviewer outputs."""
     items: list[str] = []

@@ -8,7 +8,7 @@ import sys
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import gui_backends, store
-from ..preflight import verifier_task
+from ..preflight import verifier_scope_id, verifier_scope_required, verifier_task
 
 def _pkg():
     return sys.modules[__package__]
@@ -358,8 +358,21 @@ def reuse_background_cases(ctx, spec):
             and not (ctx.get("merge_candidate") and spec.get("required", True)))
 
 
+def _background_scope_current(ctx) -> bool:
+    """Whether recorded gui-background state belongs to the current verifier scope.
+
+    Background completion/failure flags are scope-bound evidence: state left
+    by a discarded old-scope background result must not skip (or fail) the
+    live tier under a new scope. Legacy unscoped contexts keep old behavior.
+    """
+    if not verifier_scope_required(ctx):
+        return True
+    return ctx.get("gui_background_scope") == verifier_scope_id(ctx)
+
+
 def skip_live_after_background(ctx, spec):
     return (reuse_background_cases(ctx, spec) and ctx.get("gui_background_completed")
+            and _background_scope_current(ctx)
             and not ctx.get("gui_deferred_cases"))
 
 
@@ -399,7 +412,7 @@ def _run_gui_verify(
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
-    if mode == "live" and ctx.get("gui_background_failed"):
+    if mode == "live" and ctx.get("gui_background_failed") and _background_scope_current(ctx):
         report_path.write_text(
             "\n".join([
                 "# GUI Live Verification Report",
@@ -456,6 +469,11 @@ def _run_gui_verify(
         }
         ctx["verification_results"] = results
         return [], "done", None
+
+    if mode == "background":
+        # This run recomputes the failure flag; never let a previous scope's
+        # failure survive into it (completion below re-sets it on failure).
+        ctx["gui_background_failed"] = False
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
@@ -806,6 +824,11 @@ def _run_gui_verify(
                         deferred_case_ids.append(cid)
 
                 ctx["gui_background_completed"] = True
+                # Bind background state to this scope and clear any failure flag
+                # left by a discarded old-scope run before recording this run's
+                # outcome below; a passing re-run must not keep the old failure.
+                ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
+                ctx["gui_background_failed"] = False
                 ctx["gui_background_results_path"] = str(tier_results_path)
                 ctx["gui_passed_cases"] = passed_map
                 ctx["gui_deferred_cases"] = deferred_case_ids

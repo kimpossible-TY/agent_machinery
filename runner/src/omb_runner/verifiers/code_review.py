@@ -10,6 +10,7 @@ from ..preflight import (
     finder_results_current,
     review_evidence_lines,
     stamp_verifier_result,
+    verification_result_current,
     verifier_scope_id,
     verifier_task,
 )
@@ -39,6 +40,7 @@ from .merge_findings import (
     SYNTH_RULES,
     collect_blocking_findings,
     collect_merge_finder_defects,
+    collect_synth_blocking_findings,
     collect_unverified_items,
     enforce_merge_findings,
 )
@@ -85,15 +87,39 @@ def _discard_stale_finder_evidence(ctx: dict, role: str) -> dict:
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {})
     finders = sub.get("finders") or {}
-    if not finders or finder_results_current(ctx, sub):
+    merge = ctx.get("merge_candidate") or {}
+    expected_sha = merge.get("candidate_sha") or ctx.get("current_sha")
+    # A stale synthesizer result is discarded by callers filtering
+    # verification_results; harvest its own blocking findings first so an
+    # interrupted re-review cannot lose defects only the synthesizer reported.
+    synth_result = (ctx.get("verification_results") or {}).get(role)
+    synth_blocking: list[str] = []
+    if isinstance(synth_result, dict) and not verification_result_current(ctx, synth_result):
+        synth_blocking = collect_synth_blocking_findings(synth_result, expected_sha=expected_sha)
+    if finder_results_current(ctx, sub):
+        if not synth_blocking:
+            return sub
+        # Finders are current; keep them and only retain the stale synth defects.
+        audit = sub.get("stale_finder_defects") or {}
+        sub = {**sub, "stale_finder_defects": {
+            "findings": list(dict.fromkeys([*(audit.get("findings") or []), *synth_blocking])),
+            "unverified_items": list(audit.get("unverified_items") or []),
+        }}
+        substeps[role] = sub
+        ctx["verifier_substeps"] = substeps
+        return sub
+    if not finders and not synth_blocking:
         return sub
 
-    expected_sha = ctx["merge_candidate"]["candidate_sha"]
     changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
+    # Unknown changed_paths must not skip the per-file evidence check: passing
+    # None would drop the evidence defect from the audit (and make the run
+    # look transiently retryable). [] records it as <changed_files>, matching
+    # _record_incomplete_deep_review's handling of the same unknown.
     findings, unverified_items = collect_merge_finder_defects(
         finders,
         expected_sha=expected_sha,
-        changed_files=changed_paths if isinstance(changed_paths, list) else None,
+        changed_files=changed_paths if isinstance(changed_paths, list) else [],
         include_verdict=False,
     )
     blocking = collect_blocking_findings(finders, expected_sha=expected_sha)
@@ -101,8 +127,8 @@ def _discard_stale_finder_evidence(ctx: dict, role: str) -> dict:
     # prompt. Retain explicit findings and independently checked SHA/path defects.
     audit = sub.get("stale_finder_defects") or {}
     sub = {"finders": {}, "stale_finder_defects": {
-        "findings": list(dict.fromkeys([*audit.get("findings", []), *blocking, *findings])),
-        "unverified_items": list(dict.fromkeys([*audit.get("unverified_items", []), *unverified_items])),
+        "findings": list(dict.fromkeys([*(audit.get("findings") or []), *blocking, *synth_blocking, *findings])),
+        "unverified_items": list(dict.fromkeys([*(audit.get("unverified_items") or []), *unverified_items])),
     }}
     substeps[role] = sub
     ctx["verifier_substeps"] = substeps

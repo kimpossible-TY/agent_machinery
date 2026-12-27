@@ -29,6 +29,8 @@ from .preflight import (
     review_evidence_lines,
     stamp_verifier_result,
     verification_result_current,
+    verifier_scope_id,
+    verifier_scope_required,
     verifier_task,
 )
 from .prompts import (
@@ -55,7 +57,7 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
-from .verifiers.code_review import preserve_exhausted_deep_reviews
+from .verifiers.code_review import _discard_stale_finder_evidence, preserve_exhausted_deep_reviews
 from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import (
     MERGE_FINDINGS_VERSION,
@@ -93,6 +95,12 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
         if vr.get("unverified_items") != ["merge_review_diff_incomplete"]:
             return False
         role_sub = substeps.get(role)
+        # Finder evidence may already have been discarded into the stale
+        # audit; any retained defect there is a real defect, not a transient
+        # diff failure, even though the live finders dict is now empty.
+        audit = role_sub.get("stale_finder_defects") if isinstance(role_sub, dict) else None
+        if isinstance(audit, dict) and ((audit.get("findings") or []) or (audit.get("unverified_items") or [])):
+            return False
         finders_done = role_sub.get("finders") if isinstance(role_sub, dict) else None
         if isinstance(finders_done, dict) and finders_done:
             if not isinstance(expected_sha, str) or not expected_sha:
@@ -148,6 +156,33 @@ def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
             vr.get("merge_findings_version") != MERGE_FINDINGS_VERSION
             or vr.get("synthesizer_skipped")
         ):
+            return True
+    return False
+
+
+def _cached_merge_is_stale(previous_ctx: dict, new_ctx: dict) -> bool:
+    """Whether a cached merge run cannot satisfy a request under the new scope.
+
+    Covers a scope change between requests (the run_id key already includes
+    the scope, but successor chains and races can still land here) and a
+    cached run whose stored results were produced under an older scope or
+    merge-findings version than its own context now recomputes. Such a run
+    must be superseded by a fresh review, never returned as-is or rejected
+    with stale_merge_review at start time.
+    """
+    try:
+        if verifier_scope_required(new_ctx) and verifier_scope_id(previous_ctx) != verifier_scope_id(new_ctx):
+            return True
+    except (KeyError, TypeError, AttributeError):
+        return True
+    if _is_stale_merge_run(previous_ctx, completed=True):
+        return True
+    substeps = previous_ctx.get("verifier_substeps") or {}
+    for spec in previous_ctx.get("verification_specs") or []:
+        if spec.get("strategy") != "code-review-deep":
+            continue
+        sub = substeps.get(spec["role"])
+        if isinstance(sub, dict) and sub.get("finders") and not finder_results_current(previous_ctx, sub):
             return True
     return False
 
@@ -283,6 +318,8 @@ def _build_initial_context(
         "gui_results_submitted": False,
         "live_gui_authorized": bool(authorize_live_gui),
         "gui_background_completed": False,
+        "gui_background_failed": False,
+        "gui_background_scope": None,
         "gui_background_results_path": None,
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
@@ -791,7 +828,12 @@ def start_review_run(
             context["merge_gui"] = checks
             merge_candidate["gui_sha256"] = integrations.canonical_digest(checks)
         context["merge_candidate"] = merge_candidate
-        key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
+        # The verifier scope (goal/acceptance actually shown to verifiers) is
+        # part of the cache identity: same candidate+policy under a changed
+        # scope is a different review and must not reuse the old run.
+        scope_id = verifier_scope_id(context) if verifier_scope_required(context) else None
+        context["verifier_scope_id"] = scope_id
+        key = json.dumps([context["canonical_repo_root"], merge_candidate, scope_id], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
         # Preserve each failed audit. Concurrent retries converge on the same
         # next run ID, and unrelated gate failures remain cached.
@@ -813,6 +855,13 @@ def start_review_run(
                 context["retry_of_diff_incomplete_run"] = run_id
                 run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
                 continue
+            if _cached_merge_is_stale(prior_ctx, context):
+                # A DONE/BLOCKED run from an older scope (or older merge
+                # findings version) must be superseded by a fresh review
+                # under the current scope, not returned or rejected.
+                context["retry_of_stale_scope_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
             if (previous["state"] != "BLOCKED" or not checks
                     or not all(check.get("verdict") == "pass" for check in checks.values())
                     or (prior_ctx.get("gate_summary") or {}).get("failures") != [
@@ -820,37 +869,44 @@ def start_review_run(
                 break
             context["retry_of_gui_run"] = run_id
             run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
-    try:
-        store.create_run(
-            conn,
-            run_id=run_id,
-            work_item_id=work_item_id,
-            plan_id=synthetic_plan["plan_id"],
-            task_id=synthetic_task["task_id"],
-            repo_root=target_repo,
-            base_sha=review_base_sha,
-            context=context,
-            authorized=True,
-            max_retries=0,
-            now=int(now_fn()),
-        )
-    except sqlite3.IntegrityError as exc:
-        if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-            raise
-        existing = store.load_run(conn, run_id)
-        if existing["context"].get("merge_candidate") != merge_candidate:
-            raise
-        if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
-            raise RunnerError("stale_merge_review")
-        spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
-        if work_item_id is not None:
-            with store.transaction(conn):
-                work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
-                store.link_work_item(conn, work_item_id, run_id)
-                goal = work_items.status(conn, work_item_id, int(now_fn()))
-                if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
-                    work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
-        return build_summary(conn, run_id)
+    while True:
+        try:
+            store.create_run(
+                conn,
+                run_id=run_id,
+                work_item_id=work_item_id,
+                plan_id=synthetic_plan["plan_id"],
+                task_id=synthetic_task["task_id"],
+                repo_root=target_repo,
+                base_sha=review_base_sha,
+                context=context,
+                authorized=True,
+                max_retries=0,
+                now=int(now_fn()),
+            )
+            break
+        except sqlite3.IntegrityError as exc:
+            if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise
+            existing = store.load_run(conn, run_id)
+            if existing["context"].get("merge_candidate") != merge_candidate:
+                raise
+            if _cached_merge_is_stale(existing["context"], context):
+                # Concurrent/legacy stale DONE or BLOCKED: supersede it with
+                # a fresh run under the current scope instead of rejecting
+                # the request or returning the stale cached summary.
+                context["retry_of_stale_scope_run"] = run_id
+                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                continue
+            spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
+            if work_item_id is not None:
+                with store.transaction(conn):
+                    work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
+                    store.link_work_item(conn, work_item_id, run_id)
+                    goal = work_items.status(conn, work_item_id, int(now_fn()))
+                    if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
+                        work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
+            return build_summary(conn, run_id)
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
@@ -2302,6 +2358,27 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     run_id = run["run_id"]
     ctx = dict(run["context"])
     if ctx.get("verification_results"):
+        # Before discarding stale-scope results, salvage their concrete
+        # defects into durable state: deep-review Finder/synth blocking
+        # findings go to the stale-finder audit, and GUI background state
+        # derived from a discarded background result is reset so it cannot
+        # skip or fail the live tier under the new scope.
+        specs_by_role = {s["role"]: s for s in ctx.get("verification_specs") or []}
+        for role, result in list(ctx["verification_results"].items()):
+            if verification_result_current(ctx, result):
+                continue
+            spec = specs_by_role.get(role) or {}
+            strategy = spec.get("strategy") or ""
+            result_dict = result if isinstance(result, dict) else {}
+            if strategy == "code-review-deep" or "merge_findings_version" in result_dict or "review_base_sha" in result_dict:
+                _discard_stale_finder_evidence(ctx, role)
+            if strategy.startswith("gui-") or "gui_mode" in result_dict:
+                ctx["gui_background_completed"] = False
+                ctx["gui_background_failed"] = False
+                ctx["gui_background_scope"] = None
+                ctx["gui_background_results_path"] = None
+                ctx["gui_passed_cases"] = {}
+                ctx["gui_deferred_cases"] = []
         ctx["verification_results"] = {
             role: result
             for role, result in ctx["verification_results"].items()
@@ -3285,6 +3362,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_results_submitted"] = False
     ctx["gui_background_completed"] = False
     ctx["gui_background_failed"] = False
+    ctx["gui_background_scope"] = None
     ctx["gui_background_results_path"] = None
     ctx["gui_passed_cases"] = {}
     ctx["gui_deferred_cases"] = []
