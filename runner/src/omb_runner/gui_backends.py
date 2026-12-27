@@ -247,7 +247,7 @@ class GuiBackend(Protocol):
 
 def gui_role_token(role: str) -> str:
     """Keep standard report paths stable and isolate custom roles' files."""
-    if role in ("gui-background", "gui-live", "gui-design"):
+    if role in ("gui-background", "gui-live", "gui-design-reviewer"):
         return role
     return "role-" + hashlib.sha256(role.encode("utf-8")).hexdigest()[:40]
 

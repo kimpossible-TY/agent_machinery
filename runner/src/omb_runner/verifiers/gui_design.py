@@ -112,7 +112,9 @@ def _run_gui_design(
     for d in (reports_dir, logs_dir, artifacts_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    report_path = reports_dir / f"{safe_role}-review.md"
+    report_name = ("gui-design-review.md" if role == "gui-design-reviewer"
+                   else f"gui-{safe_role}-design-review.md")
+    report_path = reports_dir / report_name
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
