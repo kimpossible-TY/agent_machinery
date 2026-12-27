@@ -101,7 +101,10 @@ class CodeTestIsolatedTests(IsolatedRunnerTestCase):
             root = Path(directory).resolve()
             host = root / "host"
             worktree = root / "vm"
-            command = "\n".join([
+            # POSIX heredocs (quoting, tab-stripping, comments, bodies) must
+            # behave identically under /bin/sh, which is dash on Ubuntu and
+            # bash-derived sh on macOS.
+            posix_command = "\n".join([
                 f"cat <<'EOF' # {host}/comment <<FAKE",
                 f"{host}/single-quoted",
                 "EOF",
@@ -115,9 +118,8 @@ class CodeTestIsolatedTests(IsolatedRunnerTestCase):
                 f"{host}/unquoted",
                 "PLAIN",
                 f"printf '%s\\n' {shlex.quote(str(host))}/real.py",
-                "cat <<< 'ok'",
             ])
-            remapped = remap_command(command, {str(host): str(worktree)})
+            remapped = remap_command(posix_command, {str(host): str(worktree)})
             output = subprocess.check_output(["/bin/sh", "-c", remapped], text=True)
             self.assertEqual(output.splitlines(), [
                 f"{host}/single-quoted",
@@ -125,9 +127,35 @@ class CodeTestIsolatedTests(IsolatedRunnerTestCase):
                 f"{host}/tab-stripped",
                 f"{host}/unquoted",
                 f"{worktree}/real.py",
-                "ok",
             ])
             self.assertIn(f"# {host}/comment <<FAKE", remapped)
+            # The bash-only here-string <<< is not POSIX: dash rejects it, so
+            # verify it (alone and mixed with heredocs/other redirections)
+            # under an explicit bash, preserving heredoc bodies/comments.
+            bash_command = "\n".join([
+                f"cat <<'EOF' # {host}/comment <<FAKE",
+                f"{host}/single-quoted",
+                "EOF",
+                "cat <<'LAST' <<< 'ok-last' 2>/dev/null",
+                f"{host}/body-after-herestring",
+                "LAST",
+                f"cat <<< 'ok-first' 2>/dev/null <<'END'",
+                f"{host}/double-quoted",
+                "END",
+                f"cat <<< {shlex.quote(str(host))}/here-string-real.py",
+            ])
+            remapped_bash = remap_command(bash_command, {str(host): str(worktree)})
+            bash_output = subprocess.check_output(["/bin/bash", "-c", remapped_bash], text=True)
+            self.assertEqual(bash_output.splitlines(), [
+                f"{host}/single-quoted",
+                "ok-last",
+                f"{host}/double-quoted",
+                f"{worktree}/here-string-real.py",
+            ])
+            self.assertIn(f"# {host}/comment <<FAKE", remapped_bash)
+            self.assertIn(f"{host}/body-after-herestring", remapped_bash)
+            self.assertIn("<<< 'ok-last' 2>/dev/null", remapped_bash)
+            self.assertIn("<<< 'ok-first' 2>/dev/null <<'END'", remapped_bash)
 
     def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
         for sub in ("test", "tests", "__tests__"):
