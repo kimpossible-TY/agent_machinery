@@ -1,6 +1,6 @@
-# 검수 Shadow 관측 계약
+# 검수 수렴 관측 계약
 
-[관측 모듈](src/omb_runner/review_shadow.py)은 #27의 순수 판정을 호출하는 작은 Shadow 관측기다. 검증된 정규화 입력만 받고, PR별 누적 진척과 기존 결정의 차이를 계산해 회차별 관측 결과를 돌려준다. 실행 이력 수집기, DB 원장, `FIX_LOOP` 연결은 후속 범위이며 이 모듈은 파일·네트워크·모델 호출·상태 변경·게시·권한 부여를 하지 않는다. 원인 연결(#24)·종결 영수증(#25) 해석과 새 SQLite 원장·예산 스토어는 재구현하지 않는다.
+[관측 모듈](src/omb_runner/review_convergence.py)은 #27의 순수 판정을 호출하는 작은 수렴 관측기다. 검증된 정규화 입력만 받고, PR별 누적 진척과 기존 결정의 차이를 계산해 회차별 관측 결과를 돌려준다. 실행 이력 수집기, DB 원장, `FIX_LOOP` 연결은 후속 범위이며 이 모듈은 파일·네트워크·모델 호출·상태 변경·게시·권한 부여를 하지 않는다. 원인 연결(#24)·종결 영수증(#25) 해석과 새 SQLite 원장·예산 스토어는 재구현하지 않는다. #14의 Finder 순위 Shadow는 Finder 후보 순위를 실험하는 별도 관측자여서 목적과 입력이 이 PR 수렴 판정 관측 모듈과 다르다.
 
 ## 판정 재사용
 
@@ -26,5 +26,5 @@
 ## 검증
 
 ```sh
-(cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_shadow test_review_decision)
+(cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_convergence test_review_decision)
 ```

@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from omb_runner.review_decision import Action, Budget, Evidence, Progress
-from omb_runner.review_shadow import (
+from omb_runner.review_convergence import (
     ShadowRound,
     TrustScope,
     VerificationStatus,
@@ -45,7 +45,7 @@ def rnd(sequence, candidate, opened="", closed="", *, evidence=FIX, budget=None,
     )
 
 
-class ReviewShadow(unittest.TestCase):
+class ReviewConvergence(unittest.TestCase):
     def test_stall_two_fix_intervals(self):
         report = observe(SCOPE, (
             rnd(0, "a", "123", new_fix=False),
@@ -237,7 +237,7 @@ class ReviewShadow(unittest.TestCase):
         self.assertEqual(rows[0].budget, before)
 
         source = Path(__file__).resolve().parents[1].joinpath(
-            "src/omb_runner/review_shadow.py").read_text(encoding="utf-8")
+            "src/omb_runner/review_convergence.py").read_text(encoding="utf-8")
         for token in ("import os", "import sys", "subprocess", "socket", "urllib",
                       "FIX_LOOP", ".reserve(", ".amend(", "open("):
             self.assertNotIn(token, source)
