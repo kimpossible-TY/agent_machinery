@@ -58,6 +58,7 @@ from . import work_items
 from . import verification_policy
 from . import verifiers
 from .verifiers.code_review import _discard_stale_finder_evidence, preserve_exhausted_deep_reviews
+from .verifiers.gui import clear_gui_background_state, gui_background_state_belongs_to
 from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import (
     MERGE_FINDINGS_VERSION,
@@ -315,6 +316,7 @@ def _build_initial_context(
         "gui_background_completed": False,
         "gui_background_failed": False,
         "gui_background_scope": None,
+        "gui_background_role": None,
         "gui_background_results_path": None,
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
@@ -2346,14 +2348,13 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             strategy = spec.get("strategy") or ""
             result_dict = result if isinstance(result, dict) else {}
             if strategy == "code-review-deep" or "merge_findings_version" in result_dict:
-                _discard_stale_finder_evidence(ctx, role)
-            if strategy == "gui-background" or result_dict.get("gui_mode") == "background":
-                ctx["gui_background_completed"] = False
-                ctx["gui_background_failed"] = False
-                ctx["gui_background_scope"] = None
-                ctx["gui_background_results_path"] = None
-                ctx["gui_passed_cases"] = {}
-                ctx["gui_deferred_cases"] = []
+                _discard_stale_finder_evidence(ctx, role, current_sha=run["current_sha"])
+            if (strategy == "gui-background" or result_dict.get("gui_mode") == "background") \
+                    and gui_background_state_belongs_to(ctx, role):
+                # Only discard background evidence owned by the stale result;
+                # a current first background role's evidence must survive
+                # discarding another role's stale result.
+                clear_gui_background_state(ctx)
         ctx["verification_results"] = {
             role: result
             for role, result in ctx["verification_results"].items()
@@ -3335,12 +3336,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx.pop("work_item_verified_checkout", None)
     ctx["verifier_substeps"] = {}
     ctx["gui_results_submitted"] = False
-    ctx["gui_background_completed"] = False
-    ctx["gui_background_failed"] = False
-    ctx["gui_background_scope"] = None
-    ctx["gui_background_results_path"] = None
-    ctx["gui_passed_cases"] = {}
-    ctx["gui_deferred_cases"] = []
+    clear_gui_background_state(ctx)
     ctx["gui_built_sha"] = None
     ctx["gui_bound_acceptance_plan_path"] = None
     ctx["gui_bound_plan_sha"] = None

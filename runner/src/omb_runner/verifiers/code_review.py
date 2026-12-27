@@ -82,13 +82,14 @@ def _format_inline_finder_output(
     )
 
 
-def _discard_stale_finder_evidence(ctx: dict, role: str) -> dict:
+def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None = None) -> dict:
     """Invalidate old-scope substeps and retain their concrete defects for incomplete reports."""
     substeps = dict(ctx.get("verifier_substeps") or {})
     sub = dict(substeps.get(role) or {})
     finders = sub.get("finders") or {}
     merge = ctx.get("merge_candidate") or {}
-    expected_sha = merge.get("candidate_sha") or ctx.get("current_sha")
+    # current_sha lives on the run, not in ctx; callers pass run["current_sha"].
+    expected_sha = merge.get("candidate_sha") or current_sha
     # A stale synthesizer result is discarded by callers filtering
     # verification_results; harvest its own blocking findings first so an
     # interrupted re-review cannot lose defects only the synthesizer reported.
@@ -228,7 +229,7 @@ def preserve_exhausted_deep_reviews(
         role = spec["role"]
         if role in results:
             continue
-        sub = _discard_stale_finder_evidence(ctx, role)
+        sub = _discard_stale_finder_evidence(ctx, role, current_sha=run["current_sha"])
         finders_done = sub.get("finders") or {}
         if not finders_done and (reason is None or "stale_finder_defects" not in sub):
             continue
@@ -296,7 +297,7 @@ def _run_code_review_deep(
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
-    sub = _discard_stale_finder_evidence(ctx, role)
+    sub = _discard_stale_finder_evidence(ctx, role, current_sha=run["current_sha"])
     substeps = dict(ctx.get("verifier_substeps") or {})
     finders_done = dict(sub.get("finders") or {})
 

@@ -700,6 +700,73 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     self.assertEqual(list(ctx["gui_passed_cases"]), ["open"])
                     self.assertEqual(ctx["gui_deferred_cases"], ["select"])
 
+    def test_resumed_stale_second_background_role_preserves_first_role_evidence(self):
+        # Regression: discarding a stale second background result on resume
+        # must not wipe the current first background role's GUI evidence.
+        cand = self.commit("src/stale_second_bg.py", "x = 1\n")
+
+        def seed(ctx):
+            roles = ("gui-background", "gui-background-alt", "gui-live")
+            ctx["verification_specs"] = [
+                {"role": role, "strategy": "gui-live" if role == "gui-live" else "gui-background",
+                 "read_only": True, "resources": []}
+                for role in roles
+            ]
+            current = stamp_verifier_result(ctx, {"role": "gui-background", "verdict": "pass",
+                                                  "checked_sha": cand})
+            stale = {"role": "gui-background-alt", "verdict": "pass", "checked_sha": cand}
+            ctx["verification_results"] = {
+                "gui-background": current,
+                "gui-background-alt": stale,
+            }
+            ctx.update(gui_background_completed=True,
+                       gui_background_scope=verifier_scope_id(ctx),
+                       gui_background_results_path="/tmp/first-results.json",
+                       gui_passed_cases={"open": {"id": "open", "status": "passed"}},
+                       gui_deferred_cases=[])
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            verifiers, "run_specialized_verifier", return_value=([], "paused_approval", "test_checkpoint"),
+        ):
+            _, summary = self.merge_review(cand)
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, summary["run_id"])["context"]
+        self.assertIn("gui-background", ctx["verification_results"])
+        self.assertNotIn("gui-background-alt", ctx["verification_results"])
+        self.assertTrue(ctx["gui_background_completed"])
+        self.assertEqual(list(ctx["gui_passed_cases"]), ["open"])
+        self.assertEqual(ctx["gui_background_results_path"], "/tmp/first-results.json")
+
+    def test_discard_stale_finder_evidence_uses_run_current_sha_without_merge_candidate(self):
+        # NIT regression: the non-merge fallback must read the expected SHA
+        # from the run (current_sha), not from a ctx field that is never set.
+        from omb_runner.verifiers.code_review import _discard_stale_finder_evidence
+
+        run_sha = "a" * 40
+        old_sha = "b" * 40
+        ctx = {
+            # Scoped merge projection (so stored finders are stale) but no
+            # candidate_sha, forcing the run current_sha fallback.
+            "merge_candidate": {"base_sha": "c" * 40},
+            "task_snapshot": {
+                "task_id": "BRANCH-REVIEW", "title": "Branch-wide", "goal": "verify branch",
+                "acceptance": ["All configured verifiers and repository invariants pass cleanly."],
+            },
+            "verification_results": {},
+            "verifier_substeps": {"code-reviewer": {"finders": {
+                "finder1": {"verdict": "pass", "checked_sha": old_sha,
+                            "findings": ["BLOCKER: stale defect on src/x.py:1"],
+                            "evidence": ["src/x.py: checked"], "unverified_items": []},
+            }}},
+            "verification_plan": {"changed_paths": ["src/x.py"]},
+        }
+        sub = _discard_stale_finder_evidence(ctx, "code-reviewer", current_sha=run_sha)
+        audit = sub.get("stale_finder_defects") or {}
+        self.assertTrue(
+            any(f"checked_sha={old_sha}, expected={run_sha}" in item for item in audit.get("findings", [])),
+            audit,
+        )
+
     def test_standard_and_isolated_verifier_prompts_use_scoped_merge_task(self):
         from types import SimpleNamespace
         BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"

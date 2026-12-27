@@ -244,6 +244,93 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                 ["gui_live_skipped_due_to_gui_background_failure"],
             )
 
+    def test_second_background_role_not_ready_preserves_first_background_pass(self):
+        # Regression: dispatching a second (optional) gui-background role must
+        # not wipe the first role's completed evidence before it produces any
+        # replacement. Otherwise an optional role whose backend is not ready
+        # turns an automatic live skip into PAUSED_APPROVAL.
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.preflight import verifier_scope_id
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        for seeded_owner in (True, False):
+            with self.subTest(seeded_owner=seeded_owner), tempfile.TemporaryDirectory() as tmp, patch.object(
+                repo_profile, "load_run_profile", return_value={},
+            ), patch.object(
+                gui_backends, "resolve_gui_backend",
+                return_value=(None, SimpleNamespace(reason="no-backend", next_step=None, details={}), None),
+            ):
+                _, ctx = self._deliver_ctx()
+                sha = ctx["merge_candidate"]["candidate_sha"]
+                ctx.update(
+                    verification_results={},
+                    gui_background_completed=True,
+                    gui_background_scope=verifier_scope_id(ctx),
+                    gui_background_results_path="/tmp/first-background-results.json",
+                    gui_passed_cases={"open": {"id": "open", "status": "passed"}},
+                    gui_deferred_cases=[],
+                )
+                if seeded_owner:
+                    ctx["gui_background_role"] = "gui-background"
+                run = dict(run_id="review-two-bg", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+                cfg = SimpleNamespace(state_dir=Path(tmp))
+                result = _run_gui_verify(
+                    None, cfg, run, ctx,
+                    dict(role="gui-background-alt", strategy="gui-background", required=False),
+                    pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+                )
+                self.assertEqual(result, ([], "done", None))
+                self.assertEqual(ctx["verification_results"]["gui-background-alt"]["verdict"], "blocked")
+                self.assertTrue(ctx["gui_background_completed"])
+                self.assertEqual(list(ctx["gui_passed_cases"]), ["open"])
+                self.assertEqual(ctx["gui_background_results_path"], "/tmp/first-background-results.json")
+
+                # The optional live role still auto-skips on the first pass.
+                live = _run_gui_verify(
+                    None, cfg, run, ctx,
+                    dict(role="gui-live", strategy="gui-live", required=False),
+                    pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+                )
+                self.assertEqual(live, ([], "done", None))
+                self.assertEqual(ctx["verification_results"]["gui-live"]["verdict"], "pass")
+
+    def test_owning_background_role_redispatch_clears_its_own_state(self):
+        # The owning role re-running (e.g. under a new scope) may invalidate
+        # its own prior evidence; only another role's dispatch must preserve it.
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            repo_profile, "load_run_profile", return_value={},
+        ), patch.object(
+            gui_backends, "resolve_gui_backend",
+            return_value=(None, SimpleNamespace(reason="no-backend", next_step=None, details={}), None),
+        ):
+            _, ctx = self._deliver_ctx()
+            sha = ctx["merge_candidate"]["candidate_sha"]
+            ctx.update(
+                verification_results={},
+                gui_background_completed=True,
+                gui_background_scope="previous-scope",
+                gui_background_role="gui-background",
+                gui_background_results_path="/tmp/old-results.json",
+                gui_passed_cases={"open": {"id": "open", "status": "passed"}},
+                gui_deferred_cases=["select"],
+            )
+            run = dict(run_id="review-own-bg", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            result = _run_gui_verify(
+                None, SimpleNamespace(state_dir=Path(tmp)), run, ctx,
+                dict(role="gui-background", strategy="gui-background", required=False),
+                pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+            )
+            self.assertEqual(result, ([], "done", None))
+            self.assertFalse(ctx["gui_background_completed"])
+            self.assertEqual(ctx["gui_passed_cases"], {})
+            self.assertEqual(ctx["gui_deferred_cases"], [])
+            self.assertIsNone(ctx["gui_background_results_path"])
+
     def _deliver_ctx(self):
         aggregate = "All --stage merge tests and verifiers pass for PR #38 against main"
         task = {"task_id": "deliver-pr-38", "title": "PR #38", "goal": "Deliver PR #38 cleanly into main",

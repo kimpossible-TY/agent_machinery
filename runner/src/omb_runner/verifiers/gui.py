@@ -366,6 +366,55 @@ def _background_scope_current(ctx) -> bool:
     return ctx.get("gui_background_scope") == verifier_scope_id(ctx)
 
 
+def gui_background_owner(ctx) -> str | None:
+    """Role that produced the singleton background evidence, if identifiable.
+
+    New completions stamp `gui_background_role`. For legacy contexts without
+    the stamp, infer it only when exactly one background result is recorded;
+    with several background roles the evidence cannot be attributed safely.
+    """
+    owner = ctx.get("gui_background_role")
+    if isinstance(owner, str) and owner:
+        return owner
+    specs = {s.get("role"): s for s in (ctx.get("verification_specs") or []) if isinstance(s, dict)}
+    owners = []
+    for role, result in (ctx.get("verification_results") or {}).items():
+        spec = specs.get(role) or {}
+        if spec.get("strategy") == "gui-background" or (
+            isinstance(result, dict) and result.get("gui_mode") == "background"
+        ):
+            owners.append(role)
+    return owners[0] if len(owners) == 1 else None
+
+
+def clear_gui_background_state(ctx) -> None:
+    ctx.update(gui_background_completed=False, gui_background_scope=None,
+               gui_background_role=None,
+               gui_background_failed=False, gui_background_results_path=None,
+               gui_passed_cases={}, gui_deferred_cases=[])
+
+
+def gui_background_state_belongs_to(ctx, role: str) -> bool:
+    """Whether the singleton background evidence is owned by `role`.
+
+    Only the owning role's re-dispatch or discarded stale result may
+    invalidate the evidence. Another background role starting (or being
+    discarded) must preserve it until it produces replacement evidence.
+    Legacy unstamped state under a stale scope is unusable under the
+    current scope, so it counts as owned by the discarded role; unstamped
+    current-scope state is preserved rather than attributed by guesswork.
+    """
+    owner = gui_background_owner(ctx)
+    if owner is not None:
+        return owner == role
+    return bool(
+        verifier_scope_required(ctx)
+        and ctx.get("gui_background_scope") not in (None, verifier_scope_id(ctx))
+        and (ctx.get("gui_background_completed") or ctx.get("gui_background_failed")
+             or ctx.get("gui_passed_cases") or ctx.get("gui_deferred_cases"))
+    )
+
+
 def background_failure_blocks_live(ctx) -> bool:
     return bool(ctx.get("gui_background_failed")) and _background_scope_current(ctx)
 
@@ -475,11 +524,12 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return [], "done", None
 
-    if mode == "background":
-        # Recompute background state whenever the role is dispatched again.
-        ctx.update(gui_background_completed=False, gui_background_scope=None,
-                   gui_background_failed=False, gui_background_results_path=None,
-                   gui_passed_cases={}, gui_deferred_cases=[])
+    if mode == "background" and gui_background_state_belongs_to(ctx, role):
+        # Only the role that produced the recorded background evidence may
+        # invalidate it by re-running. Starting another background role must
+        # not wipe the first role's evidence before producing a replacement;
+        # stale-scope state is already gated by _background_scope_current.
+        clear_gui_background_state(ctx)
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
@@ -894,6 +944,7 @@ def _run_gui_verify(
 
                 if not hard_unverified or failed_case_ids:
                     ctx["gui_background_completed"] = True
+                    ctx["gui_background_role"] = role
                     ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
                     ctx["gui_background_failed"] = bool(failed_case_ids)
                     ctx["gui_background_results_path"] = str(tier_results_path)
