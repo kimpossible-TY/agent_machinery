@@ -674,6 +674,17 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             ("finder", "SHOULD_FIX: omb-runner/merge status was not published because runner/bin/merge-gate.py:34 drops the status update", True),
             ("synth", "SHOULD_FIX: Could not verify omb-runner/merge status because the publication code in runner/bin/merge-gate.py times out", True),
             ("finder", "SHOULD_FIX: omb-runner/merge 상태 게시 구현이 PR #38 병합을 깨뜨림", True),
+            # `never` describes the publication implementation itself, so a
+            # bare "is never published" finding is a defect to preserve.
+            ("synth", "SHOULD_FIX: omb-runner/merge status is never published.", True),
+            # Each compound step may carry its own article.
+            ("finder", "SHOULD_FIX: Could not verify the omb-runner/merge status and the PR #38 merge.", False),
+            ("synth", "SHOULD_FIX: Unable to confirm omb-runner/merge status and the PR #38 merge.", False),
+            # Korean comma after the connector, past-tense ending, and a
+            # shared object particle are still pure downstream outcomes.
+            ("finder", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않았고, PR #38이 병합되지 않음", False),
+            ("synth", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않았고 PR #38이 병합되지 않았음", False),
+            ("finder", "SHOULD_FIX: 최종 게이트 판정과 PR 병합을 확인하지 못함", False),
         )
         for index, (source, finding, defect) in enumerate(cases):
             with self.subTest(source=source, finding=finding):

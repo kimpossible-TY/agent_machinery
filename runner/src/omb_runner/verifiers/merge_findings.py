@@ -44,29 +44,30 @@ _DELIVERY_STEP_EN = rf"(?:{_MERGE_STATUS_EN}|PR(?: #\d+)?(?:'s merge| merge)?|fi
 # repeat clauses (or share one predicate) instead of naming one step only.
 _EN_PRED = (
     r"(?:(?:(?:is|was|are|were) (?:still )?)?(?:pending|incomplete|unverified|missing)"
-    r"|(?:is|was|are|were|has|have) not (?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed)"
-    r"|(?:is|was|are|were) never (?:published|posted|merged|completed|verified|confirmed))"
+    r"|(?:is|was|are|were|has|have) not (?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed))"
 )
 _EN_JOIN = r"(?:, and | and |, |; )"
-_EN_CLAUSE = rf"(?:the |this run's )?{_DELIVERY_STEP_EN} {_EN_PRED}"
+# Every step in a compound may carry its own article ("the X and the Y").
+_EN_STEP = rf"(?:(?:the |this run's )?{_DELIVERY_STEP_EN})"
+_EN_CLAUSE = rf"{_EN_STEP} {_EN_PRED}"
 _EN_OUTCOME = (
     rf"(?:{_EN_CLAUSE}(?:{_EN_JOIN}{_EN_CLAUSE}(?: (?:for|in) this (?:run|review))?)*"
-    rf"|(?:the |this run's )?{_DELIVERY_STEP_EN}(?:{_EN_JOIN}{_DELIVERY_STEP_EN})* {_EN_PRED}"
-    rf"|(?:could not|unable to) (?:verify|confirm)(?: whether)? (?:the )?{_DELIVERY_STEP_EN}(?:{_EN_JOIN}{_DELIVERY_STEP_EN})*)"
+    rf"|{_EN_STEP}(?:{_EN_JOIN}{_EN_STEP})* {_EN_PRED}"
+    rf"|(?:could not|unable to|failed to) (?:verify|confirm)(?: whether)? {_EN_STEP}(?:{_EN_JOIN}{_EN_STEP})*)"
     r"(?: (?:for|in) this (?:run|review))?"
 )
 _DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태(?: 게시)?|PR(?: #\d+)?(?: 병합)?|병합|최종 게이트 판정)"
 _KO_PRED = (
     r"(?:미완료|미확인|미검증"
-    r"|(?:완료(?: 여부)?[를을]?\s*)?(?:확인|검증)하지 못함"
-    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*않(?:음|았다|았))"
+    r"|(?:완료(?: 여부)?[를을]?\s*)?(?:확인|검증)하지 못(?:함|했)"
+    r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*(?:않(?:음|았다|았음|았)|못(?:함|했)))"
 )
-_KO_CLAUSE = rf"(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:[이가은는])? {_KO_PRED}"
-_KO_JOIN = r"(?:고\s+|,\s*|;\s*|\s+및\s+)"
+_KO_CLAUSE = rf"(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:[이가은는을를])? {_KO_PRED}"
+_KO_JOIN = r"(?:고,?\s*|으며\s*|며\s+|,\s*|;\s*|\s+및\s+|\s+)"
 _KO_OUTCOME = (
     rf"(?:{_KO_CLAUSE}(?:{_KO_JOIN}{_KO_CLAUSE})*"
     rf"|(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:(?:와\s+|과\s+|,\s*|\s+및\s+){_DELIVERY_STEP_KO})*"
-    rf"(?:[이가은는])? {_KO_PRED})"
+    rf"(?:[이가은는을를])? {_KO_PRED})"
 )
 _OLD_DELIVERY_OUTCOME = re.compile(
     rf"{_BLOCKING_LABEL}(?:{_EN_OUTCOME}|{_KO_OUTCOME})\s*[.]?",
