@@ -151,8 +151,11 @@ if [ "${OMB_INSTALL_TIMERS:-0}" = 1 ]; then
 # The service user's actual home (pw_dir), not an assumed /home/<user> layout.
 user_home="$(getent passwd "${USER}" | cut -d: -f6)"
 [ -n "${user_home}" ] || user_home="${HOME:-/home/${USER}}"
-machinery_root="${OMB_REMOTE_MACHINERY_ROOT:-${user_home}/Developer/agent_machinery}"
-[[ "$machinery_root" =~ ^/[a-zA-Z0-9_./-]+$ && "/$machinery_root/" != */../* && "$machinery_root" == */*/* ]] || exit 2
+raw_machinery_root="${OMB_REMOTE_MACHINERY_ROOT:-${user_home}/Developer/agent_machinery}"
+machinery_root="$(python3 -I -B "$script_dir/normalize-machinery-root.py" "$raw_machinery_root")" || {
+  echo "invalid OMB_REMOTE_MACHINERY_ROOT: $raw_machinery_root" >&2
+  exit 2
+}
 sudo install -o root -g root -m 755 "$script_dir/vm-idle-autostop.py" /usr/local/sbin/omb-idle-autostop
 # Persist the installed root so standalone tools (custom --state-dir, e.g.
 # omb-github-merge-gate) discover the same shutdown fence without inheriting

@@ -210,6 +210,92 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         failure, = run["context"]["verification_preflight"]["failures"]
         self.assertEqual((failure["command"], failure["exit_code"]), ("exit 7", 7))
 
+    def test_preview_policy_does_not_touch_state_dir(self):
+        policy = {
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1, "merge_review_profile": "test-profile",
+                "stages": {
+                    "slice": {}, "pr": {"test_commands": ["true"]},
+                    "merge": {"test_commands": ["true"]},
+                },
+            },
+        }
+        (self.repo / ".omb-runner.json").write_text(json.dumps(policy))
+        fresh = self.root / "fresh-state"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(["--state-dir", str(fresh), "review", "--repo",
+                           str(self.repo), "--preview-policy"], now_fn=time.time)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertFalse(fresh.exists())
+        readonly = self.root / "readonly-state"
+        readonly.mkdir(mode=0o500)
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(["--state-dir", str(readonly), "review", "--repo",
+                               str(self.repo), "--preview-policy"], now_fn=time.time)
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(list(readonly.iterdir()), [])
+        finally:
+            readonly.chmod(0o700)
+
+    def test_legacy_preflight_fingerprint_is_refreshed_not_blocked(self):
+        head = self.git("rev-parse", "HEAD")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        legacy = {
+            "base_sha": head, "candidate_sha": head, "dirty": False,
+            "fingerprint": "legacy-format-hash", "results": [], "failures": [],
+            "invariant_results": [], "warnings": [],
+        }
+        ctx = {
+            "task_snapshot": {"verification": ["true"], "write_paths": []},
+            "verification_roles": [], "verification_specs": [],
+            "verification_preflight": dict(legacy),
+        }
+        with closing(store.connect(cfg.db_path)) as conn:
+            run = store.create_run(
+                conn, run_id="legacy-verify", plan_id="p", task_id="t",
+                repo_root=str(self.repo), base_sha=head, context=ctx,
+                max_retries=0, now=1,
+            )
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                run = store.commit_step(conn, run["run_id"], next_state=state,
+                                        reason="fixture", current_sha=head,
+                                        context=ctx, now=1)
+            with patch.object(state_machine.integrations, "run_verification_command",
+                              wraps=state_machine.integrations.run_verification_command) as command:
+                run = state_machine._handle_verifying(conn, cfg, run, lambda: 2)
+            self.assertNotEqual(run["state"], "BLOCKED")
+            self.assertIn("verification_preflight", run["context"])
+            self.assertEqual(
+                run["context"]["verification_preflight"].get("snapshot_version"),
+                state_machine.integrations.POLICY_SNAPSHOT_VERSION,
+            )
+            self.assertGreaterEqual(command.call_count, 1)
+            # Legacy evidence reaching GATING is ignored and refreshed by rerunning
+            # the gate checks instead of failing policy_candidate_changed.
+            gate_ctx = {
+                "task_snapshot": {"verification": ["true"], "write_paths": []},
+                "verification_roles": [], "verification_specs": [],
+                "review_only": True,
+                "verification_preflight": dict(legacy, candidate_sha=head),
+            }
+            gate_run = store.create_run(
+                conn, run_id="legacy-gate", plan_id="p", task_id="t",
+                repo_root=str(self.repo), base_sha=head, context=gate_ctx,
+                max_retries=0, now=1, authorized=True,
+            )
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING",
+                          "VERIFYING", "GATING"):
+                gate_run = store.commit_step(conn, gate_run["run_id"], next_state=state,
+                                             reason="fixture", current_sha=head,
+                                             context=gate_ctx, now=1)
+            gate_run = state_machine._handle_gating(conn, cfg, gate_run, lambda: 2)
+            self.assertEqual(gate_run["state"], "DONE", gate_run["context"].get("gate_summary"))
+            self.assertTrue(gate_run["context"]["gate_summary"]["passed"])
+
     def test_failed_policy_command_blocks_before_required_model_verification(self):
         self.set_policy(pr_commands=["false"])
         verify_spec = self.root / "verify.json"

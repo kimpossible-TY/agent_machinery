@@ -330,8 +330,12 @@ def start_run(*args, **kwargs):
     drive() acquires the same shared admission lock, but the pre-drive
     setup (plan/profile/base resolution and run creation) previously
     ran unfenced, letting the idle autostop power off mid-start.
+    --preview-policy is read-only (no DB/run mutation) and must not create
+    locks or otherwise modify the state directory.
     """
     config = args[1] if len(args) > 1 else kwargs["config"]
+    if kwargs.get("preview_policy"):
+        return _start_run_impl(*args, **kwargs)
     with _run_admission(config):
         return _start_run_impl(*args, **kwargs)
 
@@ -550,6 +554,8 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
 def start_review_run(*args, **kwargs):
     """Review start under the VM admission fence (see start_run)."""
     config = args[1] if len(args) > 1 else kwargs["config"]
+    if kwargs.get("preview_policy"):
+        return _start_review_run_impl(*args, **kwargs)
     with _run_admission(config):
         return _start_review_run_impl(*args, **kwargs)
 
@@ -2247,7 +2253,9 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     evidence = {
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
-        "fingerprint": fingerprint, "results": results, "failures": failures,
+        "fingerprint": fingerprint,
+        "snapshot_version": integrations.POLICY_SNAPSHOT_VERSION,
+        "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
     }
     if policy is None:
@@ -2279,6 +2287,11 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
         ctx["verification_preflight_invalidated"] = True
 
 
+def _preflight_snapshot_current(preflight: object) -> bool:
+    return (isinstance(preflight, dict)
+            and preflight.get("snapshot_version") == integrations.POLICY_SNAPSHOT_VERSION)
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2289,6 +2302,15 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         )
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
+    preflight = ctx.get("verification_preflight")
+    if (preflight is not None
+            and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"])
+            and not _preflight_snapshot_current(preflight)):
+        # Evidence captured by an older fingerprint format can differ from the
+        # current digest even with unchanged files; refresh it with a current
+        # preflight instead of falsely tripping policy_candidate_changed.
+        ctx.pop("verification_preflight", None)
+        ctx.pop("verification_preflight_invalidated", None)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
@@ -2981,6 +3003,12 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
+    if (preflight is not None
+            and not _preflight_snapshot_current(preflight)
+            and preflight.get("candidate_sha") == cur_sha
+            and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], cur_sha)):
+        ctx.pop("verification_preflight", None)
+        preflight = None
     if preflight:
         verify_results = preflight["results"]
         failures.extend(preflight["failures"])

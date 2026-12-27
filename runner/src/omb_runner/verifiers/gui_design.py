@@ -1,20 +1,20 @@
 """GUI design review strategy (`gui-design`)."""
-import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import store
+from ..design_skills import (
+    MAX_DESIGN_SKILL_CHARS,
+    MAX_DESIGN_SKILLS_TOTAL_CHARS,
+    resolve_design_skill_docs,
+)
 
 def _pkg():
     return sys.modules[__package__]
 
-MAX_DESIGN_SKILL_CHARS = 16000
-
-MAX_DESIGN_SKILLS_TOTAL_CHARS = 48000
 
 def _resolve_design_skill_docs(
     repo_root: Path,
@@ -22,55 +22,8 @@ def _resolve_design_skill_docs(
     skill_refs: list[str],
 ) -> tuple[list[dict], list[str]]:
     """Resolve and read local design skill SKILL.md files with SHA-256 provenance."""
-    skills_hub = Path(os.environ.get("AGENT_SKILLS_ROOT") or (Path.home() / "Developer" / "agent_skills")).expanduser()
-    search_roots = [
-        repo_root / ".agents" / "skills",
-        canonical_root / ".agents" / "skills",
-        skills_hub,
-    ]
-    loaded: list[dict] = []
-    missing: list[str] = []
-    total_chars = 0
+    return resolve_design_skill_docs(repo_root, canonical_root, skill_refs)
 
-    for raw in skill_refs:
-        ref = raw.strip()
-        if not ref:
-            continue
-        candidate: Path | None = None
-        if ref.endswith(".md"):
-            p = Path(ref)
-            if p.is_absolute():
-                if p.is_file():
-                    candidate = p.resolve()
-            else:
-                p_rel = (repo_root / ref).resolve()
-                if p_rel.is_file():
-                    candidate = p_rel
-        else:
-            for root_dir in search_roots:
-                p = root_dir / ref / "SKILL.md"
-                if p.is_file():
-                    candidate = p.resolve()
-                    break
-
-        if candidate is None:
-            missing.append(ref)
-            continue
-        raw_bytes = candidate.read_bytes()
-        sha = hashlib.sha256(raw_bytes).hexdigest()
-        text = raw_bytes.decode("utf-8", errors="replace")
-        remaining = max(0, MAX_DESIGN_SKILLS_TOTAL_CHARS - total_chars)
-        excerpt = text[: min(MAX_DESIGN_SKILL_CHARS, remaining)]
-        truncated = len(excerpt) < len(text)
-        total_chars += len(excerpt)
-        loaded.append({
-            "name": ref,
-            "path": str(candidate),
-            "sha256": sha,
-            "excerpt": excerpt,
-            "truncated": truncated,
-        })
-    return loaded, missing
 
 def _discover_existing_gui_screenshots(reports_dir: Path) -> list[str]:
     base = reports_dir / "gui-artifacts"

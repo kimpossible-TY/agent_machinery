@@ -152,6 +152,12 @@ def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limi
             raise
 
 
+# Version of the policy_snapshot digest format. Increment whenever the byte
+# stream fed into the digest changes so persisted preflight evidence from an
+# older format is refreshed instead of being compared byte-for-byte.
+POLICY_SNAPSHOT_VERSION = 2
+
+
 def policy_snapshot(repo: str, head: str) -> str | None:
     """Bind preflight evidence to tracked changes and untracked input bytes."""
     def git(*args):

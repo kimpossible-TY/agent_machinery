@@ -287,6 +287,7 @@ omb-runner check <name> [extra args...]
 ```sh
 omb-runner start --repo "$repo" --plan "$plan" --task-id "$task" --stage slice --preview-policy
 omb-runner review --repo "$repo" --base origin/main --stage pr --preview-policy
+# --preview-policy는 DB 연결과 admission 락을 만들지 않아 상태 디렉터리를 변경하지 않습니다.
 omb-runner review --repo "$repo" --base origin/main --stage pr
 ```
 

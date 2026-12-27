@@ -191,11 +191,11 @@ def _run_code_test_isolated(
         # remote_vm from a local --test-cmd) into the isolated worktree so
         # both the tester and the deterministic re-execution run against the
         # isolated worktree instead of the synced source checkout.
-        from ..remote_vm import _remap_command, _repo_path_aliases
+        from ..path_remap import remap_command, repo_path_aliases
         wt_target = str(worktree_dir.resolve())
-        repo_cmd_map = {alias: wt_target for alias in _repo_path_aliases(repo_root)}
+        repo_cmd_map = {alias: wt_target for alias in repo_path_aliases(repo_root)}
         if repo_cmd_map:
-            configured_cmds = [_remap_command(cmd, repo_cmd_map) for cmd in configured_cmds]
+            configured_cmds = [remap_command(cmd, repo_cmd_map) for cmd in configured_cmds]
         test_paths = _pkg().resolve_effective_test_paths(spec, task, worktree_dir, extra_paths=changed_files)
         before_snap = _pkg()._snapshot_worktree_files(worktree_dir)
         before_test_texts: dict[str, str] = {}

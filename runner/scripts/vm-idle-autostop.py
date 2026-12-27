@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 """Safe idle auto-poweroff for dedicated omb-runner Linux GCE VM.
 
-Powers off the VM ONLY when ALL of the following hold:
+Powers off the VM ONLY when the exclusive admission-lock fence is acquired
+(no shared admission lock held by an in-flight transfer, run setup, or
+verifier) and ALL of the following hold:
 1. System uptime >= idle_minutes.
 2. No omb-runner run-slot flock is currently held.
 3. No non-terminal active run (INIT..FIX_LOOP) was updated within idle_minutes.
-4. No PAUSED_QUOTA run has resume_after within the next 60 minutes.
+4. No PAUSED_QUOTA run has resume_after within the next 60 minutes, and no
+   recently completed (DONE/BLOCKED/FAILED/CANCELLED) or PAUSED_APPROVAL run
+   is still within the post-run/approval grace window.
 5. No interactive PTY (/dev/pts/*) was modified within idle_minutes.
+6. No in-flight transfer activity fence (transfer.activity mtime from real
+   repo/staged/machinery/ssh transfers) was refreshed within idle_minutes.
+   Read-only mirror polls hold the shared admission lock during export but do
+   not refresh transfer.activity, so polling never resets the idle timer.
+
+A freshly provisioned VM with no admission lock or DB yet is idle; an existing
+DB that cannot be inspected fails safe instead of powering off.
 
 Privilege model: the systemd unit runs as root only so it can call
 /sbin/poweroff. Effective privileges are dropped to --user (via seteuid,

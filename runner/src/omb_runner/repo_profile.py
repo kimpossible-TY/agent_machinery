@@ -3,12 +3,14 @@ import fnmatch
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
 import time
 
 from .config import RunnerConfig
+from . import path_remap
 
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
@@ -34,6 +36,30 @@ def clean_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
+
+
+_VM_BASE_REFS_ENV = "OMB_VM_BASE_REFS"
+
+
+def _vm_base_ref_sha(ref: str) -> str | None:
+    """Return the host-resolved commit for a ref inside a VM run, if supplied."""
+    raw = os.environ.get(_VM_BASE_REFS_ENV)
+    if raw:
+        try:
+            mapping = json.loads(raw)
+        except ValueError:
+            mapping = None
+        if isinstance(mapping, dict):
+            mapped = mapping.get(str(ref).strip())
+            if isinstance(mapped, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", mapped.strip()):
+                return mapped.strip()
+    return None
+
+
+def resolve_base_ref_for_git(base_ref: str) -> str:
+    """Rewrite a VM-bound base ref name to its exact host-resolved commit."""
+    ref = base_ref.strip()
+    return _vm_base_ref_sha(ref) or ref
 
 
 def resolve_git_common_dir(repo_root: Path) -> Path | None:
@@ -80,7 +106,7 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
     """Resolve the merge-base commit between `base_ref` and `head_sha`, falling back to `base_ref^{commit}`."""
     if not isinstance(base_ref, str) or not base_ref.strip():
         return None
-    ref = base_ref.strip()
+    ref = resolve_base_ref_for_git(base_ref)
     root = Path(repo_root)
     env = clean_git_env()
     try:
@@ -335,7 +361,7 @@ def load_repo_profile(config: RunnerConfig, repo_root: Path) -> dict | None:
             loaded = json.loads(raw)
         except ValueError as exc:
             raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
-        return _validate_profile_dict(loaded, candidate)
+        return path_remap.remap_profile_paths(_validate_profile_dict(loaded, candidate))
 
     return None
 
@@ -359,12 +385,12 @@ def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
         profile = json.loads(git("show", str(source)))
     except subprocess.SubprocessError as exc:
         raise ValueError(f"merge_base_profile_unreadable:{source}") from exc
-    return _validate_profile_dict(profile, source)
+    return path_remap.remap_profile_paths(_validate_profile_dict(profile, source))
 
 
 def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | None:
     if "verification_repo_profile" in context:
-        return context["verification_repo_profile"]
+        return path_remap.remap_profile_paths(context["verification_repo_profile"])
     return load_repo_profile(config, repo)
 
 

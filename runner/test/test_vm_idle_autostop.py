@@ -4,7 +4,9 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -289,6 +291,39 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             with patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", persisted), \
                     patch.dict(os.environ, {}, clear=True):
                 self.assertIsNone(autostop._resolve_state_dir(None, pw))
+
+    def test_preview_policy_skips_admission_lock(self):
+        from unittest.mock import MagicMock
+        from omb_runner import state_machine as sm
+        cfg = MagicMock()
+        with patch.object(sm, "_run_admission", side_effect=AssertionError("lock touched")), \
+                patch.object(sm, "_start_run_impl", return_value={"status": "preview"}) as impl:
+            self.assertEqual(sm.start_run(None, cfg, preview_policy=True), {"status": "preview"})
+            impl.assert_called_once()
+        with patch.object(sm, "_run_admission", side_effect=AssertionError("lock touched")), \
+                patch.object(sm, "_start_review_run_impl", return_value={"status": "preview"}) as impl:
+            self.assertEqual(sm.start_review_run(None, cfg, preview_policy=True), {"status": "preview"})
+            impl.assert_called_once()
+
+    def test_install_machinery_root_normalization_matches_runner(self):
+        from omb_runner import state_machine as sm
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        helper = scripts / "normalize-machinery-root.py"
+        self.assertTrue(helper.is_file())
+        for value in ("/opt", "/opt/", "/opt/.", "/home/u/agent_machinery/",
+                      "/home/u/./agent_machinery", "/a/b", "relative/x", "/a/../b",
+                      "/a/b c", "/home/u/agent_machinery"):
+            proc = subprocess.run([sys.executable, "-I", "-B", str(helper), value],
+                                  capture_output=True, text=True, timeout=30)
+            expected = sm._validated_machinery_root(value)
+            if expected is None:
+                self.assertNotEqual(proc.returncode, 0, value)
+            else:
+                self.assertEqual(proc.returncode, 0, value)
+                self.assertEqual(proc.stdout.strip(), str(expected))
+        setup = (scripts / "setup-agent-vm.sh").read_text(encoding="utf-8")
+        self.assertIn("normalize-machinery-root.py", setup)
+        self.assertIn("--state-dir ${machinery_root}/runner/state", setup)
 
     def test_start_run_and_review_wrap_admission(self):
         from contextlib import contextmanager

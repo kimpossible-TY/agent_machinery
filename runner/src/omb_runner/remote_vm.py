@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
 import fcntl
 import getpass
+import copy
 import hashlib
 import io
 import ipaddress
@@ -24,7 +25,7 @@ import time
 import zlib
 from typing import Any
 
-from . import integrations, repo_profile, store
+from . import design_skills, integrations, path_remap, repo_profile, store
 from .archive import extract_gzip_tar, receive_archive
 from .atomic_write import write_json_atomic
 
@@ -109,6 +110,12 @@ _BOOLEAN_FLAGS = frozenset({
     "--gui-artifacts-only", "--no-keep-reports", "--quiet",
 })
 _KNOWN_FLAGS = _VALUE_TAKING_FLAGS | _BOOLEAN_FLAGS
+
+# Shared path/command remapping owners (used by verifiers and GUI/test paths too).
+_expand_local_path = path_remap.expand_local_path
+_repo_path_aliases = path_remap.repo_path_aliases
+_remap_path = path_remap.remap_path
+_remap_command = path_remap.remap_command
 
 
 def _tokenize_cli_args(args: list[str]) -> list[tuple[str | None, str | None, list[str]]]:
@@ -298,11 +305,21 @@ def _describe_instance(cfg: RemoteVmConfig, *, timeout: float = 8.0) -> dict[str
     return info
 
 
+def _ssh_control_path(cfg: RemoteVmConfig, ip: str) -> str:
+    """Per-target SSH control socket path (independent of ssh's %C host key hash)."""
+    key_material = "\0".join([
+        cfg.project, cfg.zone, cfg.instance, cfg.user,
+        str(cfg.ssh_key), cfg.remote_machinery_root, ip,
+    ]).encode("utf-8")
+    socket_name = hashlib.sha256(key_material).hexdigest()[:32]
+    return str(LOCAL_CM_DIR / socket_name)
+
+
 def _ssh_base_args(cfg: RemoteVmConfig, ip: str, *, allocate_tty: bool = False, connect_timeout: int = 8) -> list[str]:
     cfg.require_target()
     ipaddress.IPv4Address(ip)
     _ensure_private_dir(LOCAL_CM_DIR)
-    cm_path = str(LOCAL_CM_DIR / "%C")
+    cm_path = _ssh_control_path(cfg, ip)
     args = [
         "ssh",
         "-i",
@@ -513,7 +530,9 @@ def pull_mirror(cfg: RemoteVmConfig, *, quiet: bool = False, cache_ttl_sec: int 
             staging = Path(folder)
             try:
                 with tempfile.TemporaryFile(dir=staging) as archive:
-                    _receive_mirror(cfg, ip, _remote_admission_command(cfg, f"python3 -B -c {shlex.quote(remote_py)}"), archive)
+                    _receive_mirror(cfg, ip, _remote_admission_command(
+                        cfg, f"python3 -B -c {shlex.quote(remote_py)}", touch_activity=False,
+                    ), archive)
                     extract_gzip_tar(archive, staging, roots={*_MIRROR_FILES, "merge-gui"})
                 if (not all((staging / name).is_file() for name in _MIRROR_REQUIRED)
                         or any((staging / name).is_dir() for name in _MIRROR_FILES)
@@ -677,7 +696,7 @@ def _looks_macos_artifact_path(text: str) -> bool:
 
 
 def _load_verify_spec_file(spec_path: str) -> list[dict]:
-    """Load and structurally validate a --verify-spec file (pre-start)."""
+    """Load, structurally validate, and normalizer-check a --verify-spec file (pre-start)."""
     p = Path(spec_path).expanduser()
     if p.is_symlink():
         raise ValueError("refusing symlink staged input")
@@ -689,35 +708,12 @@ def _load_verify_spec_file(spec_path: str) -> list[dict]:
         raise ValueError(f"invalid verify-spec JSON: {p}") from exc
     if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
         raise ValueError("verify-spec must be a JSON list of objects")
+    from .verifiers.specs import normalize_verification_specs
+    try:
+        normalize_verification_specs(raw_specs=copy.deepcopy(data))
+    except Exception as exc:
+        raise ValueError(f"invalid verify-spec: {exc}") from exc
     return data
-
-
-def _expand_local_path(value: str) -> Path:
-    return Path(os.path.expandvars(str(value).strip())).expanduser()
-
-
-def _repo_path_aliases(repo_path: Path | str) -> list[str]:
-    """Return canonical and common symlink-alias spellings of a repo root."""
-    raw = _expand_local_path(str(repo_path))
-    resolved = raw.resolve()
-    aliases: list[str] = []
-
-    def add(p: str) -> None:
-        if p and p not in aliases:
-            aliases.append(p)
-
-    add(str(resolved))
-    if raw.is_absolute():
-        add(str(raw))
-    resolved_str = str(resolved)
-    for real_prefix, alias_prefix in (("/private/tmp", "/tmp"), ("/private/var", "/var")):
-        if resolved_str.startswith(real_prefix + "/"):
-            try:
-                if Path(alias_prefix).resolve() == Path(real_prefix):
-                    add(alias_prefix + resolved_str[len(real_prefix):])
-            except OSError:
-                pass
-    return aliases
 
 
 def _is_external_local_ref(value: str, repo: Path | None) -> bool:
@@ -762,9 +758,41 @@ def _verify_spec_blocker(specs: list[dict], *, repo: Path | None = None) -> str 
                 return f"verify-spec {key} outside the synced repo requires local execution"
         skills = spec.get("design_skills")
         if isinstance(skills, list):
-            for item in skills:
-                if isinstance(item, str) and _is_external_local_ref(item, repo):
-                    return "verify-spec design_skills outside the synced repo requires local execution"
+            reason = _design_skills_blocker(skills, repo, label="verify-spec")
+            if reason:
+                return reason
+    return None
+
+
+def _design_skills_blocker(skills: list, repo: Path | None, *, label: str) -> str | None:
+    if not skills:
+        return None
+    if repo is None:
+        return f"{label} design_skills require --repo to sync skill files"
+    repo_resolved = Path(repo).expanduser().resolve()
+    try:
+        canonical_root = repo_profile.resolve_canonical_repo_root(repo_resolved)
+    except Exception:
+        canonical_root = repo_resolved
+    for item in skills:
+        if not isinstance(item, str):
+            return f"{label} design_skills must be strings"
+        ref = item.strip()
+        if not ref:
+            return f"{label} design_skills entries must be non-empty"
+        candidate, _ = design_skills.resolve_design_skill_candidate(repo_resolved, canonical_root, ref)
+        if ref.endswith(".md"):
+            if _is_external_local_ref(ref, repo_resolved):
+                return f"{label} design_skills outside the synced repo requires local execution"
+            continue
+        if candidate is None:
+            return f"{label} design_skill_not_found:{ref}"
+        try:
+            rel = candidate.relative_to(repo_resolved)
+        except ValueError:
+            return f"{label} design_skills outside the synced repo requires local execution"
+        if not rel.parts[:2] == (".agents", "skills"):
+            return f"{label} design_skills outside the synced repo requires local execution"
     return None
 
 
@@ -787,29 +815,18 @@ def _subcmd_and_stage(entries) -> tuple[str, str, str | None, str | None]:
     return subcmd, effective_stage, candidate_sha, explicit_base
 
 
-def _repo_profile_data(repo: Path | None) -> dict | None:
-    """Read the repo-root (or canonical-root) .omb-runner.json profile (screening only)."""
+def _repo_profile_config():
+    from . import config as runner_config
+    return runner_config.RunnerConfig.from_env()
+
+
+def _repo_profile_data(repo: Path | None, *, config=None) -> dict | None:
+    """Load the effective profile through the Runner's single profile loader."""
     if repo is None:
         return None
-    repo_path = Path(repo).expanduser()
-    candidates = [repo_path / ".omb-runner.json"]
-    try:
-        canonical = repo_profile.resolve_canonical_repo_root(repo_path) / ".omb-runner.json"
-        if canonical != candidates[0]:
-            candidates.append(canonical)
-    except Exception:
-        pass
-    for candidate in candidates:
-        if candidate.is_symlink():
-            raise ValueError(f"refusing symlink repo profile: {candidate}")
-        if not candidate.is_file():
-            continue
-        try:
-            data = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"invalid repo profile JSON: {candidate}") from exc
-        return data if isinstance(data, dict) else None
-    return None
+    return repo_profile.load_repo_profile(
+        config or _repo_profile_config(), Path(repo).expanduser().resolve(),
+    )
 
 
 def _effective_repo_profile(entries, repo: Path | None) -> tuple[dict | None, str | None]:
@@ -822,15 +839,15 @@ def _effective_repo_profile(entries, repo: Path | None) -> tuple[dict | None, st
         if not explicit_base or not _SHA_RE.fullmatch(explicit_base):
             return None, "merge review requires a full SHA --base"
         try:
-            from . import config as runner_config, merge_gui
-            cfg = runner_config.RunnerConfig.from_env()
+            from . import merge_gui
+            cfg = _repo_profile_config()
             policy_commit = merge_gui.policy_commit(cfg, repo_resolved, explicit_base)
             return repo_profile.load_merge_policy_profile(repo_resolved, policy_commit), None
         except Exception as exc:
             return None, f"invalid merge base policy: {exc}"
     try:
         return _repo_profile_data(repo_resolved), None
-    except ValueError as exc:
+    except Exception as exc:
         return None, f"invalid repo profile: {exc}"
 
 
@@ -864,7 +881,8 @@ def _effective_changed_paths(
             paths = collect_changed_paths(repo_resolved, base_sha)
             proc = subprocess.run(
                 ["git", "--no-optional-locks", "-c", "core.quotePath=false",
-                 "-C", str(repo_resolved), "status", "--porcelain=v1", "-z"],
+                 "-C", str(repo_resolved), "status", "--porcelain=v1", "-z",
+                 "--untracked-files=all"],
                 capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
             )
             if proc.returncode != 0:
@@ -946,7 +964,10 @@ def _repo_profile_blocker(
     changed_paths: list[str] | None = None,
 ) -> str | None:
     if profile is None:
-        profile = _repo_profile_data(repo)
+        try:
+            profile = _repo_profile_data(repo)
+        except ValueError as exc:
+            return f"invalid repo profile: {exc}"
     if not profile:
         return None
     reason = _policy_blocker(profile.get("verification_policy"), stage=stage,
@@ -967,9 +988,9 @@ def _repo_profile_blocker(
             return "repo-profile gui_test acceptance_plan_path outside the synced repo requires local execution"
         skills = gui_test.get("design_skills")
         if isinstance(skills, list):
-            for item in skills:
-                if isinstance(item, str) and _is_external_local_ref(item, repo):
-                    return "repo-profile gui_test design_skills outside the synced repo requires local execution"
+            reason = _design_skills_blocker(skills, repo, label="repo-profile gui_test")
+            if reason:
+                return reason
     return None
 
 
@@ -1019,11 +1040,20 @@ def _collect_base_refs(entries, repo: Path | None) -> list[str]:
         if isinstance(ref, str) and ref.strip() and ref.strip() not in refs:
             refs.append(ref.strip())
 
-    subcmd, _effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    subcmd, effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    profile: dict | None = None
+    if repo is not None:
+        profile, profile_err = _effective_repo_profile(entries, repo)
+        if profile_err:
+            raise ValueError(profile_err)
+    profile_ref = (profile or {}).get("branch_base_ref") if isinstance(profile, dict) else None
     if explicit_base:
         add(explicit_base)
-    else:
-        _inject_flag, profile_ref = _effective_profile_base_ref(entries, repo)
+    elif subcmd == "review" or (subcmd == "start" and effective_stage == "pr"):
+        add(profile_ref)
+    # Protected-spec gating compares the profile branch_base_ref separately
+    # even when an explicit --base/--review-base was supplied.
+    if isinstance(profile, dict) and profile.get("protected_spec_paths"):
         add(profile_ref)
     spec_vals = [v for f, v, _t in entries if f == "--verify-spec" and v]
     if spec_vals:
@@ -1049,6 +1079,29 @@ def _base_ref_sha_map(entries, repo: Path | None) -> dict[str, str]:
             raise ValueError(f"cannot resolve base ref locally for VM sync: {ref}")
         result[ref] = sha
     return result
+
+
+def _effective_repo_value(entries, repo_raw: str | None) -> str | None:
+    """Effective --repo for state_machine: explicit value or start plan project_root."""
+    if isinstance(repo_raw, str) and repo_raw.strip():
+        return repo_raw.strip()
+    subcmd, _stage, _candidate, _base = _subcmd_and_stage(entries)
+    if subcmd != "start":
+        return None
+    plan_vals = [v for f, v, _t in entries if f == "--plan" and v]
+    if not plan_vals:
+        return None
+    plan = Path(plan_vals[-1]).expanduser()
+    if plan.is_symlink() or not plan.is_file():
+        return None
+    try:
+        data = json.loads(plan.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    root = data.get("project_root") if isinstance(data, dict) else None
+    if isinstance(root, str) and root.strip():
+        return root.strip()
+    return None
 
 
 def _dispatch_blocker_reason(argv: list[str]) -> str | None:
@@ -1081,13 +1134,14 @@ def _dispatch_blocker_reason(argv: list[str]) -> str | None:
     for val in vals.get("--test-cmd", []):
         if _looks_macos_specific(val):
             return "macOS --test-cmd requires a local host"
-    repo_raw = vals.get("--repo", [None])[-1]
+    repo_raw = _effective_repo_value(entries, vals.get("--repo", [None])[-1])
     repo = Path(repo_raw).expanduser().resolve() if repo_raw else None
     if repo is not None and repo.is_dir() and _repo_has_submodules(repo):
         return "repository has Git submodules"
-    for val in vals.get("--gui-design-skill", []):
-        if _is_external_local_ref(val, repo):
-            return "--gui-design-skill outside the synced repo requires local execution"
+    if vals.get("--gui-design-skill"):
+        reason = _design_skills_blocker(vals["--gui-design-skill"], repo, label="--gui-design-skill")
+        if reason:
+            return reason
     if vals.get("--verify-spec"):
         try:
             specs = _load_verify_spec_file(vals["--verify-spec"][-1])
@@ -1210,7 +1264,8 @@ def decide_dispatch(
     if subcmd in ("start", "review"):
         if _dispatch_blocker_reason(cleaned) is not None:
             return "local", cleaned
-        repo = _extract_opt_value(cleaned, "--repo")
+        entries = _tokenize_cli_args(cleaned)
+        repo = _effective_repo_value(entries, _extract_opt_value(cleaned, "--repo"))
         if not repo_remote_check(repo):
             return "local", cleaned
         return "vm", cleaned
@@ -1235,6 +1290,8 @@ _ADMISSION_GUARD_SCRIPT = (
     "    if os.path.exists(boot) and open(boot, 'rb').read() == marker:\n"
     "        sys.stderr.write('vm_shutdown_pending\\n'); sys.exit(75)\n"
     "def _touch():\n"
+    "    if not activity:\n"
+    "        return\n"
     "    try:\n"
     "        afd = os.open(activity, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
     "        try:\n"
@@ -1257,27 +1314,32 @@ _ADMISSION_GUARD_SCRIPT = (
 )
 
 
-def _remote_admission_command(cfg, body: str) -> str:
+def _remote_admission_command(cfg, body: str, *, touch_activity: bool = True) -> str:
     """Wrap a remote body in the VM admission fence (single owner).
 
     Holds LOCK_SH on <state_dir>/locks/admission.lock for the body's
     lifetime -- the same lock vm-idle-autostop must take exclusively
     before writing its boot_id shutdown marker and powering off --,
-    refuses to start when that marker names this boot, and refreshes
-    the transfer.activity mtime before and after the body runs. Every
-    non-interactive transfer (repo sync, staged uploads, machinery
-    rsync transfers, mirror export, omb-vm ssh commands) goes through
-    this script, so a transfer can neither race a poweroff nor proceed
-    into a VM already fenced for shutdown. The body inherits stdin/stdout.
+    refuses to start when that marker names this boot, and (for real
+    transfers) refreshes the transfer.activity mtime before and after
+    the body runs. Every non-interactive transfer (repo sync, staged
+    uploads, machinery rsync transfers, mirror export, omb-vm ssh
+    commands) goes through this script, so a transfer can neither race
+    a poweroff nor proceed into a VM already fenced for shutdown.
+    Read-only mirror polls pass touch_activity=False: they still hold
+    the shared lock during the export but do not extend the idle timer.
+    The body inherits stdin/stdout.
     """
     locks = f"{cfg.remote_state_dir}/locks"
+    activity_arg = (shlex.quote(locks + '/transfer.activity')
+                    if touch_activity else "''")
     return (
         f"umask 077; if [ -L {shlex.quote(locks)} ]; then exit 1; fi; "
         f"mkdir -m 700 -p {shlex.quote(locks)}; "
         f"if [ -L {shlex.quote(locks)} ]; then exit 1; fi; "
         f"python3 -I -B -c {shlex.quote(_ADMISSION_GUARD_SCRIPT)} "
         f"sh {shlex.quote(locks + '/admission.lock')} "
-        f"{shlex.quote(locks + '/transfer.activity')} {shlex.quote(body)}"
+        f"{activity_arg} {shlex.quote(body)}"
     )
 
 
@@ -1297,7 +1359,10 @@ def _remote_checked(cfg, ip, command, data=None, timeout=120):
     result = _ssh_exec(cfg, ip, _remote_admission_command(cfg, command),
                        stdin_data=data, text=False, timeout=timeout)
     result.check_returncode()
-    return result.stdout.decode("utf-8").strip()
+    stdout = result.stdout
+    if isinstance(stdout, bytes):
+        return stdout.decode("utf-8").strip()
+    return str(stdout or "").strip()
 
 
 def _validate_untracked_paths(root: Path, paths: bytes) -> None:
@@ -1548,55 +1613,24 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     return target
 
 
-def _path_prefix_re(path_map: dict[str, str]):
-    prefixes = sorted(path_map, key=len, reverse=True)
-    alternatives = "|".join(map(re.escape, prefixes))
-    return re.compile(rf"^(?:{alternatives})(?=/|$)")
-
-
-def _command_prefix_re(path_map: dict[str, str]):
-    prefixes = sorted(path_map, key=len, reverse=True)
-    alternatives = "|".join(map(re.escape, prefixes))
-    # Map literal absolute shell arguments, including quoted paths and
-    # option values. Keep shell syntax and leave expansions untouched.
-    return re.compile(
-        rf"""(^|[\s=;|&()<>])(?P<quote>["']?)({alternatives})(?=/|(?P=quote)(?=$|[/\s;|&()<>]))"""
-    )
-
-
-def _remap_path(value: str, path_map: dict[str, str]) -> str:
-    if not path_map or not isinstance(value, str):
-        return value
-    pat = _path_prefix_re(path_map)
-    direct = pat.sub(lambda m: path_map[m[0]], value, count=1)
-    if direct != value:
-        return direct
-    expanded = _expand_local_path(value)
-    expanded_str = str(expanded)
-    mapped_expanded = pat.sub(lambda m: path_map[m[0]], expanded_str, count=1)
-    if mapped_expanded != expanded_str:
-        return mapped_expanded
-    if expanded.is_absolute():
-        resolved_str = str(expanded.resolve())
-        mapped_resolved = pat.sub(lambda m: path_map[m[0]], resolved_str, count=1)
-        if mapped_resolved != resolved_str:
-            return mapped_resolved
-    return value
-
-
-def _remap_command(value: str, path_map: dict[str, str]) -> str:
-    if not path_map or not isinstance(value, str):
-        return value
-    return _command_prefix_re(path_map).sub(
-        lambda m: m[1] + m["quote"] + path_map[m[3]], value)
-
-
 def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str], flag="--plan",
-                              base_sha_map: dict[str, str] | None = None) -> Path:
+                              base_sha_map: dict[str, str] | None = None,
+                              verify_spec_data: list[dict] | None = None) -> Path:
     dst = tmp_dir / src.name
-    if (not path_map and not base_sha_map) or flag not in ("--plan", "--verify-spec"):
+    if flag not in ("--plan", "--verify-spec"):
         shutil.copy2(src, dst)
         return dst
+    if flag == "--verify-spec":
+        # Stage exactly the content validated by the Runner normalizer.
+        data = copy.deepcopy(verify_spec_data) if verify_spec_data is not None else _load_verify_spec_file(str(src))
+        if not path_map and not base_sha_map:
+            dst.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
+            return dst
+    elif not path_map and not base_sha_map:
+        shutil.copy2(src, dst)
+        return dst
+    else:
+        data = json.loads(src.read_bytes())
 
     def path(value):
         return _remap_path(value, path_map)
@@ -1612,9 +1646,19 @@ def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str]
             elif not multiple and isinstance(value, str):
                 row[key] = convert(value)
 
-    data = json.loads(src.read_bytes())
     if flag == "--plan" and isinstance(data, dict):
-        rewrite(data, ("project_root", "repo"), path)
+        def plan_root(value: str) -> str:
+            mapped = path(value)
+            if mapped != value:
+                return mapped
+            expanded = _expand_local_path(value)
+            if not expanded.is_absolute():
+                resolved = str(expanded.resolve())
+                if resolved in path_map:
+                    return path_map[resolved]
+            return value
+
+        rewrite(data, ("project_root", "repo"), plan_root)
         tasks = data.get("tasks")
         for task in tasks if isinstance(tasks, list) else []:
             if isinstance(task, dict):
@@ -1662,11 +1706,16 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
             if entry[0] is None or entry[0] in _APPEND_FLAGS or latest.get(entry[0], i) == i]
 
 
-def _validate_local_inputs(inputs: list[tuple[str, str, list[str]]]) -> str | None:
+def _validate_local_inputs(
+    inputs: list[tuple[str, str, list[str]]],
+    *,
+    validated_verify_specs: dict[str, list[dict]] | None = None,
+) -> str | None:
     """Validate every local precondition *before* starting (and billing) the VM.
 
     Returns the effective --repo value (from the superseded-aware upload
-    parse) or None. Raises ValueError/FileNotFoundError for invalid origins,
+    parse, including a start plan's project_root when --repo is omitted)
+    or None. Raises ValueError/FileNotFoundError for invalid origins,
     non-root repos, missing HEAD, sensitive/symlink untracked files, or
     symlinked staged inputs. Repository validation is delegated to the
     single shared owner (_validate_local_repo) that sync_repo_to_vm also
@@ -1684,6 +1733,7 @@ def _validate_local_inputs(inputs: list[tuple[str, str, list[str]]]) -> str | No
             if not lp.is_file():
                 raise FileNotFoundError(f"staged input not found: {lp}")
             staged.append((flag, val))
+    local_repo = _effective_repo_value(inputs, local_repo)
     # Single screening owner (shared with decide_dispatch): GUI-live/
     # external, macOS artifact/build/launch/test commands, copy-ignored
     # requests, and external design/acceptance refs fail here -- before
@@ -1692,21 +1742,73 @@ def _validate_local_inputs(inputs: list[tuple[str, str, list[str]]]) -> str | No
     reason = _dispatch_blocker_reason(flat)
     if reason is not None:
         raise ValueError(f"{reason}; use --local")
-    # Structural validation of the JSON inputs the VM would parse later.
+    # Validate plans structurally and verify-specs with the Runner normalizer;
+    # keep the validated verify-spec content for staging so it cannot drift.
     for flag, val in staged:
-        if flag in ("--plan", "--verify-spec"):
-            lp = Path(val).expanduser()
+        lp = Path(val).expanduser()
+        if flag == "--plan":
             try:
                 json.loads(lp.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ValueError(f"invalid JSON in staged input {flag}: {val}") from exc
-        if flag == "--verify-spec":
-            _load_verify_spec_file(val)
+        elif flag == "--verify-spec":
+            specs = _load_verify_spec_file(val)
+            if validated_verify_specs is not None:
+                validated_verify_specs[val] = specs
     if local_repo:
         _validate_local_repo(local_repo)
         # Every base the VM may resolve must resolve locally pre-start.
         _base_ref_sha_map(inputs, Path(local_repo))
     return local_repo
+
+
+_PROFILE_SYNC_SCRIPT = (
+    "import os, re, subprocess, sys\n"
+    "from pathlib import Path\n"
+    "mode, target, state = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}\n"
+    "out = subprocess.check_output(['git', '-C', target, 'rev-parse', "
+    "'--path-format=absolute', '--git-common-dir'], text=True, env=env).strip()\n"
+    "common = Path(out)\n"
+    "root = common.parent if common.name == '.git' else common\n"
+    "name = root.name\n"
+    "if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or name in ('.', '..'): sys.exit(2)\n"
+    "prof = Path(state) / 'repo-profiles'\n"
+    "if prof.is_symlink(): sys.exit(2)\n"
+    "prof.mkdir(parents=True, exist_ok=True, mode=0o700)\n"
+    "if prof.is_symlink(): sys.exit(2)\n"
+    "dst = prof / (name + '.json')\n"
+    "if dst.is_symlink(): sys.exit(2)\n"
+    "if mode == 'remove':\n"
+    "    dst.unlink(missing_ok=True)\n"
+    "    sys.exit(0)\n"
+    "if mode != 'write': sys.exit(2)\n"
+    "data = sys.stdin.buffer.read()\n"
+    "tmp = prof / ('.' + name + '.' + str(os.getpid()) + '.tmp')\n"
+    "fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+    "try:\n"
+    "    with os.fdopen(fd, 'wb') as stream:\n"
+    "        stream.write(data)\n"
+    "        stream.flush()\n"
+    "        os.fsync(stream.fileno())\n"
+    "    if dst.is_symlink(): sys.exit(2)\n"
+    "    os.replace(tmp, dst)\n"
+    "finally:\n"
+    "    try: tmp.unlink()\n"
+    "    except FileNotFoundError: pass\n"
+)
+
+
+def _sync_profile_to_vm(cfg: RemoteVmConfig, ip: str, remote_repo: str, profile: dict,
+                        path_map: dict[str, str] | None = None) -> None:
+    """Install the host's effective profile where the VM Runner will load it."""
+    installed = path_remap.remap_profile_paths(profile, path_map) if path_map else profile
+    payload = json.dumps(installed, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    body = (
+        f"python3 -I -B -c {shlex.quote(_PROFILE_SYNC_SCRIPT)} "
+        f"write {shlex.quote(remote_repo)} {shlex.quote(cfg.remote_state_dir)}"
+    )
+    _remote_checked(cfg, ip, body, data=payload)
 
 
 def _entry_with_value(flag: str, value: str, original: list[str]) -> list[str]:
@@ -1719,12 +1821,18 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     if _has_cli_flag(args, "--selector-state"):
         raise ValueError("use VM default selector state or run locally")
     inputs = _upload_arguments(args)
-    local_repo = _validate_local_inputs(inputs)
+    validated_specs: dict[str, list[dict]] = {}
+    local_repo = _validate_local_inputs(inputs, validated_verify_specs=validated_specs)
     # Base refs resolve to local SHAs pre-start; the SHAs are bundled by
     # sync_repo_to_vm and rewritten into --base/--review-base (and staged
     # verify-spec review_base fields) so the VM cannot drift to a stale
     # mirror head or an advanced origin/<branch>.
     base_sha_map = _base_ref_sha_map(inputs, Path(local_repo) if local_repo else None)
+    effective_profile: dict | None = None
+    if local_repo:
+        effective_profile, profile_err = _effective_repo_profile(inputs, Path(local_repo))
+        if profile_err:
+            raise ValueError(profile_err)
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
     path_map = {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
@@ -1738,6 +1846,8 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                                       preserve_refs=tuple(base_sha_map.values()))
         for alias in _repo_path_aliases(local_repo):
             path_map[alias] = remote_repo
+        if effective_profile is not None:
+            _sync_profile_to_vm(cfg, ip, remote_repo, effective_profile, path_map)
 
     staging_local = Path(tempfile.mkdtemp(prefix="omb-vm-stage-"))
     remote_stage_dir: str | None = None
@@ -1782,8 +1892,11 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                         ):
                             raise ValueError("unexpected VM staging directory path")
                         remote_stage_dir = resolved_stage
-                    staged_copy = _rewrite_staged_file_copy(lp, staging_local, path_map, matched_flag,
-                                                            base_sha_map=base_sha_map)
+                    staged_copy = _rewrite_staged_file_copy(
+                        lp, staging_local, path_map, matched_flag,
+                        base_sha_map=base_sha_map,
+                        verify_spec_data=validated_specs.get(val) if matched_flag == "--verify-spec" else None,
+                    )
                     remote_file = f"{remote_stage_dir}/{idx}-{staged_copy.name}"
                     _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", staged_copy.read_bytes())
                     rewritten.extend([matched_flag, remote_file])
@@ -1811,10 +1924,29 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
         rewritten_flags = {f for f, _v, _t in rewritten_entries if f}
         use_tty = bool(rewritten_positionals and rewritten_positionals[0] == "watch"
                        or (rewritten_flags & {"--watch", "-w"})) and sys.stdin.isatty() and sys.stdout.isatty()
+        profile_ref_map: dict[str, str] = {}
+        if isinstance(effective_profile, dict):
+            bref = effective_profile.get("branch_base_ref")
+            if isinstance(bref, str) and bref.strip() in base_sha_map:
+                profile_ref_map[bref.strip()] = base_sha_map[bref.strip()]
+        stale_profile_cleanup = ""
+        if remote_repo and effective_profile is None:
+            key_match = re.search(r"/task-([0-9a-f]{16})\.", remote_repo)
+            if key_match and re.fullmatch(r"[0-9a-f]{16}", key_match.group(1)):
+                profiles_dir = f"{cfg.remote_state_dir}/repo-profiles"
+                stale_profile = f"{profiles_dir}/omb-{key_match.group(1)}.json"
+                stale_profile_cleanup = (
+                    f"if [ ! -L {shlex.quote(profiles_dir)} ]; then "
+                    f"rm -f -- {shlex.quote(stale_profile)}; fi; "
+                )
         remote_cmd = (
             f"export PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin\"; "
             f"export OMB_REMOTE_MACHINERY_ROOT={shlex.quote(cfg.remote_machinery_root)}; "
-            f"{shlex.quote(cfg.remote_runner_bin)} "
+            f"export {path_remap.ENV_PATH_MAP}={shlex.quote(path_remap.encode_path_map_env(path_map))}; "
+            + (f"export OMB_VM_BASE_REFS={shlex.quote(json.dumps(profile_ref_map, sort_keys=True))}; "
+               if profile_ref_map else "")
+            + stale_profile_cleanup
+            + f"{shlex.quote(cfg.remote_runner_bin)} "
             + " ".join(shlex.quote(a) for a in rewritten)
         )
 

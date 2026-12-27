@@ -85,7 +85,8 @@ def _scope(config, repo, run, sha, paths):
     patterns = sorted(policy.get("protected_spec_paths") or [])
     if not ref or not patterns or ref.startswith("-") or ref == "HEAD":
         raise ValueError("missing_spec_scope")
-    if _git(repo, "merge-base", "--all", ref, sha).splitlines() != [base]:
+    resolved_ref = repo_profile.resolve_base_ref_for_git(ref)
+    if _git(repo, "merge-base", "--all", resolved_ref, sha).splitlines() != [base]:
         raise ValueError("untrusted_spec_base")
     entries = _entries(repo, base, sha, patterns)
     if not entries or [e[0] for e in entries if e[1] != "000000"] != paths:
