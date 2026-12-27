@@ -537,6 +537,16 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             "아직 omb-runner/merge 상태가 게시되지 않아 이번 실행의 PR 병합 완료를 확인할 수 없습니다.",
             "이번 실행에서 최종 게이트 판정, omb-runner/merge 상태 게시 및 PR 병합 완료 여부를 확인하지 못했습니다.",
             "아직 omb-runner/merge 상태가 게시되지 않아 이번 실행의 PR 병합 완료를 확인할 수 없었습니다.",
+            "PR 병합이 완료되지 않았습니다",
+            "PR 병합이 완료되지 않습니다.",
+            "상태 게시가 완료되지 않았습니다",
+            "상태 게시가 완료되지 않습니다",
+            "PR #38이 병합되지 않았습니다",
+            "omb-runner/merge 상태가 게시되지 않았습니다",
+            "아직 PR 병합이 완료되지 않았습니다",
+            "이번 실행에서 PR 병합이 완료되지 않았습니다",
+            "상태 게시가 완료되지 않았고 PR 병합이 완료되지 않았습니다",
+            "상태 게시와 PR 병합이 완료되지 않았습니다",
         ]
         for text in positives:
             with self.subTest(text=text):
@@ -550,6 +560,11 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             "아직 omb-runner/merge 상태 게시 구현이 실패해 확인할 수 없습니다.",
             "이번 실행에서 API 호출자 검증을 확인하지 못합니다.",
             "BLOCKER: runner/bin/merge-gate.py:34 " + positives[1],
+            "PR 병합이 완료되지 않았습니다 runner/bin/merge-gate.py:34 게시 코드가 실패함",
+            "src/present_outcome.py: PR 병합이 완료되지 않았습니다",
+            "PR 병합이 완료되지 않았습니다 게시 구현이 실패함",
+            "상태 게시 구현이 PR 병합을 깨뜨려 완료되지 않았습니다",
+            "API 호출자 검증이 완료되지 않았습니다",
         ]
         for text in negatives:
             with self.subTest(text=text):
@@ -560,6 +575,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         outcomes = [
             "이번 실행에서 최종 게이트 판정, omb-runner/merge 상태 게시 및 PR 병합 완료 여부를 확인하지 못합니다.",
             "아직 omb-runner/merge 상태가 게시되지 않아 이번 실행의 PR 병합 완료를 확인할 수 없습니다.",
+            "PR 병합이 완료되지 않았습니다",
         ]
         for index, outcome in enumerate(outcomes):
             with self.subTest(outcome=outcome):
@@ -929,6 +945,11 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             ("synth", "BLOCKER: omb-runner/merge 상태가 게시되지 않아서 PR #38 병합 여부를 확인할 수 없음.", False),
             ("finder", "SHOULD_FIX: omb-runner/merge 상태 게시가 완료되지 않아 PR 병합을 확인할 수 없음", False),
             ("synth", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않아 PR 병합이 실패함", True),
+            # Polite present/past negation of the same downstream outcome.
+            ("finder", "SHOULD_FIX: PR 병합이 완료되지 않았습니다", False),
+            ("synth", "BLOCKER: PR 병합이 완료되지 않았습니다", False),
+            ("finder", "SHOULD_FIX: 상태 게시가 완료되지 않습니다", False),
+            ("synth", "BLOCKER: PR 병합이 완료되지 않았습니다 runner/bin/merge-gate.py:34 게시 코드가 실패함", True),
         )
         for index, (source, finding, defect) in enumerate(cases):
             with self.subTest(source=source, finding=finding):
