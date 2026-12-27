@@ -98,11 +98,11 @@ class EarlyDiagnosticBuffer:
         self.items = []
         self.size = 0
 
-    def matching(self, parent, *, include_unattributed=True):
+    def matching(self, parent):
         """Entries attributable to parent (or unattributed); clears buffer."""
         result = [
             (text, kind) for sid, text, kind in self.items
-            if sid == parent or (include_unattributed and sid is None)
+            if sid == parent or sid is None
         ]
         self.clear()
         return result
@@ -693,7 +693,6 @@ class OpenCodeStreamReducer:
         format_diagnostic=None,
         collect_chunks: bool = True,
         max_chunk_bytes: int | None = None,
-        promote_unattributed_pre_parent: bool = True,
     ):
         self.parent = normalize_session_id(resume_session_id)
         self.session_id = self.parent
@@ -708,7 +707,6 @@ class OpenCodeStreamReducer:
         )
         self.collect_chunks = collect_chunks
         self.max_chunk_bytes = max_chunk_bytes
-        self.promote_unattributed_pre_parent = promote_unattributed_pre_parent
 
         self.saw_step_protocol = False
         self.stream_started = False
@@ -781,7 +779,6 @@ class OpenCodeStreamReducer:
         event: dict,
         *,
         raw: bytes | None = None,
-        record_diagnostic: bool = True,
         allow_clear_retry=None,
     ) -> StreamStepResult:
         raw_kind = event.get("type")
@@ -830,10 +827,7 @@ class OpenCodeStreamReducer:
                 self.session_id = None
             self.reset_response()
             if just_established:
-                matching = self.pre_parent_errors.matching(
-                    self.parent,
-                    include_unattributed=self.promote_unattributed_pre_parent,
-                )
+                matching = self.pre_parent_errors.matching(self.parent)
                 if matching:
                     if not all(ekind == "retry" for _, ekind in matching):
                         self.failure_retry_only = False
@@ -842,7 +836,7 @@ class OpenCodeStreamReducer:
                 # A step_start carrying an error envelope is a diagnostic
                 # (legacy read_review_progress converted it to "error").
                 self.failure_retry_only = False
-                if record_diagnostic and self.parent is not None:
+                if self.parent is not None:
                     self._append_diagnostic(self.format_diagnostic(event, raw))
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
@@ -859,7 +853,7 @@ class OpenCodeStreamReducer:
             self.reset_response()
             if kind != "retry":
                 self.failure_retry_only = False
-            if record_diagnostic and (self.parent is not None or not self.allow_legacy_without_parent):
+            if self.parent is not None or not self.allow_legacy_without_parent:
                 self._append_diagnostic(self.format_diagnostic(event, raw))
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
@@ -1198,17 +1192,15 @@ _JSON_SCALAR_START = re.compile(
 )
 
 
-def _is_plain_bracket_prefix(stripped: str) -> bool:
-    """True for ``[429] prose`` / ``["provider"] prose`` style plain notices.
+def _scan_delimiter_depth(text: str, depth: int = 0, *, stop_at_zero: bool = False):
+    """Advance delimiter ``depth`` outside quoted strings.
 
-    A bracket segment that closes on the same line and is followed by
-    non-JSON prose cannot be a structured JSON record, so the line is a
-    plain diagnostic rather than the start of a JSON array. A closed
-    segment followed only by a JSON delimiter (or nothing) stays JSON.
+    Returns ``(depth, zero_index)`` where ``zero_index`` is the position at
+    which depth first returned to zero when ``stop_at_zero`` is set, else
+    ``None``. Shared by plain-bracket detection and JSON record framing.
     """
-    depth = 0
     in_string = escaped = False
-    for idx, ch in enumerate(stripped):
+    for idx, ch in enumerate(text):
         if in_string:
             if escaped:
                 escaped = False
@@ -1222,10 +1214,26 @@ def _is_plain_bracket_prefix(stripped: str) -> bool:
             depth += 1
         elif ch in "}]":
             depth -= 1
-            if depth == 0:
-                rest = stripped[idx + 1:].strip()
-                return bool(rest) and rest[0] not in ",}]:"
-    return False
+            if stop_at_zero and depth == 0:
+                return depth, idx
+    return depth, None
+
+
+def _is_plain_bracket_prefix(stripped: str) -> bool:
+    """True for ``[429] prose`` / ``["provider"] prose`` style plain notices.
+
+    A bracket segment that closes on the same line and is followed by
+    non-JSON prose cannot be a structured JSON record, so the line is a
+    plain diagnostic rather than the start of a JSON array. A closed
+    segment followed only by a JSON delimiter (or nothing) stays JSON.
+    ``:`` is not a JSON continuation after ``]``/``}`` (only a string key
+    precedes ``:``), so ``[429]: ...`` is plain prose.
+    """
+    _, zero_idx = _scan_delimiter_depth(stripped, stop_at_zero=True)
+    if zero_idx is None:
+        return False
+    rest = stripped[zero_idx + 1:].strip()
+    return bool(rest) and rest[0] not in ",}]"
 
 
 def plain_diagnostics(text: str, parent_session_id=None, *, clipped=False) -> str:
@@ -1261,21 +1269,7 @@ def plain_diagnostics(text: str, parent_session_id=None, *, clipped=False) -> st
         record.append(line)
         # JSON strings cannot cross a physical newline. Balance only the
         # delimiters outside quoted strings on each line.
-        in_string = escaped = False
-        for ch in line:
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_string = False
-            elif ch == '"':
-                in_string = True
-            elif ch in "{[":
-                depth += 1
-            elif ch in "}]":
-                depth -= 1
+        depth, _ = _scan_delimiter_depth(line, depth)
         if depth > 0:
             continue
         if clipped and depth < 0:

@@ -134,6 +134,10 @@ class PlainBracketDiagnosticTests(unittest.TestCase):
             ("[502] Bad Gateway", "transient_error"),
             ("[12345] HTTP 429 rate limit exceeded", "quota_429"),
             ('["provider"] HTTP 429 rate limit exceeded', "quota_429"),
+            ("[429]: Too Many Requests", "quota_429"),
+            ("[503]: Service Unavailable", "transient_error"),
+            ("[502]: Bad Gateway", "transient_error"),
+            ('["provider"]: HTTP 429 rate limit exceeded', "quota_429"),
         ]
         for line, kind in cases:
             with self.subTest(line=line):
@@ -161,6 +165,104 @@ class PlainBracketDiagnosticTests(unittest.TestCase):
                                  parent_session_id="parent")
         self.assertIn("[429] Too Many Requests", kept)
         self.assertIn("429", kept)
+
+    def test_diagnostic_tail_missing_file_is_empty(self):
+        from omb_runner.opencode_stream import diagnostic_tail
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(diagnostic_tail(Path(td) / "does-not-exist"), "")
+
+
+class OverflowOpeningScanTests(unittest.TestCase):
+    def test_unattributed_pre_parent_promoted_on_overflow_like_worker(self):
+        from unittest.mock import patch
+        events = [
+            {"type": "retry", "message": "HTTP 429 pre-parent"},
+            START,
+            ev("error", message="parent boom"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "events"
+            p.write_text(stream(*events))
+            self.assertIn("429 pre-parent", worker_output(p)[2] or "")
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                progress = read_review_progress(p, final=True)
+            self.assertEqual(progress.session_id, "parent")
+            self.assertIn("429 pre-parent", progress.provider_error or "")
+
+    def test_overflow_opening_scan_is_bounded(self):
+        class CountingBytesIO(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.bytes_read = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+            def readline(self, size=-1):
+                chunk = super().readline(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+        filler = json.dumps({"type": "text", "sessionID": "child",
+                             "part": {"messageID": "m", "text": "x"}}) + "\n"
+        # step_start sits in the unobserved gap between the bounded opening
+        # continuation and the bounded tail window.
+        data = (filler * 10000 + json.dumps(START) + "\n" + filler * 10000
+                + json.dumps(ev("error", message="late boom")) + "\n").encode()
+        reducer = OpenCodeStreamReducer(
+            candidate_fn=lambda v: None, diagnostic_limit=65536, collect_chunks=False)
+        counted = CountingBytesIO(data)
+        began = time.monotonic()
+        progress = _overflow_progress(counted, len(data), reducer, final=True)
+        self.assertLess(time.monotonic() - began, 2.0)
+        self.assertIsNone(progress.session_id)
+        # Opening (256 KiB) + tail (256 KiB) bounds, never the whole file.
+        self.assertLess(counted.bytes_read, len(data) // 2)
+
+    def test_overflow_does_not_rescan_proven_parentless_prefix(self):
+        class CountingBytesIO(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.bytes_read = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+            def readline(self, size=-1):
+                chunk = super().readline(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+        pre = {"type": "retry", "message": "y" * 300000 + " pre429"}
+        pre_line = (json.dumps(pre) + "\n").encode()
+        data = (pre_line + (json.dumps(START) + "\n").encode()
+                + (json.dumps(ev("error", message="tail boom")) + "\n").encode())
+        reducer = OpenCodeStreamReducer(
+            candidate_fn=lambda v: None, diagnostic_limit=65536, collect_chunks=False)
+        reducer.feed_event(pre)
+        counted = CountingBytesIO(data)
+        progress = _overflow_progress(
+            counted, len(data), reducer, final=True, processed_until=len(pre_line))
+        self.assertEqual(progress.session_id, "parent")
+        self.assertEqual((progress.provider_error or "").count("pre429"), 1)
+        self.assertLess(counted.bytes_read, len(pre_line))
+
+
+class SingleEnvelopeHeuristicTests(unittest.TestCase):
+    def test_pretty_single_envelope_with_empty_dict_in_array(self):
+        envelope = {"sessionID": "parent", "result": VERIFIER, "meta": [{}]}
+        text = json.dumps(envelope, indent=2)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "events"
+            p.write_text(text)
+            progress, sid, structured = read_verifier_output(
+                OpencodeAdapter(), req("verifier"), p, exit_code=0)
+            self.assertEqual(sid, "parent")
+            self.assertEqual(structured, VERIFIER)
 
 
 class DiagnosticCostTests(unittest.TestCase):

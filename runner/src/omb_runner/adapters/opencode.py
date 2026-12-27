@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import time
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
@@ -116,17 +117,17 @@ def _verifier_candidate(value):
     return extract_last_expected_result(value, "verifier")
 
 
-def _iter_bytes_lines(data: bytes, start_offset: int):
-    """Yield ``(line_start_offset, raw_line)`` using strict ``b"\\n"`` framing."""
+def _iter_bytes_lines(data: bytes):
+    """Yield raw lines using strict ``b"\\n"`` framing."""
     offset = 0
     total = len(data)
     while offset < total:
         nl = data.find(b"\n", offset)
         if nl < 0:
-            yield start_offset + offset, data[offset:]
+            yield data[offset:]
             break
         end = nl + 1
-        yield start_offset + offset, data[offset:end]
+        yield data[offset:end]
         offset = end
 
 
@@ -153,37 +154,44 @@ def _overflow_progress(
     window = 256 * 1024
     parent_known = reducer.parent is not None
     parent_end_offset = 0
+    opening_end_offset = 0
 
     if not parent_known:
-        # Re-scan from byte 0 line by line to establish the parent session
-        # and preserve pre-parent diagnostics in order without duplicating
-        # any records read before overflow. The scan continues past the
-        # 256 KiB opening window until the first parent step_start (or the
-        # snapshot end) so parent-attributed errors before it are not
-        # missed; each line read is bounded and oversized lines are
-        # consumed in bounded chunks and skipped. Only diagnostics whose
-        # session id is the established parent are promoted: unattributed
-        # and child errors buffered before step_start never become the
-        # parent's provider error on this overflow path.
-        opening_reducer = OpenCodeStreamReducer(
-            resume_session_id=None,
-            failed=reducer.failed,
-            candidate_fn=_verifier_candidate,
-            diagnostic_limit=TAIL_BYTES,
-            collect_chunks=False,
-            promote_unattributed_pre_parent=False,
-        )
-        stream.seek(0)
-        while stream.tell() < size:
-            raw = stream.readline(min(size - stream.tell(), EGM_EVENT_LIMIT + 1))
-            if not raw:
-                break
-            if len(raw) > EGM_EVENT_LIMIT:
-                while not raw.endswith(b"\n") and stream.tell() < size:
-                    raw = stream.readline(min(size - stream.tell(), 65536))
-                    if not raw:
-                        break
+        # Continue from ``processed_until`` with the same reducer instead of
+        # re-scanning from byte 0: records before that offset were already
+        # proven parentless and their pre-parent diagnostics already sit in
+        # ``reducer.pre_parent_errors``, so feeding them again would only
+        # duplicate work. The continuation is bounded by the same 256 KiB
+        # byte window as the tail, ``EGM_RECORD_LIMIT`` records, and a
+        # wall-clock deadline; oversized lines are consumed in bounded
+        # chunks and skipped without decoding. Pre-parent attribution is
+        # the reducer's single-owner rule (parent-matching or unattributed
+        # process-level diagnostics), shared with every other entry point.
+        stream.seek(min(max(processed_until, 0), size))
+        bytes_used = 0
+        records = 0
+        deadline = time.monotonic() + 5.0
+        while (stream.tell() < size and bytes_used < window
+               and records < EGM_RECORD_LIMIT and time.monotonic() < deadline):
+            parts: list[bytes] = []
+            line_len = 0
+            line_complete = False
+            while stream.tell() < size and bytes_used < window:
+                chunk = stream.readline(min(65536, window - bytes_used,
+                                            size - stream.tell()))
+                if not chunk:
+                    break
+                bytes_used += len(chunk)
+                if line_len <= EGM_EVENT_LIMIT:
+                    parts.append(chunk)
+                    line_len += len(chunk)
+                if chunk.endswith(b"\n") or stream.tell() >= size:
+                    line_complete = True
+                    break
+            records += 1
+            if not line_complete or line_len > EGM_EVENT_LIMIT:
                 continue
+            raw = b"".join(parts)
             if not raw.strip():
                 continue
             try:
@@ -192,21 +200,31 @@ def _overflow_progress(
                 continue
             if event is None:
                 continue
-            opening_reducer.feed_event(event)
-            if opening_reducer.parent is not None:
+            reducer.feed_event(event)
+            if reducer.parent is not None:
                 parent_end_offset = stream.tell()
                 break
-        reducer = opening_reducer
-        if reducer.parent is None:
+        opening_end_offset = stream.tell()
+        if reducer.parent is None and opening_end_offset >= size:
+            # The bounded opening continuation already reached the snapshot
+            # end; a tail re-scan would only duplicate buffered diagnostics.
             result = OpenCodeReviewProgress(
                 session_id=None,
                 provider_error=reducer.finalize_provider_error(),
             )
             result._may_be_single_envelope = may_be_single_envelope
             return _sanitize_progress(result)
+        # Otherwise the bounded tail scan below may still establish the
+        # parent (its step_start can lie inside the final window even when
+        # it lies beyond the bounded opening continuation).
 
     tail_start = max(0, size - window)
-    scan_start = max(tail_start, processed_until) if parent_known else max(tail_start, parent_end_offset)
+    if parent_known:
+        scan_start = max(tail_start, processed_until)
+    elif reducer.parent is not None:
+        scan_start = max(tail_start, parent_end_offset)
+    else:
+        scan_start = max(tail_start, opening_end_offset)
     if parent_known and scan_start > processed_until:
         # Skipping an unread gap invalidates any pre-gap active response so
         # a later finish cannot certify text across unobserved events.
@@ -215,11 +233,15 @@ def _overflow_progress(
     if 0 < scan_start < size:
         stream.seek(scan_start - 1)
         if stream.read(1) != b"\n":
-            # Bound alignment to the snapshot: never read into a growing log.
-            stream.readline(max(0, size - stream.tell()))
+            # Discard the partial line in bounded chunks: never buffer a
+            # size-proportional line or read into a growing log.
+            while stream.tell() < size:
+                chunk = stream.readline(min(65536, size - stream.tell()))
+                if not chunk or chunk.endswith(b"\n"):
+                    break
             scan_start = stream.tell()
     data = stream.read(max(0, size - scan_start))
-    for line_start, raw in _iter_bytes_lines(data, scan_start):
+    for raw in _iter_bytes_lines(data):
         if not raw.strip():
             continue
         try:
@@ -230,10 +252,7 @@ def _overflow_progress(
         if event is None:
             reducer.feed_non_json_line()
             continue
-        reducer.feed_event(
-            event,
-            record_diagnostic=(not parent_known) or (line_start >= processed_until),
-        )
+        reducer.feed_event(event)
 
     result = OpenCodeReviewProgress(
         session_id=reducer.parent,
@@ -281,9 +300,11 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 return _overflow()
             line_start = stream.tell()
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            is_first_non_blank_line = False
             if line.strip():
                 if not saw_non_blank_line:
                     saw_non_blank_line = True
+                    is_first_non_blank_line = True
                     if not line.lstrip().startswith(b"{"):
                         may_be_single_envelope = False
                 elif saw_complete_json_line:
@@ -319,7 +340,12 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                         progress.report_is_current = False
                         progress.waiting_jobs.clear()
                 continue
-            saw_complete_json_line = True
+            if is_first_non_blank_line:
+                # Only a complete JSON object on the very first non-blank
+                # line proves JSONL framing; inner lines of a pretty-printed
+                # single envelope (e.g. ``{}`` inside an array) must not
+                # flip the single-envelope heuristic.
+                saw_complete_json_line = True
             outcome = reducer.feed_event(event)
             progress.session_id = reducer.parent
             if outcome.ignored:

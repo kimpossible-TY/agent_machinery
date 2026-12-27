@@ -122,6 +122,9 @@ class CliRunnerTests(IsolatedRunnerTestCase):
         self.assertEqual(progress.session_id, "parent")
         self.assertIn("PARENTERR", progress.provider_error or "")
         self.assertNotIn("CHILDERR", progress.provider_error or "")
+        # The 9000 unattributed pads evict UNATTRMARK from the bounded
+        # early-diagnostic buffer (diagnostic cap), independent of the
+        # unified promotion rule covered in test_opencode_stream.
         self.assertNotIn("UNATTRMARK", progress.provider_error or "")
 
     def test_can_keep_egm_failure_returns_bool_for_empty_sets(self):
