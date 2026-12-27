@@ -1,9 +1,10 @@
 """Shadow-only SQLite ledger for externally verified review obligations.
 
 The caller parses reports, assigns cause IDs, reads closure evidence and
-verifies provenance. This module persists normalized digests on a
-caller-owned connection, rejects unverified/foreign evidence, and derives
-scope state by sequential projection. It grants no approval/merge authority.
+verifies provenance (receipt reading belongs to the caller, not here).
+This module persists normalized digests on a caller-owned connection,
+rejects unverified or cross-round/run/source evidence, and derives scope
+state by sequential projection. It grants no approval/merge authority.
 """
 from __future__ import annotations
 
@@ -115,15 +116,24 @@ class ObligationStatus(StrEnum):
 
 @dataclass(frozen=True)
 class Observation:
-    cause_id: str; attempt_id: int
-    ref: str; observation_digest: str
-    severity: Severity | str; provenance_verified: bool
+    cause_id: str
+    attempt_id: int
+    ref: str
+    observation_digest: str
+    severity: Severity | str
+    provenance_verified: bool
     related_prior_obligation_id: str | None = None
 
 
 @dataclass(frozen=True)
 class Closure:
-    """Closure evidence pre-bound by the caller to one round context."""
+    """Closure evidence pre-bound by the caller to one round context.
+
+    The caller binds ``head_sha``, ``source_id``, ``run_id`` and
+    ``round_id`` (plus base/candidate/policy/spec) to the current round.
+    ``attempt_id`` is this evidence's own attempt; it may legitimately
+    differ from the observing attempt and is not forced to match it.
+    """
 
     cause_id: str
     obligation_id: str
@@ -134,6 +144,10 @@ class Closure:
     candidate_sha: str
     policy_id: str
     spec_id: str
+    head_sha: str
+    source_id: str
+    run_id: str
+    round_id: str
     attempt_id: int
     ref: str
     evidence_digest: str
@@ -285,18 +299,34 @@ def closure_rejection(*, complete: bool, rereported: bool, prior_status: str | N
                       spec_id: str) -> str | None:
     """Pure closure-acceptance condition (mirrorable in Lean).
 
-    Returns None when evidence may credit a closure, else the reason.
-    Precedence: same-round re-report > incomplete > already closed
-    > changed base/policy/spec > same candidate as last opened.
+    Returns None only when every input is well-formed, a real prior
+    obligation is ``open``/``uncertain``, the opened context matches,
+    and the candidate differs. Any missing/abnormal status, missing
+    prior context, or incomplete current context is a rejection,
+    never None. Precedence: same-round re-report > invalid re-report
+    flag > incomplete > invalid/missing prior status > already
+    closed/non-blocking > incomplete context > changed
+    base/policy/spec > same candidate as last opened.
     """
-    if rereported:
+    if rereported is True:
         return "rereported_in_same_round"
+    if rereported is not False:
+        return "invalid_closure_input"
     if complete is not True:
         return "incomplete_round"
-    if prior_status == ObligationStatus.VERIFIED_CLOSED.value:
+    status = prior_status.value if isinstance(prior_status, ObligationStatus) else prior_status
+    if type(status) is not str or status not in (
+            ObligationStatus.OPEN.value, ObligationStatus.UNCERTAIN.value,
+            ObligationStatus.VERIFIED_CLOSED.value, ObligationStatus.NON_BLOCKING.value):
+        return "invalid_prior_status"
+    if status == ObligationStatus.VERIFIED_CLOSED.value:
         return "already_closed"
-    if prior_status == ObligationStatus.NON_BLOCKING.value:
+    if status == ObligationStatus.NON_BLOCKING.value:
         return "non_blocking_prior"
+    context = (prior_base_sha, prior_policy_id, prior_spec_id,
+               base_sha, policy_id, spec_id, prior_candidate_sha, candidate_sha)
+    if any(type(v) is not str or not v or v != v.strip() for v in context):
+        return "invalid_closure_input"
     if (prior_base_sha, prior_policy_id, prior_spec_id) != (base_sha, policy_id, spec_id):
         return "context_changed"
     if prior_candidate_sha == candidate_sha:
@@ -431,10 +461,15 @@ def _normalize(rnd: Round) -> tuple[Round, str]:
                  and _text(item.base_sha, "sha", "closure.base_sha") == f["base_sha"]
                  and _text(item.candidate_sha, "sha", "closure.candidate_sha") == f["candidate_sha"]
                  and _text(item.policy_id, "ident", "closure.policy_id") == f["policy_id"]
-                 and _text(item.spec_id, "ident", "closure.spec_id") == f["spec_id"])
+                 and _text(item.spec_id, "ident", "closure.spec_id") == f["spec_id"]
+                 and _text(item.head_sha, "sha", "closure.head_sha") == f["head_sha"]
+                 and _text(item.source_id, "ident", "closure.source_id") == f["source_id"]
+                 and _text(item.run_id, "ident", "closure.run_id") == f["run_id"]
+                 and _text(item.round_id, "ident", "closure.round_id") == f["round_id"])
         if not bound:
             raise ForeignEvidenceError(
-                "closure does not match round repo/PR/scope/base/candidate/policy/spec")
+                "closure does not match round repo/PR/scope/base/head/candidate/policy/spec"
+                " or trusted source/run/round binding")
         if obl_id != make_obligation_id(f["repo"], pr, cause):
             raise ForeignEvidenceError("closure obligation_id does not match (repo, PR, cause_id)")
         cleaned = replace(item, cause_id=cause, obligation_id=obl_id,
@@ -629,7 +664,8 @@ def _load(cur, repo: str, pr: int, scope: str) -> tuple[tuple[Round, ...], dict[
         q = by_id[r["round_id"]]
         clo.setdefault(r["round_id"], []).append(Closure(
             r["cause_id"], r["obligation_id"], q["repo"], q["pr"], q["scope"], q["base_sha"],
-            q["candidate_sha"], q["policy_id"], q["spec_id"], r["attempt_id"], r["ref"],
+            q["candidate_sha"], q["policy_id"], q["spec_id"], q["head_sha"], q["source_id"],
+            q["run_id"], q["round_id"], r["attempt_id"], r["ref"],
             r["evidence_digest"], True, r["related_prior_obligation_id"]))
     rounds = tuple(Round(
         r["round_id"], r["round_seq"], r["run_id"], r["source_id"], r["repo"], r["pr"],

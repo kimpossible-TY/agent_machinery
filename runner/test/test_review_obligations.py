@@ -47,10 +47,12 @@ def obs(cause=CA, *, attempt=10, ref="synth.1", tag="finding-1",
 
 
 def clo(cause=CA, *, repo=REPO, pr=PR, scope=SCOPE, base=B1, cand=C2, policy=PA1,
-        spec=SA1, attempt=20, ref="synth.fix.1", tag="evidence-1", obl=None,
+        spec=SA1, head=H1, source=SOURCE, run="run-1", round_id="r1",
+        attempt=20, ref="synth.fix.1", tag="evidence-1", obl=None,
         verified=True, related=None):
     return Closure(cause, obl or make_obligation_id(repo, pr, cause), repo, pr, scope,
-                   base, cand, policy, spec, attempt, ref, _d(tag), verified, related)
+                   base, cand, policy, spec, head, source, run, round_id,
+                   attempt, ref, _d(tag), verified, related)
 
 
 def rnd(rid="r1", seq=1, *, run="run-1", source=SOURCE, repo=REPO, pr=PR, scope=SCOPE,
@@ -102,6 +104,48 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(want=want):
                 self.assertEqual(closure_rejection(**{**base, **over}), want)
 
+    def test_pure_closure_rejects_invalid_prior_and_incomplete_context(self):
+        base = dict(prior_status="open", prior_base_sha=B1, prior_candidate_sha=C1,
+                    prior_policy_id=PA1, prior_spec_id=SA1, base_sha=B1,
+                    candidate_sha=C2, policy_id=PA1, spec_id=SA1)
+        invalid = [
+            dict(prior_status=None),
+            dict(prior_status="bogus"),
+            dict(prior_status="OPEN"),
+            dict(prior_status=""),
+            dict(prior_status=123),
+            dict(prior_status=None, prior_base_sha=None),
+            dict(prior_base_sha=None),
+            dict(prior_candidate_sha=None),
+            dict(prior_policy_id=""),
+            dict(prior_spec_id=" spec-v1"),
+            dict(base_sha=None),
+            dict(candidate_sha=""),
+            dict(policy_id=None),
+            dict(spec_id=42),
+        ]
+        for over in invalid:
+            with self.subTest(over=over):
+                self.assertIsNotNone(closure_rejection(
+                    complete=True, rereported=False, **{**base, **over}))
+        self.assertEqual(
+            closure_rejection(complete=True, rereported=False,
+                              **{**base, "prior_status": None}),
+            "invalid_prior_status")
+        self.assertEqual(
+            closure_rejection(complete=True, rereported=False,
+                              **{**base, "prior_base_sha": None}),
+            "invalid_closure_input")
+        self.assertEqual(
+            closure_rejection(complete=True, rereported="yes", **base),
+            "invalid_closure_input")
+        self.assertEqual(
+            closure_rejection(complete=1, rereported=False, **base),
+            "incomplete_round")
+        self.assertIsNone(
+            closure_rejection(complete=True, rereported=False,
+                              **{**base, "prior_status": ro.ObligationStatus.UNCERTAIN}))
+
     def test_identity_no_similarity_merge_multiple_observations(self):
         oa, ob = make_obligation_id(REPO, PR, CA), make_obligation_id(REPO, PR, CB)
         self.assertNotEqual(oa, make_obligation_id("acme/other", PR, CA))
@@ -131,7 +175,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(snap2.uncertain_ids, {oa, ob})
         self.assertIn("unexplained_disappearance", snap2.tracking_gaps)
         snap3 = record_round(self.conn, rnd("r3", 3, head=H3, cand=C3, verdict=RoundVerdict.PASS, prev="r2",
-                                            closures=(clo(CA, cand=C3, attempt=30),)))
+                                            closures=(clo(CA, cand=C3, head=H3, round_id="r3", attempt=30),)))
         self.assertEqual(snap3.verified_closed_ids, {oa}); self.assertEqual(snap3.uncertain_ids, {ob})
         snap4 = record_round(self.conn, rnd("r4", 4, head=H4, cand=C4, prev="r3",
                                             observations=(obs(CB, attempt=40, tag="b4"),)))
@@ -145,14 +189,15 @@ class LedgerTests(unittest.TestCase):
         oa = make_obligation_id(REPO, PR, CA)
         record_round(self.conn, rnd(observations=(obs(CA),)))
         snap2 = record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, prev="r1",
-            observations=(obs(CA, attempt=20, tag="a2"),), closures=(clo(CA, attempt=20),)))
+            observations=(obs(CA, attempt=20, tag="a2"),),
+            closures=(clo(CA, head=H2, round_id="r2", attempt=20),)))
         self.assertEqual(snap2.confirmed_open_ids, {oa}); self.assertEqual(snap2.verified_closed_ids, frozenset())
         self.assertIn("rereported_overrides_closure", snap2.tracking_gaps)
         closed = tuple(c for c in self.state().closures if c.round_id == "r2")
         self.assertEqual([(c.credited, c.rejection_reason) for c in closed],
                          [(False, "rereported_in_same_round")])
         record_round(self.conn, rnd("r3", 3, head=H3, cand=C3, verdict=RoundVerdict.PASS, prev="r2",
-                                    closures=(clo(CA, cand=C3, attempt=30),)))
+                                    closures=(clo(CA, cand=C3, head=H3, round_id="r3", attempt=30),)))
         r4 = rnd("r4", 4, head=H4, cand=C4, prev="r3", observations=(obs(CA, attempt=40, tag="a4"),))
         snap4 = record_round(self.conn, r4)
         self.assertEqual(snap4.reopened_ids, {oa}); self.assertEqual(self.causes_of(snap4.reopened_ids), {CA})
@@ -160,7 +205,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.state().reopened[0].reopen_count, 1)
         c5, c6 = _h("cand-5"), _h("cand-6")
         record_round(self.conn, rnd("r5", 5, head=_h("head-5"), cand=c5, verdict=RoundVerdict.PASS, prev="r4",
-                                    closures=(clo(CA, cand=c5, attempt=50, ref="synth.fix.2"),)))
+                                    closures=(clo(CA, cand=c5, head=_h("head-5"), round_id="r5", attempt=50, ref="synth.fix.2"),)))
         snap6 = record_round(self.conn, rnd("r6", 6, head=_h("head-6"), cand=c6, prev="r5",
                                             observations=(obs(CA, attempt=60, tag="a6"),)))
         self.assertEqual(snap6.reopened_ids, {oa})
@@ -170,13 +215,13 @@ class LedgerTests(unittest.TestCase):
     def test_incomplete_and_same_candidate_do_not_close(self):
         record_round(self.conn, rnd(observations=(obs(CA),)))
         snap2 = record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, verdict=RoundVerdict.INCOMPLETE,
-            complete=False, prev="r1", reasons=("unverified_snapshot",), closures=(clo(CA),)))
+            complete=False, prev="r1", reasons=("unverified_snapshot",), closures=(clo(CA, head=H2, round_id="r2"),)))
         self.assertEqual(snap2.verified_closed_ids, frozenset()); self.assertEqual(snap2.uncertain_ids,
                          {make_obligation_id(REPO, PR, CA)})
         self.assertTrue({"incomplete_round", "closure_blocked_by_incomplete_round",
                          "incomplete_reason:unverified_snapshot"} <= set(snap2.tracking_gaps))
         snap3 = record_round(self.conn, rnd("r3", 3, head=H1, cand=C1, verdict=RoundVerdict.PASS, prev="r2",
-                                            closures=(clo(CA, cand=C1, attempt=30),)))
+                                            closures=(clo(CA, cand=C1, head=H1, round_id="r3", attempt=30),)))
         self.assertEqual(snap3.verified_closed_ids, frozenset())
         self.assertIn("same_candidate_closure", snap3.tracking_gaps)
         views = self.state().rounds
@@ -189,18 +234,18 @@ class LedgerTests(unittest.TestCase):
     def test_context_change_gates_closure_until_reobserved(self):
         record_round(self.conn, rnd(observations=(obs(CA),)))
         snap2 = record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, policy=PA2,
-            verdict=RoundVerdict.PASS, prev="r1", closures=(clo(CA, policy=PA2),)))
+            verdict=RoundVerdict.PASS, prev="r1", closures=(clo(CA, policy=PA2, head=H2, round_id="r2"),)))
         self.assertEqual(snap2.verified_closed_ids, frozenset())
         self.assertTrue({"policy_changed", "closure_blocked_by_context_change"} <= set(snap2.tracking_gaps))
         snap3 = record_round(self.conn, rnd("r3", 3, head=H3, cand=C3, base=B2, policy=PA2, spec=SA2,
             verdict=RoundVerdict.PASS, prev="r2",
-            closures=(clo(CA, base=B2, cand=C3, policy=PA2, spec=SA2, attempt=30),)))
+            closures=(clo(CA, base=B2, cand=C3, policy=PA2, spec=SA2, head=H3, round_id="r3", attempt=30),)))
         self.assertTrue({"spec_changed", "base_changed", "closure_blocked_by_context_change"} <= set(snap3.tracking_gaps))
         record_round(self.conn, rnd("r4", 4, base=B2, head=H3, cand=C3, policy=PA2, spec=SA2, prev="r3",
                                     observations=(obs(CA, attempt=40, tag="new-ctx"),)))
         snap5 = record_round(self.conn, rnd("r5", 5, base=B2, head=H4, cand=C4, policy=PA2, spec=SA2,
             verdict=RoundVerdict.PASS, prev="r4",
-            closures=(clo(CA, base=B2, cand=C4, policy=PA2, spec=SA2, attempt=50),)))
+            closures=(clo(CA, base=B2, cand=C4, policy=PA2, spec=SA2, head=H4, round_id="r5", attempt=50),)))
         self.assertEqual(snap5.verified_closed_ids, {make_obligation_id(REPO, PR, CA)})
         self.assertEqual(snap5.tracking_gaps, ())
 
@@ -210,7 +255,7 @@ class LedgerTests(unittest.TestCase):
         foreign = make_obligation_id(REPO, PR + 1, CB)
         for bad in (rnd("x1", 2, prev="r1", verified=False),
                     rnd("x2", 2, prev="r1", observations=(obs(CA, verified=False),)),
-                    rnd("x3", 2, head=H2, cand=C2, prev="r1", closures=(clo(CA, verified=False),))):
+                    rnd("x3", 2, head=H2, cand=C2, prev="r1", closures=(clo(CA, head=H2, round_id="x3", verified=False),))):
             with self.assertRaises(UnverifiedProvenanceError):
                 record_round(self.conn, bad)
         foreign_closures = [
@@ -218,14 +263,101 @@ class LedgerTests(unittest.TestCase):
             clo(CA, base=B2), clo(CA, cand=C3), clo(CA, policy=PA2), clo(CA, spec=SA2),
             clo(CA, obl=foreign), clo(CB), clo(CA, related=foreign)]
         for i, bad in enumerate(foreign_closures):
+            bound = replace(bad, head_sha=H2, round_id=f"f{i}")
             with self.subTest(case=i), self.assertRaises(ForeignEvidenceError):
-                record_round(self.conn, rnd(f"f{i}", 2, head=H2, cand=C2, prev="r1", closures=(bad,)))
+                record_round(self.conn, rnd(f"f{i}", 2, head=H2, cand=C2, prev="r1", closures=(bound,)))
         for bad in (rnd("fp", 2, prev="other-r1"),
                     rnd("fo", 2, prev="r1", observations=(obs(CA, related=foreign),))):
             with self.assertRaises(ForeignEvidenceError):
                 record_round(self.conn, bad)
         st = self.state()
         self.assertEqual(st.round_count, 1); self.assertEqual([o.cause_id for o in st.confirmed_open], [CA])
+
+    def test_closure_binding_each_field_and_missing_source(self):
+        record_round(self.conn, rnd(observations=(obs(CA, attempt=10),)))
+        good = clo(CA, head=H2, round_id="r2", attempt=99)
+        mismatches = [
+            replace(good, head_sha=H1),
+            replace(good, source_id="stream-beta-01"),
+            replace(good, run_id="run-2"),
+            replace(good, round_id="r1"),
+            replace(good, base_sha=B2),
+            replace(good, candidate_sha=C3),
+            replace(good, policy_id=PA2),
+            replace(good, spec_id=SA2),
+            replace(good, scope="other-scope"),
+            replace(good, repo="acme/foreign"),
+            replace(good, pr=PR + 1),
+        ]
+        for i, bad in enumerate(mismatches):
+            with self.subTest(case=i), self.assertRaises(ForeignEvidenceError):
+                record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, prev="r1",
+                                            verdict=RoundVerdict.PASS,
+                                            closures=(bad,)))
+            self.assertEqual(self.state().round_count, 1)
+            self.assertEqual(self.state().verified_closed, ())
+        for field in ("head_sha", "source_id", "run_id", "round_id"):
+            with self.subTest(missing=field), self.assertRaises(ValidationError):
+                record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, prev="r1",
+                                            verdict=RoundVerdict.PASS,
+                                            closures=(replace(good, **{field: ""}),)))
+        with self.assertRaises(ValidationError):
+            record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, prev="r1",
+                                        verdict=RoundVerdict.PASS,
+                                        closures=(replace(good, source_id=None),)))
+        snap = record_round(self.conn, rnd("r2", 2, head=H2, cand=C2, prev="r1",
+                                           verdict=RoundVerdict.PASS,
+                                           closures=(good,)))
+        self.assertEqual(snap.verified_closed_ids, {make_obligation_id(REPO, PR, CA)})
+
+    def test_closure_previous_run_and_unconfirmed_obligations_rejected(self):
+        record_round(self.conn, rnd(run="run-1", observations=(
+            obs(CA, attempt=10),
+            obs(CC, attempt=11, ref="synth.2", tag="nit", sev=Severity.NIT),
+        )))
+        previous_run = clo(CA, head=H2, round_id="r2", run="run-1", attempt=20)
+        with self.assertRaises(ForeignEvidenceError):
+            record_round(self.conn, rnd("r2", 2, run="run-2", head=H2, cand=C2,
+                                        verdict=RoundVerdict.PASS, prev="r1",
+                                        closures=(previous_run,)))
+        never_seen = clo(CB, head=H2, round_id="r2", run="run-2", attempt=20)
+        with self.assertRaises(ForeignEvidenceError):
+            record_round(self.conn, rnd("r2", 2, run="run-2", head=H2, cand=C2,
+                                        verdict=RoundVerdict.PASS, prev="r1",
+                                        closures=(never_seen,)))
+        non_blocking = clo(CC, head=H2, round_id="r2", run="run-2", attempt=20)
+        with self.assertRaises(ForeignEvidenceError):
+            record_round(self.conn, rnd("r2", 2, run="run-2", head=H2, cand=C2,
+                                        verdict=RoundVerdict.PASS, prev="r1",
+                                        closures=(non_blocking,)))
+        self.assertEqual(self.state().round_count, 1)
+        self.assertEqual(self.state().verified_closed, ())
+
+    def test_history_replay_consistency_and_atomic_conflict(self):
+        r1 = rnd(observations=(obs(CA, attempt=10),))
+        r2 = rnd("r2", 2, run="run-2", head=H2, cand=C2, verdict=RoundVerdict.PASS,
+                 prev="r1", closures=(clo(CA, head=H2, round_id="r2", run="run-2",
+                                          attempt=77),))
+        record_round(self.conn, r1)
+        snap2 = record_round(self.conn, r2)
+        self.assertEqual(snap2.verified_closed_ids, {make_obligation_id(REPO, PR, CA)})
+        before = self.state()
+        self.assertTrue(record_round(self.conn, r1).replayed)
+        self.assertTrue(record_round(self.conn, r2).replayed)
+        after = self.state()
+        self.assertEqual(after.round_count, before.round_count)
+        self.assertEqual(after.tracking_gaps, before.tracking_gaps)
+        self.assertEqual(
+            [(c.round_id, c.credited, c.rejection_reason) for c in after.closures],
+            [(c.round_id, c.credited, c.rejection_reason) for c in before.closures])
+        self.assertEqual([o.cause_id for o in after.verified_closed], [CA])
+        conflict = replace(r2, closures=(replace(r2.closures[0], evidence_digest=_d("other-evidence")),))
+        with self.assertRaises(RoundConflictError):
+            record_round(self.conn, conflict)
+        final = self.state()
+        self.assertEqual(final.round_count, before.round_count)
+        self.assertEqual([o.cause_id for o in final.verified_closed], [CA])
+        self.assertEqual(final.closures[0].evidence_digest, before.closures[0].evidence_digest)
 
     def test_atomic_rollback_trigger_and_caller_transaction(self):
         record_round(self.conn, rnd(observations=(obs(CA),)))
@@ -244,7 +376,7 @@ class LedgerTests(unittest.TestCase):
         self.conn.execute("CREATE TEMP TABLE caller_work (v TEXT)")
         self.conn.execute("BEGIN"); self.conn.execute("INSERT INTO caller_work VALUES ('keep')")
         with self.assertRaises(ForeignEvidenceError):
-            record_round(self.conn, rnd("r2-nested", 2, head=H2, cand=C2, prev="r1", closures=(clo(CB),)))
+            record_round(self.conn, rnd("r2-nested", 2, head=H2, cand=C2, prev="r1", closures=(clo(CB, head=H2, round_id="r2-nested"),)))
         self.conn.execute("COMMIT")
         self.assertEqual(self.conn.execute("SELECT v FROM caller_work").fetchall(), [("keep",)])
         self.assertEqual(self.state().round_count, 1)
