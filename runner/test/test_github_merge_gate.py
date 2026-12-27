@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "omb-github-merge-gate"
@@ -13,7 +14,7 @@ GATE = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.na
 LOADER.exec_module(GATE)
 
 
-class GitHubMergeGateTests(unittest.TestCase):
+class GitHubMergeGateTests(IsolatedRunnerTestCase):
     def setUp(self):
         self.candidate = GATE.Candidate("a" * 40, "b" * 40, "c" * 40)
         self.digest = "d" * 64

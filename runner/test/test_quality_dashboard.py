@@ -3,12 +3,13 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import dashboard
 
 
-class QualityDashboardTests(unittest.TestCase):
+class QualityDashboardTests(IsolatedRunnerTestCase):
     def test_read_only_optional_trend_and_malformed_report(self):
         with TemporaryDirectory() as d:
             path = Path(d) / "report"

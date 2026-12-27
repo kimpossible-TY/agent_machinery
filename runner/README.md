@@ -503,6 +503,42 @@ GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니
 전체 개발 테스트는 별도 환경에서 실행할 수 있습니다. Docker 데몬, 고정 Python
 이미지, 저장소 소유자의 `gh` 인증과 사용 가능한 모델 프로필이 실행에 필요합니다.
 
+##### Runner CI의 최종 후보 확인
+
+`runner/**`, `common-tools/**`, `.github/workflows/runner-test.yml`을 변경하는 일반 PR은
+GitHub 테스트 병합 커밋에서 `unittest (ubuntu-latest)`를 한 번 실행합니다. `main` push에는
+Runner CI 실행을 예약하지 않습니다.
+
+게시기는 양쪽에 같은 PR URL을 넣어 GitHub 테스트 병합 SHA에 먼저, PR 머리 SHA에
+다음으로 `omb-runner/merge` 상태를 게시합니다. GitHub는 `status` 이벤트에 기본 브랜치
+`main`의 워크플로를 사용합니다. 동일 저장소에서 `main`을 대상으로 한 소유자의 초안이
+아닌 PR을 대상으로 합니다. 정확한 PR 머리 SHA에 기록된 최신 `omb-runner/merge` 상태가
+`kimpossible-TY`의 성공이고, 상태 ID와 PR URL이 이벤트와 일치할 때 두 OS의 테스트를
+시작합니다. 열린 PR은 현재 테스트 병합 후보의 최신 상태도 성공인지, 최신 `main`과 PR
+머리 SHA가 후보의 양쪽 부모인지 확인합니다. 이벤트가 늦게 도착하면
+GitHub의 병합 기록에 남은 최종 PR 머리 SHA와 병합 시각을 확인합니다. 병합 시점까지
+게시된 성공이면 PR 브랜치가 삭제되거나 `merge_commit_sha`가 바뀐 뒤에도 실행합니다.
+두 테스트는 실행 이름 `runner-test final head <SHA>`에 표시된 전체 머리 SHA를
+체크아웃합니다.
+
+이 워크플로는 CI 실행을 자동화합니다. 병합에는 기존 ruleset이 적용됩니다.
+`omb-runner/merge` 성공은 게시기가 완료되었다는 뜻입니다. 병합 전에 두 OS의 결과가
+필요하면 `omb-runner deliver`를 `--auto-merge` 옵션 없이 실행합니다. 운영자는 PR의 현재
+머리 SHA로 Actions 실행을 찾아 같은 실행의 `unittest (ubuntu-latest)`와
+`unittest (macos-latest)`가 모두 성공할 때까지 기다린 뒤 직접 병합합니다. 대기 중 `main`이나
+PR 머리가 바뀌면 PR에 최신 `main`을 반영하고 게시기를 다시 실행합니다.
+
+워크플로를 도입하는 첫 PR은 병합 전의 `main`에 새 `status` 트리거가 없으므로, 일반 PR의
+Ubuntu 결과를 확인하고 Linux와 macOS에서 현재 PR 머리 SHA를 각각 체크아웃해 아래 명령을
+Python 3.11로 실행합니다. 두 환경이 통과하고 기존 병합 게이트가 성공한 뒤 첫 PR을
+병합합니다. 이후 후보부터 `main`의 새 워크플로가 상태 게시를 받아 두 OS를 실행합니다.
+
+```sh
+cd runner
+PYTHONPATH=src OMB_TASK_PLANNER_BIN="$PWD/test/fixtures/task-planner" \
+  python3 -B -m unittest discover -s test
+```
+
 ### 보호 명세 변경 승인 승계
 
 기본 `approve`는 해당 SHA에만 유효합니다. 이미 발급된 영수증, 승인 메모, 후보 저장소의 파일로는 승계할 수 없습니다. 후속 후보에도 허용할 명세 변경이라면 최초 `spec_change_requires_approval` 대기 중에 운영자가 다음과 같이 범위를 지정합니다.
@@ -538,13 +574,31 @@ omb-runner revoke-spec-successors --run-id ORIGINAL --reason "승계 허용 철�
 
 ## 자원 스로틀링 및 동시 실행 제어
 
+Runner는 호스트별 기본값을 `~/.config/omb-runner/host.env`에서 읽습니다.
+`OMB_HOST_ENV_FILE`로 경로를 지정할 수 있으며, 심볼릭 링크는 허용하지 않습니다.
+프로세스 환경 변수가 파일 값보다 우선합니다. `OMB_IGNORE_HOST_ENV=1`로 파일을 무시할 수 있습니다.
+`host.env`에서 허용하는 키는 아래 표의 튜닝 키 12개뿐입니다(`HOST_ENV_KEYS`).
+경로·바이너리 설정(`OMB_RUNNER_STATE_DIR`, `OMB_RUNNER_DB`, `OMB_PYTHON_BIN`, `OMB_CODEX_BIN`, `OMB_EGM_PLUGIN_ROOT` 등)은
+파일에서 읽지 않으며 반드시 프로세스 환경 변수로만 지정해야 합니다.
+CLI와 검증 명령은 각각 자신이 시작한 프로세스 그룹의 작업이 끝날 때까지 기다립니다.
+제한 시간을 넘기면 해당 그룹에 종료 신호를 보낸 뒤, 종료되지 않은 프로세스를 강제로 중단합니다.
+
 메모리가 제한된 환경(예: 16~24 GB 통합 메모리)에서 여러 `omb-runner` 프로세스와 내부 병렬 검수 CLI가 동시에 기동해 메모리 압박·스왑 폭주를 일으키는 것을 방지하기 위해, 기본값은 **단일 슬롯 직렬화(single-slot serialization)**로 동작합니다.
 
 | 환경변수 | 기본값 | 허용 범위 | 설명 |
 | --- | --- | --- | --- |
+| `OMB_RUNNER_CLI_TIMEOUT_SEC` | `900` | 양의 정수 | 작업자와 검수자 CLI 호출별 기본 제한 시간(초) |
+| `OMB_RUNNER_GATE_TIMEOUT_SEC` | `600` | 양의 정수 | 검증 명령별 기본 제한 시간(초) |
+| `OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB` | `3072` | 양의 정수 | Linux에서 사용 가능한 메모리가 이 값(MiB) 미만이면 메모리 압박 방지 기능이 CLI 실행을 보류합니다. |
 | `OMB_MAX_CONCURRENT_RUNS` | `1` | 양의 정수 (`>= 1`) | `<state_dir>/locks/run-slot-{idx}.lock` OS `flock` 슬롯 락(`O_NOFOLLOW`, `0o600`)으로 전역 동시 실행 런 수를 제한합니다. 기본값 `1`에서는 `run-slot-0.lock` 블로킹 `LOCK_EX`로 모든 활성 런을 순차 직렬화하며, `2` 이상에서는 슬롯별 non-blocking 획득 + 짧은 backoff 대기를 사용합니다. 이미 종료·일시정지 상태(`DONE`, `BLOCKED`, `FAILED`, `CANCELLED`, `PAUSED_*`)인 런은 슬롯 락을 기다리지 않고 즉시 요약을 반환합니다. |
 | `OMB_MAX_PARALLEL_VERIFIERS` | `1` | 양의 정수 (`>= 1`) | 단일 런 내부의 표준 읽기 전용 검수자, `code-review-deep` Finder(`finder1`/`finder2`), `egm-docs` Goldfish 렌즈의 `ThreadPoolExecutor` 동시 워커 상한입니다. 기본값 `1`에서는 순차 실행되며, 메모리 여유가 충분할 때 `2` 또는 `3` 등으로 병렬 실행을 opt-in 할 수 있습니다. |
 | `OMB_SUBPROCESS_NICE` | `10` | 정수 `0..20` | `cli_runner.run_cli()`가 스폰하는 CLI 서브프로세스를 `/usr/bin/nice -n <값>`으로 감싸 낮은 CPU 우선순위로 실행해 대화형 작업 응답성을 보호합니다(`cwd`/`stdin`/`env`/`start_new_session=True` 및 타임아웃 프로세스 그룹 종료 유지). `0`으로 설정하면 `nice` 래핑을 비활성화하고 명령을 직접 실행합니다. |
+| `OMB_RUNNER_GUI_TIMEOUT_SEC` | `900` | 양의 정수 | GUI 검증 호출별 기본 제한 시간(초) |
+| `OMB_SERIALIZED_QUOTA_GROUPS` | `aws-bedrock,opengateway` | 쉼표 구분 목록 | 쿼터 그룹별 직렬 실행 대상 목록 |
+| `OMB_MAX_TIMEOUT_FALLBACKS` | `2` | 정수 (`>= 0`) | CLI 타임아웃 시 대체 실행 허용 횟수 |
+| `OMB_PR_REVIEW_BUDGET_SEC` | `0` | 정수 (`>= 0`) | PR 리뷰 예산(초), `0`이면 무제한 |
+| `OMB_MAX_SUBPROCESS_RSS_MB` | `2560` | 정수 `0..1048576` | 서브프로세스 그룹 RSS 상한(MiB), `0`이면 무제한 |
+| `OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE` | `1` | boolean (`1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`) | 호스트 메모리 압박이 치명 수준이면 CLI 스폰을 보류할지 여부 |
 
 잘못된 형식이나 허용 범위를 벗어난 값은 시작 시 즉시 `ValueError`를 발생시킵니다.
 

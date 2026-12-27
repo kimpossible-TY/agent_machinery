@@ -4,13 +4,14 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest import mock
 
 from omb_runner import verifiers
 from omb_runner.config import RunnerConfig
 
 
-class VerifiersPackageTest(unittest.TestCase):
+class VerifiersPackageTest(IsolatedRunnerTestCase):
     def test_package_layout_and_submodules(self):
         self.assertTrue(hasattr(verifiers, "__path__"))
         pkg_dir = Path(verifiers.__file__).resolve().parent

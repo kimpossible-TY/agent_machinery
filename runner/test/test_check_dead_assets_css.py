@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check-dead-assets-css.py"
@@ -49,7 +50,7 @@ def _commit_symlink(repo, rel_path, target):
     return _git(repo, "rev-parse", "HEAD")
 
 
-class CheckDeadAssetsCssTest(unittest.TestCase):
+class CheckDeadAssetsCssTest(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

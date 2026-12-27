@@ -35,7 +35,7 @@ class Evidence:
 
 @dataclass(frozen=True)
 class Round:
-    """One complete or partial result in a single trusted PR scope, oldest first."""
+    """One report in a trusted PR scope. First reports establish candidate order."""
 
     base: str
     head: str
@@ -52,16 +52,12 @@ class Progress(StrEnum):
     RECURRENT = "recurrent"
 
 
-def progress(rounds: tuple[Round, ...]) -> Progress:
-    """Only credit verified closures. A retry of the same head is not a new repair."""
-    if not rounds:
-        return Progress.UNKNOWN
-    seen = set()
-    repairs = set()
-    closed = set()
-    reopened = set()
-    previous = None
-    flat = 0
+def _candidate_rounds(rounds: tuple[Round, ...]) -> tuple[Round, ...]:
+    """Resolve report deliveries into candidate order, or return no valid history."""
+    candidates: dict[tuple[str, str], Round] = {}
+    accepted: set[Round] = set()
+    pending: dict[tuple[str, str], frozenset[str]] = {}
+    previous_open: frozenset[str] = frozenset()
     for row in rounds:
         key = (row.base, row.head)
         if (
@@ -70,35 +66,81 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
             or not isinstance(row.verified_closed, frozenset)
             or row.open_ids & row.verified_closed
             or not all(_identity(i) for i in (*key, *row.open_ids, *row.verified_closed))
+            or (row.repair_id is not None and not _identity(row.repair_id))
         ):
-            return Progress.UNKNOWN
-        if key in seen:
-            if row != previous:
-                return Progress.UNKNOWN
+            return ()
+        if row in accepted:
             continue
-        seen.add(key)
-        if row.repair_id is not None:
-            if not _identity(row.repair_id) or row.repair_id in repairs:
-                return Progress.UNKNOWN
-            repairs.add(row.repair_id)
+        candidate = candidates.get(key)
+        if candidate is None:
+            missing = previous_open - row.open_ids - row.verified_closed
+            previous_open = row.open_ids
+        else:
+            if (
+                key not in pending
+                or row.repair_id != candidate.repair_id
+                or row.open_ids != candidate.open_ids
+                or not candidate.verified_closed < row.verified_closed
+            ):
+                return ()
+            missing = pending[key] - row.verified_closed
+
+        if missing:
+            pending[key] = missing
+        else:
+            pending.pop(key, None)
+        # Updating the report keeps the candidate at its first position, so
+        # late evidence is available before counting subsequent reopenings.
+        candidates[key] = row
+        accepted.add(row)
+
+    return () if pending else tuple(candidates.values())
+
+
+def progress(rounds: tuple[Round, ...]) -> Progress:
+    """Only credit verified closures. A retry of the same head is not a new repair."""
+    candidates = _candidate_rounds(rounds)
+    if not candidates:
+        return Progress.UNKNOWN
+    repair_heads = {}
+    closed = set()
+    reopened = set()
+    previous = None
+    flat = 0
+    recurrent = False
+    for row in candidates:
+        repair_id = row.repair_id
+        if repair_id is not None:
+            if repair_id in repair_heads:
+                # Refreshing the base can re-observe the repair on the unchanged head.
+                if previous is None or row.base == previous.base or row.head != previous.head:
+                    return Progress.UNKNOWN
+                if repair_heads[repair_id] != row.head:
+                    return Progress.UNKNOWN
+            repair_heads[repair_id] = row.head
         if previous is not None:
-            if previous.open_ids - row.open_ids - row.verified_closed:
-                return Progress.UNKNOWN
-            if row.repair_id is None or row.base != previous.base or row.head == previous.head:
+            if row.base != previous.base:
                 flat = 0
-            elif previous.open_ids and len(row.open_ids) >= len(previous.open_ids):
-                flat += 1
-            else:
+            elif repair_id is not None and row.head != previous.head:
+                if (previous.open_ids or row.open_ids) and len(row.open_ids) >= len(previous.open_ids):
+                    flat += 1
+                else:
+                    flat = 0
+            elif not row.open_ids or len(row.open_ids) < len(previous.open_ids):
                 flat = 0
-            closed.update(previous.open_ids & row.verified_closed)
         recurrence = closed & row.open_ids
         if recurrence & reopened:
-            return Progress.RECURRENT
+            recurrent = True
         reopened.update(recurrence)
         closed.difference_update(recurrence)
-        if flat >= 2:
-            return Progress.STALLED
+        closed.update(row.verified_closed)
+        if not row.open_ids:
+            recurrent = False
         previous = row
+    if recurrent:
+        return Progress.RECURRENT
+    if flat >= 2:
+        return Progress.STALLED
     return Progress.ACTIVE
 
 
