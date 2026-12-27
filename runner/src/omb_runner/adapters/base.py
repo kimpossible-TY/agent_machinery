@@ -173,10 +173,10 @@ def parse_terminal_json_output(
         session_id = extract_session_id_from_obj(whole)
         kind = whole.get("type") if isinstance(whole.get("type"), str) else None
         if whole.get("type") is not None and kind is None:
-            return session_id, None
+            return sanitize_utf8_value(session_id), None
         if is_error_envelope(whole) or kind in _TERMINAL_JSON_RESET_TYPES:
-            return session_id, None
-        return session_id, extract_expected_from_envelope(whole, result_keys, result_kind)
+            return sanitize_utf8_value(session_id), None
+        return sanitize_utf8_value(session_id), extract_expected_from_envelope(whole, result_keys, result_kind)
 
     for raw_line in stdout_tail.splitlines():
         line = raw_line.strip()
@@ -204,4 +204,4 @@ def parse_terminal_json_output(
             structured = None
             continue
         structured = extract_expected_from_envelope(obj, result_keys, result_kind)
-    return session_id, structured
+    return sanitize_utf8_value(session_id), structured

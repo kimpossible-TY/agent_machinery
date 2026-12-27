@@ -10,6 +10,8 @@ from ..opencode_stream import (
     EarlyDiagnosticBuffer,
     as_object,
     decode_event_line,
+    envelope_candidate_present,
+    envelope_error_present,
     event_kind,
     extract_single_json_object,
     finishes_response,
@@ -80,8 +82,17 @@ EGM_RECORD_LIMIT = 100_000
 def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
                        provider_retry_only=True, active_response_id=None,
                        active_response_part_id=None, processed_until=0,
-                       final=False, failed=False):
-    """Recover only provider diagnostics from bounded complete JSONL records."""
+                       final=False, failed=False, superseded_keys=(),
+                       candidate_matches=None):
+    """Recover only provider diagnostics from bounded complete JSONL records.
+
+    ``superseded_keys`` are the main scan's already-replaced response
+    keys: handing off to the overflow tail scan must not forget them,
+    or a trailing fragment of a superseded part could re-establish an
+    earlier response and erase a real provider failure.
+    ``candidate_matches(value)`` schema-validates structured payloads
+    for retry clearing, as in ``worker_output``.
+    """
     parent = normalize_session_id(session_id)
     result = OpenCodeReviewProgress(
         session_id=parent,
@@ -94,7 +105,9 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
     response_id = active_response_id
     response_part_id = active_response_part_id
     active_key = (response_id, response_part_id) if response_id is not None else None
-    seen_keys: set = {active_key} if active_key is not None else set()
+    seen_keys: set = set(superseded_keys)
+    if active_key is not None:
+        seen_keys.add(active_key)
 
     def _reset_response():
         nonlocal response_id, response_part_id, active_key
@@ -174,7 +187,9 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
     if scan_start > 0 and scan_start < size:
         stream.seek(scan_start - 1)
         if stream.read(1) != b"\n":
-            stream.readline()
+            # Bound the boundary alignment to the snapshot: never read
+            # past ``size`` into a concurrently growing log.
+            stream.readline(max(0, size - stream.tell()))
             scan_start = stream.tell()
     data = stream.read(max(0, size - scan_start))
     offset = scan_start
@@ -220,9 +235,12 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
             # with empty/absent part text, and superseded fragments
             # (seen_keys) never re-establish an earlier response.
             presence = structured_presence(event, part_raw)
-            if presence == "error":
+            validated = candidate_matches is not None and envelope_candidate_present(
+                event, part_raw, candidate_matches)
+            generic = envelope_candidate_present(event, part_raw)
+            if presence == "error" or envelope_error_present(event, part_raw):
                 _reset_response()
-            elif presence == "contentful" or isinstance(part.get("text"), str):
+            elif presence == "contentful" or validated or generic or isinstance(part.get("text"), str):
                 mid, pid = response_key(event, part)
                 key = (mid, pid)
                 if active_key is not None and key != active_key and key in seen_keys:
@@ -233,7 +251,13 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
                         seen_keys.add(key)
                         response_id = None
                         response_part_id = pid
-                    if presence == "contentful" or has_response_text(part.get("text")):
+                    # Only actual response content may let a later
+                    # finish erase a retry-only failure: validated
+                    # payloads, text bodies, or (validator-less mode)
+                    # the legacy structured channel. Generic metadata
+                    # objects do not count.
+                    if validated or has_response_text(part.get("text")) or (
+                            candidate_matches is None and presence == "contentful"):
                         response_id = mid
             else:
                 _reset_response()
@@ -288,6 +312,8 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 processed_until=stream.tell() if processed_until is None else processed_until,
                 final=final,
                 failed=failed,
+                superseded_keys=set(seen_keys),
+                candidate_matches=lambda val: extract_last_expected_result(val, "verifier") is not None,
             )
 
         if remaining > EGM_LOG_LIMIT:
@@ -300,14 +326,26 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
             line_start = stream.tell()
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
             if len(line) > EGM_EVENT_LIMIT:
-                if not is_child_line(line, progress.session_id):
-                    invalid_stream = True
-                    chunks.clear()
-                    message_id = None
-                    part_id = None
-                    seen_keys.clear()
-                    structured_report = None
-                    text_since_failure = False
+                if is_child_line(line, progress.session_id):
+                    # A child's oversized record must not discard an
+                    # already-completed parent report: skip the rest
+                    # of this record (bounded by the snapshot) and
+                    # keep scanning the parent stream.
+                    consumed = len(line)
+                    while not line.endswith(b"\n") and consumed < remaining:
+                        line = stream.readline(min(remaining - consumed, EGM_EVENT_LIMIT + 1))
+                        if not line:
+                            break
+                        consumed += len(line)
+                    remaining -= consumed
+                    continue
+                invalid_stream = True
+                chunks.clear()
+                message_id = None
+                part_id = None
+                seen_keys.clear()
+                structured_report = None
+                text_since_failure = False
                 return _overflow(line_start)
             if not final and not line.endswith(b"\n"):
                 break

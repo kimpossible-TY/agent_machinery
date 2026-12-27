@@ -12,6 +12,7 @@ __all__ = [
     "decode_event_line", "as_object", "event_kind", "has_response_text",
     "response_message_id", "message_id_string", "is_malformed_message_key",
     "part_id_of", "response_key", "find_structured_payload", "structured_presence",
+    "envelope_error_present", "envelope_candidate_present",
     "finishes_response", "is_diagnostic_event",
     "classify_single_envelope", "parse_single_envelope",
     "extract_single_json_object", "parse_envelope_output", "worker_output",
@@ -89,16 +90,18 @@ def response_message_id(event, part):
     Categories never collapse into one another:
     - a non-empty string (including literal ``"_default"``) keys as
       ``("str", value)`` and matches only the identical string;
-    - absent / ``None`` / empty-string messageIDs (after the legacy
-      part->event fallback for empty/None) key as distinct
-      ``("absent",)`` / ``("none",)`` / ``("empty",)`` categories, so a
-      missing id never certifies a literal ``"_default"`` message;
-    - a malformed non-string messageID (list/dict/int/...) fails
-      closed: each call returns a fresh sentinel that equals nothing
-      else (not a valid event id, not missing, not another malformed
-      id), and a malformed part id never falls back to the event id.
-
-    Empty/None part ids keep the legacy fallback to a valid event id.
+    - a messageID absent from both part and event keys as
+      ``("absent",)``, so two missing ids stay compatible with each
+      other (legacy streams) but never certify a literal
+      ``"_default"`` message;
+    - an explicitly present but invalid messageID fails closed: each
+      call returns a fresh sentinel that equals nothing else (not a
+      valid event id, not missing, not another malformed id), and a
+      malformed part id never falls back to the event id. In
+      particular two explicit JSON ``null`` ids must never complete a
+      response. An empty-string part id is the one legacy exception:
+      it keeps the part->event fallback to a valid event id (and keys
+      as ``("empty",)`` only when no valid id exists anywhere).
     """
     fallback = None
     for source in (part, event):
@@ -107,13 +110,9 @@ def response_message_id(event, part):
         value = source.get("messageID")
         if isinstance(value, str) and value:
             return ("str", value)
-        if isinstance(value, str):  # empty string
+        if isinstance(value, str):  # empty string: legacy fallback
             if fallback is None:
                 fallback = ("empty",)
-            continue
-        if value is None:
-            if fallback is None:
-                fallback = ("none",)
             continue
         return ("malformed", object())
     return fallback if fallback is not None else ("absent",)
@@ -203,13 +202,68 @@ def structured_presence(event, part):
             if isinstance(val, str) and val.strip():
                 objects = extract_json_objects(val)
                 if objects is None:
-                    return "error" if val.lstrip().startswith(("{", "[")) else None
+                    return "error" if stringified_error_envelope(val) else None
                 if any(is_error_envelope(o) for o in objects):
                     return "error"
                 if objects:
                     return "contentful"
             # null/""/[]/primitives: present but not response content.
     return None
+
+
+def envelope_error_present(event, part) -> bool:
+    """True when any non-text envelope channel carries an error.
+
+    Scans every ``ENVELOPE_KEYS`` channel on the event and its part
+    (``part.text`` is the chunk channel and is skipped, exactly as in
+    ``find_structured_payload``) for a dict or stringified/truncated
+    error envelope. Stream retainers (worker, overflow scan) must use
+    this before accepting accompanying body text as a response, so a
+    ``result``/metadata-channel error arriving with text cannot let
+    that text erase a preceding provider failure.
+    """
+    part_obj = part if isinstance(part, dict) else {}
+    for key in ENVELOPE_KEYS:
+        for is_part, source in ((False, event), (True, part_obj)):
+            if is_part and key == "text":
+                continue
+            if not isinstance(source, dict) or key not in source:
+                continue
+            val = source.get(key)
+            if is_error_envelope(val) or stringified_error_envelope(val):
+                return True
+    return False
+
+
+def envelope_candidate_present(event, part, validator=None) -> bool:
+    """True when a non-text envelope channel carries a payload object.
+
+    With ``validator`` (schema-checked by the caller), only payloads
+    the validator accepts count. Without one, any non-empty dict or
+    string decoding to at least one object counts -- retention-level
+    presence only; completion/retry clearing stays with the schema
+    validator in ``parse_envelope_output``.
+    """
+    part_obj = part if isinstance(part, dict) else {}
+    for key in ENVELOPE_KEYS:
+        for is_part, source in ((False, event), (True, part_obj)):
+            if is_part and key == "text":
+                continue
+            if not isinstance(source, dict) or key not in source:
+                continue
+            val = source.get(key)
+            if validator is not None:
+                if validator(val):
+                    return True
+                continue
+            if isinstance(val, dict):
+                if val:
+                    return True
+            elif isinstance(val, str) and val.strip():
+                objects = extract_json_objects(val)
+                if objects:
+                    return True
+    return False
 
 
 def finishes_response(event, message_id):
@@ -220,7 +274,15 @@ def finishes_response(event, message_id):
         finish = part
     else:
         return False
-    return finish.get("reason") == "stop" and response_message_id(event, finish) == message_id
+    # Per-key fallback (part first, then top-level event), matching the
+    # pre-extraction ``_step_field`` rule: a part carrying a reason
+    # decides by it, while a part without one inherits the event's
+    # top-level ``reason: "stop"``.
+    if isinstance(part, dict) and "reason" in part:
+        reason = part.get("reason")
+    else:
+        reason = event.get("reason")
+    return reason == "stop" and response_message_id(event, finish) == message_id
 
 
 # Event kinds that start a new step/turn or otherwise invalidate any prior
@@ -239,8 +301,13 @@ def is_diagnostic_event(event, *, failed=False) -> bool:
     if is_error_envelope(event):
         return True
     kind = event_kind(event)
+    # Only a genuinely typeless event (absent or explicit-null ``type``)
+    # can be a message-only diagnostic. A malformed non-string type
+    # (list/dict/int) or an empty-string type is a broken event kind,
+    # never a provider diagnostic attributable to the parent session.
+    typeless = event.get("type") is None
     return kind in ("error", "retry") or (
-        not kind and (event.get("error") or (failed and event.get("message")))
+        typeless and (event.get("error") or (failed and event.get("message")))
     )
 
 
@@ -426,6 +493,13 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             continue
         if kind == "step_finish":
             saw_step_protocol = True
+            if finished and structured is not None and current_key is None:
+                # A second, textless step_finish certifies nothing new:
+                # parity with the worker/verifier retainers, which
+                # discard the previously finished response instead of
+                # re-completing it.
+                _reset_response()
+                continue
             part0 = obj.get("part")
             finish = part0 if isinstance(part0, dict) else (obj if part0 is None else {})
             has_response = structured is not None or current_key is not None
@@ -434,7 +508,15 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             # payload from another (or a missing-vs-literal) message.
             active_mid = structured_mid if structured is not None else (
                 current_key[0] if current_key is not None else None)
-            if finish.get("reason") == "stop" and has_response:
+            # Per-key reason fallback (part first, then top-level),
+            # shared with finishes_response.
+            if isinstance(part0, dict) and "reason" in part0:
+                reason = part0.get("reason")
+            elif part0 is None or isinstance(part0, dict):
+                reason = obj.get("reason")
+            else:
+                reason = None
+            if reason == "stop" and has_response:
                 if active_mid is None or response_message_id(obj, finish) != active_mid:
                     _reset_response()
                     continue
@@ -528,12 +610,13 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
             continue
         _reset_response()
     if require_step_completion and saw_step_protocol and not finished:
-        return session_id, None
+        return sanitize_utf8_value(session_id), None
     if structured is None and current_key is not None:
         candidate = try_decode("".join(text_chunks))
         if candidate is not None and matches(candidate) and not is_error_envelope(candidate):
             structured = candidate
-    return session_id, structured
+    # Session ids compared raw above; sanitize only at this boundary.
+    return sanitize_utf8_value(session_id), sanitize_utf8_value(structured)
 
 
 def is_child_line(raw, parent):
@@ -561,10 +644,10 @@ def is_child_line(raw, parent):
             if key in SESSION_ID_KEYS:
                 if not isinstance(value, str) or not value.strip():
                     return False
-                # Compare after the same sanitization applied to the
-                # parent id (lone surrogates fold to "?"), and share the
-                # full key set with extract_session_id_from_obj.
-                return sanitize_utf8_value(value.strip()) != sanitize_utf8_value(parent)
+                # Compare raw ids (lossy sanitization would collapse
+                # distinct lone-surrogate ids into one another), and
+                # share the full key set with extract_session_id_from_obj.
+                return value.strip() != parent.strip()
             while text[pos].isspace():
                 pos += 1
             if text[pos] != ",":
@@ -575,19 +658,31 @@ def is_child_line(raw, parent):
     return False
 
 
-def worker_output(path, resume_id=None, *, failed=False):
-    """Keep only the parent stream. Bound both record and retained output sizes."""
+def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None):
+    """Keep only the parent stream. Bound both record and retained output sizes.
+
+    ``candidate_matches(value)``, when given, schema-validates
+    structured payloads (production passes the worker-result check):
+    only a validated payload -- or actual response text -- may clear a
+    preceding retry failure. Without it, the legacy structured-channel
+    presence rule applies for direct callers.
+    """
     from collections import deque
     import time
 
     deadline = time.monotonic() + 5
+    # Per-record and diagnostic bounds stay at 1 MiB, but the retained
+    # cumulative response bound is 16 MiB, matching the stdout parse
+    # contract (MAX_PARSE_STDOUT_BYTES): a completed response spread
+    # over several sub-1MiB records must not be discarded.
     limit = 1024 * 1024
+    total_limit = 16 * 1024 * 1024
     parent, failure = normalize_session_id(resume_id), None
     retained = deque()
     size = 0
     with path.open("rb") as stream:
         end = path.stat().st_size
-        if end <= limit:
+        if end <= total_limit:
             data = stream.read(end)
             text = data.decode("utf-8", "replace")
             kind, envelope = parse_single_envelope(text, failed=failed)
@@ -595,19 +690,19 @@ def worker_output(path, resume_id=None, *, failed=False):
                 sid = extract_session_id_from_obj(envelope)
                 if not parent and envelope.get("type") is not None and (sid or envelope.get("part")):
                     if kind == "diagnostic":
-                        return sid, "", text
+                        return sanitize_utf8_value(sid), "", text
                     # A start establishes identity only.
                     if event_kind(envelope) == "step_start":
-                        return sid, "", INCOMPLETE_LOG
+                        return sanitize_utf8_value(sid), "", INCOMPLETE_LOG
                     return None, "", "OpenCode event without parent session"
                 if parent and sid and parent != sid:
-                    return parent, "", INCOMPLETE_LOG
+                    return sanitize_utf8_value(parent), "", INCOMPLETE_LOG
                 if kind == "diagnostic":
-                    return parent or sid, "", text
+                    return sanitize_utf8_value(parent or sid), "", text
                 # A typed event alone cannot prove completion.
                 if kind == "incomplete":
-                    return parent or sid, "", INCOMPLETE_LOG
-                return parent or sid, text, None
+                    return sanitize_utf8_value(parent or sid), "", INCOMPLETE_LOG
+                return sanitize_utf8_value(parent or sid), text, None
             stream.seek(0)
         # Scan the initial file once. Never follow a growing log or retain child data.
         incomplete = expired = False
@@ -776,7 +871,15 @@ def worker_output(path, resume_id=None, *, failed=False):
                     current_mid = current_pid = None
                     seen_keys.clear()
                 continue
-            if kind != "text":
+            if kind == "background_wait":
+                # Parity with the verifier/envelope parsers: a bare wait
+                # notice neither resets nor certifies retained text.
+                continue
+            if kind != "text" and event.get("type") is not None:
+                # Any other typed event (including malformed non-string
+                # and empty-string types) resets. Genuinely typeless
+                # events fall through to the text/structured path,
+                # exactly as in parse_envelope_output.
                 retained.clear()
                 text_since_failure = finished = False
                 current_mid = current_pid = None
@@ -786,12 +889,13 @@ def worker_output(path, resume_id=None, *, failed=False):
             part_text = part.get("text") if isinstance(part, dict) else None
             # Structured channels are evaluated regardless of part.text
             # (shared structured_presence policy): an error envelope
-            # fails closed, a contentful payload is the response for
-            # its message (structured precedence over same-event text,
-            # including empty text), and null/empty values are not
-            # content -- they fall through to the text path below.
+            # in *any* envelope channel (structured_output, result,
+            # data, ...) fails closed even when accompanying body text
+            # is present, a contentful payload is the response for
+            # its message, and null/empty values are not content --
+            # they fall through to the text path below.
             presence = structured_presence(event, part)
-            if presence == "error":
+            if presence == "error" or envelope_error_present(event, part):
                 retained.clear()
                 size = 0
                 finished = False
@@ -799,7 +903,10 @@ def worker_output(path, resume_id=None, *, failed=False):
                 current_mid = current_pid = None
                 seen_keys.clear()
                 continue
-            if presence == "contentful":
+            validated = candidate_matches is not None and envelope_candidate_present(
+                event, part, candidate_matches)
+            generic = envelope_candidate_present(event, part)
+            if presence == "contentful" or validated or generic:
                 finished = False
                 mid, pid = response_key(event, part if isinstance(part, dict) else {})
                 key = (mid, pid)
@@ -812,7 +919,14 @@ def worker_output(path, resume_id=None, *, failed=False):
                     current_pid = pid
                     seen_keys.add(key)
                     size = 0
-                text_since_failure = True
+                # Clearing a retry requires actual response content:
+                # a schema-validated payload, response text, or (in
+                # validator-less direct-call mode) the legacy
+                # structured channel. A generic metadata object alone
+                # never clears a preceding failure.
+                if validated or has_response_text(part_text) or (
+                        candidate_matches is None and presence == "contentful"):
+                    text_since_failure = True
             elif not isinstance(part_text, str):
                 retained.clear()
                 size = 0
@@ -839,7 +953,7 @@ def worker_output(path, resume_id=None, *, failed=False):
                     size = 0
                 text_since_failure |= has_response_text(part_text)
             size += len(raw)
-            if size > limit:
+            if size > total_limit:
                 # Never interpret a suffix of an oversized message in isolation.
                 retained.clear()
                 continue
@@ -847,10 +961,10 @@ def worker_output(path, resume_id=None, *, failed=False):
     if not parent and pre_parent_errors:
         # Preserve startup failures without a parent.
         failure = "\n".join(pre_parent_errors.texts())[-limit:]
-    if (incomplete or size > limit or ((stream_started or current_mid is not None) and not finished)
+    if (incomplete or size > total_limit or ((stream_started or current_mid is not None) and not finished)
             or (foreign_session and not retained and not finished)):
-        return parent, "", failure or INCOMPLETE_LOG
-    return parent, b"".join(retained).decode("utf-8", "replace"), failure
+        return sanitize_utf8_value(parent), "", failure or INCOMPLETE_LOG
+    return sanitize_utf8_value(parent), b"".join(retained).decode("utf-8", "replace"), failure
 
 
 def plain_diagnostics(text: str, parent_session_id=None) -> str:
@@ -864,20 +978,61 @@ def plain_diagnostics(text: str, parent_session_id=None) -> str:
     # kept (they cannot be attributed to a child).
     parent = normalize_session_id(parent_session_id)
     kept = []
-    for line in text.splitlines():
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
         stripped = line.lstrip()
-        if stripped.startswith(("{", "[{")):
-            try:
-                obj = json.loads(stripped)
-            except (ValueError, RecursionError):
-                continue
-            if is_error_envelope(obj):
-                sid = extract_session_id_from_obj(obj) if isinstance(obj, dict) else None
-                if parent and sid and sid != parent:
-                    continue
-                kept.append(line)
+        if not stripped.startswith(("{", "[{")):
+            kept.append(line)
+            index += 1
             continue
-        kept.append(line)
+        # Collect the whole JSON record (which may span many lines when
+        # pretty-printed) with one string-aware balance pass, so a
+        # child session's multi-line error envelope is classified as a
+        # unit instead of leaking its inner lines as plain diagnostics.
+        record = [line]
+        depth = 0
+        in_string = False
+        escaped = False
+        complete = False
+        scan = index
+        while scan < len(lines) and not complete:
+            for ch in lines[scan]:
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                elif ch == '"':
+                    in_string = True
+                elif ch in "{[":
+                    depth += 1
+                elif ch in "}]":
+                    depth -= 1
+                    if depth == 0:
+                        complete = True
+                        break
+                    if depth < 0:
+                        complete = True
+                        break
+            if not complete:
+                scan += 1
+                if scan < len(lines):
+                    record.append(lines[scan])
+        index = scan + 1
+        try:
+            obj = json.loads("\n".join(record))
+        except (ValueError, RecursionError):
+            continue
+        if is_error_envelope(obj):
+            sid = extract_session_id_from_obj(obj) if isinstance(obj, dict) else None
+            if parent and sid and sid != parent:
+                continue
+            kept.extend(record)
+        continue
     return "\n".join(kept)
 
 

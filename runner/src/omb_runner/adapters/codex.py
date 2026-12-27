@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from ..config import RunnerConfig
+from ..utf8_safe import sanitize_utf8_value
 from .base import (
     AdapterCommand,
     CliRequest,
@@ -129,7 +130,7 @@ class CodexAdapter:
                     )
 
         if has_last_message:
-            return session_id, last_message_struct
+            return sanitize_utf8_value(session_id), last_message_struct
         if saw_turn_protocol and turn_open:
-            return session_id, None
-        return session_id, fallback_struct
+            return sanitize_utf8_value(session_id), None
+        return sanitize_utf8_value(session_id), fallback_struct

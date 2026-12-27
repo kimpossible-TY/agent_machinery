@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import json
 
-from .utf8_safe import sanitize_utf8_value
-
 SESSION_ID_KEYS = ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId")
 SESSION_NESTED_KEYS = ("thread", "session", "conversation", "metadata")
 
@@ -25,9 +23,15 @@ def is_error_envelope(obj) -> bool:
 
 
 def normalize_session_id(value) -> str | None:
-    """Single session-id normalizer shared by every stream parser."""
+    """Single session-id normalizer shared by every stream parser.
+
+    Returns the *raw* stripped id: session attribution compares ids
+    before any lossy sanitization, so distinct ids containing different
+    lone surrogates never collapse into one another. Callers sanitize
+    only at return/output boundaries.
+    """
     if isinstance(value, str) and value.strip():
-        return sanitize_utf8_value(value.strip())
+        return value.strip()
     return None
 
 
@@ -43,8 +47,29 @@ def stringified_error_envelope(value) -> bool:
         return False
     objects = extract_json_objects(value)
     if objects is None:
-        stripped = value.lstrip()
-        return stripped.startswith(("{", "["))
+        # Truncated/malformed JSON-structured payload anywhere in the
+        # string -- behind a code fence, a prose prefix, or other
+        # framing -- is an error payload, not a reason to fall through
+        # to a lower-priority stale result. ``extract_json_objects``
+        # only returns None for structured-looking openers, so mirror
+        # its value-start test at the first opener instead of requiring
+        # the opener to be the first character.
+        brace = value.find("{")
+        bracket = value.find("[")
+        starts = [index for index in (brace, bracket) if index >= 0]
+        if not starts:
+            return False
+        start = min(starts)
+        idx = start + 1
+        while idx < len(value) and value[idx].isspace():
+            idx += 1
+        if idx >= len(value):
+            return True
+        first = value[idx]
+        return (
+            first in ('"', "{", "[", "}", "]", "-", "t", "f", "n", "N", "I")
+            or first.isdigit()
+        )
     return bool(objects) and is_error_envelope(objects[-1])
 
 
@@ -60,13 +85,17 @@ def _contains_dict(value) -> bool:
 
 
 def extract_session_id_from_obj(obj) -> str | None:
-    """Sanitized session-id extraction (single owner for all adapters)."""
+    """Raw session-id extraction (single owner for all adapters).
+
+    Attribution must compare raw ids (see ``normalize_session_id``);
+    sanitization happens only at return boundaries.
+    """
     if not isinstance(obj, dict):
         return None
     for key in SESSION_ID_KEYS:
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
-            return sanitize_utf8_value(val.strip())
+            return val.strip()
     for nested_key in SESSION_NESTED_KEYS:
         nested = obj.get(nested_key)
         if isinstance(nested, dict):
@@ -128,7 +157,8 @@ def extract_json_objects(text) -> list[dict] | None:
                 continue
         else:
             json_start = (
-                first in ('"', "{", "[", "-", "]", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+                first in ('"', "{", "[", "-", "]", "t", "f", "n", "N", "I",
+                          "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
                 or text.startswith("true", idx)
                 or text.startswith("false", idx)
                 or text.startswith("null", idx)
@@ -152,8 +182,6 @@ def extract_json_objects(text) -> list[dict] | None:
                 # an object fails closed immediately, so nested scans
                 # never rescan the suffix (linear time).
                 depth = 1
-                brace_depth = 0
-                has_object = False
                 in_string = False
                 escaped = False
                 close = -1
@@ -170,11 +198,10 @@ def extract_json_objects(text) -> list[dict] | None:
                     elif ch == '"':
                         in_string = True
                     elif ch == "{":
-                        brace_depth += 1
-                        has_object = True
-                    elif ch == "}":
-                        if brace_depth:
-                            brace_depth -= 1
+                        # An object anywhere inside a failed array makes
+                        # it object-bearing: fail closed immediately
+                        # instead of scanning to the matching close.
+                        return None
                     elif ch == "[":
                         depth += 1
                     elif ch == "]":
@@ -183,7 +210,7 @@ def extract_json_objects(text) -> list[dict] | None:
                             close = scan
                             break
                     scan += 1
-                if close < 0 or has_object:
+                if close < 0:
                     return None
                 pos = close + 1
                 continue

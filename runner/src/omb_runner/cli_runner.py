@@ -17,7 +17,9 @@ import tempfile
 from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
+from .adapters.base import extract_last_expected_result
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
+from .envelope import extract_session_id_from_obj, normalize_session_id
 from .opencode_stream import INCOMPLETE_LOG, TAIL_BYTES, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail, worker_output
 from .utf8_safe import sanitize_utf8_value, utf8_bytes
 from .config import RunnerConfig
@@ -594,23 +596,36 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             # Shared classification (parse_single_envelope) applies the same
             # diagnostic/completion rules as the JSONL worker path.
             kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
+            # The fallback must obey the same session attribution as
+            # the main scan: an envelope carrying a *different* (raw)
+            # session id is a child session's output -- never adopt
+            # its diagnostic, and never let it establish the result.
+            parent_raw = normalize_session_id(req.resume_session_id)
+            envelope_sid = extract_session_id_from_obj(envelope) if isinstance(envelope, dict) else None
+            foreign = bool(parent_raw and envelope_sid and envelope_sid != parent_raw)
             if kind == "invalid":
-                if exit_code != 0:
-                    plain = plain_diagnostics(stdout_tail, parent_session_id=progress.session_id)
+                if exit_code != 0 and not foreign:
+                    plain = plain_diagnostics(
+                        stdout_tail,
+                        parent_session_id=parent_raw or progress.session_id)
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
             elif kind == "diagnostic":
-                progress.provider_error = json.dumps(envelope, ensure_ascii=False)
+                if not foreign:
+                    progress.provider_error = json.dumps(envelope, ensure_ascii=False)
             elif kind == "incomplete":
-                progress.provider_error = (
-                    (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
-            elif exit_code == 0 and not req.egm_required_jobs:
+                if not foreign:
+                    progress.provider_error = (
+                        (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
+            elif exit_code == 0 and not req.egm_required_jobs and not foreign:
                 session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
     elif req.executor == "opencode" and req.result_kind == "worker":
         parent, output, failure = (
             (req.resume_session_id, "", None) if timed_out else
-            worker_output(stdout_path, req.resume_session_id, failed=exit_code != 0)
+            worker_output(
+                stdout_path, req.resume_session_id, failed=exit_code != 0,
+                candidate_matches=lambda val: extract_last_expected_result(val, "worker") is not None)
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = sanitize_utf8_value(parent or session_id)
