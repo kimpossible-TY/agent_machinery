@@ -15,11 +15,11 @@ Lean 4.24.0과 표준 라이브러리를 사용한다. [Python 판정](../src/om
 
 ```sh
 python3 -I -B runner/verification/check_review.py
-(cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_decision test_review_decision_oracle)
+(cd runner && PYTHONPATH=src:test python3 -B -m unittest test_review_verification test_review_decision test_review_decision_oracle)
 ```
 
-[검사기](check_review.py)는 빈 임시 디렉터리에서 Specs, Model, Proofs를 차례로 컴파일한다. [정리별 타입](review-theorems.json)을 확인하고 `#print axioms`에서 `propext`, `Classical.choice`, `Quot.sound` 외 의존성을 거부한다. 검사기 소유의 [생성기](GenerateReview.lean)만 실행해 후보가 컴파일한 Model·Proofs로부터 참조표를 다시 만들어 바이트 단위로 대조한다. 이때 생성기는 후보 정의의 컴파일된 구현을 실행하지 않고, `@[implemented_by]`나 `@[extern]`을 따르지 않는 커널 정의 환원(`whnf`, 모든 정의 투명·스마트 전개 비활성)으로 참조표 값을 계산해 정리에 쓰인 정의와 참조표를 결속한다. Python은 각 입력을 한 번씩 읽어 판정, 잔량, 사용량, 마지막 상태를 비교한다.
+[검사기](check_review.py)는 임시 빌드 디렉터리에서 Specs, Model, Proofs를 차례로 컴파일한다. 검증 프로세스는 고정 도구의 표준 라이브러리만 임포트한다. 검사기 소유의 [Lean 코드](GenerateReview.lean)를 표준 입력으로 전달하고, 빌드 산출물 여섯 개에서 선언 상수만 읽는다. 후보의 환경 확장과 초기화 코드는 로딩 대상에서 제외한다. 상수의 이름 충돌을 거부한 뒤 Lean 커널에 선언을 다시 제출해 검사한다.
 
-명제·검사기·컴파일러 변경은 별도 검토 대상이다. `--source`에 후보의 verification 디렉터리를 지정하면 검사기를 실행한 쪽의 정리 목록과 도구 고정값을 기준으로 검사한다. 이 기능은 소스를 컴파일하고 생성기를 실행하므로 신뢰한 코드 또는 격리한 검증 환경에서 사용한다. 참조표만 바꾸어 검사 실패를 없애지 않는다.
+한 검증 프로세스가 다시 검사한 동일 선언으로 [정리별 타입](review-theorems.json)을 확인하고, `#print axioms`로 `propext`, `Classical.choice`, `Quot.sound` 외 의존성을 거부하고, 두 참조표를 생성한다. 참조표는 모든 정의를 투명하게 두고 스마트 전개를 끈 `whnf`로 커널 정의를 환원한 뒤 바이트 단위로 대조한다. 이 방식에서는 `@[implemented_by]`나 `@[extern]`으로 지정한 실행 구현이 참조표 값에 관여하지 않는다. Python은 각 입력을 한 번씩 읽어 판정, 잔량, 사용량, 마지막 상태를 비교한다.
 
-생성기 소유권: `GenerateReview.lean`은 검사기 소유이므로 후보가 `--source`로 제공한 생성기는 실행하지 않는다. 후보 생성기가 검사기 쪽 생성기와 바이트 단위로 다르면 그 차이를 무시하지 않고 명시적으로 검증을 실패시킨다. 일치하더라도 실행은 검사기 쪽 복사본으로 하며, 그 출력이 후보 참조표와 다르면 참조표 불일치로 실패한다. 따라서 후보가 생성기와 참조표를 함께 맞추어 고정 출력을 내는 식으로는 모델·증명을 거치지 않고 검증을 통과할 수 없다. 또한 참조표는 컴파일된 실행 구현이 아니라 정리 검사와 같은 커널 정의에서 환원하므로, 실행 구현만 바꾸는 속성으로 참조표를 바꾸어 통과할 수 없다.
+명제·검사기·컴파일러 변경은 별도 검토 대상이다. `--source`를 사용하면 후보의 정리 목록, 도구 고정값, 생성기가 검사기 쪽 파일과 바이트 단위로 일치해야 한다. 검증 프로세스에는 검사기 쪽 코드만 전달한다. 컴파일 자체는 Lean 메타 코드를 실행할 수 있다. 검토 전 소스를 컴파일하는 환경에서는 검사기와 도구 체인을 읽기 전용으로 두고 호스트로부터 격리한다. 실제 Lean 회귀 테스트는 일반 임포트에서 초기화 코드가 실행되는 후보와 컴파일된 결과가 커널 환원과 다른 후보를 각각 검증한다.

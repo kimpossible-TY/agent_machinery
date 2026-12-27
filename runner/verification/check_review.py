@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,13 +59,15 @@ def check(root, tmp):
         if (root / name).read_bytes() != (HERE / name).read_bytes():
             raise ValueError(f"{name} differs from trusted baseline")
     expected_version = pinned_version()
-    shutil.copyfile(HERE / "lean-toolchain", tmp / "lean-toolchain")
-    env = {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(tmp)}
+    pin = (HERE / "lean-toolchain").read_bytes()
+    (tmp / "lean-toolchain").write_bytes(pin)
+    env = {"PATH": os.environ["PATH"], "HOME": str(Path.home())}
+    executable = "lean"
 
-    def lean(*args, extra_env=None):
-        run_env = env if extra_env is None else {**env, **extra_env}
+    def lean(*args, cwd=tmp, source=None, **extra_env):
         p = subprocess.run(
-            ["lean", *args], cwd=tmp, env=run_env, capture_output=True, check=False, timeout=120
+            [executable, *args],
+            cwd=cwd, env={**env, **extra_env}, input=source, capture_output=True, timeout=120,
         )
         if p.returncode:
             raise ValueError((p.stdout + p.stderr).decode(errors="replace")[-3000:])
@@ -75,41 +76,62 @@ def check(root, tmp):
     version = lean("--version").decode()
     if f"version {expected_version}," not in version:
         raise ValueError(f"expected Lean {expected_version}, got {version.strip()}")
+    # Resolve an elan shim before the build can change files used for toolchain selection.
+    prefix = Path(os.fsdecode(lean("--print-prefix").rstrip(b"\r\n")))
+    if not prefix.is_absolute():
+        raise ValueError(f"expected absolute Lean toolchain prefix, got {prefix}")
+    executable = str(prefix / "bin" / "lean")
+    generator = (HERE / "GenerateReview.lean").read_bytes()
+    if (root / "GenerateReview.lean").read_bytes() != generator:
+        raise ValueError("GenerateReview.lean differs from trusted baseline (checker-owned generator)")
+    tables = {file: (root / "oracle" / file).read_bytes() for file in TABLES}
+
+    build = tmp / "build"
+    build.mkdir()
+    modules = []
     for group in ("Specs", "Model", "Proofs"):
-        (tmp / group).mkdir()
+        (build / group).mkdir()
         for module in EXPECTED:
             path = Path(group) / f"{module}.lean"
             data = (root / path).read_text()
             if re.search(r"\b(axiom|sorry|admit)\b", data):
                 raise ValueError(f"incomplete or assumed proof in {path}")
-            (tmp / path).write_text(data)
-            lean("-DwarningAsError=true", "-o", str(path.with_suffix(".olean")), str(path))
+            (build / path).write_text(data)
+            modules.append(path)
+    for path in modules:
+        lean(
+            "-DwarningAsError=true", "-o", str(path.with_suffix(".olean")), str(path),
+            cwd=build, LEAN_PATH=str(build),
+        )
 
-    lines = [f"import Proofs.{module}" for module in EXPECTED] + ["open Review"]
+    lines = ["open Review"]
     for entries in manifest.values():
         for theorem, statement in entries.items():
             lines += [f"example : {statement} := @Review.{theorem}", f"#print axioms Review.{theorem}"]
-    (tmp / "Audit.lean").write_text("\n".join(lines) + "\n")
-    verify_axioms(lean("-DwarningAsError=true", "Audit.lean").decode(), set().union(*EXPECTED.values()))
-    print(f"{sum(map(len, EXPECTED.values()))} theorem contracts and axiom lists checked")
+    # Keep artifacts out of the verifier's import path. One replayed environment
+    # produces all evidence, in manifest and TABLES order.
+    output = lean(
+        "-DwarningAsError=true", "--stdin", source=generator,
+        REVIEW_BUILD=str(build), REVIEW_AUDIT="\n".join(lines) + "\n",
+    ).splitlines(keepends=True)
+    theorem_names = set().union(*EXPECTED.values())
+    count = len(theorem_names)
+    audit, rows = output[:count], output[count:]
+    verify_axioms(b"".join(audit).decode(), theorem_names)
+    print(f"{count} theorem contracts and axiom lists checked")
 
-    if (root / "GenerateReview.lean").read_bytes() != (HERE / "GenerateReview.lean").read_bytes():
-        raise ValueError("GenerateReview.lean differs from trusted baseline (checker-owned generator)")
-    shutil.copyfile(HERE / "GenerateReview.lean", tmp / "GenerateReview.lean")
     for file, count in TABLES.items():
-        output = lean(
-            "-DwarningAsError=true",
-            "GenerateReview.lean",
-            extra_env={"REVIEW_ORACLE_TABLE": Path(file).stem},
-        )
-        if len(output.splitlines()) != count or output != (root / "oracle" / file).read_bytes():
+        table, rows = rows[:count], rows[count:]
+        if len(table) != count or b"".join(table) != tables[file]:
             raise ValueError(f"reference mismatch: {file}")
         print(f"{file} reproduced")
+    if rows:
+        raise ValueError("unexpected trailing verification output")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source", type=Path, default=HERE, help="candidate verification directory")
+    parser.add_argument("--source", type=Path, default=HERE, help="candidate verification directory to compile")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory() as temp:

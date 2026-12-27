@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -67,8 +68,6 @@ class ReviewVerification(unittest.TestCase):
         *,
         tamper_generator,
         oracle_prefix,
-        kernel_prefix="trusted",
-        runtime_prefix="trusted",
     ):
         root = base / "candidate"
         trusted = base / "trusted"
@@ -98,28 +97,22 @@ class ReviewVerification(unittest.TestCase):
         lean = fake_bin / "lean"
         lean.write_text(
             "#!/bin/sh\n"
-            f"printf '%s|%s\\n' \"${{REVIEW_ORACLE_TABLE:-}}\" \"$*\" >> {shlex.quote(str(log))}\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
             "if [ \"$1\" = \"--version\" ]; then\n"
             "  echo 'Lean (version 4.24.0, fake, commit 0)'\n"
             "  exit 0\n"
             "fi\n"
-            "for a in \"$@\"; do last=$a; done\n"
-            "case \"$*\" in\n"
-            "  *Audit.lean*)\n"
+            "if [ \"$1\" = \"--print-prefix\" ]; then\n"
+            f"  printf '%s\\n' {shlex.quote(str(base))}\n"
+            "  exit 0\n"
+            "fi\n"
+            "case \"$*\" in *--stdin) cat >/dev/null ;; *) exit 0 ;; esac\n"
             f"{audit_lines}\n"
-            "    ;;\n"
-            "  *GenerateReview.lean*)\n"
-            "    if [ -n \"${REVIEW_ORACLE_TABLE:-}\" ]; then\n"
-            f"      prefix={kernel_prefix}\n"
-            "      last=\"$REVIEW_ORACLE_TABLE\"\n"
-            "    else\n"
-            f"      prefix={runtime_prefix}\n"
-            "    fi\n"
-            "    if [ \"$last\" = eligibility ]; then n=257; else n=3124; fi\n"
-            "    i=0\n"
-            "    while [ \"$i\" -lt \"$n\" ]; do printf '%s\\n' \"$prefix-$last\"; i=$((i + 1)); done\n"
-            "    ;;\n"
-            "esac\n"
+            "for table in eligibility repair_traces; do\n"
+            "  if [ \"$table\" = eligibility ]; then n=257; else n=3124; fi\n"
+            "  i=0\n"
+            "  while [ \"$i\" -lt \"$n\" ]; do printf '%s\\n' \"trusted-$table\"; i=$((i + 1)); done\n"
+            "done\n"
             "exit 0\n"
         )
         lean.chmod(0o755)
@@ -139,7 +132,7 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("GenerateReview.lean", log.read_text())
+            self.assertNotIn("--stdin", log.read_text())
 
     def test_differing_candidate_generator_is_not_silently_verified(self):
         # Even when the candidate tables match the trusted generator output,
@@ -154,54 +147,19 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("GenerateReview.lean", log.read_text())
+            self.assertNotIn("--stdin", log.read_text())
 
     def test_trusted_generator_reproduces_candidate_tables(self):
-        # Success boundary: identical trusted generator + tables reproduced
-        # by it from the candidate Model/Proofs compiled above passes. The
-        # fake runtime path deliberately differs, so accepting the candidate
-        # proves the checker used kernel reduction rather than executing the
-        # compiled candidate implementation.
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
                 Path(temp),
                 tamper_generator=False,
                 oracle_prefix="trusted",
-                kernel_prefix="trusted",
-                runtime_prefix="runtime",
             )
             with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
                 with redirect_stdout(io.StringIO()):
                     check_review.check(root, tmp)
-            logged = log.read_text()
-            self.assertIn("eligibility|-DwarningAsError=true GenerateReview.lean", logged)
-            self.assertIn("repair_traces|-DwarningAsError=true GenerateReview.lean", logged)
-            self.assertNotIn("--run", logged)
-
-    def test_kernel_reduction_ignores_runtime_implementation_override(self):
-        # A candidate can give a definition a different compiled runtime
-        # implementation (for example with @[implemented_by]) while the kernel
-        # definition proved by the theorems stays correct. The reference table
-        # must follow the kernel definition, not the runtime implementation.
-        # Before the fix the checker ran `--run` and accepted candidate tables
-        # matching the runtime implementation; now kernel reduction disagrees
-        # and verification fails.
-        with tempfile.TemporaryDirectory() as temp:
-            root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp),
-                tamper_generator=False,
-                oracle_prefix="runtime",
-                kernel_prefix="kernel",
-                runtime_prefix="runtime",
-            )
-            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
-                with self.assertRaises(ValueError) as caught:
-                    with redirect_stdout(io.StringIO()):
-                        check_review.check(root, tmp)
-            self.assertIn("reference mismatch: eligibility.csv", str(caught.exception))
-            logged = log.read_text()
-            self.assertIn("eligibility|-DwarningAsError=true GenerateReview.lean", logged)
-            self.assertNotIn("--run", logged)
+            self.assertEqual(log.read_text().splitlines().count("-DwarningAsError=true --stdin"), 1)
 
     def test_oracle_content_mismatch_with_matching_row_count_fails(self):
         # The generator and the candidate table have identical line counts;
@@ -213,7 +171,6 @@ class ReviewVerification(unittest.TestCase):
                     Path(temp),
                     tamper_generator=False,
                     oracle_prefix="trusted",
-                    kernel_prefix="trusted",
                 )
                 (root / "oracle" / file).write_bytes(
                     f"candidate-{stem}\n".encode() * check_review.TABLES[file]
@@ -223,7 +180,74 @@ class ReviewVerification(unittest.TestCase):
                         with redirect_stdout(io.StringIO()):
                             check_review.check(root, tmp)
                 self.assertIn(f"reference mismatch: {file}", str(caught.exception))
-                self.assertIn(f"{stem}|-DwarningAsError=true GenerateReview.lean", log.read_text())
+                self.assertIn("-DwarningAsError=true --stdin", log.read_text())
+
+
+@unittest.skipUnless(shutil.which("lean"), "requires the pinned Lean toolchain")
+class ReviewVerificationWithLean(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.candidate = base / "candidate"
+        self.tmp = base / "check"
+        shutil.copytree(VERIFICATION, self.candidate)
+        self.tmp.mkdir()
+
+    def _check(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            check_review.check(self.candidate, self.tmp)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "12 theorem contracts and axiom lists checked",
+            "eligibility.csv reproduced",
+            "repair_traces.jsonl reproduced",
+        ])
+
+    def _compiled_probe(self, source):
+        build = self.tmp / "build"
+        probe = subprocess.run(
+            ["lean", "-DwarningAsError=true", "--stdin"],
+            input=source, text=True, capture_output=True, check=False, timeout=120,
+            cwd=build, env={"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(build)},
+        )
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        return probe.stdout.splitlines()
+
+    def test_proof_initializer_runs_on_normal_import_only(self):
+        proof = self.candidate / "Proofs" / "RepairBudget.lean"
+        with proof.open("a") as handle:
+            handle.write('\ninitialize IO.println "proof initializer executed"\n')
+
+        self._check()
+        self.assertIn("proof initializer executed", self._compiled_probe("import Proofs.RepairBudget\n"))
+
+    def test_oracles_follow_kernel_with_distinct_compiled_implementations(self):
+        eligibility = self.candidate / "Model" / "Eligibility.lean"
+        eligibility.write_text(eligibility.read_text().replace(
+            "def eligible",
+            "def runtimeEligible (_ : Evidence) : Bool := true\n\n@[implemented_by runtimeEligible]\ndef eligible",
+        ))
+        budget = self.candidate / "Model" / "RepairBudget.lean"
+        budget.write_text(budget.read_text().replace(
+            "def replay",
+            "def runtimeReplay (b : Budget) (_ : List Event) : Budget := b\n\n@[implemented_by runtimeReplay]\ndef replay",
+        ))
+
+        self._check()
+        self.assertEqual(self._compiled_probe(
+            "import Model.Eligibility\n"
+            "import Model.RepairBudget\n"
+            "open Review\n"
+            "#eval eligible ⟨false, false, false, false, false, false, false, false⟩\n"
+            "#eval (replay ⟨1, 0, .reviewing⟩ [.repair]).used\n"
+        ), ["true", "0"])
+        self.assertIn(
+            "false,false,false,false,false,false,false,false,false",
+            (self.candidate / "oracle" / "eligibility.csv").read_text().splitlines(),
+        )
+        self.assertIn(
+            '{"initial":1,"events":["repair"],"remaining":0,"used":1,"phase":"reviewing"}',
+            (self.candidate / "oracle" / "repair_traces.jsonl").read_text().splitlines(),
+        )
 
 
 if __name__ == "__main__":
