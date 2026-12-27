@@ -153,49 +153,142 @@ def _remap_shell_word(raw: str, path_map: dict[str, str]) -> str:
     return remapped if remapped != raw else raw
 
 
-def remap_command(value: str, path_map: dict[str, str]) -> str:
-    """Remap literal path arguments in a shell command, preserving word/quote boundaries."""
-    if not path_map or not isinstance(value, str):
-        return value
-    chunks: list[tuple[bool, str]] = []
-    i = 0
+def _read_shell_word(value: str, start: int) -> tuple[str, int]:
+    """Read one shell word from ``start`` without splitting quoted/escaped chars."""
+    i = start
     n = len(value)
     while i < n:
         ch = value[i]
         if ch in _SHELL_DELIMITERS:
-            chunks.append((False, ch))
+            break
+        if ch == "'":
+            end = value.find("'", i + 1)
+            i = n if end == -1 else end + 1
+        elif ch == '"':
+            i += 1
+            while i < n:
+                if value[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif value[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif ch == "\\":
+            i += 2 if i + 1 < n else 1
+        else:
+            i += 1
+    return value[start:i], i
+
+
+def _decode_heredoc_delimiter(raw: str) -> str:
+    """Decode a POSIX heredoc delimiter token (quotes and backslashes)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    quote = ""
+    while i < n:
+        ch = raw[i]
+        if ch == quote:
+            quote = ""
             i += 1
             continue
-        start = i
-        while i < n:
-            ch = value[i]
-            if ch in _SHELL_DELIMITERS:
-                break
-            if ch == "'":
-                end = value.find("'", i + 1)
-                i = n if end == -1 else end + 1
-            elif ch == '"':
+        if not quote and ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and quote != "'" and i + 1 < n:
+            if not quote or raw[i + 1] in '"\\$`\n':
                 i += 1
-                while i < n:
-                    if value[i] == "\\" and i + 1 < n:
-                        i += 2
-                    elif value[i] == '"':
-                        i += 1
-                        break
-                    else:
-                        i += 1
-            elif ch == "\\":
-                i += 2 if i + 1 < n else 1
-            else:
+                if raw[i] == "\n":
+                    i += 1
+                    continue
+                out.append(raw[i])
                 i += 1
-        chunks.append((True, value[start:i]))
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def remap_command(value: str, path_map: dict[str, str]) -> str:
+    """Remap literal path arguments in a shell command, preserving word/quote/heredoc boundaries."""
+    if not path_map or not isinstance(value, str):
+        return value
+    chunks: list[tuple[bool, str]] = []
+    pending_heredocs: list[tuple[str, bool]] = []
+    i = 0
+    n = len(value)
+    at_word_boundary = True
+    while i < n:
+        ch = value[i]
+        if ch == "\n":
+            chunks.append((False, ch))
+            i += 1
+            at_word_boundary = True
+            if pending_heredocs:
+                for delim, strip_tabs in pending_heredocs:
+                    while i < n:
+                        nl = value.find("\n", i)
+                        line_end = n if nl == -1 else nl + 1
+                        line = value[i:line_end]
+                        body = line.rstrip("\n")
+                        if strip_tabs:
+                            body = body.lstrip("\t")
+                        chunks.append((False, line))
+                        i = line_end
+                        if body == delim:
+                            break
+                pending_heredocs.clear()
+            continue
+        if ch in _SHELL_DELIMITERS:
+            if ch == "<" and i + 1 < n and value[i + 1] == "<":
+                if i + 2 < n and value[i + 2] == "<":
+                    chunks.append((False, "<<<"))
+                    i += 3
+                    at_word_boundary = True
+                    continue
+                j = i + 2
+                strip_tabs = False
+                if j < n and value[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and value[j] in " \t":
+                    j += 1
+                delim_raw, j = _read_shell_word(value, j)
+                chunks.append((False, value[i:j]))
+                if delim_raw:
+                    pending_heredocs.append((_decode_heredoc_delimiter(delim_raw), strip_tabs))
+                i = j
+                at_word_boundary = True
+                continue
+            chunks.append((False, ch))
+            i += 1
+            at_word_boundary = True
+            continue
+        if at_word_boundary and ch == "#":
+            nl = value.find("\n", i)
+            end = n if nl == -1 else nl
+            chunks.append((False, value[i:end]))
+            i = end
+            at_word_boundary = False
+            continue
+        word, end = _read_shell_word(value, i)
+        chunks.append((True, word))
+        i = end
+        at_word_boundary = False
     return "".join(
         _remap_shell_word(text, path_map) if is_word else text
         for is_word, text in chunks
     )
 
 
-def _remap_verifier_spec(spec: object, path_map: dict[str, str]) -> None:
+def remap_verifier_spec(
+    spec: object,
+    path_map: dict[str, str],
+    base_sha_map: dict[str, str] | None = None,
+) -> None:
+    """Remap VM-relocatable fields in a verifier spec (shared by --verify-spec and profile specs)."""
     if not isinstance(spec, dict):
         return
     for key in ("artifact_path", "acceptance_plan_path"):
@@ -204,12 +297,19 @@ def _remap_verifier_spec(spec: object, path_map: dict[str, str]) -> None:
     for key in ("build_cmd", "launch_cmd"):
         if isinstance(spec.get(key), str):
             spec[key] = remap_command(spec[key], path_map)
+    # copy_ignored_paths are repository-relative by contract
+    # (verifiers/specs.py forbids absolute paths) and are screened out
+    # before VM dispatch; never prefix-rewrite them into absolute VM paths.
     for key in ("test_commands", "target_files", "test_paths", "design_skills"):
         value = spec.get(key)
         if isinstance(value, list):
             convert = remap_command if key == "test_commands" else remap_path
             spec[key] = [convert(item, path_map) if isinstance(item, str) else item
                          for item in value]
+    if base_sha_map:
+        review_base = spec.get("review_base")
+        if isinstance(review_base, str) and review_base.strip() in base_sha_map:
+            spec["review_base"] = base_sha_map[review_base.strip()]
 
 
 def _remap_policy_actions(actions: object, path_map: dict[str, str]) -> None:
@@ -223,7 +323,7 @@ def _remap_policy_actions(actions: object, path_map: dict[str, str]) -> None:
     verifiers = actions.get("verifiers")
     if isinstance(verifiers, list):
         for spec in verifiers:
-            _remap_verifier_spec(spec, path_map)
+            remap_verifier_spec(spec, path_map)
     rules = actions.get("rules")
     if isinstance(rules, list):
         for rule in rules:

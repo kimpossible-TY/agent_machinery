@@ -2639,6 +2639,205 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertNotIn("HIJACKED", proc.stdout + proc.stderr)
 
+    def test_gui_file_blocker_expands_home_and_tilde_consistently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            repo, _git = self._make_git_repo(home)
+            (repo / "build").mkdir()
+            artifact = repo / "build" / "out"
+            artifact.write_text("ok\n")
+            _git("add", "build/out")
+            _git("commit", "-qm", "track build output")
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                self.assertIsNone(
+                    vm._gui_file_blocker("~/repo/build/out", repo, "artifact", artifact=True),
+                )
+                self.assertIsNone(
+                    vm._gui_file_blocker("$HOME/repo/build/out", repo, "artifact", artifact=True),
+                )
+                for outside in ("~/outside/out", "$HOME/outside/out"):
+                    reason = vm._gui_file_blocker(
+                        outside, repo, "artifact", artifact=True, generated=True,
+                    )
+                    self.assertIsNotNone(reason, outside)
+                    self.assertIn("outside the synced repo", reason)
+                self.assertIsNotNone(
+                    vm._gui_file_blocker("~/repo/../outside/out", repo, "artifact", artifact=True, generated=True),
+                )
+
+    def test_remote_vm_passes_host_merge_base_not_ref_tip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            merge_base = git("rev-parse", "HEAD").decode().strip()
+            git("checkout", "-qb", "base-branch")
+            (repo / "base.txt").write_text("base tip\n")
+            git("add", "base.txt")
+            git("commit", "-qm", "advance base-branch")
+            base_tip = git("rev-parse", "HEAD").decode().strip()
+            git("checkout", "-q", "-b", "feature", merge_base)
+            (repo / "feat.txt").write_text("feature\n")
+            git("add", "feat.txt")
+            git("commit", "-qm", "feature commit")
+            self.assertNotEqual(merge_base, base_tip)
+            spec = [{
+                "role": "reviewer", "strategy": "code-review-deep",
+                "review_base": "base-branch", "required": True,
+            }]
+            spec_file = root / "spec.json"
+            spec_file.write_text(json.dumps(spec))
+            prepared = {}
+            inputs = vm._upload_arguments([
+                "review", "--repo", str(repo), "--base", "base-branch",
+                "--verify-spec", str(spec_file),
+            ])
+            vm._validate_local_inputs(inputs, prepared=prepared, cfg=self.cfg)
+            self.assertEqual(prepared["data"]["protected_base"], merge_base)
+            self.assertEqual(prepared["refs"]["base-branch"], base_tip)
+            self.assertEqual(prepared["spec_base_map"]["base-branch"], merge_base)
+
+            captured = {}
+            def fake_run(argv, **_kwargs):
+                captured["cmd"] = argv[-1]
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  patch.object(vm, "_remote_checked", side_effect=self._stage_remote) as upload,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror", return_value=0),
+                  patch.object(vm.subprocess, "run", side_effect=fake_run)):
+                vm._run_prepared_remote_omb(self.cfg, prepared)
+            uploaded_spec = json.loads([call.args[3] for call in upload.call_args_list
+                                        if len(call.args) > 3][0])
+            self.assertIn(merge_base, sync.call_args.kwargs["preserve_refs"])
+            self.assertIn(base_tip, sync.call_args.kwargs["preserve_refs"])
+            self.assertIn(f"--base {merge_base}", captured["cmd"])
+            self.assertNotIn(f"--base {base_tip}", captured["cmd"])
+            self.assertEqual(uploaded_spec[0]["review_base"], merge_base)
+
+            # Implicit branch_base_ref injection also uses the merge-base SHA.
+            data, refs, injected, spec_bases = vm._prepare_run_inputs(
+                vm._upload_arguments(["review", "--repo", str(repo)]),
+                repo, {"branch_base_ref": "base-branch"}, None, [],
+            )
+            self.assertEqual(data["protected_base"], merge_base)
+            self.assertEqual(refs["base-branch"], base_tip)
+            self.assertEqual(injected, merge_base)
+            self.assertEqual(spec_bases, {})
+
+    def test_effective_changed_paths_sees_assume_unchanged_and_skip_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            (repo / "hidden.py").write_text("v1\n")
+            (repo / "skipped.py").write_text("v1\n")
+            git("add", "hidden.py", "skipped.py")
+            git("commit", "-qm", "track files")
+            (repo / "hidden.py").write_text("v2\n")
+            (repo / "skipped.py").write_text("v2\n")
+            git("update-index", "--assume-unchanged", "hidden.py")
+            git("update-index", "--skip-worktree", "skipped.py")
+            changed = vm._effective_changed_paths(
+                repo, "review", "pr", None, "HEAD", None,
+            )
+            self.assertIsNotNone(changed)
+            self.assertIn("hidden.py", changed)
+            self.assertIn("skipped.py", changed)
+            policy = {
+                "version": 1,
+                "merge_review_profile": "p",
+                "stages": {
+                    "slice": {},
+                    "pr": {"rules": [{
+                        "name": "needs-ignored",
+                        "when_paths": ["hidden.py"],
+                        "verifiers": [{
+                            "role": "code-tester",
+                            "strategy": "code-test-isolated",
+                            "profile": "p",
+                            "copy_ignored_paths": [".env"],
+                        }],
+                    }]},
+                    "merge": {"test_commands": ["true"]},
+                },
+            }
+            blocker = vm._repo_profile_blocker(
+                repo, profile={"verification_policy": policy}, stage="pr",
+                changed_paths=changed, write_scopes=[], explicit_specs=[],
+                staged_acceptance=False,
+            )
+            self.assertIsNotNone(blocker)
+            self.assertIn("copy_ignored_paths", blocker)
+
+    def test_submodule_screening_catches_staged_submodule_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            sub_sha = git("rev-parse", "HEAD").decode().strip()
+            git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha},submod")
+            git("commit", "-qm", "add submodule gitlink")
+            # Stage deletion so the index has no 160000 entry while HEAD still does.
+            git("rm", "--cached", "submod")
+            self.assertNotIn(b"160000 ", vm._local_git(repo, "ls-files", "--stage", "-z"))
+            self.assertTrue(vm._repo_has_submodules(repo))
+            self.assertTrue(vm._repo_has_submodules(repo, strict=True))
+            reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertEqual(reason, "repository has Git submodules")
+            with self.assertRaisesRegex(ValueError, "submodules"):
+                vm._validate_local_repo(str(repo))
+
+    def test_macos_host_executable_paths_are_screened(self):
+        for cmd in (
+            "/opt/homebrew/bin/python3 -m unittest",
+            "FOO=/opt/homebrew/bin/python3 run",
+            "/usr/local/opt/python/bin/python3 -m unittest",
+            "/usr/local/Cellar/python/3.12/bin/python3 -m unittest",
+            "/System/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+        ):
+            self.assertTrue(vm._looks_macos_specific(cmd), cmd)
+            reason = vm._dispatch_blocker_reason([
+                "review", "--repo", "/nonexistent", "--test-cmd", cmd,
+            ])
+            self.assertEqual(reason, "macOS --test-cmd requires a local host", cmd)
+        for portable in ("python3 -m unittest", "/usr/bin/python3 -m unittest"):
+            self.assertFalse(vm._looks_macos_specific(portable), portable)
+
+    def test_verify_spec_and_profile_specs_share_remap_verifier_spec(self):
+        from omb_runner import path_remap
+        spec = {
+            "role": "code-tester",
+            "strategy": "code-test-isolated",
+            "artifact_path": "/local/repo/build/app",
+            "acceptance_plan_path": "/local/repo/accept.json",
+            "target_files": ["/local/repo/docs/a.md"],
+            "test_paths": ["/local/repo/tests"],
+            "design_skills": ["/local/repo/.agents/skills/s/SKILL.md"],
+            "build_cmd": "make -C /local/repo",
+            "launch_cmd": "/local/repo/run.sh",
+            "test_commands": ["python3 /local/repo/test.py"],
+            "copy_ignored_paths": [".env.local"],
+            "review_base": "main",
+        }
+        path_map = {"/local/repo": "/vm/repo"}
+        staged = json.loads(vm._rewrite_staged_json([spec], path_map, "--verify-spec", {"main": "a" * 40}))[0]
+        profile = path_remap.remap_profile_paths(
+            {"verification_policy": {"stages": {"pr": {"verifiers": [spec]}}}},
+            path_map,
+        )["verification_policy"]["stages"]["pr"]["verifiers"][0]
+        self.assertEqual(staged.pop("review_base"), "a" * 40)
+        self.assertEqual(profile.pop("review_base"), "main")
+        self.assertEqual(staged, profile)
+        self.assertEqual(staged["copy_ignored_paths"], [".env.local"])
+        with patch.object(vm.path_remap, "remap_verifier_spec", wraps=path_remap.remap_verifier_spec) as spy:
+            vm._rewrite_staged_json([spec], path_map, "--verify-spec", {})
+        spy.assert_called_once()
+
+    def test_unused_cli_flags_removed_from_tokenizer(self):
+        self.assertNotIn("--name", vm._VALUE_TAKING_FLAGS)
+        self.assertNotIn("--quiet", vm._BOOLEAN_FLAGS)
+
 
 if __name__ == "__main__":
     unittest.main()

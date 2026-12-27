@@ -366,6 +366,7 @@ def collect_changed_paths(
     head_sha: str | None = None,
     *,
     merge: bool = False,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     """Return sorted deduplicated changed paths with canonical Git diff options."""
     if merge and not head_sha:
@@ -376,7 +377,7 @@ def collect_changed_paths(
     diff_args.append("--")
     proc = subprocess.run(
         _canonical_git_diff_cmd(repo, *diff_args),
-        capture_output=True, env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+        capture_output=True, env=env or _pkg().repo_profile.clean_git_env(), timeout=30, check=False,
     )
     proc.check_returncode()
     if merge:

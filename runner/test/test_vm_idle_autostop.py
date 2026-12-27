@@ -292,6 +292,42 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                     patch.dict(os.environ, {}, clear=True):
                 self.assertIsNone(autostop._resolve_state_dir(None, pw))
 
+    def test_runner_and_autostop_share_machinery_root_resolution(self):
+        from omb_runner import machinery_root, state_machine as sm
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom_root = root / "custom_machinery"
+            persisted = root / "machinery-root"
+            persisted.write_text(str(custom_root) + "\n")
+            autostop_bin = root / "omb-idle-autostop"
+            autostop_bin.write_text("#!/bin/sh\n")
+            pw = Mock(pw_dir=str(root))
+            with (patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", persisted),
+                  patch.object(sm, "_VM_MACHINERY_ROOT_FILE", persisted),
+                  patch.object(sm, "_VM_AUTOSTOP_BIN", autostop_bin),
+                  patch.object(sm.pwd, "getpwuid", return_value=pw),
+                  patch.object(Path, "is_file", return_value=True),
+                  patch.dict(os.environ, {}, clear=True)):
+                expected = custom_root / "runner/state"
+                self.assertEqual(
+                    machinery_root.resolve_vm_state_dir(home_dir=str(root), persisted_file=persisted),
+                    expected,
+                )
+                self.assertEqual(autostop._resolve_state_dir(None, pw), expected)
+                self.assertEqual(sm._vm_state_dir(Mock()), expected)
+            # Symlink persisted root is rejected by both processes.
+            sym = root / "sym-root"
+            sym.symlink_to(persisted)
+            with (patch.object(autostop, "_VM_MACHINERY_ROOT_FILE", sym),
+                  patch.object(sm, "_VM_MACHINERY_ROOT_FILE", sym),
+                  patch.object(sm, "_VM_AUTOSTOP_BIN", autostop_bin),
+                  patch.object(sm.pwd, "getpwuid", return_value=pw),
+                  patch.object(Path, "is_file", return_value=True),
+                  patch.dict(os.environ, {}, clear=True)):
+                self.assertIsNone(autostop._resolve_state_dir(None, pw))
+                with self.assertRaisesRegex(sm.RunnerError, "invalid_vm_machinery_root"):
+                    sm._vm_state_dir(Mock())
+
     def test_preview_policy_skips_admission_lock(self):
         from unittest.mock import MagicMock
         from omb_runner import state_machine as sm

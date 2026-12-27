@@ -94,6 +94,41 @@ class CodeTestIsolatedTests(IsolatedRunnerTestCase):
             pattern = f"printf '%s\\n' {shlex.quote(str(root))}/test*checkout/run.py"
             self.assertEqual(remap_command(pattern, {str(root / "test*checkout"): str(worktree)}), pattern)
 
+    def test_remap_command_preserves_heredoc_bodies_and_comments(self):
+        from omb_runner.path_remap import remap_command
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            host = root / "host"
+            worktree = root / "vm"
+            command = "\n".join([
+                f"cat <<'EOF' # {host}/comment <<FAKE",
+                f"{host}/single-quoted",
+                "EOF",
+                f'cat <<"END"',
+                f"{host}/double-quoted",
+                "END",
+                "cat <<-TAB",
+                f"\t{host}/tab-stripped",
+                "\tTAB",
+                "cat <<PLAIN",
+                f"{host}/unquoted",
+                "PLAIN",
+                f"printf '%s\\n' {shlex.quote(str(host))}/real.py",
+                "cat <<< 'ok'",
+            ])
+            remapped = remap_command(command, {str(host): str(worktree)})
+            output = subprocess.check_output(["/bin/sh", "-c", remapped], text=True)
+            self.assertEqual(output.splitlines(), [
+                f"{host}/single-quoted",
+                f"{host}/double-quoted",
+                f"{host}/tab-stripped",
+                f"{host}/unquoted",
+                f"{worktree}/real.py",
+                "ok",
+            ])
+            self.assertIn(f"# {host}/comment <<FAKE", remapped)
+
     def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
         for sub in ("test", "tests", "__tests__"):
             with self.subTest(sub=sub):

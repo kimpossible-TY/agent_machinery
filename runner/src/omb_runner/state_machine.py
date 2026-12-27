@@ -24,7 +24,12 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
-from .machinery_root import normalize_remote_directory as _validated_machinery_root
+from .machinery_root import (
+    InvalidMachineryRootError,
+    VM_MACHINERY_ROOT_FILE,
+    normalize_remote_directory as _validated_machinery_root,
+    resolve_vm_state_dir,
+)
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -2346,6 +2351,15 @@ def _preflight_snapshot_current(preflight: object) -> bool:
             and preflight.get("snapshot_version") == integrations.POLICY_SNAPSHOT_VERSION)
 
 
+def _is_legacy_preflight_mismatch(preflight: object, repo_root: str, current_sha: str) -> bool:
+    return (
+        isinstance(preflight, dict)
+        and not _preflight_snapshot_current(preflight)
+        and preflight.get("candidate_sha") == current_sha
+        and preflight.get("fingerprint") != _policy_snapshot(repo_root, current_sha)
+    )
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2357,14 +2371,14 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         return store.commit_step(conn, run_id, next_state="BLOCKED", reason="stale_merge_review",
                                  context=ctx, now=now)
     preflight = ctx.get("verification_preflight")
-    if (preflight is not None
-            and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"])
-            and not _preflight_snapshot_current(preflight)):
+    if _is_legacy_preflight_mismatch(preflight, run["repo_root"], run["current_sha"]):
         # Evidence captured by an older fingerprint format can differ from the
-        # current digest even with unchanged files; refresh it with a current
-        # preflight instead of falsely tripping policy_candidate_changed.
-        ctx.pop("verification_preflight", None)
-        ctx.pop("verification_preflight_invalidated", None)
+        # current digest even when HEAD matches; drop both the old preflight
+        # and any verifier results tied to it so checks and required verifiers
+        # re-run against the current working tree.
+        for key in ("verification_preflight", "verification_preflight_invalidated",
+                    "verification_results", "work_item_role_checkouts"):
+            ctx.pop(key, None)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
@@ -2919,12 +2933,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
     preflight = ctx.get("verification_preflight")
-    legacy_mismatch = (
-        isinstance(preflight, dict)
-        and not _preflight_snapshot_current(preflight)
-        and preflight.get("candidate_sha") == run["current_sha"]
-        and preflight.get("fingerprint") != _policy_snapshot(run["repo_root"], run["current_sha"])
-    )
+    legacy_mismatch = _is_legacy_preflight_mismatch(preflight, run["repo_root"], run["current_sha"])
     plan = ctx.get("verification_plan")
     recorded_profile = ctx.get("verification_repo_profile") or {}
     policy_required = plan is not None or "verification_policy" in ctx or "verification_policy" in recorded_profile
@@ -3105,7 +3114,14 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                     gate_checks["clean_commit"]["passed"] = False
 
     # 3. Run verification commands declared in plan
-    if legacy_mismatch and cur_sha == run["current_sha"] and not preflight.get("failures"):
+    if (legacy_mismatch and "repo_status" in gate_checks
+            and cur_sha == run["current_sha"] and not preflight.get("failures")):
+        if ctx.get("verification_specs") or ctx.get("verification_roles") or ctx.get("verification_results"):
+            for key in ("verification_preflight", "verification_preflight_invalidated",
+                        "verification_results", "work_item_role_checkouts"):
+                ctx.pop(key, None)
+            return store.commit_step(conn, run_id, next_state="VERIFYING",
+                                     reason="policy_preflight_refresh_required", context=ctx, now=now)
         ctx.pop("verification_preflight", None)
         preflight = None
     if preflight:
@@ -3478,7 +3494,7 @@ HANDLERS = {
 }
 
 
-_VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
+_VM_MACHINERY_ROOT_FILE = VM_MACHINERY_ROOT_FILE
 _VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
 
 
@@ -3486,78 +3502,26 @@ def _vm_state_dir(config):
     # Gate strictly on VM autostop configuration so ordinary Linux hosts and
     # explicit --state-dir isolation never leak locks outside the chosen
     # state dir, and alternate/test checkouts never shadow the installed
-    # service's state dir.
-    #
-    # Discovery order (single contract with setup-agent-vm.sh, which passes
-    # --state-dir <root>/runner/state to omb-idle-autostop):
-    # 1. OMB_REMOTE_MACHINERY_ROOT env (systemd resume service, remote_vm
-    #    dispatch, or an operator's explicit custom root).
-    # 2. Root persisted at install time in _VM_MACHINERY_ROOT_FILE, so
-    #    standalone tools (e.g. omb-github-merge-gate with a custom
-    #    --state-dir) find the same fence without inheriting the env.
-    # 3. The installed-default home root, only when the autostop binary is
-    #    installed as a regular file.
+    # service's state dir. All env, persisted-file, and default-root rules
+    # live in machinery_root.resolve_vm_state_dir (shared with
+    # vm-idle-autostop.py).
     if not Path("/proc/sys/kernel/random/boot_id").is_file():
         return None
-    root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
-    if root:
-        validated = _validated_machinery_root(root)
-        if validated is None:
-            raise RunnerError("invalid_vm_machinery_root")
-        return validated / "runner/state"
-    autostop = _VM_AUTOSTOP_BIN
-    if not (autostop.is_file() and not autostop.is_symlink()):
-        return None
-    persisted = _VM_MACHINERY_ROOT_FILE
-    # Atomic fail-closed read (single contract with vm-idle-autostop and
-    # config._read_host_env_text): O_NOFOLLOW|O_NONBLOCK + fstat S_ISREG.
-    # Only a missing file (or empty content) falls through to the home
-    # default; symlink/non-regular/unreadable persisted roots raise so a
-    # custom-root fence is never silently detached.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(persisted, flags)
-    except FileNotFoundError:
-        fd = -1
-    except OSError as exc:
-        raise RunnerError("invalid_vm_machinery_root") from exc
-    if fd >= 0:
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise RunnerError("invalid_vm_machinery_root")
-            with os.fdopen(fd, "rb") as stream:
-                fd = -1
-                raw = stream.read(4097)
-                if len(raw) > 4096:
-                    raise RunnerError("invalid_vm_machinery_root")
-        except RunnerError:
-            raise
-        except (OSError, UnicodeError) as exc:
-            raise RunnerError("invalid_vm_machinery_root") from exc
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            recorded = raw.decode("utf-8").removesuffix("\n")
-        except UnicodeError as exc:
-            raise RunnerError("invalid_vm_machinery_root") from exc
-        if recorded:
-            validated = _validated_machinery_root(recorded)
-            if validated is None:
-                raise RunnerError("invalid_vm_machinery_root")
-            return validated / "runner/state"
-    # Installed service watches <home>/Developer/agent_machinery/runner/state
-    # (see setup-agent-vm.sh default machinery_root), not this checkout.
+    if not os.environ.get("OMB_REMOTE_MACHINERY_ROOT"):
+        autostop = _VM_AUTOSTOP_BIN
+        if not (autostop.is_file() and not autostop.is_symlink()):
+            return None
     try:
         pw_dir = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
-        return None
-    if not pw_dir:
-        return None
-    root = _validated_machinery_root(f"{pw_dir}/Developer/agent_machinery")
-    if root is None:
-        raise RunnerError("invalid_vm_machinery_root")
-    return root / "runner/state"
+        pw_dir = None
+    try:
+        return resolve_vm_state_dir(
+            home_dir=pw_dir or None,
+            persisted_file=_VM_MACHINERY_ROOT_FILE,
+        )
+    except InvalidMachineryRootError as exc:
+        raise RunnerError(str(exc)) from exc
 
 
 @contextmanager

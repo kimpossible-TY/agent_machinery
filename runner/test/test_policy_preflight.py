@@ -296,6 +296,69 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
             self.assertEqual(gate_run["state"], "DONE", gate_run["context"].get("gate_summary"))
             self.assertTrue(gate_run["context"]["gate_summary"]["passed"])
 
+    def test_legacy_preflight_mismatch_reruns_required_verifiers_on_resume(self):
+        head = self.git("rev-parse", "HEAD")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        # Dirty the working tree with the same HEAD to simulate post-preflight edits.
+        (self.repo / "code.py").write_text("value = 999\n", encoding="utf-8")
+        legacy = {
+            "base_sha": head, "candidate_sha": head, "dirty": False,
+            "fingerprint": "legacy-format-hash", "results": [], "failures": [],
+            "invariant_results": [], "warnings": [],
+        }
+        stale_pass = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": head, "evidence": ["stale"], "unverified_items": [],
+            "next_action": None,
+        }
+        verifier_spec = {
+            "role": "code-reviewer", "strategy": "standard", "read_only": True,
+            "resources": [], "profile": "test-profile", "required": True,
+        }
+        fresh_result = CliResult(
+            status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+            stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            structured_output=dict(stale_pass, evidence=["fresh"]),
+        )
+        for resume_state in ("VERIFYING", "GATING"):
+            with self.subTest(resume_state=resume_state):
+                run_id = f"legacy-stale-verifier-{resume_state.lower()}"
+                ctx = {
+                    "task_snapshot": {
+                        "goal": "verify stale evidence refresh",
+                        "acceptance": ["fresh review passes"],
+                        "verification": ["true"],
+                        "write_paths": ["code.py"],
+                    },
+                    "candidates": [{
+                        "id": "test-profile", "executor": "codex", "model": "test",
+                        "effort": "high", "quota_group": "test", "environment": "local",
+                    }],
+                    "verification_roles": ["code-reviewer"],
+                    "verification_specs": [verifier_spec],
+                    "verification_results": {"code-reviewer": dict(stale_pass)},
+                    "work_item_role_checkouts": {"code-reviewer": head},
+                    "review_only": True,
+                    "verification_preflight": dict(legacy),
+                }
+                with closing(store.connect(cfg.db_path)) as conn:
+                    store.create_run(
+                        conn, run_id=run_id, plan_id="p", task_id="t",
+                        repo_root=str(self.repo), base_sha=head, context=ctx,
+                        max_retries=0, now=1, authorized=True,
+                    )
+                    states = ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING")
+                    if resume_state == "GATING":
+                        states = (*states, "GATING")
+                    for st in states:
+                        store.commit_step(conn, run_id, next_state=st, reason="fixture",
+                                          current_sha=head, context=ctx, now=1)
+                    with patch.object(state_machine, "run_cli", return_value=fresh_result) as model:
+                        summary = state_machine.drive(conn, cfg, run_id, now_fn=lambda: 2)
+                self.assertEqual(summary["state"], "DONE", summary)
+                self.assertEqual(model.call_count, 1)
+                self.assertEqual(summary["verification_results"]["code-reviewer"]["evidence"], ["fresh"])
+
     def test_resuming_gating_validates_required_stage_evidence(self):
         class InterruptedBeforeGate(Exception):
             pass

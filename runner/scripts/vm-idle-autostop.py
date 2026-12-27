@@ -42,13 +42,23 @@ import time
 # The installed root service only imports the root-owned copy.
 if Path(__file__) == Path("/usr/local/sbin/omb-idle-autostop"):
     sys.path.insert(0, "/usr/local/lib/omb-runner")
-    from machinery_root import normalize_remote_directory
+    from machinery_root import (
+        InvalidMachineryRootError,
+        VM_MACHINERY_ROOT_FILE,
+        normalize_remote_directory,
+        resolve_vm_state_dir,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from omb_runner.machinery_root import normalize_remote_directory
+    from omb_runner.machinery_root import (
+        InvalidMachineryRootError,
+        VM_MACHINERY_ROOT_FILE,
+        normalize_remote_directory,
+        resolve_vm_state_dir,
+    )
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
-_VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
+_VM_MACHINERY_ROOT_FILE = VM_MACHINERY_ROOT_FILE
 
 
 def _validated_abs_path(path: Path, *, min_parts: int = 2) -> Path | None:
@@ -58,49 +68,19 @@ def _validated_abs_path(path: Path, *, min_parts: int = 2) -> Path | None:
 def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
     """Resolve state dir using the shared VM machinery-root contract.
 
-    The persisted root is read atomically (single open/fstat, bounded
-    4096-byte read that fails closed on overflow) exactly like
-    state_machine._vm_state_dir -- no racy pre-open lstat, no unbounded
-    read. Callers must drop privileges before calling this.
+    Delegates env, atomic persisted-file read, and default-root selection to
+    ``machinery_root.resolve_vm_state_dir``. Callers must drop privileges
+    before calling this.
     """
     if explicit_state_dir is not None:
         return _validated_abs_path(explicit_state_dir)
-    env_root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
-    if env_root:
-        root = normalize_remote_directory(env_root)
-        return (root / "runner/state") if root is not None else None
-    persisted = _VM_MACHINERY_ROOT_FILE
     try:
-        fd = os.open(persisted, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        fd = -1
-    except OSError:
+        return resolve_vm_state_dir(
+            home_dir=pw.pw_dir or None,
+            persisted_file=_VM_MACHINERY_ROOT_FILE,
+        )
+    except InvalidMachineryRootError:
         return None
-    if fd >= 0:
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return None
-            with os.fdopen(fd, "rb") as stream:
-                fd = -1
-                raw = stream.read(4097)
-                if len(raw) > 4096:
-                    return None
-        except (OSError, UnicodeError):
-            return None
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            recorded = raw.decode("utf-8").removesuffix("\n")
-        except UnicodeError:
-            return None
-        if recorded:
-            root = normalize_remote_directory(recorded)
-            return (root / "runner/state") if root is not None else None
-    if pw.pw_dir:
-        root = normalize_remote_directory(f"{pw.pw_dir}/Developer/agent_machinery")
-        return (root / "runner/state") if root is not None else None
-    return None
 
 
 def _uptime_sec() -> float:

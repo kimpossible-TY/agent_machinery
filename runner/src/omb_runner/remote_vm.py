@@ -88,7 +88,7 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--review-base", "--candidate-sha", "--base", "--base-ref", "--goal",
     "--profile", "--note", "--reason", "--action", "--state", "--interval",
     "--older-than-days", "--stale-after-sec", "--sha", "--target-ref",
-    "--preset", "--name", "--requirements", "--results", "--revision",
+    "--preset", "--requirements", "--results", "--revision",
     "--document", "--line", "--term", "--path-prefix", "--limit",
     "--max-retries", "--decision-file", "--stage",
     # work-item subcommand options (work_items.py)
@@ -109,7 +109,7 @@ _BOOLEAN_FLAGS = frozenset({
     "--strict-unittest-log", "--require-clean-commit", "--preview-policy",
     "--due", "--authorize", "--run-now", "--allow-spec-successors", "--preview",
     "--live", "--external", "--with-checks", "--no-hook", "--force",
-    "--gui-artifacts-only", "--no-keep-reports", "--quiet",
+    "--gui-artifacts-only", "--no-keep-reports",
 })
 _KNOWN_FLAGS = _VALUE_TAKING_FLAGS | _BOOLEAN_FLAGS
 
@@ -657,20 +657,30 @@ def _plan_requires_macos(plan: dict, task_id: str | None) -> bool:
 
 _MACOS_APP_RE = re.compile(r"(?:^|[\s/\"'=;|&()<>~$])(?:Applications|\.?[^\s/\"'=;|&()<>]*\.app)(?:/|$|[\s\"';|&]|\\)")
 _MACOS_CMD_RE = re.compile(r"(?:\bswiftc\b|\bswift\s+(?:build|test)\b|\bxcodebuild\b)")
+_MACOS_HOST_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=;|&()<>])(?:"
+    r"/opt/homebrew(?:/|$|[\s\"';|&()<>])|"
+    r"/usr/local/(?:Cellar|opt|Homebrew)(?:/|$|[\s\"';|&()<>])|"
+    r"/System/Library(?:/|$|[\s\"';|&()<>])|"
+    r"/Library/Developer(?:/|$|[\s\"';|&()<>])"
+    r")"
+)
 
 
 def _looks_macos_specific(text: str) -> bool:
     """Single macOS-only heuristic shared by plan/CLI/spec routing.
 
-    Catches apps/macos paths, Swift/Xcode tooling, flow:test, and any
-    .app bundle reference (bare, trailing slash, or interior path such
-    as App.app/Contents/MacOS/...), plus /Applications and the
-    unexpanded ~/Applications / $HOME/Applications spellings.
+    Catches apps/macos paths, Swift/Xcode tooling, flow:test, any .app
+    bundle reference (bare, trailing slash, or interior path such as
+    App.app/Contents/MacOS/...), /Applications (including unexpanded
+    ~/Applications / $HOME/Applications), and macOS-only host prefixes
+    (/opt/homebrew, /usr/local/{Cellar,opt,Homebrew}, /System/Library,
+    /Library/Developer).
     """
     t = str(text)
     if "apps/macos" in t or "swiftc" in t or "flow:test" in t:
         return True
-    if _MACOS_CMD_RE.search(t):
+    if _MACOS_CMD_RE.search(t) or _MACOS_HOST_PATH_RE.search(t):
         return True
     if "~/Applications" in t or "$HOME/Applications" in t or "${HOME}/Applications" in t:
         return True
@@ -685,7 +695,7 @@ def _looks_macos_artifact_path(text: str) -> bool:
     t = str(text).strip()
     if not t:
         return False
-    expanded = Path(t).expanduser()
+    expanded = _expand_local_path(t)
     parts = expanded.parts
     if any(part.endswith(".app") for part in parts):
         return True
@@ -741,7 +751,8 @@ def _gui_file_blocker(value: str, repo: Path | None, label: str, *, artifact=Fal
                       generated=False) -> str | None:
     if repo is None:
         return f"{label} outside the synced repo requires local execution"
-    raw = Path(value.strip())
+    raw_text = value.strip()
+    raw = _expand_local_path(raw_text)
     target = raw if raw.is_absolute() else repo / raw
     if artifact and generated and raw.is_absolute() and not raw.exists() and not raw.is_symlink():
         # A build in the requested worktree may produce an output described
@@ -753,8 +764,9 @@ def _gui_file_blocker(value: str, repo: Path | None, label: str, *, artifact=Fal
     # Map common root aliases, then require a direct path within the checkout.
     mapped = _remap_path(str(target), dict.fromkeys(_repo_path_aliases(repo), str(repo)))
     target = Path(mapped)
-    if (".." in raw.parts or not target.is_relative_to(repo) or target.resolve() != target
-            or target == repo or ".git" in target.relative_to(repo).parts):
+    if (".." in Path(raw_text).parts or ".." in raw.parts or not target.is_relative_to(repo)
+            or target.resolve() != target or target == repo
+            or ".git" in target.relative_to(repo).parts):
         return f"{label} cannot be preserved in the synced repo"
     if not target.exists() and artifact and generated:
         return None
@@ -932,13 +944,14 @@ def _effective_changed_paths(
             if not base_sha:
                 return None
             from .verifiers.common import collect_changed_paths
-            paths = collect_changed_paths(repo_resolved, base_sha)
-            proc = subprocess.run(
-                ["git", "--no-optional-locks", "-c", "core.quotePath=false",
-                 "-C", str(repo_resolved), "status", "--porcelain=v1", "-z",
-                 "--untracked-files=all"],
-                capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
-            )
+            with integrations.review_git_env(repo_resolved) as env:
+                paths = collect_changed_paths(repo_resolved, base_sha, env=env)
+                proc = subprocess.run(
+                    ["git", "--no-optional-locks", "-c", "core.quotePath=false",
+                     "-C", str(repo_resolved), "status", "--porcelain=v1", "-z",
+                     "--untracked-files=all"],
+                    capture_output=True, env=env, timeout=30, check=False,
+                )
             if proc.returncode != 0:
                 return None
             tokens = proc.stdout.split(b"\0")
@@ -1059,7 +1072,7 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
 
 
 def _prepare_run_inputs(entries, repo: Path, profile, merge_policy_commit,
-                        verify_specs) -> tuple[dict, dict[str, str], str | None]:
+                        verify_specs) -> tuple[dict, dict[str, str], str | None, dict[str, str]]:
     """Pin the run base, protected policy sources, and every ref needed by the VM."""
     subcmd, stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
     head = _resolve_ref_sha(repo, "HEAD")
@@ -1106,15 +1119,21 @@ def _prepare_run_inputs(entries, repo: Path, profile, merge_policy_commit,
                 raise ValueError(f"cannot verify protected comparison base locally for VM sync: {ref}")
             protected_refs[ref.strip()] = sha
 
+    spec_bases: dict[str, str] = {}
     for spec in verify_specs:
         if spec.get("review_base"):
-            pin(spec["review_base"])
+            spec_ref = spec["review_base"].strip()
+            spec_pinned = pin(spec_ref)
+            spec_base = repo_profile.resolve_merge_base(repo, spec_pinned, head)
+            if not spec_base:
+                raise ValueError(f"cannot resolve review_base locally for VM sync: {spec_ref}")
+            spec_bases[spec_ref] = spec_base
 
     aliases = list(dict.fromkeys([*_repo_path_aliases(repo), *_repo_path_aliases(canonical)]))
     data = dict(head=head, profile=profile, protected_base=base, operator_profile=operator,
                 base_refs=protected_refs, repo_aliases=aliases, merge_policy_commit=merge_policy_commit,
                 merge_profile_digest=vm_context.digest(profile) if merge_policy_commit else None)
-    return data, refs, refs[used_ref.strip()] if used_ref and not explicit_base else None
+    return data, refs, base if used_ref and not explicit_base else None, spec_bases
 
 
 def _workspace_path_map(cfg):
@@ -1237,7 +1256,9 @@ def _dispatch_blocker_reason(
         pinned_base = None
         if (repo / ".git").exists():
             try:
-                data, refs, injected = _prepare_run_inputs(entries, repo, profile, policy_commit, normalized_specs)
+                data, refs, injected, spec_base_map = _prepare_run_inputs(
+                    entries, repo, profile, policy_commit, normalized_specs,
+                )
                 if head != data["head"]:
                     raise ValueError("local HEAD changed during VM screening")
                 data["repo_aliases"] = list(dict.fromkeys([*data["repo_aliases"], *_repo_path_aliases(repo_raw)]))
@@ -1252,7 +1273,8 @@ def _dispatch_blocker_reason(
                 return str(exc)
             pinned_base = data["protected_base"]
             if prepared is not None:
-                prepared.update(data=data, refs=refs, injected=injected, repo=repo)
+                prepared.update(data=data, refs=refs, injected=injected,
+                                spec_base_map=spec_base_map, repo=repo)
         changed_paths = _effective_changed_paths(
             repo, subcmd, effective_stage, candidate_sha, explicit_base, profile,
             pinned_base=pinned_base,
@@ -1494,16 +1516,25 @@ def _local_git(local_dir: Path, *args, env=None):
         timeout=120, env=env or repo_profile.clean_git_env())
 
 
-def _repo_has_submodules(local_dir: Path) -> bool:
-    """True when the repository tracks any Git submodule (mode 160000)."""
-    try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(local_dir), "ls-files", "--stage", "-z"],
-            capture_output=True, timeout=120, check=False, env=repo_profile.clean_git_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and any(entry.startswith(b"160000 ") for entry in proc.stdout.split(b"\0"))
+def _repo_has_submodules(local_dir: Path, *, strict: bool = False) -> bool:
+    """True when the index or HEAD tracks any Git submodule (mode 160000)."""
+    for git_args in (("ls-files", "--stage", "-z"), ("ls-tree", "-r", "-z", "HEAD")):
+        try:
+            proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(local_dir), *git_args],
+                capture_output=True, timeout=120, check=False, env=repo_profile.clean_git_env(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            if strict:
+                raise ValueError("cannot inspect repository submodules; use --local") from exc
+            return False
+        if proc.returncode != 0:
+            if strict:
+                raise ValueError("cannot inspect repository submodules; use --local")
+            continue
+        if any(entry.startswith(b"160000 ") for entry in proc.stdout.split(b"\0")):
+            return True
+    return False
 
 
 def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
@@ -1525,7 +1556,7 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     # Git submodules (160000 gitlinks) cannot be reproduced by the detached
     # worktree sync: clean ones vanish silently, dirty ones break patch
     # application on the VM. Fail closed before billing, like other inputs.
-    if _repo_has_submodules(local_dir):
+    if _repo_has_submodules(local_dir, strict=True):
         raise ValueError("repository has Git submodules; use --local")
     others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
     if others:
@@ -1758,19 +1789,7 @@ def _rewrite_staged_json(snapshot, path_map, flag, base_sha_map) -> bytes:
                 rewrite(task, ("verification",), command, multiple=True)
     elif flag == "--verify-spec" and isinstance(data, list):
         for spec in data:
-            if isinstance(spec, dict):
-                rewrite(spec, ("acceptance_plan_path", "artifact_path"), path)
-                # copy_ignored_paths are repository-relative by contract
-                # (verifiers/specs.py forbids absolute paths) and are
-                # screened out before VM dispatch; never prefix-rewrite
-                # them into absolute VM paths.
-                rewrite(spec, ("target_files", "test_paths", "design_skills"), path, multiple=True)
-                rewrite(spec, ("build_cmd", "launch_cmd"), command)
-                rewrite(spec, ("test_commands",), command, multiple=True)
-                if base_sha_map:
-                    review_base = spec.get("review_base")
-                    if isinstance(review_base, str) and review_base.strip() in base_sha_map:
-                        spec["review_base"] = base_sha_map[review_base.strip()]
+            path_remap.remap_verifier_spec(spec, path_map, base_sha_map)
     return json.dumps(data, ensure_ascii=True).encode("utf-8")
 
 
@@ -1858,6 +1877,7 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
     inputs = prepared["entries"]
     local_repo = prepared["local_repo"]
     base_sha_map = prepared.get("refs", {})
+    spec_base_map = prepared.get("spec_base_map", {})
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
     path_map = _workspace_path_map(cfg)
@@ -1865,8 +1885,15 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
     remote_repo = None
     handoff = ""
     if local_repo:
+        data_head = prepared["data"]["head"] if prepared.get("data") else None
+        protected_base = prepared["data"]["protected_base"] if prepared.get("data") else None
+        preserve_refs = tuple(dict.fromkeys([
+            *base_sha_map.values(),
+            *([protected_base] if protected_base and protected_base != data_head else []),
+            *spec_base_map.values(),
+        ]))
         remote_repo = sync_repo_to_vm(cfg, ip, str(prepared["repo"]),
-                                      preserve_refs=tuple(dict.fromkeys(base_sha_map.values())),
+                                      preserve_refs=preserve_refs,
                                       screened_repo=prepared["screened_repo"])
         data = _bind_vm_inputs(cfg, prepared["data"], remote_repo)
         path_map = data["path_map"]
@@ -1911,7 +1938,7 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
                         raise ValueError("unexpected VM staging directory path")
                     remote_stage_dir = resolved_stage
                 if matched_flag == "--verify-spec":
-                    payload = _rewrite_staged_json(prepared["specs"], path_map, matched_flag, base_sha_map)
+                    payload = _rewrite_staged_json(prepared["specs"], path_map, matched_flag, spec_base_map)
                 elif matched_flag == "--plan":
                     payload = _rewrite_staged_json(prepared["plan"], path_map, matched_flag, base_sha_map)
                 else:
@@ -1926,8 +1953,8 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
             if matched_flag in ("--gui-artifact-path", "--gui-design-skill"):
                 rewritten.extend(_entry_with_value(matched_flag, _remap_path(val, path_map), original))
                 continue
-            if matched_flag in ("--base", "--review-base") and val.strip() in base_sha_map:
-                rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val.strip()], original))
+            if matched_flag == inject_base_flag and prepared.get("data") and val.strip() in base_sha_map:
+                rewritten.extend(_entry_with_value(matched_flag, prepared["data"]["protected_base"], original))
                 continue
             rewritten.extend(original)
 
