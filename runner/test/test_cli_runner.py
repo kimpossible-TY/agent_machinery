@@ -2905,5 +2905,233 @@ sys.exit(1)
             ("structured_output", "text"), "worker"))
 
 
+class OpenCodeGateRegressionTests(IsolatedRunnerTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.root / "stdout"
+        self.start = {"type": "step_start", "sessionID": "parent"}
+        self.report = {"role": "code-reviewer", "verdict": "pass", "findings": [],
+                       "checked_sha": "a", "evidence": ["ok"], "unverified_items": [], "next_action": None}
+        self.worker = {"status": "completed", "changed_files": [], "commit_sha": None,
+                       "test_summary": "done", "remaining_issues": [], "question": None}
+
+    def _request(self, result_kind="verifier", **kwargs):
+        return CliRequest(run_id="gate", step_name="verify", repo_root=str(self.root),
+                          executor="opencode", model="opencode/test", effort="default",
+                          prompt="verify", result_kind=result_kind, **kwargs)
+
+    def _finish(self, mid="m"):
+        return dict(self.start, type="step_finish", part={"messageID": mid, "reason": "stop"})
+
+    def _events(self, *events):
+        self.log.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+    def _run(self, result_kind="verifier", stderr="", **kwargs):
+        script = _write_exec(self.root / "opencode", f"""
+import sys
+from pathlib import Path
+sys.stdout.buffer.write(Path({str(self.log)!r}).read_bytes())
+sys.stderr.write({stderr!r})
+""")
+        state_dir = self.root / "state"
+        config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.db",
+                              opencode_bin=script)
+        return run_cli(self._request(result_kind, **kwargs), config)
+
+    def test_truncated_structured_payload_after_prose_blocks_fallback(self):
+        from dataclasses import replace
+        from omb_runner.adapters.agy import AgyAdapter
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+
+        truncated = '[aside] followed by {"error": "cut'
+        event = dict(self.start, type="text", structured_output=truncated, result=self.report,
+                     part={"messageID": "m", "text": json.dumps(self.report)})
+        self._events(self.start, event, self._finish())
+        self.assertFalse(read_review_progress(self.log, final=True).report_is_current)
+        self.assertIsNone(OpencodeAdapter().parse_output(self._request(), self.log.read_text(), None)[1])
+        envelope = json.dumps({"structured_output": truncated, "result": self.report})
+        self.assertIsNone(AgyAdapter().parse_output(replace(self._request(), executor="agy"), envelope, None)[1])
+
+    def test_all_opencode_streams_reject_conflicting_error_channels(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter, read_review_progress
+
+        retry = dict(self.start, type="retry", message="HTTP 429")
+        for result_kind, payload in (("worker", self.worker), ("verifier", self.report)):
+            for key in ("result", "data"):
+                with self.subTest(result_kind=result_kind, key=key):
+                    event = dict(self.start, type="text", structured_output=payload,
+                                 part={"messageID": "m", key: {"is_error": True}})
+                    self._events(self.start, retry, event, self._finish())
+                    self.assertIsNone(OpencodeAdapter().parse_output(
+                        self._request(result_kind), self.log.read_text(), None)[1])
+                    self.assertEqual(self._run(result_kind).status, "quota_429")
+                    if result_kind == "verifier":
+                        with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                            self.assertIn("429", read_review_progress(self.log, final=True).provider_error)
+
+    def test_metadata_only_event_cannot_complete_prior_worker_text(self):
+        retry = dict(self.start, type="retry", message="HTTP 429")
+        fragment = dict(self.start, type="text", part={"messageID": "m", "text": "working"})
+        metadata = dict(self.start, type="text", data={"tokens": 42}, part={"messageID": "m"})
+        self._events(self.start, retry, fragment, metadata, self._finish())
+        self.assertEqual(self._run("worker").status, "quota_429")
+
+    def test_provider_diagnostics_use_raw_session_ids(self):
+        parent = "ses-\ud800"
+        for kind in ("worker", "verifier"):
+            for sid, expected in ((parent, "quota_429"), ("ses-?", "invalid_output")):
+                with self.subTest(kind=kind, sid=sid):
+                    self._events(dict(self.start, sessionID=parent))
+                    with self.log.open("a", encoding="utf-8") as out:
+                        out.write(json.dumps({"sessionID": sid, "is_error": True,
+                                              "message": "HTTP 429"}, indent=2))
+                    self.assertEqual(self._run(kind).status, expected)
+
+    def test_egm_completion_uses_raw_message_and_child_ids(self):
+        from omb_runner.adapters.opencode import completed_review_jobs, read_review_progress
+
+        child = "child-\ud800"
+        message = "msg-\ud800"
+        launch = dict(self.start, type="tool_use", part={
+            "tool": "subagent", "state": {"status": "completed", "input": {"description": "check"},
+                                         "metadata": {"metadata": {"sessionID": child}}}})
+        body = dict(self.start, type="text", part={"messageID": message, "text": json.dumps(self.report)})
+        self._events(self.start, launch, body, self._finish(message))
+        progress = read_review_progress(self.log, final=True)
+        for child_id, message_id, expected in (
+            (child, message, {"check"}), (child, "msg-?", set()), ("child-?", message, set()),
+            ("child-?", "msg-?", set()),
+        ):
+            with self.subTest(child=child_id, message=message_id):
+                synthetic = {"type": "synthetic", "metadata": {
+                    "source": "subagent", "childID": child_id, "state": "completed"},
+                    "text": f'<background-result kind="subagent" sessionID="{child_id}" state="completed">'
+                            "evidence</background-result>"}
+                transcript = {"info": {"id": "parent"}, "messages": [
+                    synthetic, {"id": message_id, "type": "assistant"}]}
+                self.assertEqual(completed_review_jobs(progress, transcript), expected)
+
+    def test_diagnostics_respect_truncated_and_clipped_record_boundaries(self):
+        from omb_runner.opencode_stream import TAIL_BYTES
+
+        start = json.dumps(self.start)
+        child = {"sessionID": "child", "is_error": True, "padding": "x" * (TAIL_BYTES * 2),
+                 "error": {"is_error": True, "message": "HTTP 429"}}
+        for kind in ("worker", "verifier"):
+            with self.subTest(kind=kind, boundary="truncated"):
+                self.log.write_text(start + '\n{"sessionID":"child","error":\nHTTP 429 Retry-After: 30\n',
+                                    encoding="utf-8")
+                result = self._run(kind)
+                self.assertEqual((result.status, result.retry_after_sec), ("quota_429", 30))
+            with self.subTest(kind=kind, boundary="clipped"):
+                self.log.write_text(start + "\n" + json.dumps(child, indent=2), encoding="utf-8")
+                self.assertEqual(self._run(kind).status, "invalid_output")
+
+    def test_typeless_parent_fragments_and_structured_events_keep_response_history(self):
+        body = json.dumps(self.report)
+        first = {"sessionID": "parent", "part": {"messageID": "m", "text": body[:12]}}
+        last = {"sessionID": "parent", "part": {"messageID": "m", "text": body[12:]}}
+        self._events(self.start, first, last, self._finish())
+        self.assertEqual(self._run().structured_output, self.report)
+
+        old = dict(first, structured_output=self.report)
+        current = {"sessionID": "parent", "messageID": "next",
+                   "structured_output": dict(self.report, verdict="fail")}
+        self._events(self.start, old, current, old, self._finish("next"))
+        self.assertEqual(self._run().structured_output, current["structured_output"])
+
+    def test_resumed_stream_requires_parent_attribution_for_response_text(self):
+        from omb_runner.adapters.opencode import OpencodeAdapter
+
+        self._events({"type": "text", "part": {"messageID": "m", "text": json.dumps(self.report)}},
+                     self._finish())
+        self.assertIsNone(OpencodeAdapter().parse_output(
+            self._request(resume_session_id="parent"), self.log.read_text(), None)[1])
+        self.assertEqual(self._run(resume_session_id="parent").status, "invalid_output")
+
+    def test_unicode_line_separator_inside_jsonl_text_does_not_split_record(self):
+        worker = dict(self.worker, test_summary="first\u2028second")
+        text = json.dumps(worker, ensure_ascii=False)
+        middle = len(text) // 2
+        body = [dict(self.start, type="text", part={"messageID": "m", "text": fragment})
+                for fragment in (text[:middle], text[middle:])]
+        self.log.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n"
+                                    for event in (self.start, *body, self._finish())), encoding="utf-8")
+        self.assertEqual(self._run("worker").structured_output, worker)
+
+    def test_overflow_preserves_wait_state_and_superseded_key_after_whitespace(self):
+        from omb_runner.adapters.opencode import read_review_progress
+
+        retry = dict(self.start, type="retry", message="HTTP 429")
+        body = dict(self.start, type="text", part={"messageID": "m", "text": json.dumps(self.report)})
+        wait = dict(self.start, type="background_wait", jobs=[])
+        newer = dict(self.start, type="text", part={"messageID": "newer", "text": "  "})
+        for events, limit, recovered in (
+            ((body, wait, self._finish()), 3, True),
+            ((body, newer, body, self._finish()), 4, False),
+        ):
+            with self.subTest(recovered=recovered):
+                self._events(self.start, retry, *events)
+                expected = read_review_progress(self.log, final=True).provider_error
+                self.assertEqual(expected is None, recovered)
+                with patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", limit):
+                    self.assertEqual(read_review_progress(self.log, final=True).provider_error, expected)
+
+    def test_verifier_overflow_does_not_reactivate_superseded_response(self):
+        from omb_runner.adapters.opencode import read_review_progress
+
+        retry = dict(self.start, type="retry", message="HTTP 429")
+        first = dict(self.start, type="text", part={"messageID": "m", "text": "first"})
+        large = dict(self.start, type="text", part={"messageID": "large", "text": "x" * 350})
+        self._events(self.start, retry, first, large, large, first, self._finish())
+        with patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", 512):
+            progress = read_review_progress(self.log, final=True)
+        self.assertIn("429", progress.provider_error or "")
+
+    def test_successful_egm_exit_with_missing_evidence_ignores_startup_auth_warning(self):
+        self._events(self.start)
+        result = self._run(stderr="MCP server unavailable: authentication required\n",
+                           egm_required_jobs=("check",), egm_checked_sha="a")
+        self.assertEqual((result.status, result.error_detail),
+                         ("invalid_output", "egm_required_jobs_unverified"))
+
+    def test_worker_record_and_verifier_single_envelope_use_16mib_parse_limit(self):
+        padding = "x" * (1024 * 1024 + 1)
+        worker = dict(self.worker, test_summary=padding)
+        event = dict(self.start, type="text", part={"messageID": "m", "text": json.dumps(worker)})
+        self._events(self.start, event, self._finish())
+        with self.subTest(kind="worker"):
+            self.assertTrue(self._run("worker").structured_output == worker)
+        report = dict(self.report, evidence=[padding])
+        self._events({"structured_output": report})
+        with self.subTest(kind="verifier"):
+            self.assertTrue(self._run().structured_output == report)
+
+    def test_prose_brackets_with_json_literal_prefixes_do_not_hide_report(self):
+        from omb_runner.adapters.opencode import read_review_progress
+
+        for label in ("note", "trueish", "falsehood", "NaNometer", "InfinityLabel"):
+            with self.subTest(label=label):
+                text = f"[{label}: {{foo}}]\n" + json.dumps(self.report)
+                self._events(self.start, dict(self.start, type="text",
+                             part={"messageID": "m", "text": text}), self._finish())
+                self.assertEqual(read_review_progress(self.log, final=True).report, self.report)
+
+    def test_json_search_decodes_only_bounded_candidate_spans(self):
+        from omb_runner.envelope import extract_json_objects
+
+        source = '[0, note]\n[1, "a]b"]\n' * 2000 + json.dumps(self.report)
+        decode = json.JSONDecoder.raw_decode
+        lengths = []
+
+        def trace(decoder, text, *args):
+            lengths.append(len(text))
+            return decode(decoder, text, *args)
+
+        with patch.object(json.JSONDecoder, "raw_decode", trace):
+            self.assertEqual(extract_json_objects(source), [self.report])
+        self.assertLessEqual(sum(lengths), len(source))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,14 +20,22 @@ from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import extract_last_expected_result
 from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
 from .envelope import extract_session_id_from_obj, normalize_session_id
-from .opencode_stream import INCOMPLETE_LOG, TAIL_BYTES, diagnostic_tail as _diagnostic_tail, parse_single_envelope, plain_diagnostics, read_tail as _read_tail, worker_output
+from .opencode_stream import (
+    INCOMPLETE_LOG,
+    MAX_PARSE_STDOUT_BYTES,
+    TAIL_BYTES,
+    diagnostic_tail as _diagnostic_tail,
+    parse_single_envelope,
+    plain_diagnostics,
+    read_tail as _read_tail,
+    worker_output,
+)
 from .utf8_safe import sanitize_utf8_value, utf8_bytes
 from .config import RunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
-MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
 NICE_BIN = "/usr/bin/nice"
 RSS_POLL_INTERVAL_SEC = 2.0
 RSS_BREACH_STREAK = 2
@@ -249,7 +257,7 @@ EGM_EXPORT_LIMIT = 8 * 1024 * 1024
 def _export_completed_jobs(progress, config, cmd, env):
     # OpenCode run omits synthetic completion events. Keep the standalone
     # session export private and bound both the process and the JSON input.
-    sid = progress.session_id
+    sid = progress.raw_session_id
     if not sid or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", sid):
         return set()
     try:
@@ -292,7 +300,7 @@ def _can_keep_egm_failure(req: CliRequest, progress: OpenCodeReviewProgress, rep
     # A wait event cannot prove any required child result was incorporated.
     return (
         not req.egm_required_jobs
-        and any(child in progress.launched_jobs for child in progress.waiting_jobs)
+        and progress.waiting_on_launched_titles()
         and progress.report_is_current and report is not None
         and report["verdict"] == "fail" and any(item.strip() for item in report["evidence"])
         and _has_blocking_finding(report, req.repo_root)
@@ -337,7 +345,7 @@ def _review_deadline(
     progress = read_review_progress(stdout_path, resume_session_id=req.resume_session_id)
     waiting = progress.waiting_jobs
     required = set(req.egm_required_jobs)
-    pending_required = required.intersection(progress.launched_jobs.get(child) for child in waiting)
+    pending_required = required.intersection(progress.waiting_on_launched_titles())
     grace_deadline = deadline + EGM_BACKGROUND_GRACE_SEC
     if pending_required and req.egm_observe_after_sec is None and time.monotonic() < grace_deadline:
         _log_review_deadline(
@@ -590,8 +598,10 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         # A resumed session seeds progress.session_id before any event
         # is read, so the legacy single-envelope fallback must also
         # run for resumed verifiers (session may come only from resume).
-        if not timed_out and not review_deadline_detail and structured is None and (not progress.session_id or req.resume_session_id) and stdout_path.stat().st_size <= 1024 * 1024:
-            stdout_tail = _read_tail(stdout_path, 1024 * 1024)
+        if (not timed_out and not review_deadline_detail and structured is None
+                and (not progress.session_id or req.resume_session_id)
+                and stdout_path.stat().st_size <= MAX_PARSE_STDOUT_BYTES):
+            stdout_tail = _read_tail(stdout_path, MAX_PARSE_STDOUT_BYTES)
             # Non-streaming OpenCode versions return a single JSON envelope.
             # Shared classification (parse_single_envelope) applies the same
             # diagnostic/completion rules as the JSONL worker path.
@@ -607,7 +617,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                 if exit_code != 0 and not foreign:
                     plain = plain_diagnostics(
                         stdout_tail,
-                        parent_session_id=parent_raw or progress.session_id)
+                        parent_session_id=progress.raw_session_id)
                     progress.provider_error = (
                         ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
                         else progress.provider_error)
@@ -624,12 +634,12 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         parent, output, failure = (
             (req.resume_session_id, "", None) if timed_out else
             worker_output(
-                stdout_path, req.resume_session_id, failed=exit_code != 0,
+                stdout_path, req.resume_session_id, failed=exit_code != 0, raw_session_id=True,
                 candidate_matches=lambda val: extract_last_expected_result(val, "worker") is not None)
         )
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = sanitize_utf8_value(parent or session_id)
-        plain = _diagnostic_tail(stdout_path, parent_session_id=parent or session_id)
+        plain = _diagnostic_tail(stdout_path, parent_session_id=parent)
         # An incomplete-log marker must not mask plain-text provider
         # diagnostics (e.g. a bare HTTP 429 line) on stdout.
         combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
@@ -674,16 +684,26 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         else validate_worker_result(structured)
     )
 
+    missing_egm_report = (
+        progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None
+    )
+    stdout_diagnostics = ""
     if progress is not None:
-        # Exclude stdout report text. Providers may emit only stderr on failure,
-        # even after the parent session has started.
-        combined_tail = progress.provider_error or ""
-        # Missing required EGM evidence takes precedence over startup stderr noise.
+        # Exclude stdout report text. A retained diagnostic belongs to the
+        # parent or is process-level and can classify a provider failure.
+        stdout_diagnostics = progress.provider_error or ""
+        combined_tail = stdout_diagnostics
         if exit_code != 0 or structured is None or not req.egm_required_jobs:
-            combined_tail += "\n" + _diagnostic_tail(stdout_path, parent_session_id=progress.session_id) + "\n" + stderr_tail
+            stdout_diagnostics += "\n" + _diagnostic_tail(stdout_path, parent_session_id=progress.raw_session_id)
+            combined_tail = stdout_diagnostics + "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
-    if not (exit_code == 0 and schema_err is None) and (diagnosis := provider_failure(combined_tail)):
+    diagnosis = None if exit_code == 0 and schema_err is None else provider_failure(combined_tail)
+    if missing_egm_report and diagnosis and diagnosis[0] == "auth_error":
+        # Stderr alone on a successful exit cannot mark the profile as
+        # unauthenticated when the required report is missing.
+        diagnosis = provider_failure(stdout_diagnostics)
+    if diagnosis:
         status, detail, retry_after = diagnosis
         return CliResult(
             status=status,
@@ -696,7 +716,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             retry_after_sec=retry_after,
         )
 
-    if progress is not None and req.egm_required_jobs and exit_code == 0 and schema_err is not None:
+    if missing_egm_report:
         # Successful process exit with incomplete EGM evidence is not a
         # provider failure, even if the reviewed content quotes an API error.
         return CliResult(
