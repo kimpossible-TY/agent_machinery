@@ -6,7 +6,9 @@ how the proposed action compares with the action the existing stage took.
 It performs no I/O, keeps no store, calls no model, changes no budget and
 grants no permission to publish or repair.  Cause links, closure receipts
 and durable ledgers belong to their own modules; none are re-implemented
-here.
+here.  This is the PR convergence observer, distinct in purpose and inputs
+from #14's Finder-ranking shadow experiment; the former ``review_shadow``
+module path is intentionally absent, with no compatibility alias left behind.
 """
 
 from dataclasses import dataclass

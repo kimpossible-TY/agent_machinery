@@ -268,6 +268,20 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIsNone(importlib.util.find_spec("omb_runner.review_shadow"))
         self.assertIsNotNone(importlib.util.find_spec("omb_runner.review_convergence"))
 
+        # The rename preserves the public API and the documented paths.
+        import omb_runner.review_convergence as convergence
+
+        self.assertEqual(
+            convergence.__all__,
+            ["ShadowReport", "ShadowRound", "ShadowRoundObservation",
+             "TrustScope", "VerificationStatus", "observe"],
+        )
+        contract = (runner_root / "REVIEW_CONVERGENCE.md").read_text(encoding="utf-8")
+        self.assertIn("(src/omb_runner/review_convergence.py)", contract)
+        self.assertIn("test_review_convergence", contract)
+        self.assertNotIn("review_shadow.py", contract)
+        self.assertNotIn("test_review_shadow", contract)
+
 
 if __name__ == "__main__":
     unittest.main()
