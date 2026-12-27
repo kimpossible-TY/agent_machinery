@@ -310,13 +310,17 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
     return preserved
 
 
+def _incomplete_review_message(role: str) -> str:
+    return f"{role}: incomplete or unsuccessful review"
+
+
 def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) -> list[str]:
     """Return a synthesizer result's blocking findings in original severity.
 
     Used when an old-scope synthesizer result is discarded: defects only the
     synthesizer reported must survive in the stale-finder audit so an
-    interrupted re-review cannot silently drop them. The transient
-    diff-incomplete marker is not a defect and is excluded.
+    interrupted re-review preserves them. Generic verdict and incomplete-diff
+    markers provide no independent evidence of a candidate defect.
     """
     if not isinstance(result, dict):
         return []
@@ -328,8 +332,10 @@ def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) 
     )
     preserved: list[str] = []
     seen: set[str] = set()
+    verdict_markers = tuple(f"BLOCKER: {_incomplete_review_message(role)}"
+                            for role in ("finder1", "finder2", "synth"))
     for index, item in enumerate(result.get("findings") or [], 1):
-        if item == "merge_review_diff_incomplete":
+        if item == "merge_review_diff_incomplete" or item in verdict_markers:
             continue
         entry = _format_finder_blocking_entry("synth", index, item, sha_label=sha_label)
         if not entry or entry in seen:
@@ -398,7 +404,7 @@ def collect_merge_finder_defects(
                     if u_item not in unverified:
                         unverified.append(u_item)
         if include_verdict and result.get("verdict") != "pass" and not collect_blocking_findings({role: result}, expected_sha=expected_sha):
-            msg = f"{role}: incomplete or unsuccessful review"
+            msg = _incomplete_review_message(role)
             entry = f"BLOCKER: {msg}"
             if entry not in findings:
                 findings.append(entry)
@@ -499,7 +505,7 @@ def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None)
             if missing_paths:
                 msg = f"{role}: missing grounded evidence for {', '.join(missing_paths)}"
             else:
-                msg = f"{role}: incomplete or unsuccessful review"
+                msg = _incomplete_review_message(role)
             errors.append(msg)
             if role != "synth":
                 if incomplete or not role_had_blocking_finding:

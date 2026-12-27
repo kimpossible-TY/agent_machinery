@@ -294,6 +294,68 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
         self.assertIn("검수 이후 러너가 수행", prompts[0])
         self.assertNotIn("Deliver PR #38 cleanly into main", prompts[0])
 
+    def test_optional_live_requires_stale_background_cases_and_cannot_merge_them(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+
+        _, ctx = self._deliver_ctx()
+        ctx.update(gui_background_completed=True, gui_background_scope="previous-scope",
+                   gui_passed_cases={"open": {"id": "open", "status": "passed"}},
+                   gui_deferred_cases=["select"])
+        spec = dict(role="gui-live", strategy="gui-live", required=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = "a" * 40
+            run = dict(run_id="review", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+            reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
+            plan = root / "acceptance-plan.json"
+            bound = {"cases": [{"id": "open"}, {"id": "select"}]}
+            backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(policy_violations=(), total_calls=1,
+                                                            observation_calls=1, action_calls=0),
+            )
+
+            def fake_cli(request, config):
+                # An incomplete live submission cannot be supplemented by the stale pass.
+                (reports / "gui-gui-live-acceptance-results.json").write_text(json.dumps({
+                    "revision": sha, "cases": [{"id": "select", "status": "blocked"}],
+                }), encoding="utf-8")
+                return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                                 stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                                 structured_output={"verdict": "unverified", "checked_sha": sha})
+
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(verifiers, "_resolve_gui_plan_source", return_value=plan), \
+                    patch.object(verifiers, "_prepare_bound_acceptance_plan", return_value=(plan, bound, {}, None)), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                    patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers.integrations, "acceptance_check", return_value=(1, None, "incomplete")), \
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli) as run_cli:
+                kwargs = dict(pick_candidate_fn=lambda *_: cand, next_attempt_fn=lambda *_: 1, now_fn=lambda: 100)
+                before = verifiers._run_gui_verify(None, cfg, run, ctx, spec, **kwargs)
+                ctx["live_gui_authorized"] = True
+                _, outcome, _ = verifiers._run_gui_verify(None, cfg, run, ctx, spec, **kwargs)
+
+            self.assertEqual(before, ([], "paused_approval", "awaiting_live_gui_authorization"))
+            handoff = json.loads((reports / "gui-live-handoff.json").read_text())
+            self.assertEqual(handoff["passed_background_cases"], [])
+            self.assertEqual(handoff["deferred_cases"], [])
+            self.assertEqual(outcome, "done")
+            prompt = run_cli.call_args.args[0].prompt
+            self.assertIn("Cases YOU MUST verify in this `live` pass: open, select", prompt)
+            self.assertNotIn("Cases already PASSED", prompt)
+            unified = json.loads((reports / "acceptance-results.json").read_text())
+            self.assertEqual([row["id"] for row in unified["cases"]], ["select"])
+
     def test_gui_design_prompt_uses_scoped_merge_goal(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1104,6 +1166,24 @@ print(json.dumps({
             return verify(conn, config, dict(run, context=ctx), now_fn)
 
         with patch.object(sm, "_handle_verifying", with_background_pass):
+            self._check_foreground_conflict()
+
+    def test_live_merge_with_stale_background_failure_respects_foreground_lock(self):
+        from unittest.mock import patch
+        verify = sm._handle_verifying
+
+        def with_stale_failure(conn, config, run, now_fn):
+            original = run["context"]
+            ctx = dict(original, task_snapshot={**original["task_snapshot"], "task_id": sm.BRANCH_REVIEW_TASK_ID},
+                       merge_candidate={"candidate_sha": run["current_sha"],
+                                        "merge_findings_version": sm.MERGE_FINDINGS_VERSION},
+                       gui_background_failed=True, gui_background_scope="previous-scope")
+            return verify(conn, config, dict(run, context=ctx), now_fn)
+
+        with patch.dict(sm.HANDLERS, VERIFYING=with_stale_failure), patch.object(
+            sm.verifiers, "run_specialized_verifier",
+            side_effect=AssertionError("gui-live dispatched without acquiring the leased foreground resource"),
+        ):
             self._check_foreground_conflict()
 
     def _check_foreground_conflict(self):

@@ -353,10 +353,6 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
-def reuse_background_cases(ctx, spec):
-    return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
-            and not (ctx.get("merge_candidate") and spec.get("required", True)))
-
 
 def _background_scope_current(ctx) -> bool:
     """Whether recorded gui-background state belongs to the current verifier scope.
@@ -370,9 +366,18 @@ def _background_scope_current(ctx) -> bool:
     return ctx.get("gui_background_scope") == verifier_scope_id(ctx)
 
 
+def background_failure_blocks_live(ctx) -> bool:
+    return bool(ctx.get("gui_background_failed")) and _background_scope_current(ctx)
+
+
+def reuse_background_cases(ctx, spec):
+    return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
+            and not (ctx.get("merge_candidate") and spec.get("required", True))
+            and _background_scope_current(ctx))
+
+
 def skip_live_after_background(ctx, spec):
     return (reuse_background_cases(ctx, spec) and ctx.get("gui_background_completed")
-            and _background_scope_current(ctx)
             and not ctx.get("gui_deferred_cases"))
 
 
@@ -412,7 +417,7 @@ def _run_gui_verify(
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
-    if mode == "live" and ctx.get("gui_background_failed") and _background_scope_current(ctx):
+    if mode == "live" and background_failure_blocks_live(ctx):
         report_path.write_text(
             "\n".join([
                 "# GUI Live Verification Report",
@@ -480,6 +485,7 @@ def _run_gui_verify(
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
+        background = ctx if _background_scope_current(ctx) else {}
         handoff_file = reports_dir / "gui-live-handoff.json"
         handoff_file.write_text(
             json.dumps(
@@ -492,8 +498,8 @@ def _run_gui_verify(
                     "backend": requested_backend,
                     "resources": spec.get("resources", []),
                     "acceptance_plan_path": str(plan_src) if plan_src else None,
-                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
-                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
+                    "deferred_cases": list(background.get("gui_deferred_cases") or []),
+                    "passed_background_cases": sorted((background.get("gui_passed_cases") or {}).keys()),
                 },
                 indent=2,
                 ensure_ascii=False,

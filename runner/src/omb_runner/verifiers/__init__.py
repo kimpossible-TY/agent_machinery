@@ -68,6 +68,7 @@ from .code_test import (
     _scope_unittest_discover_commands,
 )
 from .gui import (
+    background_failure_blocks_live,
     skip_live_after_background,
     _build_gui_verifier_prompt,
     _merge_acceptance_results,
