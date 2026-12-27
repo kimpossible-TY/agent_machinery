@@ -17,6 +17,16 @@ from unittest import mock
 
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
+# Routing/path variables injected from outside the test process must not
+# redirect dispatch or the runner DB during tests.  Only these keys are
+# removed (and restored on exit); values a test body sets explicitly inside
+# the isolation context remain effective for that context.
+_ROUTING_ENV_KEYS = frozenset({
+    "OMB_RUNNER_DB",
+    "OMB_RUNNER_STATE_DIR",
+    "OMB_EXEC_TARGET",
+})
+
 
 def _isolation_env_keys() -> frozenset[str]:
     # Deferred import: suites may import this helper before they have put
@@ -30,7 +40,9 @@ def _isolation_env_keys() -> frozenset[str]:
         from omb_runner.config import HOST_ENV_KEYS
 
         _ISOLATION_ENV_KEYS = frozenset(
-            HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "OMB_REMOTE_MACHINERY_ROOT"}
+            HOST_ENV_KEYS
+            | _ROUTING_ENV_KEYS
+            | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "OMB_REMOTE_MACHINERY_ROOT"}
         )
     return _ISOLATION_ENV_KEYS
 

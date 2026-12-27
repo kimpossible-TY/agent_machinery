@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from runner_test_case import IsolatedRunnerTestCase
+from runner_test_case import IsolatedRunnerTestCase, _isolated_host_tuning
 from unittest.mock import patch
 
 from omb_runner import cli, state_machine, store, verifiers
@@ -644,6 +644,41 @@ class RunnerTestIsolationContractTests(IsolatedRunnerTestCase):
             with patch.dict(os.environ, {"OMB_HOST_ENV_FILE": str(host_env)}, clear=False):
                 cfg = RunnerConfig.from_env(state_dir=Path(directory) / "state")
                 self.assertEqual(cfg.max_concurrent_runs, 1)
+
+    def test_routing_env_from_outside_test_is_removed_and_restored(self):
+        routing = {
+            "OMB_RUNNER_DB": "/tmp/outside-test.sqlite3",
+            "OMB_RUNNER_STATE_DIR": "/tmp/outside-test-state",
+            "OMB_EXEC_TARGET": "local",
+        }
+        # Simulate values injected into the test process from outside: the
+        # shared isolation boundary must hide exactly those keys during the
+        # test, leave unrelated variables and host tuning intact, and
+        # restore the injected values on exit.
+        with patch.dict(os.environ, {**routing, "OMB_UNRELATED_TEST_SENTINEL": "keep"}, clear=False):
+            with _isolated_host_tuning():
+                for key in routing:
+                    self.assertNotIn(key, os.environ)
+                self.assertEqual(os.environ["OMB_UNRELATED_TEST_SENTINEL"], "keep")
+                self.assertEqual(os.environ.get("OMB_IGNORE_HOST_ENV"), "1")
+                # A value set explicitly by the test body inside the
+                # isolation context remains effective there.
+                os.environ["OMB_EXEC_TARGET"] = "vm"
+                self.assertEqual(os.environ["OMB_EXEC_TARGET"], "vm")
+                # Nested entry hides the body value; failure inside the
+                # nested context restores it exactly, and exiting the outer
+                # context restores the originally injected values.
+                with self.assertRaises(RuntimeError):
+                    with _isolated_host_tuning():
+                        self.assertNotIn("OMB_EXEC_TARGET", os.environ)
+                        # Nested explicit setting is likewise effective.
+                        os.environ["OMB_RUNNER_DB"] = "/tmp/body-set.sqlite3"
+                        self.assertEqual(os.environ["OMB_RUNNER_DB"], "/tmp/body-set.sqlite3")
+                        raise RuntimeError("nested failure")
+                self.assertEqual(os.environ["OMB_EXEC_TARGET"], "vm")
+                self.assertNotIn("OMB_RUNNER_DB", os.environ)
+            for key, value in routing.items():
+                self.assertEqual(os.environ.get(key), value)
 
     def test_host_memory_pressure_probe_is_isolated_by_shared_test_base(self):
         from omb_runner import cli_runner

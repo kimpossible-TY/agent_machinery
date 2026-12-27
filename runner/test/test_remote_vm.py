@@ -2378,18 +2378,38 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm, "_remote_checked", side_effect=self._stage_remote) as upload,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
                   patch.object(vm, "pull_mirror"),
+                  patch.object(vm.os, "execv",
+                               side_effect=AssertionError(
+                                   "local dispatch must not execv the test process")) as execv,
                   patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run)):
                 self.assertEqual(vm.main([
                     "dispatch", "--", "start", "--plan", str(root / "superseded-plan"),
                     "--plan", str(plan), "--task-id", "t",
                     "--verify-spec", str(root / "superseded-spec"), "--verify-spec=" + str(spec),
                 ]), 0)
+            execv.assert_not_called()
             self.assertEqual(sync.call_args.kwargs["preserve_refs"], (old_sha,))
             uploaded_plan, uploaded_spec = [json.loads(call.args[3]) for call in upload.call_args_list
                                              if len(call.args) > 3]
             self.assertEqual(uploaded_plan["project_root"], "/work/current")
             self.assertEqual(uploaded_plan["tasks"][0]["write_paths"], ["a.txt"])
             self.assertEqual(uploaded_spec[0]["review_base"], old_sha)
+
+    def test_dispatch_local_branch_cannot_execv_the_test_process(self):
+        # A test body explicitly setting OMB_EXEC_TARGET must still steer
+        # dispatch to the local branch, but reaching os.execv must fail
+        # visibly instead of replacing this test process with the runner.
+        with (patch.object(vm, "load_remote_config", return_value=self.cfg),
+              patch.object(vm, "ensure_vm_running") as start_vm,
+              patch.dict(os.environ, {"OMB_EXEC_TARGET": "local"}),
+              patch.object(vm.os, "execv",
+                           side_effect=AssertionError(
+                               "local dispatch must not execv the test process")) as execv):
+            with self.assertRaisesRegex(AssertionError, "must not execv"):
+                vm.main(["dispatch", "--", "doctor"])
+        start_vm.assert_not_called()
+        execv.assert_called_once()
+        self.assertEqual(execv.call_args.args[1][1:], ["doctor"])
 
     @staticmethod
     def _stage_remote(_cfg, _ip, command, data=None, timeout=120):
