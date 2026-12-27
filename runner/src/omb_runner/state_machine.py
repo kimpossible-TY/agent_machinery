@@ -71,19 +71,44 @@ from .verifiers.merge_findings import (
 
 def _merge_finder_evidence_blocks_retry(previous: dict) -> bool:
     """Apply the same Finder evidence checks before replacing any blocked merge review."""
-    ctx = previous.get("context") or {}
-    expected_sha = (ctx.get("merge_candidate") or {}).get("candidate_sha") or previous.get("current_sha")
-    changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
-    for sub in (ctx.get("verifier_substeps") or {}).values():
+    ctx = previous.get("context")
+    if ctx is None:
+        ctx = {}
+    if not isinstance(ctx, dict):
+        return True if ctx else False
+    merge_candidate = ctx.get("merge_candidate")
+    expected_sha = (
+        merge_candidate.get("candidate_sha") if isinstance(merge_candidate, dict) else None
+    ) or previous.get("current_sha")
+    plan = ctx.get("verification_plan")
+    changed_paths = plan.get("changed_paths") if isinstance(plan, dict) else None
+    substeps = ctx.get("verifier_substeps")
+    if substeps is None:
+        substeps = {}
+    if not isinstance(substeps, dict):
+        return True if substeps else False
+    for sub in substeps.values():
         if not isinstance(sub, dict):
             continue
-        audit = sub.get("stale_finder_defects") or {}
+        audit = sub.get("stale_finder_defects")
+        if audit is None:
+            audit = {}
         if not isinstance(audit, dict):
             return True
-        if any(not is_stale_delivery_outcome_finding(item) for item in audit.get("findings") or []):
-            return True
-        if any(not is_stale_delivery_outcome_text(item) for item in audit.get("unverified_items") or []):
-            return True
+        # Missing/None audit fields stay compatible with older checkpoints.
+        # Any other non-list value is malformed evidence, never an empty list:
+        # it must block (not raise, and not be iterated as text/keys or dropped).
+        for field, checker in (
+            ("findings", is_stale_delivery_outcome_finding),
+            ("unverified_items", is_stale_delivery_outcome_text),
+        ):
+            values = audit.get(field)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                return True
+            if any(not checker(item) for item in values):
+                return True
         finders = sub.get("finders")
         if not finders:
             continue
@@ -112,15 +137,28 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
     with no completed Finder findings, SHA/evidence defects, or non-pass verdicts that would be lost on retry."""
     if previous.get("state") != "BLOCKED":
         return False
+    # Single conservative boundary: malformed/non-stale audit evidence blocks
+    # here before any audit list is consumed below (and in the cached path).
+    if _merge_finder_evidence_blocks_retry(previous):
+        return False
     prior_ctx = previous.get("context") or {}
-    failures = (prior_ctx.get("gate_summary") or {}).get("failures") or []
-    if not failures:
+    if not isinstance(prior_ctx, dict):
+        return False
+    gate_summary = prior_ctx.get("gate_summary")
+    failures = gate_summary.get("failures") if isinstance(gate_summary, dict) else None
+    if failures is None:
+        failures = []
+    if not isinstance(failures, list) or not failures:
         return False
     v_results = prior_ctx.get("verification_results") or {}
+    if not isinstance(v_results, dict):
+        return False
     substeps = prior_ctx.get("verifier_substeps") or {}
+    if not isinstance(substeps, dict):
+        return False
     failed_roles: set[str] = set()
     for failure in failures:
-        if failure.get("gate") != "verifying":
+        if not isinstance(failure, dict) or failure.get("gate") != "verifying":
             return False
         role = failure.get("role")
         vr = v_results.get(role) if isinstance(role, str) else None
@@ -130,13 +168,32 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
             return False
         role_sub = substeps.get(role)
         audit = role_sub.get("stale_finder_defects") if isinstance(role_sub, dict) else None
+        if audit is not None and not isinstance(audit, dict):
+            return False
         audit = audit if isinstance(audit, dict) else {}
-        audited_findings = audit.get("findings") or []
-        audited_unverified = audit.get("unverified_items") or []
+        # The early common check already rejected non-list/missing-incompatible
+        # audit values; normalize only list/None here so membership below is
+        # list membership, never string substring or int containment.
+        audited_findings = audit.get("findings")
+        audited_unverified = audit.get("unverified_items")
+        if audited_findings is None:
+            audited_findings = []
+        if audited_unverified is None:
+            audited_unverified = []
+        if not isinstance(audited_findings, list) or not isinstance(audited_unverified, list):
+            return False
+        vr_findings = vr.get("findings")
+        vr_unverified = vr.get("unverified_items")
+        if vr_findings is None:
+            vr_findings = []
+        if vr_unverified is None:
+            vr_unverified = []
+        if not isinstance(vr_findings, list) or not isinstance(vr_unverified, list):
+            return False
         # Older checkpoints copied stale audit entries into the result. The common
-        # Finder check below still rejects any retained defects in that audit.
-        retained_findings = [item for item in vr.get("findings") or [] if item not in audited_findings]
-        retained_unverified = [item for item in vr.get("unverified_items") or [] if item not in audited_unverified]
+        # Finder check above still rejects any retained defects in that audit.
+        retained_findings = [item for item in vr_findings if item not in audited_findings]
+        retained_unverified = [item for item in vr_unverified if item not in audited_unverified]
         if (retained_findings != ["merge_review_diff_incomplete"]
                 or retained_unverified != ["merge_review_diff_incomplete"]):
             return False
@@ -144,7 +201,7 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
     for role, vr in v_results.items():
         if role not in failed_roles and (not isinstance(vr, dict) or vr.get("verdict") != "pass"):
             return False
-    return not _merge_finder_evidence_blocks_retry(previous)
+    return True
 
 
 def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
@@ -176,10 +233,10 @@ def _is_stale_merge_run(ctx: dict, *, completed: bool = False) -> bool:
 
 def _cached_merge_is_stale(previous: dict, new_ctx: dict) -> bool:
     """Supersede old-scope runs and terminal runs with stale review evidence."""
-    previous_ctx = previous["context"]
-    state = previous["state"]
+    state = previous.get("state")
     if state == "BLOCKED" and _merge_finder_evidence_blocks_retry(previous):
         return False
+    previous_ctx = previous["context"]
     try:
         if verifier_scope_required(new_ctx) and verifier_scope_id(previous_ctx) != verifier_scope_id(new_ctx):
             return True
