@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import shutil
 import sys
 
 from ..adapters import CliRequest
@@ -168,6 +169,17 @@ _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _GUI_CAPTURE_MANIFEST = ".omb-gui-captures.json"
 
 
+def _reset_gui_artifacts(artifacts_dir: Path) -> None:
+    """Create an empty capture directory for this role's new invocation."""
+    # Check the role and the path back to the runs directory before deleting anything.
+    for path in (artifacts_dir, *artifacts_dir.parents[:4]):
+        if path.is_symlink():
+            raise OSError(f"unsafe GUI artifact directory: {path}")
+    if artifacts_dir.exists():
+        shutil.rmtree(artifacts_dir)
+    artifacts_dir.mkdir(parents=True, mode=0o700)
+
+
 def _gui_capture_scope(ctx):
     return verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
 
@@ -241,17 +253,7 @@ def _write_gui_capture_manifest(
 ) -> None:
     scope = _gui_capture_scope(ctx)
     candidate_sha = run.get("current_sha")
-    existing = _read_gui_capture_manifest(artifacts_dir)
     entries: dict[str, dict] = {}
-    if (
-        isinstance(existing, dict)
-        and existing.get("candidate_sha") == candidate_sha
-        and existing.get("verifier_scope") == scope
-        and isinstance(existing.get("captures"), dict)
-    ):
-        for rel, meta in existing["captures"].items():
-            if isinstance(rel, str) and isinstance(meta, dict):
-                entries[rel] = meta
     base = artifacts_dir.resolve()
     for raw in captures or []:
         try:
@@ -287,7 +289,9 @@ def _write_gui_capture_manifest(
     )
 
 
-def _discover_scoped_gui_screenshots(reports_dir: Path, *, run: dict, ctx: dict) -> list[str]:
+def _discover_scoped_gui_screenshots(
+    reports_dir: Path, *, run: dict, ctx: dict, exclude_role_token: str | None = None,
+) -> list[str]:
     if not isinstance(run, dict) or not isinstance(ctx, dict):
         return []
     candidate_sha = run.get("current_sha")
@@ -295,11 +299,12 @@ def _discover_scoped_gui_screenshots(reports_dir: Path, *, run: dict, ctx: dict)
         return []
     scope = _gui_capture_scope(ctx)
     base = reports_dir / "gui-artifacts"
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
         return []
     found: list[str] = []
     try:
-        role_dirs = sorted(p for p in base.iterdir() if p.is_dir() and not p.is_symlink())
+        role_dirs = sorted(p for p in base.iterdir()
+                           if p.name != exclude_role_token and not p.is_symlink() and p.is_dir())
     except OSError:
         return []
     for role_dir in role_dirs:
@@ -626,7 +631,7 @@ def _run_gui_verify(
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
     artifacts_dir = reports_dir / "gui-artifacts" / safe_role
-    for d in (reports_dir, logs_dir, artifacts_dir):
+    for d in (reports_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     report_path = reports_dir / f"gui-{safe_role}-report.md"
@@ -893,6 +898,7 @@ def _run_gui_verify(
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
     try:
+        _reset_gui_artifacts(artifacts_dir)
         session = backend.prepare_session(
             config,
             run_id=run_id,
@@ -911,7 +917,7 @@ def _run_gui_verify(
             "checked_sha": run["current_sha"],
             "evidence": [],
             "unverified_items": [f"{role}:audit_log"],
-            "next_action": "restore a writable GUI session/audit log path and re-run",
+            "next_action": "restore writable GUI session, artifact and audit log paths and re-run",
         }
         ctx["verification_results"] = results
         return [], "done", None

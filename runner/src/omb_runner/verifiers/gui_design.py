@@ -8,7 +8,8 @@ import sys
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import store
-from ..preflight import verifier_task
+from ..preflight import VERIFIER_SCOPE_ACCEPTANCE, verifier_scope_required, verifier_task
+from .gui import _reset_gui_artifacts
 
 def _pkg():
     return sys.modules[__package__]
@@ -73,11 +74,15 @@ def _resolve_design_skill_docs(
         })
     return loaded, missing
 
-def _discover_existing_gui_screenshots(reports_dir: Path, *, run: dict | None = None, ctx: dict | None = None) -> list[str]:
+def _discover_existing_gui_screenshots(
+    reports_dir: Path, *, run: dict | None = None, ctx: dict | None = None, exclude_role_token: str | None = None,
+) -> list[str]:
     """Return only captures bound to the current candidate and verifier prompt scope."""
     if not isinstance(run, dict) or not isinstance(ctx, dict):
         return []
-    return _pkg()._discover_scoped_gui_screenshots(reports_dir, run=run, ctx=ctx)
+    return _pkg()._discover_scoped_gui_screenshots(
+        reports_dir, run=run, ctx=ctx, exclude_role_token=exclude_role_token,
+    )
 
 def _run_gui_design(
     conn,
@@ -100,7 +105,7 @@ def _run_gui_design(
     reports_dir = run_dir / "reports"
     logs_dir = run_dir / "logs"
     artifacts_dir = reports_dir / "gui-artifacts" / safe_role
-    for d in (reports_dir, logs_dir, artifacts_dir):
+    for d in (reports_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     report_name = ("gui-design-review.md" if role == "gui-design-reviewer"
@@ -140,7 +145,9 @@ def _run_gui_design(
         ctx["verification_results"] = results
         return [], "done", None
 
-    reused_screenshots = _pkg()._discover_existing_gui_screenshots(reports_dir, run=run, ctx=ctx)
+    reused_screenshots = _pkg()._discover_existing_gui_screenshots(
+        reports_dir, run=run, ctx=ctx, exclude_role_token=safe_role,
+    )
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or "auto"
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -180,6 +187,7 @@ def _run_gui_design(
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
     try:
+        _reset_gui_artifacts(artifacts_dir)
         session = (
             backend.prepare_session(
                 config,
@@ -202,7 +210,7 @@ def _run_gui_design(
             "checked_sha": run["current_sha"],
             "evidence": [],
             "unverified_items": [f"{role}:audit_log"],
-            "next_action": "restore a writable GUI session/audit log path and re-run",
+            "next_action": "restore writable GUI session, artifact and audit log paths and re-run",
         }
         ctx["verification_results"] = results
         return [], "done", None
@@ -232,6 +240,8 @@ def _run_gui_design(
         f"- Revision SHA: {run['current_sha']}",
         f"- Changed files ({len(changed_files)}): {', '.join(changed_files[:30]) or '(working tree snapshot)'}",
     ]
+    if verifier_scope_required(ctx):
+        prompt_lines.extend(["", "## Merge Review Scope", VERIFIER_SCOPE_ACCEPTANCE])
     if launch_cmd:
         prompt_lines.extend(["", "## Isolated Launch Command (if additional state captures are needed)", f"- `{launch_cmd}`"])
 

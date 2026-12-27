@@ -41,6 +41,7 @@ from .merge_findings import (
     collect_blocking_findings,
     collect_merge_finder_defects,
     collect_preserved_unverified_items,
+    collect_stale_merge_finder_defects,
     collect_synth_blocking_findings,
     collect_unverified_items,
     enforce_merge_findings,
@@ -122,18 +123,10 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
     # None would drop the evidence defect from the audit (and make the run
     # look transiently retryable). [] records it as <changed_files>, matching
     # _record_incomplete_deep_review's handling of the same unknown.
-    findings, unverified_items = collect_merge_finder_defects(
+    findings, unverified_items = collect_stale_merge_finder_defects(
         finders,
         expected_sha=expected_sha,
         changed_files=changed_paths if isinstance(changed_paths, list) else [],
-        include_verdict=False,
-    )
-    blocking = collect_blocking_findings(
-        finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
-    )
-    finder_unverified = collect_preserved_unverified_items(
-        (fkey, finders.get(fkey)) for fkey in ("finder1", "finder2")
-        if isinstance(finders, dict) and isinstance(finders.get(fkey), dict)
     )
     # The previous verdict and stale downstream-outcome notes depend on the
     # old prompt. Retain explicit findings, concrete unverified omissions, and
@@ -141,9 +134,9 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
     audit = sub.get("stale_finder_defects") or {}
     audit_unverified = collect_preserved_unverified_items((("audit", audit),))
     sub = {"finders": {}, "stale_finder_defects": {
-        "findings": list(dict.fromkeys([*(audit.get("findings") or []), *blocking, *synth_blocking, *findings])),
+        "findings": list(dict.fromkeys([*(audit.get("findings") or []), *findings, *synth_blocking])),
         "unverified_items": list(dict.fromkeys([
-            *audit_unverified, *synth_unverified, *finder_unverified, *unverified_items,
+            *audit_unverified, *synth_unverified, *unverified_items,
         ])),
     }}
     substeps[role] = sub

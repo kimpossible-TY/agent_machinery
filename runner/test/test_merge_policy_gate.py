@@ -496,6 +496,100 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     self.assertEqual(code, 0, second)
                     self.assertNotEqual(second["run_id"], first["run_id"])
 
+    def test_stale_finder_formal_korean_outcome_does_not_block_diff_retry(self):
+        outcome = "이번 실행에서 최종 게이트 판정, omb-runner/merge 상태 게시 및 PR 병합 완료 여부를 확인하지 못했습니다."
+        for omission in (outcome, f"src/formal_outcome.py: {outcome}"):
+            with self.subTest(omission=omission):
+                candidate = self.commit("src/formal_outcome.py", f"omission = {omission!r}\n")
+
+                def seed(ctx):
+                    ctx["verifier_substeps"] = {
+                        "code-reviewer": {"finders": {
+                            "finder1": self.legacy_review(candidate, unverified_items=[omission]),
+                        }},
+                    }
+
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(candidate)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                entry = first["verification_results"]["code-reviewer"]
+                if omission == outcome:
+                    self.assertEqual(entry["unverified_items"], ["merge_review_diff_incomplete"])
+                    code, second = self.run_deep_review(candidate)
+                    self.assertEqual(code, 0, second)
+                    self.assertNotEqual(second["run_id"], first["run_id"])
+                else:
+                    self.assertIn(omission, entry["unverified_items"])
+                    code, second = self.merge_review(candidate)
+                    self.assertEqual(code, 1, second)
+                    self.assertEqual(second["run_id"], first["run_id"])
+
+    def test_cached_old_scope_finder_defects_prevent_both_diff_retry_paths(self):
+        cases = {
+            "downstream_outcome": {},
+            "outcome_in_audit": {
+                "unverified_items": ["이번 실행의 omb-runner/merge 상태 게시 완료를 확인하지 못했습니다."],
+            },
+            "omission": {"unverified_items": ["src/cached_finder.py: missing regression-test evidence"]},
+            "blocking_finding": {"findings": ["SHOULD_FIX: src/cached_finder.py:1 drops an error"]},
+            "wrong_sha": {"checked_sha": "b" * 40},
+            "missing_file_evidence": {"evidence": []},
+        }
+        for case, overrides in cases.items():
+            with self.subTest(case=case):
+                candidate = self.commit("src/cached_finder.py", f"case = {case!r}\n")
+                with patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(candidate)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                result = first["verification_results"]["code-reviewer"]
+                self.assertEqual(result["unverified_items"], ["merge_review_diff_incomplete"])
+
+                # Older BLOCKED rows can still hold completed, unstamped Finder data
+                # in addition to the generic diff-failure result.
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    ctx = store.load_run(conn, first["run_id"])["context"]
+                    if case == "outcome_in_audit":
+                        ctx["verifier_substeps"]["code-reviewer"] = {"stale_finder_defects": overrides}
+                        ctx["verification_results"]["code-reviewer"]["unverified_items"].extend(
+                            overrides["unverified_items"],
+                        )
+                    else:
+                        ctx["verifier_substeps"]["code-reviewer"] = {
+                            "finders": {"finder1": self.legacy_review(candidate, **overrides)},
+                        }
+                    with store.transaction(conn):
+                        conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
+                                     (json.dumps(ctx), first["run_id"]))
+
+                if case in ("downstream_outcome", "outcome_in_audit"):
+                    code, second = self.run_deep_review(candidate)
+                    self.assertEqual(code, 0, second)
+                    self.assertNotEqual(second["run_id"], first["run_id"])
+                    with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                        retry_ctx = store.load_run(conn, second["run_id"])["context"]
+                    self.assertEqual(retry_ctx["retry_of_diff_incomplete_run"], first["run_id"])
+                else:
+                    with patch.object(
+                        verifiers, "_capture_diff_bundle",
+                        side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                    ) as capture:
+                        code, second = self.merge_review(candidate)
+                    self.assertEqual(code, 1, second)
+                    self.assertEqual(second["run_id"], first["run_id"])
+                    capture.assert_not_called()
+                    with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                        saved_ctx = store.load_run(conn, first["run_id"])["context"]
+                    self.assertEqual(
+                        saved_ctx["verifier_substeps"]["code-reviewer"]["finders"]["finder1"],
+                        self.legacy_review(candidate, **overrides),
+                    )
+
     def test_stale_cached_done_and_blocked_merge_runs_are_superseded_on_new_request(self):
         # A cached DONE whose stored review is stale (older merge-findings
         # version) must be superseded by a fresh review on a new request,

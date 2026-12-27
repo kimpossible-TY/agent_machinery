@@ -8,11 +8,12 @@ import shlex
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
-from omb_runner import cli, state_machine, store, verifiers
+from omb_runner import cli, gui_backends, state_machine, store, verifiers
 from omb_runner.adapters import CliResult
 from omb_runner.config import RunnerConfig
 from omb_runner.preflight import (
@@ -165,6 +166,76 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                 "--repo", str(self.repo), "--stage", "pr", *args,
             ], now_fn=now_fn)
         return status, json.loads(stdout.getvalue())
+
+    def test_merge_review_goal_keeps_runner_owned_outcomes_out_of_gui_design_acceptance(self):
+        self.git("switch", "main")
+        (self.repo / ".omb-runner.json").write_text(json.dumps({
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "test-profile",
+                "stages": {
+                    "slice": {},
+                    "pr": {},
+                    "merge": {"test_commands": ["true"], "verifiers": [
+                        {"role": "gui-design-reviewer", "strategy": "gui-design", "profile": "test-profile"},
+                    ]},
+                },
+            },
+        }), encoding="utf-8")
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "Configure required GUI design review")
+        base = self.git("rev-parse", "HEAD")
+        self.git("switch", "feature")
+        self.git("rebase", "main")
+        candidate = self.git("rev-parse", "HEAD")
+        prompts = []
+        backend = SimpleNamespace(
+            name="fake",
+            prepare_session=lambda *a, artifacts_dir, **k: SimpleNamespace(
+                env_overrides=(("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir)),),
+                audit_log_path=self.root / "audit",
+            ),
+            build_tool_instructions=lambda *a, **k: "Use the mock screen.",
+            audit_trace=lambda session: SimpleNamespace(policy_violations=(), total_calls=1),
+        )
+
+        def fake_cli(request, config):
+            evidence = ["code.py: verified callers directly"]
+            role = "code-reviewer"
+            if request.step_name == "verify:gui-design-reviewer":
+                role = "gui-design-reviewer"
+                prompts.append(request.prompt)
+                capture = Path(dict(request.env_overrides)["OMB_GUI_ARTIFACTS_DIR"]) / "mock-window.png"
+                capture.write_bytes(b"mock screen")
+                evidence = [str(capture)]
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": role, "verdict": "pass", "checked_sha": candidate,
+                    "findings": [], "unverified_items": [], "evidence": evidence, "next_action": None,
+                },
+            )
+
+        goal = "Confirm this run published the omb-runner/merge status."
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), patch.object(
+            gui_backends, "resolve_gui_backend", return_value=(backend, None, None),
+        ), patch.object(verifiers, "run_cli", side_effect=fake_cli):
+            status = cli.main([
+                "--state-dir", str(self.state), "review", "--repo", str(self.repo),
+                "--stage", "merge", "--base", base, "--candidate-sha", candidate, "--goal", goal,
+            ])
+        summary = json.loads(stdout.getvalue())
+        self.assertEqual(status, 0, summary)
+        self.assertEqual(summary["verification_results"]["gui-design-reviewer"]["verdict"], "pass")
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(goal, prompts[0])
+        self.assertIn("이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행", prompts[0])
+        self.assertIn("실제 필수 검증 누락은 unverified_items에 남긴다", prompts[0])
+        self.assertIn("변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다", prompts[0])
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, prompts[0])
 
     def test_review_without_policy_checks_matching_invariants_before_finders(self):
         profiles = self.state / "repo-profiles"

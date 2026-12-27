@@ -58,12 +58,13 @@ _EN_OUTCOME = (
     r"(?: (?:for|in) this (?:run|review))?"
 )
 _DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태(?: 게시)?|PR(?: #\d+)?(?: 병합)?|병합|최종 게이트 판정)"
+_KO_COULD_NOT = r"못(?:함|했(?:습니다|음|다)?)"
 _KO_PRED = (
     r"(?:미완료|미확인|미검증"
-    r"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*못(?:함|했(?:음|다)?)"
+    rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT}"
     r"|할\s*수\s*없(?:음|다|었음|었다|었))"
     r"|(?:아직\s+|실제로\s+)?(?:게시|병합|완료|확인|검증)\s*되지\s*"
-    r"(?:않(?:았음|았다|아서|았|아|으며|어서|어|으므로|으니까|는다|음|고|다)|못(?:함|했(?:음|다)?)))"
+    rf"(?:않(?:았음|았다|아서|았|아|으며|어서|어|으므로|으니까|는다|음|고|다)|{_KO_COULD_NOT}))"
 )
 _KO_RUN_PREFIX = r"(?:(?:이|이번|해당) (?:실행|검수)(?:의|에서(?:는)?)\s+)?"
 _KO_CLAUSE = rf"{_KO_RUN_PREFIX}{_DELIVERY_STEP_KO}(?:[이가은는을를])? {_KO_PRED}"
@@ -487,6 +488,24 @@ def collect_merge_finder_defects(
             if msg not in unverified:
                 unverified.append(msg)
     return findings, unverified
+
+
+def collect_stale_merge_finder_defects(
+    finders: dict, *, expected_sha: str | None, changed_files: list[str],
+) -> tuple[list[str], list[str]]:
+    """Keep old-scope defects that are independent of the former review prompt."""
+    if not isinstance(finders, dict):
+        return [], []
+    defects, omissions = collect_merge_finder_defects(
+        finders, expected_sha=expected_sha, changed_files=changed_files, include_verdict=False,
+    )
+    blocking = collect_blocking_findings(
+        finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
+    )
+    unverified = collect_preserved_unverified_items(
+        (key, finders.get(key)) for key in ("finder1", "finder2")
+    )
+    return [*blocking, *defects], [*unverified, *omissions]
 
 
 def enforce_merge_findings(repo, base, head, finders, synth, changed_files=None):
