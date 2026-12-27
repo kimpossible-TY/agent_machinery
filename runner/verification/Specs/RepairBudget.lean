@@ -7,7 +7,7 @@ inductive Event where
   deriving DecidableEq, Repr
 
 inductive Phase where
-  | reviewing | ready | blocked
+  | reviewing | awaitingVerification | ready | blocked
   deriving DecidableEq, Repr
 
 structure Budget where

@@ -22,11 +22,12 @@ def simulate(initial, events):
     budget = Budget(initial, initial)
     phase = "reviewing"
     for seq, event in enumerate(events):
+        if event == "resume" and phase == "awaitingVerification":
+            phase = "reviewing"
+            continue
         if phase != "reviewing" or event in ("drift", "resume"):
             continue
-        action = decide(
-            INPUTS[event], budget, Progress.ACTIVE, authorized=True, no_fix=False, repairable=True
-        )
+        action = actions_for(INPUTS[event], budget)
         if event == "clean":
             expected = Action.RECHECK_PUBLICATION
         elif event == "unverified":
@@ -39,6 +40,8 @@ def simulate(initial, events):
             budget = budget.reserve(str(seq))
         elif action is Action.RECHECK_PUBLICATION:
             phase = "ready"
+        elif action is Action.VERIFY:
+            phase = "awaitingVerification"
         else:
             phase = "blocked"
     return budget.pr_remaining, len(budget.reservations), phase
@@ -53,6 +56,20 @@ class ReviewDecisionOracle(unittest.TestCase):
         self.assertIs(actions_for(INPUTS["unverified"], Budget(2, 2)), Action.VERIFY)
         self.assertIs(actions_for(INPUTS["repair"], Budget(0, 0)), Action.STOP)
         self.assertIs(actions_for(INPUTS["repair"], Budget(1, 1), Progress.STALLED), Action.REPLAN)
+
+    def test_verification_resume_can_reserve_a_repair_without_refunding_budget(self):
+        trace = ("unverified", "resume", "repair")
+        self.assertEqual(simulate(1, trace), (0, 1, "reviewing"))
+        self.assertEqual(simulate(2, ("repair", *trace)), (0, 2, "reviewing"))
+
+    def test_verification_resume_allows_final_check_with_no_budget(self):
+        self.assertEqual(simulate(0, ("unverified", "resume", "clean")), (0, 0, "ready"))
+        self.assertEqual(simulate(0, ("unverified", "resume", "repair")), (0, 0, "blocked"))
+
+    def test_resume_only_reopens_a_review_awaiting_verification(self):
+        self.assertEqual(simulate(1, ("unverified", "drift", "repair")), (1, 0, "awaitingVerification"))
+        self.assertEqual(simulate(0, ("repair", "resume", "clean")), (0, 0, "blocked"))
+        self.assertEqual(simulate(1, ("clean", "resume", "repair")), (1, 0, "ready"))
 
     def test_every_gate_key_once(self):
         bits = {"true": True, "false": False}
