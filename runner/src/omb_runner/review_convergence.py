@@ -55,10 +55,20 @@ class ShadowRound:
 
     ``sequence`` is the 0-based position in the full PR history.  ``open_ids``
     are confirmed obligations on ``candidate_id`` and ``verified_closed``
-    ids whose closure was confirmed on an earlier candidate; a mere absence
-    from a later round is never a closure.  ``budget`` is the adapter's
-    snapshot at this round (both residuals preserved across runs/baselines).
-    ``legacy_action`` is what the existing stage did for this round.
+    ids whose closure was confirmed on this candidate; a mere absence
+    from a later round is never a closure.  A verified-closed id need not
+    have been seen open earlier in this window (an initial or unseen
+    closure): like ``progress``, it seeds recurrence tracking.  ``budget``
+    is the adapter's snapshot at this round (both residuals preserved
+    across runs/baselines).  ``legacy_action`` is what the existing stage
+    did for this round.
+
+    ``candidate_id`` is the real PR head and is passed to ``progress`` as
+    its ``head``.  It is not an ephemeral test-merge candidate (the
+    synthetic merge of head into base, which changes whenever ``base_id``
+    changes): the adapter supplies the real head here consistently and
+    records the base separately in ``base_id``, so a base refresh that
+    merely retests the same head is not mistaken for new head.
     """
 
     sequence: int
@@ -204,8 +214,8 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
 
     policy_id = rounds[0].policy_id
     seen_round_ids: dict[str, ShadowRound] = {}
-    seen_candidates: dict[str, ShadowRound] = {}
-    used_repairs: set[str] = set()
+    seen_keys: dict[tuple[str, str], ShadowRound] = {}
+    repair_heads: dict[str, str] = {}
     prefix: list[Round] = []
     previous: ShadowRound | None = None
     previous_distinct: ShadowRound | None = None
@@ -247,27 +257,35 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
                 flag(regressed)
         if row.round_id in seen_round_ids and seen_round_ids[row.round_id] != row:
             flag("round_conflict")
-        if row.repair_id is not None and row.repair_id in used_repairs and seen_candidates.get(row.candidate_id) is not row:
-            # A repair id already spent on a *different* candidate conflicts;
-            # identical redelivery of the same candidate is handled below.
-            prior = next((r for r in rounds[:index] if r.repair_id == row.repair_id), None)
-            if prior is not None and prior.candidate_id != row.candidate_id:
-                flag("repair_reused")
-
-        duplicate = False
-        prior_candidate = seen_candidates.get(row.candidate_id)
-        if prior_candidate is not None:
-            same_content = (
-                prior_candidate.base_id == row.base_id
-                and prior_candidate.open_ids == row.open_ids
-                and prior_candidate.verified_closed == row.verified_closed
-                and prior_candidate.repair_id == row.repair_id
-                and prior_candidate.verification_status == row.verification_status
+        # Identical redelivery of the immediately preceding distinct round
+        # (same base+head+content) is skipped by ``progress`` and counts
+        # nothing new.  Re-observing the same (base, head) key with any
+        # other content conflicts, exactly as ``progress`` rejects it.
+        duplicate = (
+            previous_distinct is not None
+            and previous_distinct.candidate_id == row.candidate_id
+            and previous_distinct.base_id == row.base_id
+            and previous_distinct.open_ids == row.open_ids
+            and previous_distinct.verified_closed == row.verified_closed
+            and previous_distinct.repair_id == row.repair_id
+            and previous_distinct.verification_status == row.verification_status
+        )
+        if (row.candidate_id, row.base_id) in seen_keys and not duplicate:
+            flag("candidate_conflict")
+        if row.repair_id is not None and row.repair_id in repair_heads and not duplicate:
+            # Reusing a repair id is only the base-refresh case: the
+            # immediately preceding distinct round is the same real head
+            # on a different base, and the id was spent on that head.
+            # Reuse on a different head, on the same base, or after an
+            # intervening different head conflicts.
+            legit_refresh = (
+                previous_distinct is not None
+                and previous_distinct.candidate_id == row.candidate_id
+                and previous_distinct.base_id != row.base_id
+                and repair_heads[row.repair_id] == row.candidate_id
             )
-            if same_content and prior_candidate.candidate_id == row.candidate_id:
-                duplicate = True
-            else:
-                flag("candidate_conflict")
+            if not legit_refresh:
+                flag("repair_reused")
 
         if own:
             taint_all = own
@@ -281,47 +299,52 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
         flat_after = flat
         if not tainted and not duplicate:
             if previous_distinct is None:
-                if row.verified_closed:
-                    flag("closure_without_prior")
-                    taint("closure_without_prior")
-                    tainted = True
-                else:
-                    new_count = len(row.open_ids)
-                    verified_count = 0
-                    recurrent_count = 0
-                    total_new += new_count
-                    flat_after = 0
+                # An initial verified closure seeds the closed set just as
+                # ``progress`` seeds it, so a later reopening of that id
+                # counts as recurrence instead of a brand-new obligation.
+                new_count = len(row.open_ids)
+                verified_count = len(row.verified_closed)
+                recurrent_count = 0
+                total_new += new_count
+                closed_cumulative |= row.verified_closed
+                ever_closed |= row.verified_closed
+                flat_after = 0
             else:
                 disappeared = previous_distinct.open_ids - row.open_ids - row.verified_closed
-                stray = row.verified_closed - previous_distinct.open_ids
                 if disappeared:
                     flag("unexplained_disappearance")
                     taint("unexplained_disappearance")
                     tainted = True
-                elif stray:
-                    flag("closure_without_open_obligation")
-                    taint("closure_without_open_obligation")
-                    tainted = True
                 else:
+                    # Mirror ``progress``'s closed set: reopenings leave
+                    # it, every verified closure on this candidate (seen
+                    # open before or not) enters it.
                     recurrent_ids = closed_cumulative & row.open_ids
                     new_count = len(row.open_ids - previous_distinct.open_ids - closed_cumulative)
-                    verified_count = len(previous_distinct.open_ids & row.verified_closed)
+                    verified_count = len(row.verified_closed)
                     recurrent_count = len(recurrent_ids)
                     total_new += new_count
                     total_recurrences += recurrent_count
-                    newly = previous_distinct.open_ids & row.verified_closed
-                    closed_cumulative |= newly
-                    ever_closed |= newly
-                    closed_cumulative -= recurrent_ids
+                    closed_cumulative = (closed_cumulative - recurrent_ids) | row.verified_closed
+                    ever_closed |= row.verified_closed
                     same_base = row.base_id == previous_distinct.base_id
                     if row.new_fix and same_base:
                         net_decrease = len(previous_distinct.open_ids) - len(row.open_ids)
-                    if not row.new_fix or not same_base or row.candidate_id == previous_distinct.candidate_id:
+                    # Consecutive-flat counting mirrors ``progress``: a
+                    # base change or a decrease resets it, a real fix on
+                    # a new head with no decrease increments it, and an
+                    # interval without a new repair leaves it unchanged.
+                    if not same_base:
                         flat_after = 0
-                    elif previous_distinct.open_ids and len(row.open_ids) >= len(previous_distinct.open_ids):
-                        flat_after = flat + 1
+                    elif row.new_fix and row.candidate_id != previous_distinct.candidate_id:
+                        if previous_distinct.open_ids and len(row.open_ids) >= len(previous_distinct.open_ids):
+                            flat_after = flat + 1
+                        else:
+                            flat_after = 0
+                    elif not row.open_ids or len(row.open_ids) < len(previous_distinct.open_ids):
+                        flat_after = 0
                     else:
-                        flat_after = 0
+                        flat_after = flat
             flat = flat_after
 
         prefix.append(_to_round(row))
@@ -363,10 +386,9 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
         )
 
         seen_round_ids.setdefault(row.round_id, row)
-        if row.candidate_id not in seen_candidates:
-            seen_candidates[row.candidate_id] = row
+        seen_keys.setdefault((row.candidate_id, row.base_id), row)
         if row.repair_id is not None:
-            used_repairs.add(row.repair_id)
+            repair_heads.setdefault(row.repair_id, row.candidate_id)
         if not duplicate:
             previous_distinct = row
         previous = row

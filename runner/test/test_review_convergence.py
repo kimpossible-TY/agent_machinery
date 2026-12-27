@@ -250,6 +250,223 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIn("decide(", source)
         self.assertIn("progress(", source)
 
+    def test_initial_verified_closure_recurrence_matches_decision(self):
+        # Mirrors test_review_decision's initial-closure history: a closure
+        # confirmed before any open sighting seeds recurrence, and the
+        # second reopening is RECURRENT (one reopening alone is not).
+        report = observe(SCOPE, (
+            rnd(0, "1", "", "x", new_fix=False),
+            rnd(1, "2", "x"),
+            rnd(2, "3", "", "x"),
+            rnd(3, "4", "x"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual([o.verified_closed_count for o in report.observations], [1, 0, 1, 0])
+        self.assertEqual([o.recurrent_count for o in report.observations], [0, 1, 0, 1])
+        self.assertEqual(report.cumulative_verified_closed, 1)
+        self.assertEqual(report.cumulative_recurrences, 2)
+        self.assertEqual(report.cumulative_new_obligations, 0)
+        last = report.observations[-1]
+        self.assertEqual(last.progress, Progress.RECURRENT)
+        self.assertEqual(last.proposed_action, Action.REPLAN)
+
+        single = observe(SCOPE, (
+            rnd(0, "1", "", "x", new_fix=False),
+            rnd(1, "2", "", "x"),
+            rnd(2, "3", "x"),
+        ))
+        self.assertTrue(single.determinate, single.undetermined_reasons)
+        self.assertEqual(single.observations[-1].progress, Progress.ACTIVE)
+
+        # An incomplete tail after the initial recurrence still taints.
+        tailed = observe(SCOPE, (
+            rnd(0, "1", "", "x", new_fix=False),
+            rnd(1, "2", "x"),
+            rnd(2, "3", "", "x"),
+            rnd(3, "4", "x"),
+            rnd(4, "5", "x", status=VerificationStatus.UNVERIFIED),
+        ))
+        self.assertFalse(tailed.determinate)
+        self.assertEqual(tailed.observations[3].progress, Progress.RECURRENT)
+        self.assertEqual(tailed.observations[4].progress, Progress.UNKNOWN)
+        self.assertIsNone(tailed.observations[4].proposed_action)
+        self.assertIsNone(tailed.cumulative_recurrences)
+
+    def test_unseen_verified_closure_seeds_recurrence(self):
+        # Mirrors test_review_decision's unseen-closure history: "x" is
+        # confirmed closed without ever being seen open, then reopens twice.
+        report = observe(SCOPE, (
+            rnd(0, "0", "a", new_fix=False),
+            rnd(1, "1", "a", "x"),
+            rnd(2, "2", "ax"),
+            rnd(3, "3", "a", "x"),
+            rnd(4, "4", "ax"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual([o.verified_closed_count for o in report.observations], [0, 1, 0, 1, 0])
+        self.assertEqual([o.recurrent_count for o in report.observations], [0, 0, 1, 0, 1])
+        self.assertEqual([o.new_obligations for o in report.observations], [1, 0, 0, 0, 0])
+        self.assertEqual(report.cumulative_new_obligations, 1)
+        self.assertEqual(report.cumulative_verified_closed, 1)
+        self.assertEqual(report.cumulative_recurrences, 2)
+        last = report.observations[-1]
+        self.assertEqual(last.progress, Progress.RECURRENT)
+        self.assertEqual(last.proposed_action, Action.REPLAN)
+
+    def test_base_refresh_same_head_and_repair_resets_only_the_stall(self):
+        # Mirrors test_review_decision's base-refresh history, including
+        # the identical redelivery of the refreshed round.  The refreshed
+        # round runs on a new run budget, but the PR budget is preserved.
+        refreshed_budget = Budget(3, 2)
+        report = observe(SCOPE, (
+            rnd(0, "a", "x", new_fix=False),
+            rnd(1, "b", "x"),
+            rnd(2, "c", "x"),
+            rnd(3, "c", "x", base="base-2", budget=refreshed_budget, run="run-2"),
+            replace(rnd(4, "c", "x", base="base-2", budget=refreshed_budget,
+                        run="run-2"), round_id="round-resumed"),
+            rnd(5, "d", "x", base="base-2", budget=refreshed_budget, run="run-2"),
+            rnd(6, "e", "x", base="base-2", budget=refreshed_budget, run="run-2"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.ACTIVE, Progress.STALLED,
+             Progress.ACTIVE, Progress.ACTIVE, Progress.ACTIVE, Progress.STALLED],
+        )
+        self.assertEqual([o.consecutive_flat_fixes for o in report.observations],
+                         [0, 1, 2, 0, None, 1, 2])
+        refreshed = report.observations[3]
+        self.assertIsNone(refreshed.net_decrease_per_fix)  # base changed: not per-fix
+        self.assertEqual(refreshed.new_obligations, 0)
+        self.assertEqual(refreshed.proposed_action, Action.REPAIR)
+        self.assertEqual((refreshed.run_remaining, refreshed.pr_remaining), (3, 2))
+        redelivered = report.observations[4]
+        self.assertFalse(redelivered.undetermined)
+        self.assertIsNone(redelivered.new_obligations)  # redelivery counts nothing
+        self.assertEqual(report.cumulative_new_obligations, 1)
+        self.assertEqual(report.observations[-1].proposed_action, Action.REPLAN)
+
+    def test_base_refresh_conflicts_are_undetermined(self):
+        prefix = (
+            rnd(0, "a", "x", new_fix=False),
+            rnd(1, "b", "x"),
+            rnd(2, "c", "x"),
+        )
+        cases = [
+            # Same repair id moved to a different real head.
+            (rnd(3, "d", "x", base="base-2", repair="fix-c"), "repair_reused"),
+            # Same head on a new base, but the id was spent on head "b".
+            (rnd(3, "c", "x", base="base-2", repair="fix-b"), "repair_reused"),
+            # Refreshed round drops the obligation without closure evidence.
+            (rnd(3, "c", "", base="base-2"), "unexplained_disappearance"),
+            # Refreshed round is not completely verified.
+            (rnd(3, "c", "x", base="base-2", status=VerificationStatus.UNVERIFIED),
+             "verification_unverified"),
+        ]
+        for tail, code in cases:
+            with self.subTest(code=code, tail=tail.candidate_id):
+                report = observe(SCOPE, (*prefix, tail))
+                self.assertFalse(report.determinate)
+                self.assertIn(code, report.undetermined_reasons)
+                self.assertEqual(report.observations[2].progress, Progress.STALLED)
+                self.assertEqual(report.observations[3].progress, Progress.UNKNOWN)
+                self.assertIsNone(report.observations[3].proposed_action)
+
+        # A refresh is only legitimate immediately after the same head:
+        # returning to "c" after an intervening different head reuses the
+        # repair id across heads.
+        report = observe(SCOPE, (
+            *prefix,
+            rnd(3, "d", "x", base="base-2"),
+            rnd(4, "c", "x", base="base-2"),
+        ))
+        self.assertFalse(report.determinate)
+        self.assertIn("repair_reused", report.undetermined_reasons)
+        self.assertIsNone(report.observations[4].proposed_action)
+
+    def test_stall_and_recurrence_tails_are_still_validated(self):
+        # Prefixes already STALLED/RECURRENT are reported as such, but a
+        # later gap or contradiction still turns the tail UNKNOWN.
+        stalled = observe(SCOPE, (
+            rnd(0, "a", "123", new_fix=False),
+            rnd(1, "b", "123"),
+            rnd(2, "c", "1234"),
+            rnd(3, "d", "12"),
+        ))
+        self.assertEqual(stalled.observations[2].progress, Progress.STALLED)
+        self.assertEqual(stalled.observations[2].proposed_action, Action.REPLAN)
+        self.assertIn("unexplained_disappearance", stalled.undetermined_reasons)
+        self.assertEqual(stalled.observations[3].progress, Progress.UNKNOWN)
+        self.assertIsNone(stalled.observations[3].proposed_action)
+
+        recurrent = observe(SCOPE, (
+            rnd(0, "1", "x", new_fix=False),
+            rnd(1, "2", "", "x"),
+            rnd(2, "3", "x"),
+            rnd(3, "4", "", "x"),
+            rnd(4, "5", "x"),
+            rnd(5, "6", ""),
+        ))
+        self.assertEqual(recurrent.observations[4].progress, Progress.RECURRENT)
+        self.assertEqual(recurrent.observations[4].proposed_action, Action.REPLAN)
+        self.assertIn("unexplained_disappearance", recurrent.undetermined_reasons)
+        self.assertEqual(recurrent.observations[5].progress, Progress.UNKNOWN)
+        self.assertIsNone(recurrent.observations[5].proposed_action)
+        self.assertIsNone(recurrent.cumulative_recurrences)
+
+    def test_flat_count_survives_interval_without_new_repair(self):
+        # A round with no new repair and no decrease neither increments
+        # nor resets the consecutive-flat count (mirrors progress).
+        report = observe(SCOPE, (
+            rnd(0, "a", "123", new_fix=False),
+            rnd(1, "b", "123"),
+            rnd(2, "c", "1234", new_fix=False),
+            rnd(3, "d", "1234"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual([o.consecutive_flat_fixes for o in report.observations], [0, 1, 1, 2])
+        self.assertEqual(report.observations[-1].progress, Progress.STALLED)
+
+        stalled = observe(SCOPE, (
+            rnd(0, "a", "123", new_fix=False),
+            rnd(1, "b", "123"),
+            rnd(2, "c", "1234"),
+            rnd(3, "d", "1234", new_fix=False),
+        ))
+        self.assertEqual(stalled.observations[-1].consecutive_flat_fixes, 2)
+        self.assertEqual(stalled.observations[-1].progress, Progress.STALLED)
+        self.assertEqual(stalled.observations[-1].proposed_action, Action.REPLAN)
+
+        # ...but a decrease on such an interval does reset it.
+        decreased = observe(SCOPE, (
+            rnd(0, "a", "123", new_fix=False),
+            rnd(1, "b", "123"),
+            rnd(2, "c", "1234"),
+            rnd(3, "d", "12", "34", new_fix=False),
+        ))
+        self.assertEqual(decreased.observations[-1].consecutive_flat_fixes, 0)
+        self.assertEqual(decreased.observations[-1].progress, Progress.ACTIVE)
+
+    def test_recurrent_clears_when_all_closed_and_reopen_counts_again(self):
+        report = observe(SCOPE, (
+            rnd(0, "1", "x", new_fix=False),
+            rnd(1, "2", "", "x"),
+            rnd(2, "3", "x"),
+            rnd(3, "4", "", "x"),
+            rnd(4, "5", "x"),
+            rnd(5, "6", "", "x"),
+            rnd(6, "7", "x"),
+            rnd(7, "8", "", "x"),
+            rnd(8, "9", "z"),
+        ))
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(
+            [o.progress for o in report.observations][-4:],
+            [Progress.ACTIVE, Progress.RECURRENT, Progress.ACTIVE, Progress.ACTIVE],
+        )
+        self.assertEqual(report.cumulative_recurrences, 3)
+
     def test_coexists_with_separate_finder_shadow_module(self):
         # Regression guard for the #14/#27 path collision.  When #14 lands,
         # a completely different Finder-ranking observer occupies the old
