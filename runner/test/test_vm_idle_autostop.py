@@ -268,6 +268,7 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                     self.assertEqual(self._run_main(), 0)
             self.assertIn("DRY-RUN would poweroff", self._main_output)
             self.assertTrue((state / "locks" / "admission.lock").is_file())
+            self.assertEqual((state / "locks").stat().st_mode & 0o777, 0o700)
 
     def test_machinery_root_policy_unified(self):
         from omb_runner import state_machine as sm
@@ -314,6 +315,72 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
             self.assertEqual(sm.start_review_run(conn, config, run_id="r"), {"state": "DONE"})
             impl.assert_called_once()
         self.assertEqual(seen, ["enter", "exit"])
+
+    def test_resume_and_approve_run_now_check_admission_before_mutating(self):
+        from contextlib import contextmanager
+        from omb_runner import config as runner_config, state_machine as sm, store
+
+        @contextmanager
+        def fenced_admission(_config):
+            raise sm.RunnerError("vm_shutdown_pending")
+            yield  # pragma: no cover
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = runner_config.RunnerConfig.from_env(state_dir=root / "state")
+            conn = store.connect(cfg.db_path)
+            try:
+                task = {"task_id": "t1", "write_paths": ["a.py"], "resources": []}
+                # 1. PAUSED_QUOTA run stays PAUSED_QUOTA with no leases when fenced.
+                quota_ctx = {"task_snapshot": task, "paused_from_state": "EXECUTING"}
+                store.create_run(
+                    conn, run_id="r-quota", work_item_id=None, plan_id="p",
+                    task_id="t1", repo_root=str(root), base_sha="a" * 40,
+                    context=quota_ctx, authorized=True, max_retries=2, now=100,
+                )
+                for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                    store.commit_step(conn, "r-quota", next_state=st, reason=st.lower(), context=quota_ctx, now=100)
+                store.commit_step(
+                    conn, "r-quota", next_state="PAUSED_QUOTA", reason="quota",
+                    context=quota_ctx, pause_reason="quota_429", resume_after=100, now=100,
+                )
+                with patch.object(sm, "_run_admission", side_effect=fenced_admission):
+                    with self.assertRaises(sm.RunnerError) as exc:
+                        sm.resume_run(conn, cfg, "r-quota", now_fn=lambda: 200)
+                self.assertEqual(str(exc.exception), "vm_shutdown_pending")
+                run_q = store.load_run(conn, "r-quota")
+                self.assertEqual(run_q["state"], "PAUSED_QUOTA")
+                leases_q = conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id = ?", ("r-quota",)).fetchone()[0]
+                self.assertEqual(leases_q, 0)
+
+                # 2. PAUSED_APPROVAL run stays PAUSED_APPROVAL with approval unconsumed on run_now=True.
+                pending_ctx = {
+                    "task_snapshot": task,
+                    "pending_approval_step": "MODEL_SELECTED",
+                    "question": "proceed?",
+                }
+                store.create_run(
+                    conn, run_id="r-app", work_item_id=None, plan_id="p",
+                    task_id="t1", repo_root=str(root), base_sha="a" * 40,
+                    context=pending_ctx, authorized=False, max_retries=2, now=100,
+                )
+                store.commit_step(conn, "r-app", next_state="PLAN_VALIDATED", reason="plan", context=pending_ctx, now=100)
+                store.commit_step(
+                    conn, "r-app", next_state="PAUSED_APPROVAL", reason="approval",
+                    context=pending_ctx, pause_reason="needs_approval", now=100,
+                )
+                with patch.object(sm, "_run_admission", side_effect=fenced_admission):
+                    with self.assertRaises(sm.RunnerError) as exc:
+                        sm.approve_run(conn, cfg, "r-app", run_now=True, now_fn=lambda: 200)
+                self.assertEqual(str(exc.exception), "vm_shutdown_pending")
+                run_a = store.load_run(conn, "r-app")
+                self.assertEqual(run_a["state"], "PAUSED_APPROVAL")
+                self.assertFalse(run_a["authorized"])
+                self.assertEqual(run_a["context"]["pending_approval_step"], "MODEL_SELECTED")
+                leases_a = conn.execute("SELECT COUNT(*) FROM resource_leases WHERE run_id = ?", ("r-app",)).fetchone()[0]
+                self.assertEqual(leases_a, 0)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

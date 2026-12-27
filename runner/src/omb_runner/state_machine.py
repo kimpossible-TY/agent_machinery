@@ -1,6 +1,6 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 import fcntl
 import pwd
@@ -3541,6 +3541,11 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
+    with _run_admission(config):
+        return _resume_run_impl(conn, config, run_id, now_fn=now_fn)
+
+
+def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] == "PAUSED_QUOTA":
@@ -3591,6 +3596,35 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
 
 
 def approve_run(
+    conn,
+    config: RunnerConfig,
+    run_id: str,
+    *,
+    note: str | None = None,
+    allow_spec_successors: bool = False,
+    acceptance_plan_path: str | None = None,
+    acceptance_results_path: str | None = None,
+    authorize_live_gui: bool = False,
+    run_now: bool = False,
+    now_fn=time.time,
+) -> dict:
+    guard = _run_admission(config) if run_now else nullcontext()
+    with guard:
+        return _approve_run_impl(
+            conn,
+            config,
+            run_id,
+            note=note,
+            allow_spec_successors=allow_spec_successors,
+            acceptance_plan_path=acceptance_plan_path,
+            acceptance_results_path=acceptance_results_path,
+            authorize_live_gui=authorize_live_gui,
+            run_now=run_now,
+            now_fn=now_fn,
+        )
+
+
+def _approve_run_impl(
     conn,
     config: RunnerConfig,
     run_id: str,

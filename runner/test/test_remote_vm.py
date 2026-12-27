@@ -81,7 +81,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(enabled.remote_worktrees_root, "/home/operator/worktrees")
             with (patch.object(vm, "LOCAL_CM_DIR", root / "cm"),
                   patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
-                  patch.object(vm, "_remote_checked") as remote,
+                  patch.object(vm, "_remote_checked", return_value="/home/operator/.cache/omb-rsync-guard.test") as remote,
+                  patch.object(vm, "_ssh_exec", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(vm.subprocess, "run") as command):
                 vm.sync_machinery_to_vm(enabled)
             self.assertGreaterEqual(len(command.call_args_list), 3)
@@ -1097,6 +1098,14 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         args2 = ["approve", "--run-id", "r1", "--note", "--vm"]
         self.assertFalse(vm._has_cli_flag(args2, "--vm"))
         self.assertEqual(vm._cli_positionals(args2), ["approve"])
+        # Everything after `--` is passthrough data, never a dispatcher flag.
+        check_args = ["check", "findings", "--", "--vm"]
+        self.assertFalse(vm._has_cli_flag(check_args, "--vm"))
+        # Value-taking flags from cli.py / work_items.py consume flag-like values.
+        self.assertFalse(vm._has_cli_flag(["start", "--stage", "--vm"], "--vm"))
+        self.assertFalse(vm._has_cli_flag(["work-item", "create", "--title", "--vm"], "--vm"))
+        self.assertFalse(vm._has_cli_flag(["review", "--repo", "/workspace/app", "--decision-file", "--vm"], "--vm"))
+        self.assertFalse(vm._has_cli_flag(["start", "--max-retries", "--vm"], "--vm"))
         # Upload flags reject flag-like separate values as missing
         # (argparse behavior), even though the tokenizer consumed them.
         with self.assertRaises(ValueError):
@@ -1108,6 +1117,12 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(self._dispatch(args, db), "vm")
             self.assertEqual(self._dispatch(
                 ["review", "--repo", "/workspace/app", "--goal=--vm"], db), "vm")
+            # `check findings -- --vm` stays local and preserves `-- --vm`.
+            target, cleaned = decide_dispatch(
+                check_args, remote_cfg=self.cfg, local_db=db, mirror_db=db,
+                env={}, repo_has_remote_fn=lambda _: True)
+            self.assertEqual(target, "local")
+            self.assertEqual(cleaned, check_args)
 
     def test_macos_gui_cli_args_route_local(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1123,6 +1138,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 [*base, "--test-cmd", "swiftc main.swift"],
             ):
                 self.assertEqual(self._dispatch(argv, db), "local", argv)
+            # Single-value GUI commands follow argparse (last value wins).
+            self.assertEqual(self._dispatch(
+                [*base, "--gui-build-cmd", "xcodebuild -scheme App",
+                 "--gui-build-cmd", "make linux"], db), "vm")
+            self.assertEqual(self._dispatch(
+                [*base, "--gui-launch-cmd", "open /Applications/Foo.app",
+                 "--gui-launch-cmd", "./dist/app-linux"], db), "vm")
 
     def test_verify_spec_screening_routes_local_and_fails_prestart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1176,27 +1198,65 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             _make_db(db, [])
             self.assertEqual(self._dispatch(
                 ["start", "--repo", "/workspace/app", "--copy-ignored-path", "vendor/x"], db), "local")
-            repo = root / "repo"
-            repo.mkdir()
-            (repo / ".omb-runner.json").write_text(json.dumps({
+            repo, git = self._make_git_repo(root)
+            base_profile = {
                 "branch_base_ref": "main",
                 "verification_policy": {
                     "version": 1, "merge_review_profile": "p",
                     "stages": {s: {"test_commands": ["true"], "verifiers": []}
                                for s in ("slice", "pr", "merge")},
                 },
-            }))
-            # Inject a copy_ignored_paths verifier into the slice stage.
-            profile = json.loads((repo / ".omb-runner.json").read_text())
-            profile["verification_policy"]["stages"]["slice"]["verifiers"] = [
+            }
+            # Slice-only copy_ignored_paths blocks `start` (stage=slice), NOT `review` (stage=pr).
+            slice_profile = json.loads(json.dumps(base_profile))
+            slice_profile["verification_policy"]["stages"]["slice"]["verifiers"] = [
                 {"role": "c", "strategy": "code-test-isolated", "profile": "p",
                  "copy_ignored_paths": ["vendor/x"]}]
-            # merge stage must not carry a deep-review verifier for validate;
-            # screening only walks the raw policy, which is sufficient here.
-            (repo / ".omb-runner.json").write_text(json.dumps(profile))
+            (repo / ".omb-runner.json").write_text(json.dumps(slice_profile))
             self.assertEqual(self._dispatch(
-                ["review", "--repo", str(repo)], db), "local")
+                ["start", "--repo", str(repo), "--plan", "p.json", "--task-id", "t1"], db), "local")
+            self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "vm")
+            # PR stage copy_ignored_paths blocks `review`.
+            pr_profile = json.loads(json.dumps(base_profile))
+            pr_profile["verification_policy"]["stages"]["pr"]["verifiers"] = [
+                {"role": "c", "strategy": "code-test-isolated", "profile": "p",
+                 "copy_ignored_paths": ["vendor/x"]}]
+            (repo / ".omb-runner.json").write_text(json.dumps(pr_profile))
+            self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "local")
             reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertIsNotNone(reason)
+            self.assertIn("copy_ignored_paths", reason)
+            # Policy verifier macOS test_commands and external design_skills are also screened.
+            mac_profile = json.loads(json.dumps(base_profile))
+            mac_profile["verification_policy"]["stages"]["pr"]["verifiers"] = [
+                {"role": "c", "strategy": "code-test-isolated", "profile": "p",
+                 "test_commands": ["swiftc app.swift"]}]
+            (repo / ".omb-runner.json").write_text(json.dumps(mac_profile))
+            self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "local")
+            gui_profile = json.loads(json.dumps(base_profile))
+            gui_profile["gui_test"] = {"design_skills": ["/etc/outside/skill.md"]}
+            (repo / ".omb-runner.json").write_text(json.dumps(gui_profile))
+            reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertIsNotNone(reason)
+            self.assertIn("design_skills", reason)
+            # Trusted base policy for exact-candidate merge review is enforced even when
+            # working-tree .omb-runner.json is clean.
+            merge_base_profile = json.loads(json.dumps(base_profile))
+            merge_base_profile["verification_policy"]["stages"]["merge"]["verifiers"] = [
+                {"role": "c", "strategy": "code-test-isolated", "profile": "p",
+                 "copy_ignored_paths": ["vendor/secret"]}]
+            (repo / ".omb-runner.json").write_text(json.dumps(merge_base_profile))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "base policy")
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            (repo / ".omb-runner.json").write_text(json.dumps(base_profile))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "candidate removes copy_ignored_paths")
+            cand_sha = git("rev-parse", "HEAD").decode().strip()
+            merge_argv = ["review", "--repo", str(repo), "--stage", "merge",
+                          "--base", base_sha, "--candidate-sha", cand_sha]
+            self.assertEqual(self._dispatch(merge_argv, db), "local")
+            reason = vm._dispatch_blocker_reason(merge_argv)
             self.assertIsNotNone(reason)
             self.assertIn("copy_ignored_paths", reason)
 
@@ -1216,7 +1276,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         return repo, git
 
     def test_base_refs_resolve_locally_and_rewrite_to_sha(self):
-        from subprocess import CompletedProcess
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
@@ -1228,9 +1287,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 ["review", "--repo", str(repo), "--base=feature-base"])
             sha_map = vm._base_ref_sha_map(inputs, repo)
             self.assertEqual(sha_map.get("feature-base"), base_sha)
-            with self.assertRaises(ValueError):
-                vm._base_ref_sha_map(vm._upload_arguments(
-                    ["review", "--repo", str(repo), "--base", "no-such-ref"]), repo)
+            # Nonexistent refs AND nonexistent full 40-char SHAs fail pre-start.
+            missing_sha = "f" * 40
+            self.assertIsNone(vm._resolve_ref_sha(repo, missing_sha))
+            for bad_ref in ("no-such-ref", missing_sha):
+                with self.assertRaises(ValueError, msg=bad_ref):
+                    vm._base_ref_sha_map(vm._upload_arguments(
+                        ["review", "--repo", str(repo), "--base", bad_ref]), repo)
             with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
                   patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
                   patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
@@ -1243,12 +1306,59 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertIn(f"--base={base_sha}", remote_cmd)
             self.assertNotIn("feature-base", remote_cmd)
 
+    def test_profile_branch_base_ref_injected_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            base_sha = git("rev-parse", "HEAD").decode().strip()
+            git("branch", "local-only-base")
+            (repo / ".omb-runner.json").write_text(json.dumps({"branch_base_ref": "local-only-base"}))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "profile")
+            # `review` without --base pins and injects --base <sha>.
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run) as ssh):
+                self.assertEqual(vm.run_remote_omb(
+                    self.cfg, ["review", "--repo", str(repo)]), 0)
+            self.assertEqual(sync.call_args.kwargs["preserve_refs"], (base_sha,))
+            tokens = shlex.split(ssh.call_args.args[0][-1])
+            self.assertEqual(vm._extract_opt_value(tokens, "--base"), base_sha)
+            # `start --stage pr` without --review-base pins and injects --review-base <sha>.
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run) as ssh):
+                self.assertEqual(vm.run_remote_omb(
+                    self.cfg, ["start", "--repo", str(repo), "--stage", "pr"]), 0)
+            self.assertEqual(sync.call_args.kwargs["preserve_refs"], (base_sha,))
+            tokens = shlex.split(ssh.call_args.args[0][-1])
+            self.assertEqual(vm._extract_opt_value(tokens, "--review-base"), base_sha)
+            # Broken profile ref does NOT block when explicit --base wins or on slice stage.
+            (repo / ".omb-runner.json").write_text(json.dumps({"branch_base_ref": "does-not-exist"}))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "broken profile ref")
+            self.assertEqual(vm._base_ref_sha_map(
+                vm._upload_arguments(["review", "--repo", str(repo), "--base", base_sha]), repo),
+                {base_sha: base_sha})
+            self.assertEqual(vm._base_ref_sha_map(
+                vm._upload_arguments(["start", "--repo", str(repo)]), repo), {})
+
     def test_sync_bundles_unpushed_non_ancestor_base(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo, git = self._make_git_repo(root)
-            origin = "https://example.invalid/team/project.git"
-            # Divergent local-only base commit (not reachable from HEAD).
+            origin_url = "https://example.invalid/team/project.git"
+            bare_origin = root / "origin.git"
+            subprocess.check_call(["git", "init", "--bare", "-q", str(bare_origin)],
+                                  env=vm.repo_profile.clean_git_env())
+            git("push", "-q", str(bare_origin), "main:refs/heads/main")
+            origin_main_sha = git("rev-parse", "HEAD").decode().strip()
+
+            # Case 1: both HEAD and divergent base are missing from origin.
             git("checkout", "-q", "-b", "feature-base")
             (repo / "baseonly.txt").write_text("baseonly\n")
             git("add", "baseonly.txt")
@@ -1256,30 +1366,64 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             base_sha = git("rev-parse", "HEAD").decode().strip()
             git("checkout", "-q", "main")
             (repo / "a.txt").write_text("head\n")
-            git("commit", "-qam", "head")
-            cfg = RemoteVmConfig(enabled=True, project="test",
-                                 remote_worktrees_root=str(root / "remote"),
-                                 remote_machinery_root=str(root / "tools"))
-            (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
+            git("commit", "-qam", "unpushed head")
+            head_sha = git("rev-parse", "HEAD").decode().strip()
 
-            def offline_ssh(_cfg, _ip, command, **kwargs):
-                env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
-                           GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
-                           GIT_CONFIG_VALUE_0=origin)
-                command = command.replace("remote get-url origin", "config remote.origin.url")
-                return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
-                                      env=env, capture_output=True)
-            with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
-                dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo),
-                                              preserve_refs=("feature-base",)))
-            fetched = subprocess.check_output(
-                ["git", "-C", str(dst), "cat-file", "-t", base_sha],
-                env=vm.repo_profile.clean_git_env()).decode().strip()
-            self.assertEqual(fetched, "commit")
+            def run_sync(remote_name: str, preserve_refs):
+                cfg = RemoteVmConfig(enabled=True, project="test",
+                                     remote_worktrees_root=str(root / remote_name),
+                                     remote_machinery_root=str(root / "tools"))
+                if not (root / "tools").exists():
+                    (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
+
+                def offline_ssh(_cfg, _ip, command, **kwargs):
+                    env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
+                               GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{bare_origin}.insteadOf",
+                               GIT_CONFIG_VALUE_0=origin_url)
+                    command = command.replace("remote get-url origin", "config remote.origin.url")
+                    return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
+                                          env=env, capture_output=True)
+                with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                    return Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo),
+                                                  preserve_refs=preserve_refs))
+
+            dst1 = run_sync("remote-both", (base_sha,))
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst1), "rev-parse", "HEAD"],
+                env=vm.repo_profile.clean_git_env()).decode().strip(), head_sha)
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst1), "cat-file", "-t", base_sha],
+                env=vm.repo_profile.clean_git_env()).decode().strip(), "commit")
+
+            # Case 2: HEAD is already on origin, ONLY divergent base is missing.
+            git("push", "-q", str(bare_origin), "main:refs/heads/main")
+            dst2 = run_sync("remote-base-only", (base_sha,))
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst2), "cat-file", "-t", base_sha],
+                env=vm.repo_profile.clean_git_env()).decode().strip(), "commit")
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst2), "cat-file", "-t", origin_main_sha],
+                env=vm.repo_profile.clean_git_env()).decode().strip(), "commit")
+
+            # Case 3: base is on origin, ONLY HEAD is missing.
+            git("push", "-q", str(bare_origin), "feature-base:refs/heads/feature-base")
+            (repo / "a.txt").write_text("head2\n")
+            git("commit", "-qam", "unpushed head 2")
+            head2_sha = git("rev-parse", "HEAD").decode().strip()
+            dst3 = run_sync("remote-head-only", (base_sha,))
+            self.assertEqual(subprocess.check_output(
+                ["git", "-C", str(dst3), "rev-parse", "HEAD"],
+                env=vm.repo_profile.clean_git_env()).decode().strip(), head2_sha)
+
+            # Local repo refs must never be polluted with temporary bundle refs.
+            leaked = git("for-each-ref", "refs/omb-vm-bundle").decode().strip()
+            self.assertEqual(leaked, "")
 
     def test_submodule_repo_fails_prestart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
+            db = root / "d.sqlite3"
+            _make_db(db, [])
             repo, git = self._make_git_repo(root)
             sub = root / "subsrc"
             sub.mkdir()
@@ -1295,6 +1439,9 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always",
                             "submodule", "add", "-q", str(sub), "submod"],
                            env=vm.repo_profile.clean_git_env(), check=True, timeout=60)
+            # Auto-dispatch routes submodule repos locally (per REMOTE_VM.md).
+            self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "local")
+            # Forced --vm still fails pre-start before billing.
             with patch.object(vm, "ensure_vm_running") as start:
                 with self.assertRaises(ValueError):
                     vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
@@ -1348,7 +1495,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             src.write_text(json.dumps([{
                 "role": "c", "strategy": "code-test-isolated",
                 "copy_ignored_paths": ["vendor/x"],
-                "review_base": "feature-base",
+                "review_base": "  feature-base  ",
                 "test_commands": ["python3 /workspace/app/t.py"],
             }]))
             stage = root / "stage"
@@ -1361,7 +1508,101 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(spec["review_base"], "a" * 40)
             self.assertEqual(spec["test_commands"], ["python3 /work/current/t.py"])
 
+    def test_gui_path_screening_and_remapping_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            sibling_skill = home / "Developer" / "unsynced-sibling" / "skill.md"
+            sibling_plan = home / "Developer" / "unsynced-sibling" / "plan.json"
+            repo = home / "repo"
+            repo.mkdir()
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                # Unsynced sibling under ~/Developer is external.
+                self.assertTrue(vm._is_external_local_ref(str(sibling_skill), repo))
+                self.assertTrue(vm._is_external_local_ref("~/Developer/unsynced-sibling/skill.md", repo))
+                self.assertTrue(vm._is_external_local_ref(str(sibling_plan), repo))
+                # Repo-internal ~ and $HOME paths pass screening AND remap.
+                self.assertFalse(vm._is_external_local_ref("~/repo/skills/s.md", repo))
+                self.assertFalse(vm._is_external_local_ref("$HOME/repo/skills/s.md", repo))
+                pmap = {alias: "/work/current" for alias in vm._repo_path_aliases(repo)}
+                self.assertEqual(vm._remap_path("~/repo/skills/s.md", pmap), "/work/current/skills/s.md")
+                self.assertEqual(vm._remap_path("$HOME/repo/skills/s.md", pmap), "/work/current/skills/s.md")
+        # macOS /tmp -> /private/tmp symlink alias resolves consistently.
+        if Path("/tmp").resolve() == Path("/private/tmp"):
+            with tempfile.TemporaryDirectory(dir="/tmp") as tmp_alias:
+                repo_resolved = Path(tmp_alias).resolve()
+                repo_alias = Path("/tmp") / repo_resolved.name
+                self.assertFalse(vm._is_external_local_ref(str(repo_alias / "skills" / "s.md"), repo_resolved))
+                pmap = {alias: "/work/current" for alias in vm._repo_path_aliases(repo_resolved)}
+                self.assertEqual(vm._remap_path(str(repo_alias / "skills" / "s.md"), pmap),
+                                 "/work/current/skills/s.md")
+
+    def test_code_test_isolated_remaps_abs_repo_path_to_worktree(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from omb_runner import config as runner_config, verifiers
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            (repo / "test").mkdir()
+            # In the synced checkout the test fails (exit 1).
+            test_file = repo / "test" / "test_sample.py"
+            test_file.write_text(
+                "import unittest\n"
+                "class Sample(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.fail('synced checkout')\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n"
+            )
+            git("add", "test/test_sample.py")
+            git("commit", "-qm", "add failing test")
+            sha = git("rev-parse", "HEAD").decode().strip()
+            cfg = runner_config.RunnerConfig.from_env(state_dir=root / "state")
+            ctx = {"review_only": True, "review_base_ref": sha,
+                   "task_snapshot": {"goal": "g", "acceptance": [], "write_paths": []}}
+            run = {"run_id": "r-iso", "task_id": "t1", "repo_root": str(repo),
+                   "base_sha": sha, "current_sha": sha, "context": ctx}
+            spec = {"role": "code-tester", "strategy": "code-test-isolated",
+                    "test_commands": [f"{shlex.quote(sys.executable)} {shlex.quote(str(test_file))}"],
+                    "test_paths": ["test/**"], "export_test_patch": False,
+                    "scope_deterministic_tests": False}
+            cand = {"id": "fake-cand", "executor": "fake", "model": "m", "quota_group": "g"}
+
+            def fake_run_cli(req, _cfg):
+                # Edit the isolated worktree's copy to pass; synced checkout stays failing.
+                (Path(req.repo_root) / "test" / "test_sample.py").write_text(
+                    "import unittest\n"
+                    "class Sample(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n"
+                    "if __name__ == '__main__':\n"
+                    "    unittest.main()\n"
+                )
+                return SimpleNamespace(
+                    status="ok", exit_code=0, session_id=None,
+                    stdout_log_path=None, stderr_log_path=None, error_detail=None,
+                    structured_output={
+                        "role": "code-tester", "verdict": "pass", "findings": [],
+                        "checked_sha": sha, "evidence": [], "unverified_items": [],
+                        "next_action": "none",
+                    },
+                )
+
+            with patch.object(verifiers, "run_cli", side_effect=fake_run_cli):
+                _recs, status, _err = verifiers.run_specialized_verifier(
+                    MagicMock(), cfg, run, ctx, spec,
+                    pick_candidate_fn=lambda _c, _s: cand,
+                    next_attempt_fn=lambda _conn, _rid, _step: 1,
+                    now_fn=lambda: 1000,
+                )
+            self.assertEqual(status, "done")
+            self.assertEqual(ctx["verification_results"]["code-tester"]["verdict"], "pass",
+                             ctx["verification_results"]["code-tester"])
+            # Synced checkout file was untouched (still failing).
+            self.assertIn("synced checkout", test_file.read_text())
+
     def test_admission_guard_blocks_fenced_vm_and_touches_activity(self):
+        import time as _time
         from dataclasses import replace
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1369,19 +1610,88 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             locks = Path(cfg.remote_state_dir) / "locks"
             locks.mkdir(parents=True)
             lock_path = locks / "admission.lock"
-            cmd = vm._remote_admission_command(cfg, "printf ran-ok")
+            activity = locks / "transfer.activity"
+            # Pre-existing EXPIRED transfer.activity must have its mtime refreshed!
+            activity.write_text("")
+            old = _time.time() - 7200
+            os.utime(activity, (old, old))
+            probe_body = (
+                "python3 -c \"import fcntl, sys; fd=open(" + repr(str(lock_path)) + ", 'r+b'); "
+                "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); sys.exit(99)\" 2>/dev/null "
+                "&& exit 99 || printf ran-locked"
+            )
+            cmd = vm._remote_admission_command(cfg, probe_body)
             self.assertIn("admission.lock", cmd)
             self.assertIn("transfer.activity", cmd)
             res = subprocess.run(["/bin/sh", "-ec", cmd], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout, "ran-ok")
-            self.assertTrue((locks / "transfer.activity").is_file())
+            self.assertEqual(res.stdout, "ran-locked")
+            self.assertGreater(_time.time() - activity.stat().st_mtime, -5.0)
+            self.assertLess(_time.time() - activity.stat().st_mtime, 60.0)
+            # Also verify the real rsync guard script transfers through rsync and refreshes mtime.
+            rsync_bin = shutil.which("rsync")
+            if rsync_bin:
+                os.utime(activity, (old, old))
+                guard = root / "rsync-guard"
+                guard.write_bytes(vm._remote_rsync_guard_script(cfg))
+                guard.chmod(0o700)
+                fake_ssh = root / "fake-ssh"
+                fake_ssh.write_text("#!/bin/sh\nshift\nexec \"$@\"\n")
+                fake_ssh.chmod(0o700)
+                src = root / "rsrc"; src.mkdir()
+                dst = root / "rdst"; dst.mkdir()
+                (src / "f.txt").write_text("payload")
+                rp = subprocess.run(
+                    [rsync_bin, "-az", f"--rsync-path={guard}", "-e", str(fake_ssh),
+                     f"{src}/", f"local:{dst}/"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rp.returncode, 0, rp.stderr)
+                self.assertEqual((dst / "f.txt").read_text(), "payload")
+                self.assertLess(_time.time() - activity.stat().st_mtime, 60.0)
             boot = Path("/proc/sys/kernel/random/boot_id")
             if boot.is_file():
                 lock_path.write_bytes(boot.read_bytes())
                 res = subprocess.run(["/bin/sh", "-ec", cmd], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 75)
-                self.assertNotIn("ran-ok", res.stdout)
+                self.assertNotIn("ran-locked", res.stdout)
+
+    def test_sync_machinery_rsync_uses_admission_guard(self):
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = replace(self.cfg, project="test",
+                          remote_machinery_root=str(root / "mach"),
+                          remote_workspaces_root=str(root / "ws"))
+            guard_path = str(root / "omb-rsync-guard.test")
+            captured_cmds: list[list[str]] = []
+
+            def fake_remote(_cfg, _ip, command, data=None, timeout=120):
+                if data is not None and b"omb-rsync-guard" in command.encode():
+                    return guard_path
+                return ""
+
+            def fake_run(argv, **kwargs):
+                if argv and argv[0] == "rsync":
+                    captured_cmds.append(list(argv))
+                    return subprocess.CompletedProcess(argv, 0)
+                return _REAL_SUBPROCESS_RUN(argv, **kwargs)
+
+            unlinks: list[str] = []
+            def fake_ssh(_cfg, _ip, command, **kwargs):
+                unlinks.append(command)
+                return subprocess.CompletedProcess([], 0)
+
+            with (patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh", "u@192.0.2.1"]),
+                  patch.object(vm, "_remote_checked", side_effect=fake_remote),
+                  patch.object(vm, "_ssh_exec", side_effect=fake_ssh),
+                  patch.object(vm.subprocess, "run", side_effect=fake_run)):
+                self.assertEqual(vm.sync_machinery_to_vm(cfg), 0)
+            self.assertGreaterEqual(len(captured_cmds), 3)
+            for argv in captured_cmds:
+                self.assertIn(f"--rsync-path={guard_path}", argv)
+            self.assertTrue(any(f"unlink {guard_path}" in cmd for cmd in unlinks))
 
     def test_omb_vm_entrypoint_ignores_cwd_poisoning(self):
         entry = Path(vm.__file__).resolve().parents[2] / "bin" / "omb-vm"

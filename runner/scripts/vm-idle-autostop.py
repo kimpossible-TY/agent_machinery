@@ -278,7 +278,13 @@ def main() -> int:
             # Create it so the shutdown marker has a fence to write,
             # then fall through to the idle checks below.
             try:
-                locks.mkdir(parents=True, exist_ok=True)
+                locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if locks.is_symlink():
+                    return 0
+                try:
+                    os.chmod(locks, 0o700)
+                except OSError:
+                    pass
                 fd = os.open(locks / "admission.lock",
                              os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             except OSError:

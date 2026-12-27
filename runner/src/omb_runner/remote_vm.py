@@ -84,22 +84,27 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--gui-artifact-path", "--gui-build-cmd", "--gui-launch-cmd",
     "--review-base", "--candidate-sha", "--base", "--base-ref", "--goal",
     "--profile", "--note", "--reason", "--action", "--state", "--interval",
-    "--older-than-days", "--sha", "--target-ref", "--preset", "--name",
-    "--requirements", "--results", "--revision", "--document", "--line",
-    "--path-prefix", "--limit", "--max-retries", "--decision-file",
+    "--older-than-days", "--stale-after-sec", "--sha", "--target-ref",
+    "--preset", "--name", "--requirements", "--results", "--revision",
+    "--document", "--line", "--term", "--path-prefix", "--limit",
+    "--max-retries", "--decision-file", "--stage",
+    # work-item subcommand options (work_items.py)
+    "--id", "--project", "--title", "--acceptance", "--require-role",
+    "--requested-by", "--expected-seq", "--kind", "--related-run-id", "--after",
 })
 _APPEND_FLAGS = frozenset({
     "--test-cmd", "--copy-ignored-path", "--gui-design-skill", "--verify-role",
     "--verify-egm-docs", "--document", "--term", "--path-prefix",
+    "--acceptance", "--require-role",
 })
 _BOOLEAN_FLAGS = frozenset({
     "--help", "-h", "--vm", "--local", "--watch", "-w", "--active", "--once",
     "--history", "--json", "--verify-deep-code", "--verify-code-test",
     "--verify-gui-external", "--verify-gui-background", "--verify-gui-live",
-    "--verify-gui-design", "--authorize-live-gui", "--decision-file",
+    "--verify-gui-design", "--authorize-live-gui",
     "--live-selector", "--live-egm", "--allow-simulation-packet", "--dry-run",
-    "--max-retries", "--strict-unittest-log", "--require-clean-commit",
-    "--authorize", "--run-now", "--allow-spec-successors", "--preview",
+    "--strict-unittest-log", "--require-clean-commit", "--preview-policy",
+    "--due", "--authorize", "--run-now", "--allow-spec-successors", "--preview",
     "--live", "--external", "--with-checks", "--no-hook", "--force",
     "--gui-artifacts-only", "--no-keep-reports", "--quiet",
 })
@@ -109,10 +114,10 @@ _KNOWN_FLAGS = _VALUE_TAKING_FLAGS | _BOOLEAN_FLAGS
 def _tokenize_cli_args(args: list[str]) -> list[tuple[str | None, str | None, list[str]]]:
     """Tokenize argv into (flag, value, original_tokens) entries.
 
-    Positional tokens (including option values' neighbors) get flag=None.
-    Value-taking flags consume the next token as their value (or the
-    ``--flag=value`` form), so option values can never be misclassified
-    as real flags, subcommands, or the ``watch`` subcommand.
+    Positional tokens (including option values' neighbors and everything
+    after ``--``) get flag=None. Value-taking flags consume the next token
+    as their value (or the ``--flag=value`` form), so option values can
+    never be misclassified as real flags, subcommands, or ``watch``.
     """
     entries: list[tuple[str | None, str | None, list[str]]] = []
     idx = 0
@@ -120,8 +125,9 @@ def _tokenize_cli_args(args: list[str]) -> list[tuple[str | None, str | None, li
         tok = args[idx]
         if tok == "--":
             entries.append((None, tok, [tok]))
-            idx += 1
-            continue
+            for rest in args[idx + 1:]:
+                entries.append((None, rest, [rest]))
+            break
         if tok.startswith("--") and len(tok) > 2:
             flag, equals, attached = tok.partition("=")
             if flag in _VALUE_TAKING_FLAGS:
@@ -686,25 +692,48 @@ def _load_verify_spec_file(spec_path: str) -> list[dict]:
     return data
 
 
+def _expand_local_path(value: str) -> Path:
+    return Path(os.path.expandvars(str(value).strip())).expanduser()
+
+
+def _repo_path_aliases(repo_path: Path | str) -> list[str]:
+    """Return canonical and common symlink-alias spellings of a repo root."""
+    raw = _expand_local_path(str(repo_path))
+    resolved = raw.resolve()
+    aliases: list[str] = []
+
+    def add(p: str) -> None:
+        if p and p not in aliases:
+            aliases.append(p)
+
+    add(str(resolved))
+    if raw.is_absolute():
+        add(str(raw))
+    resolved_str = str(resolved)
+    for real_prefix, alias_prefix in (("/private/tmp", "/tmp"), ("/private/var", "/var")):
+        if resolved_str.startswith(real_prefix + "/"):
+            try:
+                if Path(alias_prefix).resolve() == Path(real_prefix):
+                    add(alias_prefix + resolved_str[len(real_prefix):])
+            except OSError:
+                pass
+    return aliases
+
+
 def _is_external_local_ref(value: str, repo: Path | None) -> bool:
-    """True for absolute/~ refs outside every path the VM sync remaps into."""
+    """True for refs that do not resolve inside the synced repository."""
     v = str(value).strip()
     if not v:
         return False
-    expanded = Path(os.path.expandvars(v)).expanduser()
-    if not expanded.is_absolute():
-        return False
-    prefixes: list[Path] = [Path.home() / "Developer", LOCAL_MACHINERY_ROOT,
-                            LOCAL_MACHINERY_ROOT.parent]
-    if repo is not None:
-        prefixes.append(Path(repo).expanduser().resolve())
-    for prefix in prefixes:
-        try:
-            if expanded.is_relative_to(prefix):
-                return False
-        except ValueError:
-            continue
-    return True
+    expanded = _expand_local_path(v)
+    if repo is None:
+        return expanded.is_absolute()
+    repo_resolved = Path(repo).expanduser().resolve()
+    target = expanded.resolve() if expanded.is_absolute() else (repo_resolved / expanded).resolve()
+    try:
+        return not target.is_relative_to(repo_resolved)
+    except ValueError:
+        return True
 
 
 def _verify_spec_blocker(specs: list[dict], *, repo: Path | None = None) -> str | None:
@@ -739,72 +768,189 @@ def _verify_spec_blocker(specs: list[dict], *, repo: Path | None = None) -> str 
     return None
 
 
+def _subcmd_and_stage(entries) -> tuple[str, str, str | None, str | None]:
+    """Return (subcmd, effective_stage, candidate_sha, explicit_base)."""
+    positionals: list[str] = []
+    for flag, val, _toks in entries:
+        if flag is None and val is not None:
+            if val == "--":
+                break
+            positionals.append(val)
+    subcmd = positionals[0] if positionals else ""
+    stage_vals = [v for f, v, _t in entries if f == "--stage" and v]
+    effective_stage = stage_vals[-1] if stage_vals else ("pr" if subcmd == "review" else "slice")
+    cand_vals = [v for f, v, _t in entries if f == "--candidate-sha" and v]
+    candidate_sha = cand_vals[-1].strip() if cand_vals else None
+    base_flag = "--base" if subcmd == "review" else "--review-base"
+    base_vals = [v for f, v, _t in entries if f == base_flag and v]
+    explicit_base = base_vals[-1].strip() if base_vals else None
+    return subcmd, effective_stage, candidate_sha, explicit_base
+
+
 def _repo_profile_data(repo: Path | None) -> dict | None:
-    """Read the repo-root .omb-runner.json profile (screening only)."""
+    """Read the repo-root (or canonical-root) .omb-runner.json profile (screening only)."""
     if repo is None:
         return None
-    candidate = Path(repo).expanduser() / ".omb-runner.json"
-    if candidate.is_symlink() or not candidate.is_file():
-        return None
+    repo_path = Path(repo).expanduser()
+    candidates = [repo_path / ".omb-runner.json"]
     try:
-        data = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"invalid repo profile JSON: {candidate}") from exc
-    return data if isinstance(data, dict) else None
+        canonical = repo_profile.resolve_canonical_repo_root(repo_path) / ".omb-runner.json"
+        if canonical != candidates[0]:
+            candidates.append(canonical)
+    except Exception:
+        pass
+    for candidate in candidates:
+        if candidate.is_symlink():
+            raise ValueError(f"refusing symlink repo profile: {candidate}")
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"invalid repo profile JSON: {candidate}") from exc
+        return data if isinstance(data, dict) else None
+    return None
 
 
-def _policy_blocker(policy: object) -> str | None:
-    """Screen a verification_policy for VM-unsatisfiable declarations."""
+def _effective_repo_profile(entries, repo: Path | None) -> tuple[dict | None, str | None]:
+    """Load the policy profile state_machine will actually enforce for argv."""
+    if repo is None:
+        return None, None
+    subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    repo_resolved = Path(repo).expanduser().resolve()
+    if subcmd == "review" and candidate_sha is not None and effective_stage == "merge":
+        if not explicit_base or not _SHA_RE.fullmatch(explicit_base):
+            return None, "merge review requires a full SHA --base"
+        try:
+            from . import config as runner_config, merge_gui
+            cfg = runner_config.RunnerConfig.from_env()
+            policy_commit = merge_gui.policy_commit(cfg, repo_resolved, explicit_base)
+            return repo_profile.load_merge_policy_profile(repo_resolved, policy_commit), None
+        except Exception as exc:
+            return None, f"invalid merge base policy: {exc}"
+    try:
+        return _repo_profile_data(repo_resolved), None
+    except ValueError as exc:
+        return None, f"invalid repo profile: {exc}"
+
+
+def _effective_changed_paths(
+    entries,
+    repo: Path | None,
+    subcmd: str,
+    effective_stage: str,
+    candidate_sha: str | None,
+    explicit_base: str | None,
+    profile: dict | None,
+) -> list[str] | None:
+    """Best-effort changed paths matching state_machine; None means unknown (check all stage rules)."""
+    if repo is None:
+        return None
+    repo_resolved = Path(repo).expanduser().resolve()
+    try:
+        if subcmd == "review" and candidate_sha and effective_stage == "merge" and explicit_base:
+            if _SHA_RE.fullmatch(explicit_base) and _SHA_RE.fullmatch(candidate_sha):
+                from .verifiers.common import collect_changed_paths
+                return collect_changed_paths(repo_resolved, explicit_base, candidate_sha, merge=True)
+            return None
+        if subcmd == "review" and not candidate_sha and effective_stage == "pr":
+            base_ref = explicit_base or ((profile or {}).get("branch_base_ref") or None)
+            if not base_ref or not repo_resolved.is_dir():
+                return None
+            base_sha = repo_profile.resolve_merge_base(repo_resolved, base_ref, "HEAD")
+            if not base_sha:
+                return None
+            from .verifiers.common import collect_changed_paths
+            paths = collect_changed_paths(repo_resolved, base_sha)
+            proc = subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.quotePath=false",
+                 "-C", str(repo_resolved), "status", "--porcelain=v1", "-z"],
+                capture_output=True, env=repo_profile.clean_git_env(), timeout=30, check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            tokens = proc.stdout.split(b"\0")
+            idx = 0
+            while idx < len(tokens):
+                entry = tokens[idx]
+                if len(entry) >= 4:
+                    xy = entry[:2]
+                    paths.append(os.fsdecode(entry[3:]))
+                    if (b"R" in xy or b"C" in xy) and idx + 1 < len(tokens):
+                        paths.append(os.fsdecode(tokens[idx + 1]))
+                        idx += 2
+                        continue
+                idx += 1
+            return sorted(set(p for p in paths if p))
+        if subcmd == "start" and effective_stage == "slice":
+            plan_vals = [v for f, v, _t in entries if f == "--plan" and v]
+            tid_vals = [v for f, v, _t in entries if f == "--task-id" and v]
+            if plan_vals and tid_vals:
+                p = Path(plan_vals[-1]).expanduser()
+                if p.is_file() and not p.is_symlink():
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    for task in data.get("tasks", []) if isinstance(data, dict) else []:
+                        if isinstance(task, dict) and str(task.get("task_id") or "") == tid_vals[-1]:
+                            from pathlib import PurePosixPath
+                            return [PurePosixPath(wp).as_posix() for wp in task.get("write_paths", []) if isinstance(wp, str)]
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _policy_blocker(
+    policy: object,
+    *,
+    stage: str | None = None,
+    changed_paths: list[str] | None = None,
+    repo: Path | None = None,
+) -> str | None:
+    """Screen a verification_policy for VM-unsatisfiable declarations in the effective stage."""
     if not isinstance(policy, dict):
         return None
     stages = policy.get("stages")
     if not isinstance(stages, dict):
         return None
-
-    def check_actions(actions: object) -> str | None:
+    selected_stages = [stage] if stage else list(stages.keys())
+    for st in selected_stages:
+        actions = stages.get(st)
         if not isinstance(actions, dict):
-            return None
-        for cmd in actions.get("test_commands") or []:
-            if isinstance(cmd, str) and _looks_macos_specific(cmd):
-                return "verification_policy macOS test_commands requires a local host"
-        doc_cmds = actions.get("documentation_test_commands") or []
-        for cmd in doc_cmds:
-            if isinstance(cmd, str) and _looks_macos_specific(cmd):
-                return "verification_policy macOS documentation_test_commands requires a local host"
-        for spec in actions.get("verifiers") or []:
-            if not isinstance(spec, dict):
-                continue
-            if spec.get("copy_ignored_paths"):
-                return "verification_policy copy_ignored_paths cannot be satisfied on the VM"
-            strategy = str(spec.get("strategy") or "standard")
-            if strategy in ("gui-live", "gui-external"):
-                return f"verification_policy strategy {strategy} requires a local GUI host"
-            artifact = spec.get("artifact_path")
-            if isinstance(artifact, str) and _looks_macos_artifact_path(artifact):
-                return "verification_policy macOS artifact_path requires a local host"
-            for key in ("build_cmd", "launch_cmd"):
-                val = spec.get(key)
-                if isinstance(val, str) and _looks_macos_specific(val):
-                    return f"verification_policy macOS {key} requires a local host"
-        return None
-
-    for actions in stages.values():
-        reason = check_actions(actions)
-        if reason:
-            return reason
-        if isinstance(actions, dict):
-            for rule in actions.get("rules") or []:
-                reason = check_actions(rule)
-                if reason:
-                    return reason
+            continue
+        if st in ("slice", "pr", "merge"):
+            try:
+                from . import verification_policy
+                plan = verification_policy.build_plan(
+                    policy, stage=st, changed_paths=changed_paths,
+                )
+            except Exception as exc:
+                return f"invalid verification_policy: {exc}"
+            cmds = list(plan.get("test_commands") or [])
+            if st == "merge" and changed_paths is None:
+                cmds.extend(actions.get("documentation_test_commands") or [])
+            for cmd in cmds:
+                if isinstance(cmd, str) and _looks_macos_specific(cmd):
+                    return "verification_policy macOS test_commands requires a local host"
+            spec_reason = _verify_spec_blocker(list(plan.get("verification_specs") or []), repo=repo)
+            if spec_reason:
+                return spec_reason.replace("verify-spec", "verification_policy", 1)
+            continue
     return None
 
 
-def _repo_profile_blocker(repo: Path | None) -> str | None:
-    profile = _repo_profile_data(repo)
+def _repo_profile_blocker(
+    repo: Path | None,
+    *,
+    profile: dict | None = None,
+    stage: str | None = None,
+    changed_paths: list[str] | None = None,
+) -> str | None:
+    if profile is None:
+        profile = _repo_profile_data(repo)
     if not profile:
         return None
-    reason = _policy_blocker(profile.get("verification_policy"))
+    reason = _policy_blocker(profile.get("verification_policy"), stage=stage,
+                             changed_paths=changed_paths, repo=repo)
     if reason:
         return reason
     gui_test = profile.get("gui_test") or {}
@@ -819,6 +965,11 @@ def _repo_profile_blocker(repo: Path | None) -> str | None:
         acc = gui_test.get("acceptance_plan_path")
         if isinstance(acc, str) and _is_external_local_ref(acc, repo):
             return "repo-profile gui_test acceptance_plan_path outside the synced repo requires local execution"
+        skills = gui_test.get("design_skills")
+        if isinstance(skills, list):
+            for item in skills:
+                if isinstance(item, str) and _is_external_local_ref(item, repo):
+                    return "repo-profile gui_test design_skills outside the synced repo requires local execution"
     return None
 
 
@@ -829,8 +980,6 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
     ref = str(ref).strip()
     if not ref or ref.startswith("-") or any(c.isspace() or ord(c) < 32 for c in ref):
         return None
-    if _SHA_RE.fullmatch(ref):
-        return ref
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo), "rev-parse",
@@ -844,20 +993,38 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
     return sha if proc.returncode == 0 and _SHA_RE.fullmatch(sha) else None
 
 
+def _effective_profile_base_ref(entries, repo: Path | None) -> tuple[str | None, str | None]:
+    """Return (flag_to_inject, ref_name) when profile branch_base_ref is actually used."""
+    subcmd, effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    if explicit_base:
+        return None, None
+    if subcmd == "review":
+        target_flag = "--base"
+    elif subcmd == "start" and effective_stage == "pr":
+        target_flag = "--review-base"
+    else:
+        return None, None
+    profile, _err = _effective_repo_profile(entries, repo)
+    bref = (profile or {}).get("branch_base_ref") if isinstance(profile, dict) else None
+    if isinstance(bref, str) and bref.strip():
+        return target_flag, bref.strip()
+    return None, None
+
+
 def _collect_base_refs(entries, repo: Path | None) -> list[str]:
-    """Every base ref the VM run may resolve: CLI, verify-spec, repo profile."""
+    """Every base ref the VM run will actually resolve: effective CLI/profile base and verify-spec."""
     refs: list[str] = []
 
     def add(ref: object) -> None:
         if isinstance(ref, str) and ref.strip() and ref.strip() not in refs:
             refs.append(ref.strip())
 
-    cli_ref: str | None = None
-    for flag in ("--base", "--review-base"):
-        vals = [v for f, v, _t in entries if f == flag and v]
-        if vals:
-            cli_ref = vals[-1]
-            add(vals[-1])
+    subcmd, _effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    if explicit_base:
+        add(explicit_base)
+    else:
+        _inject_flag, profile_ref = _effective_profile_base_ref(entries, repo)
+        add(profile_ref)
     spec_vals = [v for f, v, _t in entries if f == "--verify-spec" and v]
     if spec_vals:
         try:
@@ -865,13 +1032,6 @@ def _collect_base_refs(entries, repo: Path | None) -> list[str]:
                 add(spec.get("review_base"))
         except (ValueError, OSError):
             pass  # invalid spec is reported by the screening path
-    profile = None
-    try:
-        profile = _repo_profile_data(repo)
-    except ValueError:
-        profile = None
-    if profile:
-        add(profile.get("branch_base_ref"))
     return refs
 
 
@@ -915,14 +1075,16 @@ def _dispatch_blocker_reason(argv: list[str]) -> str | None:
     if artifact and _looks_macos_artifact_path(artifact):
         return "macOS --gui-artifact-path requires a local host"
     for flag in ("--gui-build-cmd", "--gui-launch-cmd"):
-        for val in vals.get(flag, []):
-            if _looks_macos_specific(val):
-                return f"macOS {flag} requires a local host"
+        val = vals.get(flag, [None])[-1]
+        if val and _looks_macos_specific(val):
+            return f"macOS {flag} requires a local host"
     for val in vals.get("--test-cmd", []):
         if _looks_macos_specific(val):
             return "macOS --test-cmd requires a local host"
     repo_raw = vals.get("--repo", [None])[-1]
     repo = Path(repo_raw).expanduser().resolve() if repo_raw else None
+    if repo is not None and repo.is_dir() and _repo_has_submodules(repo):
+        return "repository has Git submodules"
     for val in vals.get("--gui-design-skill", []):
         if _is_external_local_ref(val, repo):
             return "--gui-design-skill outside the synced repo requires local execution"
@@ -935,10 +1097,16 @@ def _dispatch_blocker_reason(argv: list[str]) -> str | None:
         if reason:
             return reason
     if repo_raw:
-        try:
-            reason = _repo_profile_blocker(repo)
-        except ValueError as exc:
-            return f"invalid repo profile: {exc}"
+        subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
+        profile, profile_err = _effective_repo_profile(entries, repo)
+        if profile_err:
+            return profile_err
+        changed_paths = _effective_changed_paths(
+            entries, repo, subcmd, effective_stage, candidate_sha, explicit_base, profile,
+        )
+        reason = _repo_profile_blocker(
+            repo, profile=profile, stage=effective_stage, changed_paths=changed_paths,
+        )
         if reason:
             return reason
     task_id = vals.get("--task-id", [None])[-1]
@@ -1051,9 +1219,14 @@ def decide_dispatch(
 
 
 _ADMISSION_GUARD_SCRIPT = (
-    "import fcntl, os, signal, subprocess, sys\n"
-    "lock, activity, body = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "os.makedirs(os.path.dirname(lock), exist_ok=True)\n"
+    "import fcntl, os, signal, stat, subprocess, sys\n"
+    "mode, lock, activity = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "locks_dir = os.path.dirname(lock)\n"
+    "if os.path.islink(locks_dir):\n"
+    "    sys.stderr.write('refusing symlink locks directory\\n'); sys.exit(1)\n"
+    "os.makedirs(locks_dir, mode=0o700, exist_ok=True)\n"
+    "if os.path.islink(locks_dir):\n"
+    "    sys.stderr.write('refusing symlink locks directory\\n'); sys.exit(1)\n"
     "fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
     "fcntl.flock(fd, fcntl.LOCK_SH)\n"
     "marker = os.read(fd, 64)\n"
@@ -1061,12 +1234,22 @@ _ADMISSION_GUARD_SCRIPT = (
     "    boot = '/proc/sys/kernel/random/boot_id'\n"
     "    if os.path.exists(boot) and open(boot, 'rb').read() == marker:\n"
     "        sys.stderr.write('vm_shutdown_pending\\n'); sys.exit(75)\n"
+    "def _touch():\n"
+    "    try:\n"
+    "        afd = os.open(activity, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
+    "        try:\n"
+    "            if stat.S_ISREG(os.fstat(afd).st_mode):\n"
+    "                os.utime(afd, None)\n"
+    "        finally:\n"
+    "            os.close(afd)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "_touch()\n"
+    "cmd = ['/bin/sh', '-ec', sys.argv[4]] if mode == 'sh' else ['rsync', *sys.argv[4:]]\n"
     "try:\n"
-    "    afd = os.open(activity, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
-    "    os.close(afd)\n"
-    "except OSError:\n"
-    "    pass\n"
-    "rc = subprocess.run(['/bin/sh', '-ec', body]).returncode\n"
+    "    rc = subprocess.run(cmd).returncode\n"
+    "finally:\n"
+    "    _touch()\n"
     "if rc < 0:\n"
     "    signal.signal(-rc, signal.SIG_DFL)\n"
     "    os.kill(os.getpid(), -rc)\n"
@@ -1081,19 +1264,33 @@ def _remote_admission_command(cfg, body: str) -> str:
     lifetime -- the same lock vm-idle-autostop must take exclusively
     before writing its boot_id shutdown marker and powering off --,
     refuses to start when that marker names this boot, and refreshes
-    the transfer.activity fence the autostop also observes. Every
+    the transfer.activity mtime before and after the body runs. Every
     non-interactive transfer (repo sync, staged uploads, machinery
-    rsync bookends, mirror export, omb-vm ssh commands) goes through
-    here, so a transfer can neither race a poweroff nor proceed into
-    a VM already fenced for shutdown. The body inherits stdin/stdout.
+    rsync transfers, mirror export, omb-vm ssh commands) goes through
+    this script, so a transfer can neither race a poweroff nor proceed
+    into a VM already fenced for shutdown. The body inherits stdin/stdout.
     """
     locks = f"{cfg.remote_state_dir}/locks"
     return (
-        f"umask 077; mkdir -p {shlex.quote(locks)}; "
+        f"umask 077; if [ -L {shlex.quote(locks)} ]; then exit 1; fi; "
+        f"mkdir -m 700 -p {shlex.quote(locks)}; "
+        f"if [ -L {shlex.quote(locks)} ]; then exit 1; fi; "
         f"python3 -I -B -c {shlex.quote(_ADMISSION_GUARD_SCRIPT)} "
-        f"{shlex.quote(locks + '/admission.lock')} "
+        f"sh {shlex.quote(locks + '/admission.lock')} "
         f"{shlex.quote(locks + '/transfer.activity')} {shlex.quote(body)}"
     )
+
+
+def _remote_rsync_guard_script(cfg) -> bytes:
+    """Remote --rsync-path wrapper invoking the shared _ADMISSION_GUARD_SCRIPT."""
+    locks = f"{cfg.remote_state_dir}/locks"
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"exec python3 -I -B -c {shlex.quote(_ADMISSION_GUARD_SCRIPT)} "
+        f"rsync {shlex.quote(locks + '/admission.lock')} "
+        f"{shlex.quote(locks + '/transfer.activity')} \"$@\"\n"
+    ).encode("utf-8")
 
 
 def _remote_checked(cfg, ip, command, data=None, timeout=120):
@@ -1135,6 +1332,18 @@ def _local_git(local_dir: Path, *args, env=None):
         timeout=120, env=env or repo_profile.clean_git_env())
 
 
+def _repo_has_submodules(local_dir: Path) -> bool:
+    """True when the repository tracks any Git submodule (mode 160000)."""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(local_dir), "ls-files", "--stage", "-z"],
+            capture_output=True, timeout=120, check=False, env=repo_profile.clean_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and any(entry.startswith(b"160000 ") for entry in proc.stdout.split(b"\0"))
+
+
 def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     """Single local-repo validation owner shared by pre-start and sync.
 
@@ -1154,8 +1363,7 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     # Git submodules (160000 gitlinks) cannot be reproduced by the detached
     # worktree sync: clean ones vanish silently, dirty ones break patch
     # application on the VM. Fail closed before billing, like other inputs.
-    staged_modes = _local_git(local_dir, "ls-files", "--stage", "-z").split(b"\0")
-    if any(entry.startswith(b"160000 ") for entry in staged_modes):
+    if _repo_has_submodules(local_dir):
         raise ValueError("repository has Git submodules; use --local")
     others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
     if others:
@@ -1239,14 +1447,85 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
         f"else test \"$(git -C {mirror} remote get-url origin)\" = {shlex.quote(origin)}; "
         f"git -C {mirror} fetch origin; fi"
     ), timeout=180)
-    missing = [sha for sha in [head, *preserve_shas]
-               if _ssh_exec(cfg, ip, f"git -C {mirror} cat-file -e {sha}^{{commit}}").returncode]
+    all_shas = [head, *preserve_shas]
+    probe_script = (
+        "import json, subprocess, sys\n"
+        "mirror, shas = sys.argv[1], sys.argv[2:]\n"
+        "missing = [s for s in shas if subprocess.run("
+        "['git', '-C', mirror, 'cat-file', '-e', s + '^{commit}'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0]\n"
+        "shallow = subprocess.run("
+        "['git', '-C', mirror, 'rev-parse', '--is-shallow-repository'], "
+        "capture_output=True, text=True).stdout.strip() == 'true'\n"
+        "have = []\n"
+        "if missing and not shallow:\n"
+        "    p = subprocess.run(['git', '-C', mirror, 'for-each-ref', '--format=%(objectname)', "
+        "'refs/remotes/origin', 'refs/omb-vm-base'], capture_output=True, text=True)\n"
+        "    have = sorted(set(p.stdout.split()))\n"
+        "print(json.dumps({'missing': missing, 'have': have}))\n"
+    )
+    probe = json.loads(_remote_checked(
+        cfg, ip,
+        locked(f"python3 -I -B -c {shlex.quote(probe_script)} {shlex.quote(mirror)} {shlex.join(all_shas)}"),
+    ))
+    missing = [s for s in probe.get("missing", []) if _SHA_RE.fullmatch(str(s))]
+    mirror_have = [s for s in probe.get("have", []) if _SHA_RE.fullmatch(str(s))]
     if missing:
         with tempfile.TemporaryDirectory(prefix="omb-vm-bundle-") as tmp:
+            bundle_repo = Path(tmp) / "bundle-repo"
             bundle = Path(tmp) / "head.bundle"
-            git("bundle", "create", str(bundle), *missing, "--not", "--remotes=origin")
-            fetch_refs = shlex.join(
-                ["HEAD", *[f"{sha}:refs/omb-vm-base/{sha}" for sha in missing if sha != head]])
+            obj_dir = Path(os.fsdecode(git("rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip(b"\n")))
+            try:
+                obj_fmt = git("rev-parse", "--show-object-format").decode().strip() or "sha1"
+            except subprocess.CalledProcessError:
+                obj_fmt = "sha1"
+            subprocess.check_call(
+                ["git", "init", "--bare", "--quiet", f"--object-format={obj_fmt}", str(bundle_repo)],
+                env=repo_profile.clean_git_env(), timeout=30,
+            )
+            alternates: list[str] = [str(obj_dir)]
+            src_alt = obj_dir / "info" / "alternates"
+            if src_alt.is_file():
+                for line in src_alt.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    alt_path = Path(line)
+                    if not alt_path.is_absolute():
+                        alt_path = (obj_dir / alt_path).resolve()
+                    if str(alt_path) not in alternates:
+                        alternates.append(str(alt_path))
+            alt_file = bundle_repo / "objects" / "info" / "alternates"
+            alt_file.parent.mkdir(parents=True, exist_ok=True)
+            alt_file.write_text("\n".join(alternates) + "\n", encoding="utf-8")
+
+            def bgit(*bargs):
+                return subprocess.check_output(
+                    ["git", "--no-optional-locks", "-C", str(bundle_repo), *bargs],
+                    env=repo_profile.clean_git_env(), timeout=120,
+                )
+
+            bundle_refs = []
+            for sha in missing:
+                ref_name = f"refs/omb-vm-bundle/{sha}"
+                bgit("update-ref", ref_name, sha)
+                bundle_refs.append(ref_name)
+            have_count = 0
+            for idx, hsha in enumerate(mirror_have):
+                check_proc = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(bundle_repo),
+                     "cat-file", "-e", f"{hsha}^{{commit}}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=repo_profile.clean_git_env(), timeout=10, check=False,
+                )
+                if check_proc.returncode == 0:
+                    bgit("update-ref", f"refs/omb-vm-have/{idx}", f"{hsha}^{{commit}}")
+                    have_count += 1
+            bundle_args = ["bundle", "create", str(bundle), *bundle_refs]
+            if have_count:
+                bundle_args.extend(["--not", "--glob=refs/omb-vm-have/*"])
+            bgit(*bundle_args)
+            fetch_refs = shlex.join([f"refs/omb-vm-bundle/{s}:refs/omb-vm-base/{s}" for s in missing])
             _remote_checked(cfg, ip, locked(
                 f"b=$(mktemp {base}/bundle.XXXXXXXX); "
                 "trap 'unlink \"$b\"' EXIT; cat >\"$b\"; "
@@ -1288,7 +1567,21 @@ def _command_prefix_re(path_map: dict[str, str]):
 def _remap_path(value: str, path_map: dict[str, str]) -> str:
     if not path_map or not isinstance(value, str):
         return value
-    return _path_prefix_re(path_map).sub(lambda m: path_map[m[0]], value, count=1)
+    pat = _path_prefix_re(path_map)
+    direct = pat.sub(lambda m: path_map[m[0]], value, count=1)
+    if direct != value:
+        return direct
+    expanded = _expand_local_path(value)
+    expanded_str = str(expanded)
+    mapped_expanded = pat.sub(lambda m: path_map[m[0]], expanded_str, count=1)
+    if mapped_expanded != expanded_str:
+        return mapped_expanded
+    if expanded.is_absolute():
+        resolved_str = str(expanded.resolve())
+        mapped_resolved = pat.sub(lambda m: path_map[m[0]], resolved_str, count=1)
+        if mapped_resolved != resolved_str:
+            return mapped_resolved
+    return value
 
 
 def _remap_command(value: str, path_map: dict[str, str]) -> str:
@@ -1340,8 +1633,8 @@ def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str]
                 rewrite(spec, ("test_commands",), command, multiple=True)
                 if base_sha_map:
                     review_base = spec.get("review_base")
-                    if isinstance(review_base, str) and review_base in base_sha_map:
-                        spec["review_base"] = base_sha_map[review_base]
+                    if isinstance(review_base, str) and review_base.strip() in base_sha_map:
+                        spec["review_base"] = base_sha_map[review_base.strip()]
     dst.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
     return dst
 
@@ -1354,20 +1647,19 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
     flags keep only the last (argparse) occurrence.
     """
     uploads = _STAGED_FILE_FLAGS | {"--repo"}
-    entries: list[tuple[str, str, list[str]]] = []
+    entries: list[tuple[str | None, str, list[str]]] = []
     latest: dict[str, int] = {}
     for flag_or_none, value, toks in _tokenize_cli_args(args):
-        flag = flag_or_none if flag_or_none is not None else toks[0]
         val = value if value is not None else ""
-        if flag in uploads:
+        if flag_or_none in uploads:
             if value is None or not val:
-                raise ValueError(f"missing value for {flag}")
+                raise ValueError(f"missing value for {flag_or_none}")
             if len(toks) == 2 and val.partition("=")[0] in _KNOWN_FLAGS and val.startswith("-"):
-                raise ValueError(f"missing value for {flag}")
-            latest[flag] = len(entries)
-        entries.append((flag, val, toks))
+                raise ValueError(f"missing value for {flag_or_none}")
+            latest[flag_or_none] = len(entries)
+        entries.append((flag_or_none, val, toks))
     return [entry for i, entry in enumerate(entries)
-            if entry[0] in _APPEND_FLAGS or latest.get(entry[0], i) == i]
+            if entry[0] is None or entry[0] in _APPEND_FLAGS or latest.get(entry[0], i) == i]
 
 
 def _validate_local_inputs(inputs: list[tuple[str, str, list[str]]]) -> str | None:
@@ -1444,13 +1736,15 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     if local_repo and Path(local_repo).expanduser().is_dir():
         remote_repo = sync_repo_to_vm(cfg, ip, local_repo,
                                       preserve_refs=tuple(base_sha_map.values()))
-        resolved_local = str(Path(local_repo).expanduser().resolve())
-        path_map[resolved_local] = remote_repo
-        if Path(local_repo).expanduser().is_absolute():
-            path_map[str(Path(local_repo).expanduser())] = remote_repo
+        for alias in _repo_path_aliases(local_repo):
+            path_map[alias] = remote_repo
 
     staging_local = Path(tempfile.mkdtemp(prefix="omb-vm-stage-"))
     remote_stage_dir: str | None = None
+    inject_base_flag, inject_base_ref = _effective_profile_base_ref(
+        inputs, Path(local_repo) if local_repo else None,
+    )
+    injected_base_sha = base_sha_map.get(inject_base_ref) if inject_base_ref else None
 
     try:
         for idx, (matched_flag, val, original) in enumerate(inputs):
@@ -1500,10 +1794,17 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
             if matched_flag in ("--gui-artifact-path", "--gui-design-skill"):
                 rewritten.extend(_entry_with_value(matched_flag, _remap_path(val, path_map), original))
                 continue
-            if matched_flag in ("--base", "--review-base") and val in base_sha_map:
-                rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val], original))
+            if matched_flag in ("--base", "--review-base") and val.strip() in base_sha_map:
+                rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val.strip()], original))
                 continue
             rewritten.extend(original)
+
+        if inject_base_flag and injected_base_sha:
+            try:
+                sep_idx = rewritten.index("--")
+            except ValueError:
+                sep_idx = len(rewritten)
+            rewritten[sep_idx:sep_idx] = [inject_base_flag, injected_base_sha]
 
         rewritten_entries = _tokenize_cli_args(rewritten)
         rewritten_positionals = [v for f, v, _t in rewritten_entries if f is None and v]
@@ -1555,72 +1856,90 @@ def sync_machinery_to_vm(cfg: RemoteVmConfig) -> int:
     )
 
     # A runtime-only allowlist keeps state, logs, private research and local files off the wire.
-    for subdir in ("runner", "common-tools", "model-selector", "task-planner"):
-        planner = subdir == "task-planner"
-        src = (LOCAL_MACHINERY_ROOT.parent if planner else LOCAL_MACHINERY_ROOT) / subdir
-        dst = (cfg.remote_workspaces_root if planner else cfg.remote_machinery_root) + "/" + subdir
-        if not src.is_dir():
-            if planner:
-                continue
-            raise FileNotFoundError(src)
-        files = {
-            "runner": [b"bin/omb-runner"],
-            "common-tools": [b"common_tools.py", b"catalog.json", b"bin/omb-common"],
-            "model-selector": [b"config/catalog.local.json"],
-            "task-planner": [],
-        }[subdir]
-        if subdir == "runner":
-            from .bootstrap import BUILTIN_CHECKS
-            check_names = sorted(set(BUILTIN_CHECKS.values()))
-            files.extend(os.fsencode("scripts/" + name) for name in check_names)
-            # Shared helpers imported by builtin scripts (e.g. reader_paths,
-            # imported unconditionally by check-task-evidence/check-workflows)
-            # must travel with them or the checks die with ModuleNotFoundError.
-            scripts_dir = src / "scripts"
-            helpers: set[str] = set()
-            for name in check_names:
-                text = (scripts_dir / name).read_text(encoding="utf-8", errors="replace")
-                for mod in re.findall(r"^(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
-                    if (scripts_dir / f"{mod}.py").is_file():
-                        helpers.add(f"{mod}.py")
-            if (scripts_dir / "reader_paths.py").is_file():
-                helpers.add("reader_paths.py")
-            files.extend(os.fsencode("scripts/" + name) for name in sorted(helpers))
-        for name in files:
-            source = src / os.fsdecode(name)
-            if source.resolve() != source or not source.is_file():
-                raise ValueError("missing or unsafe runtime file")
-        for item in (src / "src").rglob("*"):
-            if not item.is_file() or item.resolve() != item or "__pycache__" in item.parts:
-                continue
-            if (any(p.startswith(".") for p in item.relative_to(src).parts)
-                    or not (item.suffix == ".py" or (item.parent.name == "schemas" and item.suffix == ".json"))):
-                continue
-            files.append(os.fsencode(item.relative_to(src)))
-        if not files:
-            raise ValueError("no runtime files to sync")
-        # Admission-fence touch + shutdown-marker check immediately before
-        # the (unguarded) rsync transfer, so the autostop observes the
-        # activity and a fenced VM refuses the transfer up front.
-        _remote_checked(cfg, ip, "true")
-        subprocess.run(["rsync", "-az", "--from0", "--files-from=-", "-e", ssh_rsh,
-                        f"{src}/", f"{cfg.user}@{ip}:{dst}/"], input=b"\0".join(files) + b"\0", check=True)
+    # Upload a temporary admission-guarded --rsync-path wrapper (simple path,
+    # no spaces/quotes, compatible with both openrsync and GNU rsync) so every
+    # rsync invocation holds LOCK_SH on admission.lock, rejects fenced VMs,
+    # and refreshes transfer.activity mtime for the entire transfer.
+    guard_path = _remote_checked(
+        cfg, ip,
+        "set -eu; umask 077; mkdir -p \"$HOME/.cache\"; "
+        "w=$(mktemp \"$HOME/.cache/omb-rsync-guard.XXXXXXXX\"); "
+        "cat >\"$w\"; chmod 700 \"$w\"; printf '%s\\n' \"$w\"",
+        _remote_rsync_guard_script(cfg),
+    )
+    if (not isinstance(guard_path, str) or not guard_path
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", guard_path)
+            or ".." in Path(guard_path).parts):
+        raise ValueError("unexpected remote rsync guard path")
+    rsync_guard_opt = f"--rsync-path={guard_path}"
+    try:
+        for subdir in ("runner", "common-tools", "model-selector", "task-planner"):
+            planner = subdir == "task-planner"
+            src = (LOCAL_MACHINERY_ROOT.parent if planner else LOCAL_MACHINERY_ROOT) / subdir
+            dst = (cfg.remote_workspaces_root if planner else cfg.remote_machinery_root) + "/" + subdir
+            if not src.is_dir():
+                if planner:
+                    continue
+                raise FileNotFoundError(src)
+            files = {
+                "runner": [b"bin/omb-runner"],
+                "common-tools": [b"common_tools.py", b"catalog.json", b"bin/omb-common"],
+                "model-selector": [b"config/catalog.local.json"],
+                "task-planner": [],
+            }[subdir]
+            if subdir == "runner":
+                from .bootstrap import BUILTIN_CHECKS
+                check_names = sorted(set(BUILTIN_CHECKS.values()))
+                files.extend(os.fsencode("scripts/" + name) for name in check_names)
+                # Shared helpers imported by builtin scripts (e.g. reader_paths,
+                # imported unconditionally by check-task-evidence/check-workflows)
+                # must travel with them or the checks die with ModuleNotFoundError.
+                scripts_dir = src / "scripts"
+                helpers: set[str] = set()
+                for name in check_names:
+                    text = (scripts_dir / name).read_text(encoding="utf-8", errors="replace")
+                    for mod in re.findall(r"^(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                        if (scripts_dir / f"{mod}.py").is_file():
+                            helpers.add(f"{mod}.py")
+                if (scripts_dir / "reader_paths.py").is_file():
+                    helpers.add("reader_paths.py")
+                files.extend(os.fsencode("scripts/" + name) for name in sorted(helpers))
+            for name in files:
+                source = src / os.fsdecode(name)
+                if source.resolve() != source or not source.is_file():
+                    raise ValueError("missing or unsafe runtime file")
+            for item in (src / "src").rglob("*"):
+                if not item.is_file() or item.resolve() != item or "__pycache__" in item.parts:
+                    continue
+                if (any(p.startswith(".") for p in item.relative_to(src).parts)
+                        or not (item.suffix == ".py" or (item.parent.name == "schemas" and item.suffix == ".json"))):
+                    continue
+                files.append(os.fsencode(item.relative_to(src)))
+            if not files:
+                raise ValueError("no runtime files to sync")
+            subprocess.run(["rsync", "-az", "--from0", "--files-from=-", rsync_guard_opt, "-e", ssh_rsh,
+                            f"{src}/", f"{cfg.user}@{ip}:{dst}/"], input=b"\0".join(files) + b"\0", check=True)
 
-    # Sync model-selector pricing & seed readiness if absent on VM.
-    ms_state = LOCAL_MACHINERY_ROOT / "model-selector" / ".state"
-    _remote_checked(cfg, ip, f"umask 077; mkdir -p {cfg.remote_machinery_root}/model-selector/.state")
-    pricing = ms_state / "opengateway_pricing.local.json"
-    if pricing.is_file() and not pricing.is_symlink():
-        subprocess.run(
-            ["rsync", "-az", "-e", ssh_rsh, str(pricing), f"{cfg.user}@{ip}:{cfg.remote_machinery_root}/model-selector/.state/opengateway_pricing.local.json"],
-            check=True,
-        )
-    readiness = ms_state / "readiness.local.json"
-    if readiness.is_file() and not readiness.is_symlink():
-        subprocess.run(
-            ["rsync", "-az", "--ignore-existing", "-e", ssh_rsh, str(readiness), f"{cfg.user}@{ip}:{cfg.remote_machinery_root}/model-selector/.state/readiness.local.json"],
-            check=True,
-        )
+        # Sync model-selector pricing & seed readiness if absent on VM.
+        ms_state = LOCAL_MACHINERY_ROOT / "model-selector" / ".state"
+        _remote_checked(cfg, ip, f"umask 077; mkdir -p {cfg.remote_machinery_root}/model-selector/.state")
+        pricing = ms_state / "opengateway_pricing.local.json"
+        if pricing.is_file() and not pricing.is_symlink():
+            subprocess.run(
+                ["rsync", "-az", rsync_guard_opt, "-e", ssh_rsh, str(pricing), f"{cfg.user}@{ip}:{cfg.remote_machinery_root}/model-selector/.state/opengateway_pricing.local.json"],
+                check=True,
+            )
+        readiness = ms_state / "readiness.local.json"
+        if readiness.is_file() and not readiness.is_symlink():
+            subprocess.run(
+                ["rsync", "-az", "--ignore-existing", rsync_guard_opt, "-e", ssh_rsh, str(readiness), f"{cfg.user}@{ip}:{cfg.remote_machinery_root}/model-selector/.state/readiness.local.json"],
+                check=True,
+            )
+    finally:
+        try:
+            _ssh_exec(cfg, ip, f"unlink {shlex.quote(guard_path)}", timeout=15)
+        except Exception:
+            pass
 
     # The sibling planner's developer launcher requires a host-specific .venv.
     # Both shell launchers use $0 to find their package; symlinks break that.
