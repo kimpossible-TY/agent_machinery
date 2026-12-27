@@ -69,71 +69,42 @@ def remap_path(value: str, path_map: dict[str, str]) -> str:
     return value
 
 
-def _shell_word_literal(raw: str) -> tuple[str | None, bool]:
-    """Decode one shell word without expansions; returns (literal, safe)."""
+def _shell_word_literal(raw: str) -> tuple[str, list[tuple[int, str]], int] | None:
+    """Decode a word and record the source offset and quote at each character."""
     out: list[str] = []
+    boundaries: list[tuple[int, str]] = []
     i = 0
-    n = len(raw)
-    while i < n:
+    quote = ""
+    literal_prefix = len(raw)
+    while i < len(raw):
         ch = raw[i]
-        if ch == "'":
-            end = raw.find("'", i + 1)
-            if end == -1:
-                return None, False
-            out.append(raw[i + 1:end])
-            i = end + 1
-        elif ch == '"':
+        if ch == quote:
+            quote = ""
             i += 1
-            closed = False
-            while i < n:
-                c = raw[i]
-                if c == "\\" and i + 1 < n and raw[i + 1] in '"\\$`\n':
-                    if raw[i + 1] != "\n":
-                        out.append(raw[i + 1])
-                    i += 2
-                elif c == '"':
-                    i += 1
-                    closed = True
-                    break
-                elif c in "$`":
-                    return None, False
-                else:
-                    out.append(c)
-                    i += 1
-            if not closed:
-                return None, False
-        elif ch == "\\":
-            if i + 1 >= n:
-                return None, False
-            if raw[i + 1] != "\n":
-                out.append(raw[i + 1])
-            i += 2
-        elif ch in "$`":
-            return None, False
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out), True
-
-
-def _fully_single_quoted(raw: str) -> bool:
-    return len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'" and "'" not in raw[1:-1]
-
-
-def _fully_double_quoted(raw: str) -> bool:
-    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
-        return False
-    i = 1
-    n = len(raw) - 1
-    while i < n:
-        c = raw[i]
-        if c == "\\":
-            i += 2
             continue
-        if c == '"':
-            return False
+        if not quote and ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        if not quote and ch in "*?[":
+            literal_prefix = min(literal_prefix, len(out))
+        if ch == "\\" and quote != "'":
+            if i + 1 >= len(raw):
+                return None
+            if not quote or raw[i + 1] in '"\\$`\n':
+                i += 1
+                ch = raw[i]
+                if ch == "\n":
+                    i += 1
+                    continue
+        elif ch in "$`" and quote != "'":
+            return None
         i += 1
-    return i == n
+        out.append(ch)
+        boundaries.append((i, quote))
+    if quote:
+        return None
+    return "".join(out), boundaries, literal_prefix
 
 
 def _escape_double_quoted(value: str) -> str:
@@ -154,19 +125,23 @@ def _split_equals_prefix(raw: str) -> tuple[str, str]:
 
 
 def _remap_shell_body(body: str, path_map: dict[str, str]) -> str:
-    if not body:
+    decoded = _shell_word_literal(body)
+    if decoded is None:
         return body
-    literal, safe = _shell_word_literal(body)
-    if not safe or literal is None:
-        return body
-    mapped = _map_literal_prefix(literal, path_map)
-    if mapped is None:
-        return body
-    if _fully_single_quoted(body):
-        return "'" + mapped.replace("'", "'\\''") + "'"
-    if _fully_double_quoted(body):
-        return '"' + _escape_double_quoted(mapped) + '"'
-    return shlex.quote(mapped)
+    literal, boundaries, literal_prefix = decoded
+    for prefix in sorted(path_map, key=len, reverse=True):
+        if not prefix or len(prefix) > literal_prefix:
+            continue
+        if literal != prefix and not literal.startswith(prefix + "/"):
+            continue
+        end, quote = boundaries[len(prefix) - 1]
+        mapped = path_map[prefix]
+        if quote == "'":
+            return "'" + mapped.replace("'", "'\\''") + body[end:]
+        if quote == '"':
+            return '"' + _escape_double_quoted(mapped) + body[end:]
+        return shlex.quote(mapped) + body[end:]
+    return body
 
 
 def _remap_shell_word(raw: str, path_map: dict[str, str]) -> str:

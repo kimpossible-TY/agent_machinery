@@ -12,12 +12,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import archive, cli, remote_vm as vm, store
-from omb_runner.remote_vm import RemoteVmConfig, _rewrite_staged_file_copy, decide_dispatch
+from omb_runner.remote_vm import RemoteVmConfig, decide_dispatch
 
 
 def _flock_free_path(bin_dir: Path) -> str:
@@ -72,7 +72,7 @@ def _make_db(path: Path, run_ids: list[str]) -> None:
 
 class RemoteVmDispatchTests(IsolatedRunnerTestCase):
     def setUp(self) -> None:
-        self.cfg = RemoteVmConfig(enabled=True)
+        self.cfg = RemoteVmConfig(enabled=True, project="test")
 
     def test_no_implicit_cloud_target_or_credential_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -508,6 +508,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             mirror_db = root / "mirror.sqlite3"
             _make_db(local_db, [])
             _make_db(mirror_db, [])
+            repo, _git = self._make_git_repo(root)
 
             # Non-remote repo stays local
             t, _ = decide_dispatch(
@@ -522,7 +523,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
 
             # Remote git repo routes to VM
             t, _ = decide_dispatch(
-                ["review", "--repo", "/workspace/app", "--base", "origin/main"],
+                ["review", "--repo", str(repo), "--base", "main"],
                 remote_cfg=self.cfg,
                 local_db=local_db,
                 mirror_db=mirror_db,
@@ -568,7 +569,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 encoding="utf-8",
             )
             t, _ = decide_dispatch(
-                ["start", "--plan", str(plan_reader), "--task-id", "T2", "--repo", "/workspace/app"],
+                ["start", "--plan", str(plan_reader), "--task-id", "T2", "--repo", str(repo)],
                 remote_cfg=self.cfg,
                 local_db=local_db,
                 mirror_db=mirror_db,
@@ -739,7 +740,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm, "pull_mirror"),
                   patch.object(vm.subprocess, "run", side_effect=_fake_run) as ssh):
                 self.assertEqual(vm.run_remote_omb(self.cfg, args), 0)
-            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current.resolve()), preserve_refs=())
+            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(current.resolve()),
+                                         preserve_refs=(), screened_repo=ANY)
             self.assertEqual([c.args[3] for c in uploads.call_args_list if len(c.args) > 3], [b"current"])
             command = shlex.split(ssh.call_args.args[0][-1])
             self.assertEqual(vm._extract_all_opt_values(command, "--test-cmd"), ["one", "two"])
@@ -918,15 +920,13 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                         verification=['test -d "/workspace/app/test" && test -d "/workspace/app sibling"'])
             orig_text = json.dumps({"project_root": "/workspace/app", "tasks": [task]})
             src.write_text(orig_text, encoding="utf-8")
-            stage = root / "stage"
-            stage.mkdir()
-            copied = _rewrite_staged_file_copy(
-                src,
-                stage,
+            copied = vm._rewrite_staged_json(
+                json.loads(src.read_text(encoding="utf-8")),
                 {"/workspace": "/home/test/Developer", "/workspace/app": "/home/test/worktrees/lg-branch"},
+                "--plan", {},
             )
             self.assertEqual(src.read_text(encoding="utf-8"), orig_text)
-            plan = json.loads(copied.read_bytes())
+            plan = json.loads(copied)
             self.assertEqual(plan["project_root"], "/home/test/worktrees/lg-branch")
             self.assertEqual(plan["tasks"][0]["goal"], task["goal"])
             self.assertEqual(plan["tasks"][0]["verification"],
@@ -1124,10 +1124,12 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "d.sqlite3"
             _make_db(db, [])
+            repo, _git = self._make_git_repo(Path(tmp))
             # --goal value "--verify-gui-live" does not force local routing.
+            args[2] = str(repo)
             self.assertEqual(self._dispatch(args, db), "vm")
             self.assertEqual(self._dispatch(
-                ["review", "--repo", "/workspace/app", "--goal=--vm"], db), "vm")
+                ["review", "--repo", str(repo), "--goal=--vm"], db), "vm")
             # `check findings -- --vm` stays local and preserves `-- --vm`.
             target, cleaned = decide_dispatch(
                 check_args, remote_cfg=self.cfg, local_db=db, mirror_db=db,
@@ -1139,7 +1141,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "d.sqlite3"
             _make_db(db, [])
-            base = ["review", "--repo", "/workspace/app"]
+            repo, _git = self._make_git_repo(Path(tmp))
+            base = ["review", "--repo", str(repo)]
             for argv in (
                 [*base, "--gui-artifact-path", "~/Applications/Foo.app/"],
                 [*base, "--gui-artifact-path", "/tmp/Foo.app/Contents/MacOS/foo"],
@@ -1162,6 +1165,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             root = Path(tmp)
             db = root / "d.sqlite3"
             _make_db(db, [])
+            repo, _git = self._make_git_repo(root)
             cases = {
                 "gui_live": [{"role": "g", "strategy": "gui-live"}],
                 "gui_external": [{"role": "g", "strategy": "gui-external"}],
@@ -1179,7 +1183,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             for name, specs in cases.items():
                 spec_path = root / f"{name}.json"
                 spec_path.write_text(json.dumps(specs))
-                argv = ["review", "--repo", "/workspace/app", "--verify-spec", str(spec_path)]
+                argv = ["review", "--repo", str(repo), "--verify-spec", str(spec_path)]
                 self.assertEqual(self._dispatch(argv, db), "local", name)
                 with patch.object(vm, "ensure_vm_running") as start:
                     with self.assertRaises(ValueError, msg=name):
@@ -1189,7 +1193,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             bad = root / "bad.json"
             bad.write_text("{nope")
             for spec_arg in (str(bad), str(root / "missing.json")):
-                argv = ["review", "--repo", "/workspace/app", "--verify-spec", spec_arg]
+                argv = ["review", "--repo", str(repo), "--verify-spec", spec_arg]
                 self.assertEqual(self._dispatch(argv, db), "local")
                 with patch.object(vm, "ensure_vm_running") as start:
                     with self.assertRaises((ValueError, OSError)):
@@ -1200,7 +1204,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             clean.write_text(json.dumps([{"role": "c", "strategy": "code-test-isolated",
                                           "test_commands": ["python3 -m unittest"]}]))
             self.assertEqual(self._dispatch(
-                ["review", "--repo", "/workspace/app", "--verify-spec", str(clean)], db), "vm")
+                ["review", "--repo", str(repo), "--verify-spec", str(clean)], db), "vm")
 
     def test_copy_ignored_cli_and_profile_route_local(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1472,6 +1476,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             repo, _git = self._make_git_repo(root)
+            (repo / "skills").mkdir()
+            (repo / "skills" / "s.md").write_text("Design constraints")
             current = str(repo)
             args = ["review", "--repo", current,
                     "--test-cmd", f"python3 {current}/run.py",
@@ -1518,12 +1524,11 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 "review_base": "  feature-base  ",
                 "test_commands": ["python3 /workspace/app/t.py"],
             }]))
-            stage = root / "stage"
-            stage.mkdir()
-            copied = _rewrite_staged_file_copy(
-                src, stage, {"/workspace/app": "/work/current"}, "--verify-spec",
-                base_sha_map={"feature-base": "a" * 40})
-            spec = json.loads(copied.read_bytes())[0]
+            raw, _ = vm._load_verify_spec_snapshot(str(src))
+            copied = vm._rewrite_staged_json(
+                raw, {"/workspace/app": "/work/current"}, "--verify-spec", {"feature-base": "a" * 40},
+            )
+            spec = json.loads(copied)[0]
             self.assertEqual(spec["copy_ignored_paths"], ["vendor/x"])
             self.assertEqual(spec["review_base"], "a" * 40)
             self.assertEqual(spec["test_commands"], ["python3 /work/current/t.py"])
@@ -1583,7 +1588,10 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             run = {"run_id": "r-iso", "task_id": "t1", "repo_root": str(repo),
                    "base_sha": sha, "current_sha": sha, "context": ctx}
             spec = {"role": "code-tester", "strategy": "code-test-isolated",
-                    "test_commands": [f"{shlex.quote(sys.executable)} {shlex.quote(str(test_file))}"],
+                    "test_commands": [
+                        f"{shlex.quote(sys.executable)} {shlex.quote(str(test_file))}",
+                        f"{shlex.quote(sys.executable)} {shlex.quote(str(test_file.parent))}/test_*.py",
+                    ],
                     "test_paths": ["test/**"], "export_test_patch": False,
                     "scope_deterministic_tests": False}
             cand = {"id": "fake-cand", "executor": "fake", "model": "m", "quota_group": "g"}
@@ -2138,7 +2146,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                   patch.object(vm.subprocess, "run", side_effect=fake_run)):
                 self.assertEqual(vm.run_remote_omb(
                     self.cfg, ["start", "--plan", str(plan), "--task-id", "T1"]), 0)
-            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(repo), preserve_refs=())
+            sync.assert_called_once_with(self.cfg, "192.0.2.1", str(repo),
+                                         preserve_refs=(), screened_repo=ANY)
             uploaded_plans = [c.args[3] for c in uploads.call_args_list
                               if len(c.args) > 3 and c.args[3]]
             self.assertTrue(uploaded_plans)
@@ -2204,10 +2213,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             git("commit", "-qm", "policy")
             (repo / "newpkg").mkdir()
             (repo / "newpkg" / "a.py").write_text("x = 1\n")
-            entries = vm._tokenize_cli_args(["review", "--repo", str(repo)])
-            paths = vm._effective_changed_paths(
-                entries, repo, "review", "pr", None, None, profile,
-            )
+            paths = vm._effective_changed_paths(repo, "review", "pr", None, None, profile)
             self.assertIn("newpkg/a.py", paths)
             self.assertNotIn("newpkg/", paths)
             self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
@@ -2339,6 +2345,198 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 loaded = vm.repo_profile.load_repo_profile(RunnerConfig(state_dir=root / "state"), repo)
             self.assertEqual(loaded, profile)
 
+    def test_dispatch_stages_the_screened_plan_and_spec_with_pinned_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            old_sha = git("rev-parse", "HEAD").decode().strip()
+            git("branch", "review-input")
+            git("commit", "--allow-empty", "-qm", "second")
+            new_sha = git("rev-parse", "HEAD").decode().strip()
+            plan = root / "plan.json"
+            plan.write_text(json.dumps({
+                "project_root": str(repo),
+                "tasks": [{"task_id": "t", "write_paths": ["a.txt"]}],
+            }))
+            spec = root / "spec.json"
+            spec.write_text(json.dumps([{
+                "role": "c", "strategy": "code-test-isolated", "review_base": "review-input",
+            }]))
+            real_decide = vm.decide_dispatch
+
+            def decide_then_change(*args, **kwargs):
+                decision = real_decide(*args, **kwargs)
+                git("branch", "-f", "review-input", new_sha)
+                plan.write_text(json.dumps({"project_root": str(root / "other"), "tasks": []}))
+                spec.unlink()
+                return decision
+
+            with (patch.object(vm, "load_remote_config", return_value=self.cfg),
+                  patch.object(vm, "decide_dispatch", side_effect=decide_then_change),
+                  patch.object(vm, "ensure_vm_running", return_value="192.0.2.1"),
+                  patch.object(vm, "sync_repo_to_vm", return_value="/work/current") as sync,
+                  patch.object(vm, "_remote_checked", side_effect=self._stage_remote) as upload,
+                  patch.object(vm, "_ssh_base_args", return_value=["ssh"]),
+                  patch.object(vm, "pull_mirror"),
+                  patch.object(vm.subprocess, "run", side_effect=self._fake_ssh_run)):
+                self.assertEqual(vm.main([
+                    "dispatch", "--", "start", "--plan", str(root / "superseded-plan"),
+                    "--plan", str(plan), "--task-id", "t",
+                    "--verify-spec", str(root / "superseded-spec"), "--verify-spec=" + str(spec),
+                ]), 0)
+            self.assertEqual(sync.call_args.kwargs["preserve_refs"], (old_sha,))
+            uploaded_plan, uploaded_spec = [json.loads(call.args[3]) for call in upload.call_args_list
+                                             if len(call.args) > 3]
+            self.assertEqual(uploaded_plan["project_root"], "/work/current")
+            self.assertEqual(uploaded_plan["tasks"][0]["write_paths"], ["a.txt"])
+            self.assertEqual(uploaded_spec[0]["review_base"], old_sha)
+
+    @staticmethod
+    def _stage_remote(_cfg, _ip, command, data=None, timeout=120):
+        if data is None:
+            import re
+            name = re.search(r"omb-vm-stage-[A-Za-z0-9_-]+", command).group()
+            return f"/home/fixture/.cache/omb-staged/{name}"
+        return ""
+
+    def test_slice_screens_descendants_and_actual_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            profile = {"verification_policy": {
+                "version": 1, "merge_review_profile": "p",
+                "stages": {"pr": {}, "merge": {"test_commands": ["true"]}, "slice": {
+                    "rules": [{"name": "fixtures", "when_paths": ["fixtures/*.py"],
+                               "verifiers": [{"role": "c", "strategy": "code-test-isolated",
+                                              "profile": "p", "copy_ignored_paths": ["vendor/sdk"]}]}],
+                }},
+            }}
+            (repo / ".omb-runner.json").write_text(json.dumps(profile))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "policy")
+            plan = root / "plan.json"
+            db = root / "d.sqlite3"
+            argv = ["start", "--plan", str(plan), "--task-id", "t"]
+
+            def write_plan(scope):
+                plan.write_text(json.dumps({"project_root": str(repo), "tasks": [
+                    {"task_id": "t", "write_paths": [scope]},
+                ]}))
+
+            write_plan("fixtures.txt")
+            self.assertEqual(self._dispatch(argv, db), "vm")
+            for scope in ("fixtures/", "fixtures/nested"):
+                with self.subTest(scope=scope):
+                    write_plan(scope)
+                    self.assertEqual(self._dispatch(argv, db), "local")
+                    with patch.object(vm, "ensure_vm_running") as start:
+                        with self.assertRaisesRegex(ValueError, "copy_ignored_paths"):
+                            vm.run_remote_omb(self.cfg, argv)
+                        start.assert_not_called()
+            profile["verification_policy"]["stages"]["slice"]["rules"][0]["when_paths"] = [".//fixtures/*.py"]
+            (repo / ".omb-runner.json").write_text(json.dumps(profile))
+            write_plan("fixtures")
+            self.assertEqual(self._dispatch(argv, db), "local")
+            write_plan("a.txt")
+            (repo / "fixtures").mkdir()
+            (repo / "fixtures" / "new.py").write_text("fixture")
+            self.assertEqual(self._dispatch(argv, db), "local")
+
+    def test_gui_inputs_must_be_in_git_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            (repo / ".gitignore").write_text("private/\n")
+            folder = repo / "private"
+            folder.mkdir()
+            plan = folder / "plan.json"
+            skill = folder / "skill.md"
+            artifact = folder / "app.bin"
+            for path in (plan, skill, artifact):
+                path.write_text("{}")
+            spec = root / "spec.json"
+            spec.write_text(json.dumps([{
+                "role": "gui", "strategy": "gui-background", "acceptance_plan_path": "private/plan.json",
+            }]))
+            argv = ["review", "--repo", str(repo)]
+            variants = (["--verify-spec", str(spec)], ["--gui-design-skill", str(skill)],
+                        ["--gui-artifact-path", str(artifact)])
+            for opts in variants:
+                with self.subTest(opts=opts):
+                    self.assertEqual(self._dispatch(argv + opts, root / "db"), "local")
+                    with patch.object(vm, "ensure_vm_running") as start:
+                        with self.assertRaisesRegex(ValueError, "ignored"):
+                            vm.run_remote_omb(self.cfg, argv + opts)
+                        start.assert_not_called()
+            git("add", "-f", "private")
+            for opts in variants:
+                self.assertEqual(self._dispatch(argv + opts, root / "db"), "vm")
+            (repo / "visible.md").write_text("visible")
+            (repo / "visible.json").write_text("{}")
+            spec.write_text(json.dumps([{
+                "role": "gui", "strategy": "gui-background", "acceptance_plan_path": "visible.json",
+            }]))
+            for opts in (["--verify-spec", str(spec)], ["--gui-design-skill", "visible.md"]):
+                self.assertEqual(self._dispatch(argv + opts, root / "db"), "vm")
+
+    def test_gui_spec_and_explicit_plan_take_precedence_over_profile_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, _git = self._make_git_repo(root)
+            (repo / ".gitignore").write_text("host/\n")
+            (repo / "host").mkdir()
+            (repo / "host" / "skill.md").write_text("host skill")
+            (repo / "host" / "plan.json").write_text("{}")
+            (repo / "transfer.md").write_text("transferable skill")
+            (repo / "transfer.json").write_text("{}")
+            (repo / ".omb-runner.json").write_text(json.dumps({"gui_test": {
+                "design_skills": ["host/skill.md"], "acceptance_plan_path": "host/plan.json",
+            }}))
+            spec = root / "spec.json"
+            args = ["review", "--repo", str(repo), "--verify-spec", str(spec)]
+            db = root / "db"
+            for strategy, field, value in (
+                ("gui-background", "acceptance_plan_path", "transfer.json"),
+                ("gui-design", "design_skills", ["transfer.md"]),
+            ):
+                with self.subTest(strategy=strategy):
+                    spec.write_text(json.dumps([{"role": "gui", "strategy": strategy}]))
+                    self.assertEqual(self._dispatch(args, db), "local")
+                    spec.write_text(json.dumps([{"role": "gui", "strategy": strategy, field: value}]))
+                    self.assertEqual(self._dispatch(args, db), "vm")
+            spec.write_text(json.dumps([{"role": "gui", "strategy": "gui-background"}]))
+            self.assertEqual(self._dispatch(
+                args + ["--acceptance-plan", str(repo / "host" / "plan.json")], db,
+            ), "vm")
+
+    def test_changed_checkout_is_rejected_before_any_repo_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, _git = self._make_git_repo(root)
+
+            def startup(_cfg):
+                (repo / "a.txt").write_text("changed after screening")
+                return "192.0.2.1"
+
+            with (patch.object(vm, "ensure_vm_running", side_effect=startup),
+                  patch.object(vm, "_remote_checked") as transfer):
+                with self.assertRaisesRegex(ValueError, "checkout changed after VM screening"):
+                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+            transfer.assert_not_called()
+
+    def test_unknown_option_is_not_forwarded_to_remote_argparse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, _git = self._make_git_repo(root)
+            path = root / "spec.json"
+            path.write_text("[]")
+            args = ["review", "--repo", str(repo), "--verify-s", str(path)]
+            self.assertEqual(self._dispatch(args, root / "db"), "local")
+            with patch.object(vm, "ensure_vm_running") as start:
+                with self.assertRaisesRegex(ValueError, "unknown VM input option"):
+                    vm.run_remote_omb(self.cfg, args)
+            start.assert_not_called()
+
     def test_verify_spec_uses_normalizer_and_stages_validated_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -2349,7 +2547,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 "test_commands": "python3 -m unittest",
             }]))
             with self.assertRaises(ValueError):
-                vm._load_verify_spec_file(str(bad))
+                vm._load_verify_spec_snapshot(str(bad))
             reason = vm._dispatch_blocker_reason(
                 ["review", "--repo", str(repo), "--verify-spec", str(bad)])
             self.assertIn("invalid --verify-spec", reason)
@@ -2366,15 +2564,11 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             cache = {}
             inputs = vm._upload_arguments(
                 ["review", "--repo", str(repo), "--verify-spec", str(good)])
-            vm._validate_local_inputs(inputs, validated_verify_specs=cache)
-            self.assertIn(str(good), cache)
+            vm._validate_local_inputs(inputs, prepared=cache)
+            self.assertEqual(cache["specs"], json.loads(good.read_text()))
             good.write_text("{not-json")
-            stage = root / "stage"
-            stage.mkdir()
-            copied = vm._rewrite_staged_file_copy(
-                good, stage, {str(repo): "/work/current"}, "--verify-spec",
-                verify_spec_data=cache[str(good)])
-            staged = json.loads(copied.read_text())
+            copied = vm._rewrite_staged_json(cache["specs"], {str(repo): "/work/current"}, "--verify-spec", {})
+            staged = json.loads(copied)
             self.assertEqual(staged[0]["role"], "c")
             self.assertEqual(staged[0]["test_commands"],
                              ["python3 /work/current/tests/run.py"])

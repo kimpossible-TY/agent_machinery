@@ -42,9 +42,10 @@ files after the associated runs have finished.
 
 VM staging remaps absolute plan and verifier paths by directory component.
 Verification commands remap literal absolute arguments and option values, including
-quoted paths and backslash-escaped spaces, preserving shell argument boundaries.
-Use repository-relative paths for shell expansions. Task goals and evidence files
-are uploaded as supplied. The same remapping applies to CLI `--test-cmd`,
+quoted paths and backslash-escaped spaces. Unquoted filename globs still expand,
+and quoted or escaped glob characters keep their literal meaning. Use
+repository-relative paths for variable and command substitutions. Task goals
+and evidence files are uploaded as supplied. The same remapping applies to CLI `--test-cmd`,
 `--gui-build-cmd`, `--gui-launch-cmd` (command remapping) and
 `--gui-artifact-path` / `--gui-design-skill` (path remapping), in both
 `--flag value` and `--flag=value` forms. The host maps both the requested worktree
@@ -57,16 +58,24 @@ inputs. An invalid binding rejects approval or blocks the affected run at
 timer resume. Other due runs continue using their own bindings. VM dispatch
 leaves the operator's shared `repo-profiles` directory alone.
 
-Before the VM is started, dispatch screens the effective inputs and routes
-locally (or fails, when `--vm` was forced): `--verify-spec` files are validated
-by the Runner normalizer and rejected when they declare `gui-live`/`gui-external`,
-macOS artifact/build/launch/test entries, `copy_ignored_paths`, or
-acceptance-plan / design-skill paths outside the synced repo; CLI
-`--copy-ignored-path` and repo-profile `verification_policy`
-`copy_ignored_paths` likewise stay local because ignored files are never synced.
+Before starting the VM, dispatch captures the effective plan and `--verify-spec`
+once. Screening, base-ref resolution, and staged uploads use that snapshot.
+Single-value inputs use their last occurrence. Repository sync checks that the
+checkout still matches the one screened before it sends the captured changes.
+Requests that cannot be preserved route locally in auto mode and fail before
+startup when VM execution is explicitly requested.
+
+The Runner normalizer validates `--verify-spec`. VM screening checks
+`gui-live`/`gui-external`, macOS artifact/build/launch/test entries, and
+`copy_ignored_paths` declarations. This includes CLI `--copy-ignored-path`
+and policy rules that could match a task's allowed write paths, their
+descendants, or existing changes. Git-ignored untracked files are excluded
+from repository sync. Acceptance plans, design skills, and existing GUI
+artifacts referenced inside the checkout must be tracked or Git-visible
+untracked inputs. An explicit `--acceptance-plan` is staged separately.
 Design skills are resolved with the same canonical-worktree and
-`AGENT_SKILLS_ROOT` lookup as local verifiers, so host-only or canonical-only
-skills stay local instead of going missing or resolving differently on the VM.
+`AGENT_SKILLS_ROOT` lookup as local verifiers. Host-only or canonical-only
+skills require local execution.
 When `start` omits `--repo`, the plan's `project_root` is validated, screened,
 synced, and remapped just like an explicit `--repo`. Repositories with Git
 submodules stay local. Every base the run may resolve (`--base`, `--review-base`,
@@ -81,6 +90,14 @@ external operator profile can supply the trusted protected scope. Dispatch
 routes locally when these inputs cannot be pinned or the SSH handoff is too
 large. Explicit VM dispatch rejects the request before startup. An older VM run
 without a recorded handoff needs a new dispatch to establish these bindings.
+
+The installation helper, dispatch, Runner and idle watcher use the same
+absolute machinery root. Repeated separators, `/./` and trailing slashes are
+normalized before building paths or identifying a VM mirror. The allowed
+characters are ASCII letters, digits, underscores, dots, hyphens and slashes.
+The root needs at least two components and rejects `..` segments. Apply a
+timer update with `setup-agent-vm.sh` to install the shared root validator
+with the idle watcher.
 
 Non-interactive transfers (repo sync, staged uploads, machinery rsync,
 mirror export, `omb-vm ssh` commands) run under the shared admission lock

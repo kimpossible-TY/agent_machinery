@@ -7,14 +7,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from omb_runner.state_machine import _validated_machinery_root
+from omb_runner.machinery_root import normalize_remote_directory
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1:
         return 2
-    root = _validated_machinery_root(args[0])
+    root = normalize_remote_directory(args[0])
     if root is None:
         return 2
     print(root)

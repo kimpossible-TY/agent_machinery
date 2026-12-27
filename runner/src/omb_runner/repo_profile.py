@@ -625,6 +625,13 @@ def _match_single_posix_glob(norm: str, pat: str) -> bool:
     return False
 
 
+def _normalized_posix_pattern(raw: str) -> str:
+    pattern = raw.strip()
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    return pattern.lstrip("/")
+
+
 def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     """Match a repo-relative POSIX path against glob patterns (`_is_allowed_test_path` semantics)."""
     norm = PurePosixPath(rel_posix).as_posix()
@@ -637,13 +644,32 @@ def match_posix_glob(rel_posix: str, patterns: list[str]) -> bool:
     for raw in patterns:
         if not isinstance(raw, str):
             continue
-        pat = raw.strip()
-        while pat.startswith("./"):
-            pat = pat[2:]
-        pat = pat.lstrip("/")
+        pat = _normalized_posix_pattern(raw)
         if not pat:
             continue
         if _match_single_posix_glob(norm, pat):
+            return True
+    return False
+
+
+def might_match_write_scope(scope: str, patterns: list[str]) -> bool:
+    """Include rules that may match a path the task can create under scope.
+
+    fnmatch wildcards can span slashes. The literal prefix can rule out
+    disjoint trees, including for paths that are absent from the checkout.
+    """
+    if scope == "." or match_posix_glob(scope, patterns):
+        return True
+    descendant = scope + "/"
+    for raw in patterns:
+        pattern = _normalized_posix_pattern(raw)
+        meta = re.search(r"[*?\[]", pattern)
+        if meta is None:
+            if pattern.startswith(descendant):
+                return True
+            continue
+        prefix = pattern[:meta.start()]
+        if prefix.startswith(descendant) or descendant.startswith(prefix):
             return True
     return False
 

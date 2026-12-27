@@ -11,11 +11,12 @@ import io
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,7 @@ from typing import Any
 from . import design_skills, integrations, path_remap, repo_profile, spec_successors, store, vm_context
 from .archive import extract_gzip_tar, receive_archive
 from .atomic_write import write_json_atomic
+from .machinery_root import normalize_remote_directory
 
 DEFAULT_PROJECT = ""
 DEFAULT_ZONE = "asia-northeast3-b"
@@ -188,6 +190,12 @@ class RemoteVmConfig:
     remote_workspaces_root: str = DEFAULT_REMOTE_WORKSPACES_ROOT
     remote_worktrees_root: str = DEFAULT_REMOTE_WORKTREES_ROOT
 
+    def __post_init__(self):
+        for name in ("remote_workspaces_root", "remote_worktrees_root", "remote_machinery_root"):
+            path = normalize_remote_directory(getattr(self, name))
+            if path is not None:
+                object.__setattr__(self, name, str(path))
+
     @property
     def target(self) -> list[str]:
         return [self.project, self.zone, self.instance, self.user, self.remote_state_dir]
@@ -199,7 +207,7 @@ class RemoteVmConfig:
                    for part in (self.user, self.project, self.zone, self.instance)):
             raise ValueError("invalid VM target")
         for path in (self.remote_workspaces_root, self.remote_worktrees_root, self.remote_machinery_root):
-            if not re.fullmatch(r"/[A-Za-z0-9_./-]+", path) or ".." in Path(path).parts or len(Path(path).parts) < 3:
+            if normalize_remote_directory(path) is None:
                 raise ValueError("invalid remote directory")
 
     @property
@@ -630,17 +638,8 @@ def _extract_all_opt_values(args: list[str], opt: str) -> list[str]:
             if flag == opt and val is not None]
 
 
-def _plan_requires_macos(plan_path: str | None, task_id: str | None) -> bool:
-    if not plan_path:
-        return False
-    p = Path(plan_path).expanduser()
-    if not p.is_file() or p.is_symlink():
-        return False
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    tasks = data.get("tasks") if isinstance(data, dict) else None
+def _plan_requires_macos(plan: dict, task_id: str | None) -> bool:
+    tasks = plan.get("tasks")
     if not isinstance(tasks, list):
         return False
     for task in tasks:
@@ -649,9 +648,9 @@ def _plan_requires_macos(plan_path: str | None, task_id: str | None) -> bool:
         tid = str(task.get("task_id") or task.get("id") or "")
         if task_id and tid != task_id:
             continue
-        paths = list(task.get("write_paths") or []) + list(task.get("verification") or [])
-        for entry in paths:
-            if _looks_macos_specific(str(entry)):
+        for field in ("write_paths", "verification"):
+            entries = task.get(field)
+            if isinstance(entries, list) and any(_looks_macos_specific(str(entry)) for entry in entries):
                 return True
     return False
 
@@ -695,25 +694,31 @@ def _looks_macos_artifact_path(text: str) -> bool:
     return _looks_macos_specific(t)
 
 
-def _load_verify_spec_file(spec_path: str) -> list[dict]:
-    """Load, structurally validate, and normalizer-check a --verify-spec file (pre-start)."""
-    p = Path(spec_path).expanduser()
-    if p.is_symlink():
+def _read_staged_bytes(path: Path) -> bytes:
+    if path.is_symlink():
         raise ValueError("refusing symlink staged input")
-    if not p.is_file():
-        raise FileNotFoundError(f"verify-spec not found: {p}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"staged input is not a regular file: {path}")
+        return stream.read()
+
+
+def _load_verify_spec_snapshot(spec_path: str | None, **gui_options) -> tuple[list[dict], list[dict]]:
+    """Read once and keep both the source fields and the effective verifier specs."""
+    payload = _read_staged_bytes(Path(spec_path).expanduser()) if spec_path else b"[]"
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"invalid verify-spec JSON: {p}") from exc
+        data = json.loads(payload.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"invalid verify-spec JSON: {spec_path}") from exc
     if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
         raise ValueError("verify-spec must be a JSON list of objects")
     from .verifiers.specs import normalize_verification_specs
     try:
-        normalize_verification_specs(raw_specs=copy.deepcopy(data))
-    except Exception as exc:
+        normalized = normalize_verification_specs(raw_specs=data, **gui_options)
+    except ValueError as exc:
         raise ValueError(f"invalid verify-spec: {exc}") from exc
-    return data
+    return data, normalized
 
 
 def _is_external_local_ref(value: str, repo: Path | None) -> bool:
@@ -732,33 +737,83 @@ def _is_external_local_ref(value: str, repo: Path | None) -> bool:
         return True
 
 
-def _verify_spec_blocker(specs: list[dict], *, repo: Path | None = None) -> str | None:
+def _gui_file_blocker(value: str, repo: Path | None, label: str, *, artifact=False,
+                      generated=False) -> str | None:
+    if repo is None:
+        return f"{label} outside the synced repo requires local execution"
+    raw = Path(value.strip())
+    target = raw if raw.is_absolute() else repo / raw
+    if artifact and generated and raw.is_absolute() and not raw.exists() and not raw.is_symlink():
+        # A build in the requested worktree may produce an output described
+        # using its canonical root, just as with remapped build commands.
+        canonical = repo_profile.resolve_canonical_repo_root(repo)
+        target = Path(_remap_path(str(target), dict.fromkeys(_repo_path_aliases(canonical), str(repo))))
+    if _is_external_local_ref(str(target), repo):
+        return f"{label} outside the synced repo requires local execution"
+    # Map common root aliases, then require a direct path within the checkout.
+    mapped = _remap_path(str(target), dict.fromkeys(_repo_path_aliases(repo), str(repo)))
+    target = Path(mapped)
+    if (".." in raw.parts or not target.is_relative_to(repo) or target.resolve() != target
+            or target == repo or ".git" in target.relative_to(repo).parts):
+        return f"{label} cannot be preserved in the synced repo"
+    if not target.exists() and artifact and generated:
+        return None
+    if not target.is_file() and not (artifact and target.is_dir()):
+        return f"{label} is missing or unsupported in the synced repo"
+    relative = target.relative_to(repo).as_posix()
+    pathspec = f":(literal){relative}"
+    try:
+        visible = _local_git(repo, "ls-files", "-v", "--cached", "--others", "--exclude-standard",
+                             "-z", "--", pathspec).split(b"\0")
+        ignored = _local_git(repo, "ls-files", "--others", "--ignored", "--exclude-standard",
+                             "-z", "--", pathspec)
+    except (OSError, subprocess.SubprocessError):
+        return f"{label} transfer visibility could not be determined"
+    if ignored:
+        return f"{label} contains ignored input that is not synced"
+    if not any(row.startswith((b"H ", b"? ")) for row in visible):
+        return f"{label} is not part of the synced checkout"
+    if any(row and not row.startswith((b"H ", b"? ")) for row in visible):
+        return f"{label} contains input that is not synced"
+    return None
+
+
+def _verify_spec_blocker(specs: list[dict], *, repo: Path | None = None, label="verify-spec",
+                         gui_inputs: bool = True) -> str | None:
     for spec in specs:
         strategy = str(spec.get("strategy") or "standard")
         if strategy in ("gui-live", "gui-external"):
-            return f"verify-spec strategy {strategy} requires a local GUI host"
+            return f"{label} strategy {strategy} requires a local GUI host"
         if spec.get("copy_ignored_paths"):
-            return "verify-spec copy_ignored_paths cannot be satisfied on the VM (ignored files are not synced)"
+            return f"{label} copy_ignored_paths cannot be satisfied on the VM (ignored files are not synced)"
         artifact = spec.get("artifact_path")
         if isinstance(artifact, str) and _looks_macos_artifact_path(artifact):
-            return "verify-spec macOS artifact_path requires a local host"
+            return f"{label} macOS artifact_path requires a local host"
         for key in ("build_cmd", "launch_cmd"):
             val = spec.get(key)
             if isinstance(val, str) and _looks_macos_specific(val):
-                return f"verify-spec macOS {key} requires a local host"
+                return f"{label} macOS {key} requires a local host"
         for key in ("test_commands", "target_files", "test_paths"):
             vals = spec.get(key)
             if isinstance(vals, list):
                 for item in vals:
                     if isinstance(item, str) and _looks_macos_specific(item):
-                        return f"verify-spec macOS {key} entry requires a local host"
-        for key in ("acceptance_plan_path",):
-            val = spec.get(key)
-            if isinstance(val, str) and _is_external_local_ref(val, repo):
-                return f"verify-spec {key} outside the synced repo requires local execution"
+                        return f"{label} macOS {key} entry requires a local host"
+        if not gui_inputs:
+            continue
+        if isinstance(artifact, str):
+            reason = _gui_file_blocker(artifact, repo, f"{label} artifact_path",
+                                       artifact=True, generated=bool(spec.get("build_cmd")))
+            if reason:
+                return reason
+        acc = spec.get("acceptance_plan_path")
+        if isinstance(acc, str):
+            reason = _gui_file_blocker(acc, repo, f"{label} acceptance_plan_path")
+            if reason:
+                return reason
         skills = spec.get("design_skills")
         if isinstance(skills, list):
-            reason = _design_skills_blocker(skills, repo, label="verify-spec")
+            reason = _design_skills_blocker(skills, repo, label=label)
             if reason:
                 return reason
     return None
@@ -770,21 +825,19 @@ def _design_skills_blocker(skills: list, repo: Path | None, *, label: str) -> st
     if repo is None:
         return f"{label} design_skills require --repo to sync skill files"
     repo_resolved = Path(repo).expanduser().resolve()
-    try:
-        canonical_root = repo_profile.resolve_canonical_repo_root(repo_resolved)
-    except Exception:
-        canonical_root = repo_resolved
+    canonical_root = repo_profile.resolve_canonical_repo_root(repo_resolved)
     for item in skills:
         if not isinstance(item, str):
             return f"{label} design_skills must be strings"
         ref = item.strip()
         if not ref:
             return f"{label} design_skills entries must be non-empty"
-        candidate, _ = design_skills.resolve_design_skill_candidate(repo_resolved, canonical_root, ref)
         if ref.endswith(".md"):
-            if _is_external_local_ref(ref, repo_resolved):
-                return f"{label} design_skills outside the synced repo requires local execution"
+            reason = _gui_file_blocker(ref, repo_resolved, f"{label} design_skills")
+            if reason:
+                return reason
             continue
+        candidate, _ = design_skills.resolve_design_skill_candidate(repo_resolved, canonical_root, ref)
         if candidate is None:
             return f"{label} design_skill_not_found:{ref}"
         try:
@@ -793,6 +846,10 @@ def _design_skills_blocker(skills: list, repo: Path | None, *, label: str) -> st
             return f"{label} design_skills outside the synced repo requires local execution"
         if not rel.parts[:2] == (".agents", "skills"):
             return f"{label} design_skills outside the synced repo requires local execution"
+        reason = _gui_file_blocker(str(Path(".agents/skills") / ref / "SKILL.md"), repo_resolved,
+                                   f"{label} design_skills")
+        if reason:
+            return reason
     return None
 
 
@@ -805,13 +862,13 @@ def _subcmd_and_stage(entries) -> tuple[str, str, str | None, str | None]:
                 break
             positionals.append(val)
     subcmd = positionals[0] if positionals else ""
-    stage_vals = [v for f, v, _t in entries if f == "--stage" and v]
+    stage_vals = [v for f, v, _t in entries if f == "--stage" and v is not None]
     effective_stage = stage_vals[-1] if stage_vals else ("pr" if subcmd == "review" else "slice")
-    cand_vals = [v for f, v, _t in entries if f == "--candidate-sha" and v]
+    cand_vals = [v for f, v, _t in entries if f == "--candidate-sha" and v is not None]
     candidate_sha = cand_vals[-1].strip() if cand_vals else None
     base_flag = "--base" if subcmd == "review" else "--review-base"
-    base_vals = [v for f, v, _t in entries if f == base_flag and v]
-    explicit_base = base_vals[-1].strip() if base_vals else None
+    base_vals = [v for f, v, _t in entries if f == base_flag and v is not None]
+    explicit_base = (base_vals[-1].strip() or None) if base_vals else None
     return subcmd, effective_stage, candidate_sha, explicit_base
 
 
@@ -848,7 +905,6 @@ def _load_vm_profile(entries, repo: Path) -> tuple[dict | None, str | None]:
 
 
 def _effective_changed_paths(
-    entries,
     repo: Path | None,
     subcmd: str,
     effective_stage: str,
@@ -867,11 +923,12 @@ def _effective_changed_paths(
                 from .verifiers.common import collect_changed_paths
                 return collect_changed_paths(repo_resolved, explicit_base, candidate_sha, merge=True)
             return None
-        if subcmd == "review" and not candidate_sha and effective_stage == "pr":
+        if ((subcmd == "review" and not candidate_sha and effective_stage == "pr")
+                or subcmd == "start"):
             base_ref = explicit_base or ((profile or {}).get("branch_base_ref") or None)
-            if not base_ref or not repo_resolved.is_dir():
-                return None
-            base_sha = pinned_base or repo_profile.resolve_merge_base(repo_resolved, base_ref, "HEAD")
+            base_sha = pinned_base or (
+                repo_profile.resolve_merge_base(repo_resolved, base_ref, "HEAD") if base_ref else None
+            )
             if not base_sha:
                 return None
             from .verifiers.common import collect_changed_paths
@@ -897,92 +954,87 @@ def _effective_changed_paths(
                         continue
                 idx += 1
             return sorted(set(p for p in paths if p))
-        if subcmd == "start" and effective_stage == "slice":
-            plan_vals = [v for f, v, _t in entries if f == "--plan" and v]
-            tid_vals = [v for f, v, _t in entries if f == "--task-id" and v]
-            if plan_vals and tid_vals:
-                p = Path(plan_vals[-1]).expanduser()
-                if p.is_file() and not p.is_symlink():
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    for task in data.get("tasks", []) if isinstance(data, dict) else []:
-                        if isinstance(task, dict) and str(task.get("task_id") or "") == tid_vals[-1]:
-                            from pathlib import PurePosixPath
-                            return [PurePosixPath(wp).as_posix() for wp in task.get("write_paths", []) if isinstance(wp, str)]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _plan_write_scopes(plan: dict, task_id: str | None) -> list[str] | None:
+    tasks = plan.get("tasks")
+    if not task_id or not isinstance(tasks, list):
+        return None
+    matches = [task for task in tasks if isinstance(task, dict)
+               and (task.get("task_id") or task.get("id")) == task_id]
+    if len(matches) != 1 or not isinstance(paths := matches[0].get("write_paths"), list):
+        return None
+    scopes = []
+    for path in paths:
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
             return None
-    except Exception:
-        return None
-    return None
+        scope = PurePosixPath(path)
+        if scope.is_absolute() or ".." in scope.parts:
+            return None
+        scopes.append(scope.as_posix())
+    return scopes
 
 
-def _policy_blocker(
-    policy: object,
-    *,
-    stage: str | None = None,
-    changed_paths: list[str] | None = None,
-    repo: Path | None = None,
-) -> str | None:
-    """Screen a verification_policy for VM-unsatisfiable declarations in the effective stage."""
-    if not isinstance(policy, dict):
-        return None
-    stages = policy.get("stages")
-    if not isinstance(stages, dict):
-        return None
-    selected_stages = [stage] if stage else list(stages.keys())
-    for st in selected_stages:
-        actions = stages.get(st)
-        if not isinstance(actions, dict):
-            continue
-        if st in ("slice", "pr", "merge"):
-            try:
-                from . import verification_policy
-                plan = verification_policy.build_plan(
-                    policy, stage=st, changed_paths=changed_paths,
-                )
-            except Exception as exc:
-                return f"invalid verification_policy: {exc}"
-            cmds = list(plan.get("test_commands") or [])
-            if st == "merge" and changed_paths is None:
-                cmds.extend(actions.get("documentation_test_commands") or [])
-            for cmd in cmds:
-                if isinstance(cmd, str) and _looks_macos_specific(cmd):
-                    return "verification_policy macOS test_commands requires a local host"
-            spec_reason = _verify_spec_blocker(list(plan.get("verification_specs") or []), repo=repo)
-            if spec_reason:
-                return spec_reason.replace("verify-spec", "verification_policy", 1)
-            continue
-    return None
+def _policy_vm_inputs(policy, stage, changed_paths, write_scopes):
+    from . import verification_policy
+    from .verifiers.specs import normalize_verification_specs
+
+    plan = verification_policy.build_plan(policy, stage=stage, changed_paths=changed_paths)
+    commands = list(plan["test_commands"])
+    specs = list(plan["verification_specs"])
+    actions = policy["stages"][stage]
+    if stage == "merge" and changed_paths is None:
+        commands.extend(actions.get("documentation_test_commands", ()))
+    matched = set(plan["matched_rules"])
+    # Screen prospective rules individually. Combining their specs into the
+    # current plan would create conflicts before the task has made a change.
+    for rule in actions.get("rules", ()):
+        if rule["name"] not in matched and any(
+            repo_profile.might_match_write_scope(scope, rule["when_paths"]) for scope in write_scopes
+        ):
+            commands.extend(rule.get("test_commands", ()))
+            specs.extend(normalize_verification_specs(raw_specs=rule.get("verifiers", [])))
+    return commands, specs
 
 
 def _repo_profile_blocker(
     repo: Path | None,
     *,
     profile: dict | None,
-    stage: str | None = None,
-    changed_paths: list[str] | None = None,
+    stage: str,
+    changed_paths: list[str] | None,
+    write_scopes: list[str],
+    explicit_specs: list[dict],
+    staged_acceptance: bool,
 ) -> str | None:
-    if not profile:
-        return None
-    reason = _policy_blocker(profile.get("verification_policy"), stage=stage,
-                             changed_paths=changed_paths, repo=repo)
-    if reason:
-        return reason
+    profile = profile or {}
+    specs = list(explicit_specs)
+    if (policy := profile.get("verification_policy")) is not None:
+        try:
+            commands, policy_specs = _policy_vm_inputs(policy, stage, changed_paths, write_scopes)
+        except ValueError as exc:
+            return f"invalid verification_policy: {exc}"
+        if any(_looks_macos_specific(cmd) for cmd in commands):
+            return "verification_policy macOS test_commands requires a local host"
+        reason = _verify_spec_blocker(policy_specs, repo=repo, label="verification_policy", gui_inputs=False)
+        if reason:
+            return reason
+        specs.extend(policy_specs)
     gui_test = profile.get("gui_test") or {}
-    if isinstance(gui_test, dict):
-        artifact = gui_test.get("artifact_path")
-        if isinstance(artifact, str) and _looks_macos_artifact_path(artifact):
-            return "repo-profile gui_test macOS artifact_path requires a local host"
-        for key in ("build_cmd", "launch_cmd"):
-            val = gui_test.get(key)
-            if isinstance(val, str) and _looks_macos_specific(val):
-                return f"repo-profile gui_test macOS {key} requires a local host"
-        acc = gui_test.get("acceptance_plan_path")
-        if isinstance(acc, str) and _is_external_local_ref(acc, repo):
-            return "repo-profile gui_test acceptance_plan_path outside the synced repo requires local execution"
-        skills = gui_test.get("design_skills")
-        if isinstance(skills, list):
-            reason = _design_skills_blocker(skills, repo, label="repo-profile gui_test")
-            if reason:
-                return reason
+    gui_specs = [spec for spec in specs if spec.get("strategy") in ("gui-design", "gui-background")]
+    for spec in gui_specs or [{}]:
+        keys = ["artifact_path", "build_cmd", "launch_cmd"]
+        if spec.get("strategy") != "gui-background":
+            keys.append("design_skills")
+        if spec.get("strategy") != "gui-design" and not staged_acceptance:
+            keys.append("acceptance_plan_path")
+        effective = {key: spec.get(key) or gui_test.get(key) for key in keys}
+        reason = _verify_spec_blocker([effective], repo=repo, label="repo-profile gui_test")
+        if reason:
+            return reason
     return None
 
 
@@ -1079,31 +1131,21 @@ def _bind_vm_inputs(cfg, data, remote_repo):
                 profile=path_remap.remap_profile_paths(data["profile"], path_map))
 
 
-def _effective_repo_value(entries, repo_raw: str | None) -> str | None:
+def _effective_repo_value(entries, repo_raw: str | None, plan: dict) -> str | None:
     """Effective --repo for state_machine: explicit value or start plan project_root."""
     if isinstance(repo_raw, str) and repo_raw.strip():
         return repo_raw.strip()
     subcmd, _stage, _candidate, _base = _subcmd_and_stage(entries)
     if subcmd != "start":
         return None
-    plan_vals = [v for f, v, _t in entries if f == "--plan" and v]
-    if not plan_vals:
-        return None
-    plan = Path(plan_vals[-1]).expanduser()
-    if plan.is_symlink() or not plan.is_file():
-        return None
-    try:
-        data = json.loads(plan.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    root = data.get("project_root") if isinstance(data, dict) else None
+    root = plan.get("project_root")
     if isinstance(root, str) and root.strip():
         return root.strip()
     return None
 
 
 def _dispatch_blocker_reason(
-    argv: list[str], *, prepared=None, validated_verify_specs=None, cfg=None,
+    argv: list[str], *, prepared=None, cfg=None,
 ) -> str | None:
     """Single VM-screening owner: returns why argv must not go to the VM.
 
@@ -1112,7 +1154,7 @@ def _dispatch_blocker_reason(
     VM-unsatisfiable copy_ignored_paths / GUI / submodule-adjacent
     declarations are all screened here before any VM start.
     """
-    entries = _tokenize_cli_args(argv)
+    entries = _upload_arguments(argv)
     flags = [f for f, _v, _t in entries if f]
     if "--verify-gui-live" in flags:
         return "--verify-gui-live requires a local GUI host"
@@ -1134,28 +1176,60 @@ def _dispatch_blocker_reason(
     for val in vals.get("--test-cmd", []):
         if _looks_macos_specific(val):
             return "macOS --test-cmd requires a local host"
-    repo_raw = _effective_repo_value(entries, vals.get("--repo", [None])[-1])
+
+    staged = {}
+    plan = {}
+    if vals.get("--plan"):
+        staged["--plan"] = _read_staged_bytes(Path(vals["--plan"][-1]).expanduser())
+        try:
+            plan = json.loads(staged["--plan"].decode("utf-8"))
+        except ValueError as exc:
+            return f"invalid JSON in staged input --plan: {exc}"
+        if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
+            return "invalid --plan: expected an object with a tasks list"
+    task_id = vals.get("--task-id", [None])[-1]
+    if _plan_requires_macos(plan, task_id):
+        return "plan requires macOS"
+    repo_raw = _effective_repo_value(entries, vals.get("--repo", [None])[-1], plan)
     repo = Path(repo_raw).expanduser().resolve() if repo_raw else None
     if repo is not None and repo.is_dir() and _repo_has_submodules(repo):
         return "repository has Git submodules"
-    if vals.get("--gui-design-skill"):
+    head = _resolve_ref_sha(repo, "HEAD") if repo is not None and (repo / ".git").exists() else None
+    if head and prepared is not None:
+        prepared["git_snapshot"] = integrations.policy_snapshot(str(repo), head)
+    verify_gui_background = "--verify-gui-background" in flags
+    verify_gui_design = "--verify-gui-design" in flags
+    if artifact and not (verify_gui_background or verify_gui_design):
+        reason = _gui_file_blocker(artifact, repo, "--gui-artifact-path", artifact=True,
+                                   generated=bool(vals.get("--gui-build-cmd", [None])[-1]))
+        if reason:
+            return reason
+    if vals.get("--gui-design-skill") and not verify_gui_design:
         reason = _design_skills_blocker(vals["--gui-design-skill"], repo, label="--gui-design-skill")
         if reason:
             return reason
     specs = []
-    if vals.get("--verify-spec"):
+    normalized_specs = []
+    if vals.get("--verify-spec") or verify_gui_background or verify_gui_design:
         try:
-            spec_path = vals["--verify-spec"][-1]
-            specs = _load_verify_spec_file(spec_path)
-            if validated_verify_specs is not None:
-                validated_verify_specs[spec_path] = specs
+            specs, normalized_specs = _load_verify_spec_snapshot(
+                vals.get("--verify-spec", [None])[-1],
+                verify_gui_background=verify_gui_background, verify_gui_design=verify_gui_design,
+                gui_backend=vals.get("--gui-backend", ["auto"])[-1],
+                gui_design_skills=vals.get("--gui-design-skill"),
+                gui_artifact_path=artifact, gui_build_cmd=vals.get("--gui-build-cmd", [None])[-1],
+                gui_launch_cmd=vals.get("--gui-launch-cmd", [None])[-1],
+            )
         except (ValueError, OSError) as exc:
             return f"invalid --verify-spec: {exc}"
-        reason = _verify_spec_blocker(specs, repo=repo)
+        reason = _verify_spec_blocker(normalized_specs, repo=repo, gui_inputs=False)
         if reason:
             return reason
+    profile = None
+    changed_paths = None
+    write_scopes = []
+    subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
     if repo_raw:
-        subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
         try:
             profile, policy_commit = _load_vm_profile(entries, repo)
         except ValueError as exc:
@@ -1163,7 +1237,9 @@ def _dispatch_blocker_reason(
         pinned_base = None
         if (repo / ".git").exists():
             try:
-                data, refs, injected = _prepare_run_inputs(entries, repo, profile, policy_commit, specs)
+                data, refs, injected = _prepare_run_inputs(entries, repo, profile, policy_commit, normalized_specs)
+                if head != data["head"]:
+                    raise ValueError("local HEAD changed during VM screening")
                 data["repo_aliases"] = list(dict.fromkeys([*data["repo_aliases"], *_repo_path_aliases(repo_raw)]))
                 if cfg is not None:
                     placeholder = f"{cfg.remote_worktrees_root}/task-{'x' * 16}.{'x' * 8}"
@@ -1178,17 +1254,30 @@ def _dispatch_blocker_reason(
             if prepared is not None:
                 prepared.update(data=data, refs=refs, injected=injected, repo=repo)
         changed_paths = _effective_changed_paths(
-            entries, repo, subcmd, effective_stage, candidate_sha, explicit_base, profile,
+            repo, subcmd, effective_stage, candidate_sha, explicit_base, profile,
             pinned_base=pinned_base,
         )
-        reason = _repo_profile_blocker(
-            repo, profile=profile, stage=effective_stage, changed_paths=changed_paths,
-        )
-        if reason:
-            return reason
-    task_id = vals.get("--task-id", [None])[-1]
-    if _plan_requires_macos(vals.get("--plan", [None])[-1], task_id):
-        return "plan requires macOS"
+        if subcmd == "start":
+            scopes = _plan_write_scopes(plan, task_id)
+            if scopes is None:
+                if "--plan" in staged:
+                    return "cannot determine the selected task's write paths"
+                changed_paths = None
+            else:
+                write_scopes = scopes
+    reason = _repo_profile_blocker(
+        repo, profile=profile, stage=effective_stage, changed_paths=changed_paths,
+        write_scopes=write_scopes, explicit_specs=normalized_specs,
+        staged_acceptance=bool(vals.get("--acceptance-plan")),
+    )
+    if reason:
+        return reason
+    if prepared is not None:
+        for flag, value, _ in entries:
+            if flag in _STAGED_FILE_FLAGS - {"--verify-spec", "--plan"}:
+                staged[flag] = _read_staged_bytes(Path(value).expanduser())
+        prepared.update(local_repo=repo_raw, staged=staged, plan=plan, specs=specs,
+                        normalized_specs=normalized_specs)
     return None
 
 
@@ -1200,26 +1289,6 @@ def _valid_git_origin(origin: str | None) -> bool:
     return bool(origin) and re.fullmatch(_ORIGIN_RE, origin.strip()) is not None
 
 
-def _repo_has_git_remote(repo_path: str | None) -> bool:
-    if not repo_path:
-        return False
-    p = Path(repo_path).expanduser()
-    if not p.is_dir():
-        return False
-    try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(p), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            env=repo_profile.clean_git_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and _valid_git_origin(proc.stdout.strip())
-
-
 def decide_dispatch(
     argv: list[str],
     *,
@@ -1229,11 +1298,11 @@ def decide_dispatch(
     env: dict[str, str] | None = None,
     repo_has_remote_fn=None,
     pin_mirror=None,
+    prepared: dict | None = None,
 ) -> tuple[str, list[str]]:
     """Return (target, cleaned_argv) where target is 'local', 'vm', or 'mirror_local'."""
     cfg = remote_cfg or load_remote_config()
     environ = env if env is not None else os.environ
-    repo_remote_check = repo_has_remote_fn or _repo_has_git_remote
 
     forced: str | None = None
     cleaned: list[str] = []
@@ -1253,7 +1322,9 @@ def decide_dispatch(
         return "local", cleaned
     if env_target == "vm":
         return "vm", cleaned
-    if not cfg.enabled:
+    try:
+        cfg.require_target()
+    except ValueError:
         return "local", cleaned
 
     if not cleaned or _has_cli_flag(cleaned, "-h") or _has_cli_flag(cleaned, "--help"):
@@ -1285,12 +1356,15 @@ def decide_dispatch(
         return "local", cleaned
 
     if subcmd in ("start", "review"):
-        if _dispatch_blocker_reason(cleaned, cfg=cfg) is not None:
+        snapshot = {}
+        try:
+            repo = _validate_local_inputs(_upload_arguments(cleaned), prepared=snapshot, cfg=cfg)
+        except (OSError, ValueError, subprocess.SubprocessError):
             return "local", cleaned
-        entries = _tokenize_cli_args(cleaned)
-        repo = _effective_repo_value(entries, _extract_opt_value(cleaned, "--repo"))
-        if not repo_remote_check(repo):
+        if not repo or (repo_has_remote_fn is not None and not repo_has_remote_fn(repo)):
             return "local", cleaned
+        if prepared is not None:
+            prepared.update(snapshot)
         return "vm", cleaned
 
     return "local", cleaned
@@ -1488,7 +1562,7 @@ def _remote_locked_command(base: str, lock_path: str, body: str) -> str:
 
 
 def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
-                    preserve_refs=()) -> str:
+                    preserve_refs=(), *, screened_repo=None) -> str:
     """Create an isolated detached checkout, including deletions and the separate index.
 
     ``preserve_refs`` are base refs (or resolved SHAs) the VM run may
@@ -1499,7 +1573,10 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     origin/<branch>.
     """
     cfg.require_target()
-    local_dir, head, origin, others = _validate_local_repo(local_repo_path)
+    local_repo = _validate_local_repo(local_repo_path)
+    local_dir, head, origin, others = local_repo
+    if screened_repo is not None and local_repo != screened_repo[0]:
+        raise ValueError("local repository changed after VM screening; use --local")
     preserve_shas: list[str] = []
     for ref in preserve_refs:
         sha = _resolve_ref_sha(local_dir, str(ref))
@@ -1514,12 +1591,16 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     snapshot = integrations.policy_snapshot(str(local_dir), head)
     if not snapshot:
         raise ValueError("cannot fingerprint local checkout")
+    if screened_repo is not None and snapshot != screened_repo[1]:
+        raise ValueError("local checkout changed after VM screening; use --local")
     with integrations.review_git_env(local_dir) as env:
         command = integrations.canonical_git_diff_cmd(local_dir, "--binary", patch=True)
         env = integrations.review_patch_env(env)
         staged = subprocess.check_output([*command, "--cached", head, "--"], env=env, timeout=30)
         working = subprocess.check_output([*command, "--"], env=env, timeout=30)
     untracked = _untracked_archive(local_dir, others) if others else None
+    if integrations.policy_snapshot(str(local_dir), head) != snapshot:
+        raise ValueError("local checkout changed during VM transfer preparation; use --local")
     key = hashlib.sha256(origin.encode()).hexdigest()[:16]
     base = cfg.remote_worktrees_root
     mirror = f"{base}/omb-{key}"
@@ -1640,24 +1721,8 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     return target
 
 
-def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str], flag="--plan",
-                              base_sha_map: dict[str, str] | None = None,
-                              verify_spec_data: list[dict] | None = None) -> Path:
-    dst = tmp_dir / src.name
-    if flag not in ("--plan", "--verify-spec"):
-        shutil.copy2(src, dst)
-        return dst
-    if flag == "--verify-spec":
-        # Stage exactly the content validated by the Runner normalizer.
-        data = copy.deepcopy(verify_spec_data) if verify_spec_data is not None else _load_verify_spec_file(str(src))
-        if not path_map and not base_sha_map:
-            dst.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
-            return dst
-    elif not path_map and not base_sha_map:
-        shutil.copy2(src, dst)
-        return dst
-    else:
-        data = json.loads(src.read_bytes())
+def _rewrite_staged_json(snapshot, path_map, flag, base_sha_map) -> bytes:
+    data = copy.deepcopy(snapshot)
 
     def path(value):
         return _remap_path(value, path_map)
@@ -1706,8 +1771,7 @@ def _rewrite_staged_file_copy(src: Path, tmp_dir: Path, path_map: dict[str, str]
                     review_base = spec.get("review_base")
                     if isinstance(review_base, str) and review_base.strip() in base_sha_map:
                         spec["review_base"] = base_sha_map[review_base.strip()]
-    dst.write_text(json.dumps(data, ensure_ascii=True), encoding="utf-8")
-    return dst
+    return json.dumps(data, ensure_ascii=True).encode("utf-8")
 
 
 def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
@@ -1736,7 +1800,6 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
 def _validate_local_inputs(
     inputs: list[tuple[str, str, list[str]]],
     *,
-    validated_verify_specs: dict[str, list[dict]] | None = None,
     prepared: dict | None = None,
     cfg: RemoteVmConfig | None = None,
 ) -> str | None:
@@ -1750,45 +1813,29 @@ def _validate_local_inputs(
     single shared owner (_validate_local_repo) that sync_repo_to_vm also
     uses; no untracked archive is built (or compressed) here.
     """
-    local_repo: str | None = None
-    staged: list[tuple[str, str]] = []
-    for flag, val, _original in inputs:
-        if flag == "--repo":
-            local_repo = val
-        elif flag in _STAGED_FILE_FLAGS:
-            lp = Path(val).expanduser()
-            if lp.is_symlink():
-                raise ValueError("refusing symlink staged input")
-            if not lp.is_file():
-                raise FileNotFoundError(f"staged input not found: {lp}")
-            staged.append((flag, val))
-    local_repo = _effective_repo_value(inputs, local_repo)
-    # Single screening owner (shared with decide_dispatch): GUI-live/
-    # external, macOS artifact/build/launch/test commands, copy-ignored
-    # requests, and external design/acceptance refs fail here -- before
-    # ensure_vm_running bills the VM -- instead of on the Linux VM.
+    snapshot = {} if prepared is None else prepared
+    if any(flag is not None and flag not in _KNOWN_FLAGS for flag, _, _ in inputs):
+        raise ValueError("unknown VM input option; use --local")
     flat: list[str] = [tok for _f, _v, toks in inputs for tok in toks]
-    reason = _dispatch_blocker_reason(flat, prepared=prepared,
-                                      validated_verify_specs=validated_verify_specs, cfg=cfg)
+    reason = _dispatch_blocker_reason(flat, prepared=snapshot, cfg=cfg)
     if reason is not None:
         raise ValueError(f"{reason}; use --local")
-    # Verify-specs were validated and captured by screening. Validate staged plans too.
-    for flag, val in staged:
-        lp = Path(val).expanduser()
-        if flag == "--plan":
-            try:
-                json.loads(lp.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"invalid JSON in staged input {flag}: {val}") from exc
+    local_repo = snapshot["local_repo"]
     if local_repo:
-        _validate_local_repo(local_repo)
+        repo_info = _validate_local_repo(local_repo)
+        repo, head, _, _ = repo_info
+        git_snapshot = snapshot.get("git_snapshot")
+        if (not git_snapshot or head != snapshot["data"]["head"]
+                or integrations.policy_snapshot(str(repo), head) != git_snapshot):
+            raise ValueError("cannot preserve VM repository inputs; use --local")
+        snapshot["screened_repo"] = repo_info, git_snapshot
     else:
         subcmd, _, _, base = _subcmd_and_stage(inputs)
-        specs = (validated_verify_specs or {}).values()
-        if base or any(s.get("review_base") for batch in specs for s in batch):
+        if base or any(s.get("review_base") for s in snapshot["normalized_specs"]):
             raise ValueError("base ref on the VM requires --repo to sync the base commit; use --local")
-        if subcmd == "start" and any(flag == "--plan" for flag, _ in staged):
+        if subcmd == "start" and "--plan" in snapshot["staged"]:
             raise ValueError("start plan has no repository to sync; use --local")
+    snapshot["entries"] = inputs
     return local_repo
 
 
@@ -1799,16 +1846,17 @@ def _entry_with_value(flag: str, value: str, original: list[str]) -> list[str]:
 
 
 def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
+    cfg.require_target()
     if _has_cli_flag(args, "--selector-state"):
         raise ValueError("use VM default selector state or run locally")
-    inputs = _upload_arguments(args)
-    validated_specs: dict[str, list[dict]] = {}
-    prepared: dict = {}
-    local_repo = _validate_local_inputs(
-        inputs, validated_verify_specs=validated_specs, prepared=prepared, cfg=cfg,
-    )
-    if local_repo and "data" not in prepared:
-        raise ValueError("cannot preserve VM repository inputs; use --local")
+    prepared = {}
+    _validate_local_inputs(_upload_arguments(args), prepared=prepared, cfg=cfg)
+    return _run_prepared_remote_omb(cfg, prepared)
+
+
+def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
+    inputs = prepared["entries"]
+    local_repo = prepared["local_repo"]
     base_sha_map = prepared.get("refs", {})
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
@@ -1818,7 +1866,8 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
     handoff = ""
     if local_repo:
         remote_repo = sync_repo_to_vm(cfg, ip, str(prepared["repo"]),
-                                      preserve_refs=tuple(dict.fromkeys(base_sha_map.values())))
+                                      preserve_refs=tuple(dict.fromkeys(base_sha_map.values())),
+                                      screened_repo=prepared["screened_repo"])
         data = _bind_vm_inputs(cfg, prepared["data"], remote_repo)
         path_map = data["path_map"]
         handoff = f"export {vm_context.ENV}={shlex.quote(vm_context.encode(data))}; "
@@ -1835,45 +1884,42 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                 rewritten.extend(["--repo", remote_repo])
                 continue
             if matched_flag in _STAGED_FILE_FLAGS:
-                lp = Path(val).expanduser()
-                if lp.is_symlink():
-                    raise ValueError("refusing symlink staged input")
-                if lp.is_file():
-                    if remote_stage_dir is None:
-                        stage_name = staging_local.name
-                        if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage_name):
-                            raise ValueError("unexpected local staging directory name")
-                        resolved_stage = _remote_checked(
-                            cfg,
-                            ip,
-                            f'set -eu; umask 077; [ -n "${{HOME:-}}" ]; '
-                            f'd="${{HOME%/}}/.cache/omb-staged/{stage_name}"; '
-                            f'mkdir -p "$d"; printf "%s\\n" "$d"',
-                        )
-                        stage_path = Path(resolved_stage) if isinstance(resolved_stage, str) else Path("")
-                        if (
-                            not isinstance(resolved_stage, str)
-                            or not resolved_stage
-                            or not stage_path.is_absolute()
-                            or ".." in stage_path.parts
-                            or "\n" in resolved_stage
-                            or "\r" in resolved_stage
-                            or "\0" in resolved_stage
-                            or stage_path.name != stage_name
-                            or stage_path.parent.name != "omb-staged"
-                            or stage_path.parent.parent.name != ".cache"
-                        ):
-                            raise ValueError("unexpected VM staging directory path")
-                        remote_stage_dir = resolved_stage
-                    staged_copy = _rewrite_staged_file_copy(
-                        lp, staging_local, path_map, matched_flag,
-                        base_sha_map=base_sha_map,
-                        verify_spec_data=validated_specs.get(val) if matched_flag == "--verify-spec" else None,
+                if remote_stage_dir is None:
+                    stage_name = staging_local.name
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]+", stage_name):
+                        raise ValueError("unexpected local staging directory name")
+                    resolved_stage = _remote_checked(
+                        cfg,
+                        ip,
+                        f'set -eu; umask 077; [ -n "${{HOME:-}}" ]; '
+                        f'd="${{HOME%/}}/.cache/omb-staged/{stage_name}"; '
+                        f'mkdir -p "$d"; printf "%s\\n" "$d"',
                     )
-                    remote_file = f"{remote_stage_dir}/{idx}-{staged_copy.name}"
-                    _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", staged_copy.read_bytes())
-                    rewritten.extend([matched_flag, remote_file])
-                    continue
+                    stage_path = Path(resolved_stage) if isinstance(resolved_stage, str) else Path("")
+                    if (
+                        not isinstance(resolved_stage, str)
+                        or not resolved_stage
+                        or not stage_path.is_absolute()
+                        or ".." in stage_path.parts
+                        or "\n" in resolved_stage
+                        or "\r" in resolved_stage
+                        or "\0" in resolved_stage
+                        or stage_path.name != stage_name
+                        or stage_path.parent.name != "omb-staged"
+                        or stage_path.parent.parent.name != ".cache"
+                    ):
+                        raise ValueError("unexpected VM staging directory path")
+                    remote_stage_dir = resolved_stage
+                if matched_flag == "--verify-spec":
+                    payload = _rewrite_staged_json(prepared["specs"], path_map, matched_flag, base_sha_map)
+                elif matched_flag == "--plan":
+                    payload = _rewrite_staged_json(prepared["plan"], path_map, matched_flag, base_sha_map)
+                else:
+                    payload = prepared["staged"][matched_flag]
+                remote_file = f"{remote_stage_dir}/{idx}-{Path(val).name}"
+                _remote_checked(cfg, ip, f"umask 077; cat > {shlex.quote(remote_file)}", payload)
+                rewritten.extend([matched_flag, remote_file])
+                continue
             if matched_flag in ("--test-cmd", "--gui-build-cmd", "--gui-launch-cmd"):
                 rewritten.extend(_entry_with_value(matched_flag, _remap_command(val, path_map), original))
                 continue
@@ -2172,11 +2218,15 @@ def main(argv: list[str] | None = None) -> int:
             snapshots = []
             def pin(snapshot):
                 snapshots.append(resources.enter_context(closing(snapshot)))
-            target, clean_argv = decide_dispatch(rest, remote_cfg=cfg, mirror_db=LOCAL_MIRROR_DB, pin_mirror=pin)
+            prepared = {}
+            target, clean_argv = decide_dispatch(rest, remote_cfg=cfg, mirror_db=LOCAL_MIRROR_DB,
+                                                 pin_mirror=pin, prepared=prepared)
             if target == "mirror_local":
                 from . import cli
                 return cli.main(clean_argv, status_snapshot=snapshots[0])
         if target == "vm":
+            if prepared:
+                return _run_prepared_remote_omb(cfg, prepared)
             return run_remote_omb(cfg, clean_argv)
         os.execv(str(LOCAL_RUNNER_BIN), [str(LOCAL_RUNNER_BIN), *clean_argv])
     print(f"Unknown omb-vm subcommand: {cmd}", file=sys.stderr)

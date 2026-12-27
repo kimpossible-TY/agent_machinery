@@ -36,26 +36,23 @@ import pwd
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
+
+# The installed root service only imports the root-owned copy.
+if Path(__file__) == Path("/usr/local/sbin/omb-idle-autostop"):
+    sys.path.insert(0, "/usr/local/lib/omb-runner")
+    from machinery_root import normalize_remote_directory
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from omb_runner.machinery_root import normalize_remote_directory
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
 _VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
 
 
 def _validated_abs_path(path: Path, *, min_parts: int = 2) -> Path | None:
-    # Single machinery-root contract (shared with state_machine.py,
-    # remote_vm.require_target, and setup-agent-vm.sh): absolute, no
-    # ".." segment, no whitespace/control characters, never "/".
-    text = str(path)
-    if not text or text != text.strip():
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in text):
-        return None
-    if not path.is_absolute() or ".." in path.parts or len(path.parts) < min_parts:
-        return None
-    if str(path) == "/":
-        return None
-    return path
+    return normalize_remote_directory(str(path), min_parts=min_parts)
 
 
 def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
@@ -70,7 +67,7 @@ def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
         return _validated_abs_path(explicit_state_dir)
     env_root = os.environ.get("OMB_REMOTE_MACHINERY_ROOT")
     if env_root:
-        root = _validated_abs_path(Path(env_root), min_parts=3)
+        root = normalize_remote_directory(env_root)
         return (root / "runner/state") if root is not None else None
     persisted = _VM_MACHINERY_ROOT_FILE
     try:
@@ -94,15 +91,15 @@ def _resolve_state_dir(explicit_state_dir: Path | None, pw) -> Path | None:
             if fd >= 0:
                 os.close(fd)
         try:
-            recorded = raw.decode("utf-8").strip()
+            recorded = raw.decode("utf-8").removesuffix("\n")
         except UnicodeError:
             return None
         if recorded:
-            root = _validated_abs_path(Path(recorded), min_parts=3)
+            root = normalize_remote_directory(recorded)
             return (root / "runner/state") if root is not None else None
     if pw.pw_dir:
-        home = _validated_abs_path(Path(pw.pw_dir))
-        return (home / "Developer/agent_machinery/runner/state") if home is not None else None
+        root = normalize_remote_directory(f"{pw.pw_dir}/Developer/agent_machinery")
+        return (root / "runner/state") if root is not None else None
     return None
 
 

@@ -24,6 +24,7 @@ from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
+from .machinery_root import normalize_remote_directory as _validated_machinery_root
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -3481,20 +3482,6 @@ _VM_MACHINERY_ROOT_FILE = Path("/etc/omb-runner/machinery-root")
 _VM_AUTOSTOP_BIN = Path("/usr/local/sbin/omb-idle-autostop")
 
 
-def _validated_machinery_root(value: str) -> Path | None:
-    # Single machinery-root contract (shared with vm-idle-autostop.py,
-    # remote_vm.require_target, and setup-agent-vm.sh): absolute, at
-    # least /<a>/<b>, no ".." segment, and no whitespace/control chars.
-    if not value or value != value.strip():
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
-        return None
-    root = Path(value)
-    if not root.is_absolute() or ".." in root.parts or len(root.parts) < 3:
-        return None
-    return root
-
-
 def _vm_state_dir(config):
     # Gate strictly on VM autostop configuration so ordinary Linux hosts and
     # explicit --state-dir isolation never leak locks outside the chosen
@@ -3551,7 +3538,7 @@ def _vm_state_dir(config):
             if fd >= 0:
                 os.close(fd)
         try:
-            recorded = raw.decode("utf-8").strip()
+            recorded = raw.decode("utf-8").removesuffix("\n")
         except UnicodeError as exc:
             raise RunnerError("invalid_vm_machinery_root") from exc
         if recorded:
@@ -3567,7 +3554,10 @@ def _vm_state_dir(config):
         return None
     if not pw_dir:
         return None
-    return Path(pw_dir) / "Developer/agent_machinery/runner/state"
+    root = _validated_machinery_root(f"{pw_dir}/Developer/agent_machinery")
+    if root is None:
+        raise RunnerError("invalid_vm_machinery_root")
+    return root / "runner/state"
 
 
 @contextmanager

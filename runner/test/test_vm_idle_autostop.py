@@ -325,6 +325,30 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
         self.assertIn("normalize-machinery-root.py", setup)
         self.assertIn("--state-dir ${machinery_root}/runner/state", setup)
 
+    def test_systemd_unsafe_roots_rejected_and_vm_target_canonicalized(self):
+        from omb_runner import remote_vm, state_machine as sm
+        helper = _SCRIPT.with_name("normalize-machinery-root.py")
+        pw = Mock(pw_dir="/home/u")
+        canonical = remote_vm.RemoteVmConfig(enabled=True, project="test", remote_machinery_root="/home/u/mach")
+        for value in ("/home/u/./mach///", "/home//u/mach", "/home/u/%n", "/home/u/a'b", '/home/u/a"b'):
+            with self.subTest(value=value):
+                cfg = remote_vm.RemoteVmConfig(enabled=True, project="test", remote_machinery_root=value)
+                proc = subprocess.run([sys.executable, "-IB", str(helper), value],
+                                      capture_output=True, text=True, timeout=30)
+                with patch.dict(os.environ, {"OMB_REMOTE_MACHINERY_ROOT": value}, clear=True):
+                    idle_state = autostop._resolve_state_dir(None, pw)
+                if any(ch in value for ch in "%'\""):
+                    self.assertIsNone(sm._validated_machinery_root(value))
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIsNone(idle_state)
+                    with self.assertRaises(ValueError):
+                        cfg.require_target()
+                else:
+                    cfg.require_target()
+                    self.assertEqual(cfg.target, canonical.target)
+                    self.assertEqual(idle_state, Path(canonical.remote_state_dir))
+                    self.assertEqual(proc.stdout.strip(), canonical.remote_machinery_root)
+
     def test_start_run_and_review_wrap_admission(self):
         from contextlib import contextmanager
         from unittest.mock import MagicMock

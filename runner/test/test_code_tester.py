@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,31 @@ class CodeTestIsolatedTests(IsolatedRunnerTestCase):
         with redirect_stdout(buf):
             code = runner_cli.main(argv, now_fn=lambda: now_val)
         return code, json.loads(buf.getvalue())
+
+    def test_absolute_path_remap_preserves_shell_glob_and_quotes(self):
+        from omb_runner.path_remap import remap_command
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            host = root / "host checkout"
+            worktree = root / "isolated checkout"
+            worktree.mkdir()
+            for name in ("test_a.py", "test_b.py", "other.py"):
+                (worktree / name).touch()
+            prefix = shlex.quote(str(host))
+            command = (
+                f"printf '%s\\n' {prefix}/test_?.py {prefix}/test_[ab].py "
+                f"{shlex.quote(str(host / 'test_*.py'))} {prefix}/test_\\*.py "
+                f'\"{host}\"/"test_"*.py'
+            )
+            output = subprocess.check_output(
+                ["/bin/sh", "-c", remap_command(command, {str(host): str(worktree)})], text=True,
+            )
+            self.assertEqual([Path(path).name for path in output.splitlines()],
+                             ["test_a.py", "test_b.py", "test_a.py", "test_b.py",
+                              "test_*.py", "test_*.py", "test_a.py", "test_b.py"])
+            pattern = f"printf '%s\\n' {shlex.quote(str(root))}/test*checkout/run.py"
+            self.assertEqual(remap_command(pattern, {str(root / "test*checkout"): str(worktree)}), pattern)
 
     def test_effective_test_paths_infers_nested_test_directories_deterministically(self):
         for sub in ("test", "tests", "__tests__"):
