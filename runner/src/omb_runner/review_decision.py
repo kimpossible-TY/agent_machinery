@@ -62,6 +62,7 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
     reopened = set()
     previous = None
     flat = 0
+    recurrent = False
     for row in rounds:
         key = (row.base, row.head)
         if (
@@ -84,21 +85,28 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
         if previous is not None:
             if previous.open_ids - row.open_ids - row.verified_closed:
                 return Progress.UNKNOWN
-            if row.repair_id is None or row.base != previous.base or row.head == previous.head:
+            if row.base != previous.base:
                 flat = 0
-            elif previous.open_ids and len(row.open_ids) >= len(previous.open_ids):
-                flat += 1
-            else:
+            elif row.repair_id is not None and row.head != previous.head:
+                if previous.open_ids and len(row.open_ids) >= len(previous.open_ids):
+                    flat += 1
+                else:
+                    flat = 0
+            elif not row.open_ids or len(row.open_ids) < len(previous.open_ids):
                 flat = 0
-            closed.update(previous.open_ids & row.verified_closed)
         recurrence = closed & row.open_ids
         if recurrence & reopened:
-            return Progress.RECURRENT
+            recurrent = True
         reopened.update(recurrence)
         closed.difference_update(recurrence)
-        if flat >= 2:
-            return Progress.STALLED
+        closed.update(row.verified_closed)
+        if not row.open_ids:
+            recurrent = False
         previous = row
+    if recurrent:
+        return Progress.RECURRENT
+    if flat >= 2:
+        return Progress.STALLED
     return Progress.ACTIVE
 
 

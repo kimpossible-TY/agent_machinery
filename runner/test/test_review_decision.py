@@ -104,3 +104,69 @@ class ReviewDecision(unittest.TestCase):
         ]:
             with self.subTest(history=history):
                 self.assertEqual(progress(history), expected)
+
+    def test_progress_validates_tail_after_stall_or_recurrence(self):
+        a, b, c = row("a", "123"), row("b", "123"), row("c", "1234")
+        recur = (row("1", "x"), row("2", "", "x"), row("3", "x"), row("4", "", "x"), row("5", "x"))
+        stalled_tails = [
+            replace(c, head="d", complete=False),
+            replace(a, verified_closed=frozenset({"z"})),
+            replace(c, head="d", repair_id="b"),
+            row("d", "12"),
+            row("d", "1234", "4"),
+            replace(c, head="d", open_ids=frozenset({"  "})),
+        ]
+        recur_tails = [
+            row("6", "x", complete=False),
+            row("1", "x", "z"),
+            replace(row("6", "x"), repair_id="2"),
+            row("6", ""),
+            row("6", "x", "x"),
+            row("6", "x ", ""),
+        ]
+        for tail in stalled_tails:
+            with self.subTest(kind="stalled", tail=tail):
+                h = progress((a, b, c, tail))
+                self.assertEqual(h, Progress.UNKNOWN)
+                self.assertEqual(proposal(FIX, history=h), Action.VERIFY)
+        for tail in recur_tails:
+            with self.subTest(kind="recurrent", tail=tail):
+                h = progress((*recur, tail))
+                self.assertEqual(h, Progress.UNKNOWN)
+                self.assertEqual(proposal(FIX, history=h), Action.VERIFY)
+
+    def test_progress_resets_stall_on_base_change_or_resolution_and_recurrent_when_all_closed(self):
+        a, b, c = row("a", "123"), row("b", "123"), row("c", "1234")
+        d_new = row("d", "1234", base="new")
+        e_new = row("e", "1234", base="new")
+        f_new = row("f", "1234", base="new")
+        recur = (row("1", "x"), row("2", "", "x"), row("3", "x"), row("4", "", "x"), row("5", "x"))
+        recur_closed = (*recur, row("6", "", "x"))
+        for history, expected in [
+            ((a, b, c, d_new), Progress.ACTIVE),
+            ((a, b, c, d_new, e_new), Progress.ACTIVE),
+            ((a, b, c, d_new, e_new, f_new), Progress.STALLED),
+            ((a, b, c, row("d", "12", "34")), Progress.ACTIVE),
+            ((a, b, c, row("d", "", "1234")), Progress.ACTIVE),
+            ((a, b, c, replace(row("d", "1234"), repair_id=None)), Progress.STALLED),
+            (recur_closed, Progress.ACTIVE),
+            ((*recur_closed, row("7", "x")), Progress.RECURRENT),
+            ((*recur_closed, row("7", "z")), Progress.ACTIVE),
+            ((*recur, row("6", "y", "x")), Progress.RECURRENT),
+            ((*recur, row("6", "x", base="new")), Progress.RECURRENT),
+        ]:
+            with self.subTest(history=history):
+                self.assertEqual(progress(history), expected)
+        self.assertEqual(proposal(GOOD, history=progress((a, b, c, row("d", "", "1234")))), Action.RECHECK_PUBLICATION)
+        self.assertEqual(proposal(GOOD, history=progress(recur_closed)), Action.RECHECK_PUBLICATION)
+
+    def test_initial_and_unseen_verified_closures_count_for_recurrence(self):
+        initial_recur = (row("1", "", "x"), row("2", "x"), row("3", "", "x"), row("4", "x"))
+        self.assertEqual(progress(initial_recur), Progress.RECURRENT)
+        self.assertEqual(proposal(FIX, history=progress(initial_recur)), Action.REPLAN)
+        self.assertEqual(progress((*initial_recur, row("5", "x", complete=False))), Progress.UNKNOWN)
+        self.assertEqual(proposal(FIX, history=progress((*initial_recur, row("5", "x", complete=False)))), Action.VERIFY)
+        self.assertEqual(progress((row("1", "", "x"), row("2", "", "x"), row("3", "x"))), Progress.ACTIVE)
+        unseen_recur = (row("0", "a"), row("1", "a", "x"), row("2", "ax"), row("3", "a", "x"), row("4", "ax"))
+        self.assertEqual(progress(unseen_recur), Progress.RECURRENT)
+        self.assertEqual(proposal(FIX, history=progress(unseen_recur)), Action.REPLAN)
