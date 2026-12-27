@@ -619,6 +619,140 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIsNone(report.observations[-1].proposed_action)
         self.assertTrue(report.observations[1].undetermined)
 
+    def test_two_unexplained_gaps_are_bound_to_the_candidate_that_dropped_them(self):
+        # #27 / a25ddd39 boundary: A vanished at h2 and B vanished at h3.
+        # A later h3 supplement enumerating both A and B can therefore
+        # only be bound to h3's own gap (B); it must not erase h2's A.
+        # Every prefix is checked against the real review_decision
+        # result, and the shadow metrics/cumulatives must not present
+        # the misattributed closures as verified, new, or resolved.
+        def main_history(base2="base-1", base3="base-1"):
+            return (
+                rnd(0, "h1", "AB", new_fix=False),
+                rnd(1, "h2", "B", base=base2),
+                rnd(2, "h3", "C", base=base3),
+                rnd(3, "h3", "C", "AB", base=base3),
+            )
+
+        for base2, base3 in (
+            ("base-1", "base-1"), ("base-2", "base-2"), ("base-1", "base-2"),
+        ):
+            with self.subTest(base2=base2, base3=base3):
+                rows = main_history(base2, base3)
+                report = observe(SCOPE, rows)
+                self.assert_matches_decision_per_prefix(rows, report)
+                self.assertFalse(report.determinate)
+                self.assertIn("unexplained_disappearance", report.undetermined_reasons)
+                self.assertIn("progress_unknown", report.undetermined_reasons)
+                self.assertEqual(
+                    [o.progress for o in report.observations],
+                    [Progress.ACTIVE, Progress.UNKNOWN,
+                     Progress.UNKNOWN, Progress.UNKNOWN],
+                )
+                self.assertEqual(
+                    [o.proposed_action for o in report.observations],
+                    [Action.REPAIR, None, None, None],
+                )
+                # Confirmed subset only: C stays the sole confirmed open
+                # id, but A/B are neither counted closed nor dropped
+                # from the unresolved total by the h3 supplement.
+                self.assertEqual(
+                    [o.confirmed_open_count for o in report.observations],
+                    [2, 1, 1, 1],
+                )
+                self.assertEqual(report.observations[0].new_obligations, 2)
+                for obs in report.observations[1:]:
+                    self.assertTrue(obs.undetermined)
+                    self.assertIsNone(obs.new_obligations)
+                    self.assertIsNone(obs.verified_closed_count)
+                    self.assertIsNone(obs.recurrent_count)
+                    self.assertIsNone(obs.net_decrease_per_fix)
+                    self.assertIsNone(obs.consecutive_flat_fixes)
+                self.assertIsNone(report.cumulative_new_obligations)
+                self.assertIsNone(report.cumulative_verified_closed)
+                self.assertIsNone(report.cumulative_recurrences)
+
+        # Re-delivering the misattributed supplement does not cure or
+        # double-count it either.
+        rows = (*main_history(), rnd(4, "h3", "C", "AB"))
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertFalse(report.determinate)
+        self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
+        self.assertIsNone(report.observations[-1].verified_closed_count)
+        self.assertIsNone(report.cumulative_verified_closed)
+
+        # Supplements differing in the binding dimension must not be
+        # misattributed to either gap: only-B leaves A unresolved,
+        # only-A is bound to the wrong candidate for A, and a wrong
+        # head/base/repair/open set matches neither gap's candidate.
+        gap_head = rnd(2, "h3", "C")
+        wrong_variants = [
+            rnd(3, "h3", "C", "B"),
+            rnd(3, "h3", "C", "A"),
+            rnd(3, "h4", "C", "AB"),
+            replace(rnd(3, "h3", "C", "AB"), base_id="base-2"),
+            rnd(3, "h3", "C", "AB", repair="other"),
+            rnd(3, "h3", "", "AB"),
+        ]
+        for tail in wrong_variants:
+            with self.subTest(tail=(tail.candidate_id, tail.base_id,
+                                    tail.repair_id, sorted(tail.open_ids),
+                                    sorted(tail.verified_closed))):
+                rows = (rnd(0, "h1", "AB", new_fix=False),
+                        rnd(1, "h2", "B"), gap_head, tail)
+                report = observe(SCOPE, rows)
+                self.assert_matches_decision_per_prefix(rows, report)
+                self.assertFalse(report.determinate)
+                self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
+                self.assertIsNone(report.observations[-1].proposed_action)
+                self.assertIsNone(report.observations[-1].verified_closed_count)
+                self.assertIsNone(report.cumulative_new_obligations)
+                self.assertIsNone(report.cumulative_verified_closed)
+                self.assertIsNone(report.cumulative_recurrences)
+
+        # The correctly bound form is not rejected: each candidate's
+        # supplement cures only its own gap, counts each closure once
+        # (identical retransmissions count nothing), and the decision
+        # per prefix stays the real review_decision result.
+        rows = (
+            rnd(0, "h1", "AB", new_fix=False),
+            rnd(1, "h2", "B"),
+            rnd(2, "h2", "B", "A"),
+            rnd(3, "h2", "B", "A"),
+            rnd(4, "h3", "C"),
+            rnd(5, "h3", "C", "B"),
+            rnd(6, "h3", "C", "B"),
+        )
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.ACTIVE,
+             Progress.ACTIVE, Progress.UNKNOWN, Progress.ACTIVE,
+             Progress.ACTIVE],
+        )
+        # Gap rounds keep their own UNKNOWN observation; cures report
+        # only the delta they delivered; duplicates report nothing.
+        self.assertEqual(
+            [o.new_obligations for o in report.observations],
+            [2, None, 0, None, None, 0, None],
+        )
+        self.assertEqual(
+            [o.verified_closed_count for o in report.observations],
+            [0, None, 1, None, None, 1, None],
+        )
+        self.assertEqual(
+            [o.recurrent_count for o in report.observations],
+            [0, None, 0, None, None, 0, None],
+        )
+        self.assertEqual(report.observations[-1].confirmed_open_count, 1)
+        self.assertEqual(report.cumulative_new_obligations, 3)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+        self.assertEqual(report.observations[-1].proposed_action, Action.REPAIR)
+
     def test_stall_counts_empty_front_interval_matches_decision(self):
         # #27 stall-undercount boundary: empty -> {A} is a non-decreasing
         # real-fix interval, while empty -> empty is not counted.
