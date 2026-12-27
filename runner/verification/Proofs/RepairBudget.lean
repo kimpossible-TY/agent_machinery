@@ -31,6 +31,12 @@ theorem repairs_bounded (n : Nat) (events : List Event) :
   simp only [Conserves, Nat.add_zero] at h
   omega
 
+theorem non_repair_preserves (b : Budget) (e : Event)
+    (h : ¬ (b.phase = .reviewing ∧ e = .repair ∧ b.remaining > 0)) :
+    (step b e).remaining = b.remaining ∧ (step b e).used = b.used := by
+  rcases b with ⟨n, u, p⟩
+  cases p <;> cases e <;> cases n <;> simp [step] at h ⊢
+
 theorem last_check (used : Nat) :
     (step ⟨0, used, .reviewing⟩ .clean).phase = .ready := by rfl
 

@@ -5,7 +5,7 @@ Lean 4.24.0과 표준 라이브러리를 사용한다. [Python 판정](../src/om
 | 명세 | 정리 | Python 대조 |
 |---|---|---|
 | [GATE-01](Specs/Eligibility.lean) | [세 정리](Proofs/Eligibility.lean)가 여덟 조건의 동치, 기존 게이트로의 함의, 정상 통과 사례를 보인다. | [256개 행](oracle/eligibility.csv)에서 모든 조건 조합이 정확히 한 번씩 나온다. |
-| [RETRY-01](Specs/RepairBudget.lean) | [여덟 정리](Proofs/RepairBudget.lean)가 잔량 비증가, 0에서의 차감 금지, 한 단계와 전체 합 보존, 차감의 필요충분조건, 수리 횟수 상한, 마지막 성공·실패를 보인다. | [3,124개 이력](oracle/repair_traces.jsonl)은 초기 예산 0~3과 다섯 사건의 길이 0~4를 모두 포함한다. |
+| [RETRY-01](Specs/RepairBudget.lean) | [아홉 정리](Proofs/RepairBudget.lean)가 잔량 비증가, 0에서의 차감 금지, 한 단계와 전체 합 보존, 수리 조건이 아닌 전이의 잔량·사용량 유지, 차감의 필요충분조건, 수리 횟수 상한, 마지막 성공·실패를 보인다. | [3,124개 이력](oracle/repair_traces.jsonl)은 초기 예산 0~3과 다섯 사건의 길이 0~4를 모두 포함한다. |
 
 `repair` 사건은 승인되고 중복이 제거된 새 요청 한 건이다. `clean`과 `unverified`는 각각 게시 전 확인과 차단으로 끝난다. `resume`과 `drift`는 잔량을 바꾸지 않는다. 한도 재승인은 새 예산 구간을 시작한다. 한 구간에서 **사용량 + 잔량이 일정**하다는 정리는 임의의 유한 이력에 적용된다. 실제 CLI 대기 시간, 모델의 정확성, 영속 원장의 무결성, 리뷰의 최종 통과를 보증하지 않는다.
 

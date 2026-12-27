@@ -27,6 +27,14 @@ def simulate(initial, events):
         action = decide(
             INPUTS[event], budget, Progress.ACTIVE, authorized=True, no_fix=False, repairable=True
         )
+        if event == "clean":
+            expected = Action.RECHECK_PUBLICATION
+        elif event == "unverified":
+            expected = Action.VERIFY
+        else:
+            expected = Action.REPAIR if budget.pr_remaining else Action.STOP
+        if action is not expected:
+            raise AssertionError((initial, events, seq, event, action, expected))
         if action is Action.REPAIR:
             budget = budget.reserve(str(seq))
         elif action is Action.RECHECK_PUBLICATION:
@@ -36,7 +44,16 @@ def simulate(initial, events):
     return budget.pr_remaining, len(budget.reservations), phase
 
 
+def actions_for(evidence, budget, history=Progress.ACTIVE):
+    return decide(evidence, budget, history, authorized=True, no_fix=False, repairable=True)
+
+
 class ReviewDecisionOracle(unittest.TestCase):
+    def test_missing_evidence_exhausted_budget_and_stall_actions_are_distinct(self):
+        self.assertIs(actions_for(INPUTS["unverified"], Budget(2, 2)), Action.VERIFY)
+        self.assertIs(actions_for(INPUTS["repair"], Budget(0, 0)), Action.STOP)
+        self.assertIs(actions_for(INPUTS["repair"], Budget(1, 1), Progress.STALLED), Action.REPLAN)
+
     def test_every_gate_key_once(self):
         bits = {"true": True, "false": False}
         remaining = set(product(bits, repeat=8))

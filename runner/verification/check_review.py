@@ -19,6 +19,7 @@ EXPECTED = {
         "step_conserves",
         "replay_conserves",
         "repairs_bounded",
+        "non_repair_preserves",
         "spends_iff",
         "last_check",
         "last_failure",
@@ -43,6 +44,14 @@ def verify_axioms(text, names):
         raise ValueError("missing or unexpected theorem")
 
 
+def pinned_version():
+    text = (HERE / "lean-toolchain").read_text().strip()
+    match = re.fullmatch(r"leanprover/lean4:v(\d+\.\d+\.\d+)", text)
+    if not match:
+        raise ValueError(f"unrecognized lean-toolchain pin: {text!r}")
+    return match.group(1)
+
+
 def check(root, tmp):
     manifest = json.loads((HERE / "review-theorems.json").read_text())
     if {k: set(v) for k, v in manifest.items()} != EXPECTED:
@@ -50,6 +59,7 @@ def check(root, tmp):
     for name in ("review-theorems.json", "lean-toolchain"):
         if (root / name).read_bytes() != (HERE / name).read_bytes():
             raise ValueError(f"{name} differs from trusted baseline")
+    expected_version = pinned_version()
     shutil.copyfile(HERE / "lean-toolchain", tmp / "lean-toolchain")
     env = {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(tmp)}
 
@@ -60,8 +70,8 @@ def check(root, tmp):
         return p.stdout
 
     version = lean("--version").decode()
-    if "version 4.24.0," not in version:
-        raise ValueError(f"expected Lean 4.24.0, got {version.strip()}")
+    if f"version {expected_version}," not in version:
+        raise ValueError(f"expected Lean {expected_version}, got {version.strip()}")
     for group in ("Specs", "Model", "Proofs"):
         (tmp / group).mkdir()
         for module in EXPECTED:
