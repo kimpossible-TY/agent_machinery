@@ -1,27 +1,139 @@
 name: runner-test
+run-name: >-
+  ${{ github.event_name == 'status' && format('runner-test final head {0}', github.event.sha)
+      || format('runner-test PR #{0} merge {1}', github.event.number, github.sha) }}
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "runner/**"
-      - "common-tools/**"
-      - ".github/workflows/runner-test.yml"
   pull_request:
     paths:
       - "runner/**"
       - "common-tools/**"
       - ".github/workflows/runner-test.yml"
+  status:
+
+permissions:
+  contents: read
 
 jobs:
+  candidate:
+    if: >-
+      ${{ github.event_name == 'status' && github.repository == 'kimpossible-TY/agent_machinery'
+          && github.ref == 'refs/heads/main' && github.event.context == 'omb-runner/merge'
+          && github.event.state == 'success' && github.event.sender.login == 'kimpossible-TY' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # The status workflow is loaded from main. Resolve the candidate before checking out any PR code.
+      - name: Validate the current PR head status
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          OWNER = "kimpossible-TY"
+          REPO = f"{OWNER}/agent_machinery"
+          CONTEXT = "omb-runner/merge"
+
+
+          def api(resource, *options):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{REPO}/{resource}", *options], timeout=60,
+              ))
+
+
+          def valid_sha(value):
+              return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+          def latest_gate_status(sha):
+              # The API lists statuses newest first, including older updates of each context.
+              pages = api(f"commits/{sha}/statuses?per_page=100", "--paginate", "--slurp")
+              return next((status for page in pages for status in page
+                           if status.get("context") == CONTEXT), {})
+
+
+          def trusted_success(status, target_url):
+              return (status.get("state") == "success"
+                      and status.get("target_url") == target_url
+                      and (status.get("creator") or {}).get("login") == OWNER)
+
+
+          def resolve(event):
+              sha = event.get("sha")
+              target_url = event.get("target_url")
+              status_id = event.get("id")
+              if (event.get("context") != CONTEXT or event.get("state") != "success"
+                      or (event.get("sender") or {}).get("login") != OWNER
+                      or (event.get("repository") or {}).get("full_name") != REPO
+                      or type(status_id) is not int or status_id <= 0
+                      or not valid_sha(sha) or not isinstance(target_url, str)):
+                  return None
+              target = re.fullmatch(rf"https://github\.com/{REPO}/pull/([1-9][0-9]*)", target_url)
+              if target is None:
+                  return None
+
+              pull = api(f"pulls/{target[1]}")
+              base, head = pull.get("base") or {}, pull.get("head") or {}
+              merge = pull.get("merge_commit_sha")
+              if (pull.get("state") != "open" or pull.get("draft") is not False
+                      or (pull.get("user") or {}).get("login") != OWNER
+                      or base.get("ref") != "main" or head.get("sha") != sha
+                      or (base.get("repo") or {}).get("full_name") != REPO
+                      or (head.get("repo") or {}).get("full_name") != REPO
+                      or not valid_sha(merge) or merge == sha):
+                  return None
+
+              head_status = latest_gate_status(sha)
+              if (not trusted_success(head_status, target_url)
+                      or head_status.get("id") != status_id):
+                  return None
+              merge_status = latest_gate_status(merge)
+              if (not trusted_success(merge_status, target_url)
+                      or merge_status["created_at"] > head_status["created_at"]):
+                  return None
+
+              parents = [parent["sha"] for parent in api(f"git/commits/{merge}")["parents"]]
+              main = api("git/ref/heads/main")["object"]["sha"]
+              if base.get("sha") == main and parents == [main, sha]:
+                  return sha
+              return None
+
+
+          sha = resolve(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")))
+          if sha:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print(f"sha={sha}", file=output)
+          else:
+              print("No current PR head success for this status event.")
+          PY
+
   unittest:
+    needs: candidate
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request'
+          || (needs.candidate.result == 'success' && needs.candidate.outputs.sha)) }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.candidate.outputs.sha && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

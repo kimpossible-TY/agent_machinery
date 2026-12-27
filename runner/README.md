@@ -496,6 +496,37 @@ PR이 최신 `main`을 포함하고 머리 SHA의 트리가 검증한 병합 후
 GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니다. 후보가 바뀌면
 새 후보를 검증합니다. Draft PR과 일반 push는 이 검사를 시작하지 않습니다.
 
+##### Runner CI의 최종 후보 확인
+
+`runner/**`, `common-tools/**`, `.github/workflows/runner-test.yml`을 변경하는 일반 PR은
+GitHub 테스트 병합 커밋에서 `unittest (ubuntu-latest)`를 한 번 실행합니다. `main` push에는
+Runner CI 실행을 예약하지 않습니다.
+
+게시기는 양쪽에 같은 PR URL을 넣어 GitHub 테스트 병합 SHA에 먼저, PR 머리 SHA에
+다음으로 `omb-runner/merge` 상태를 게시합니다. GitHub는 `status` 이벤트에 기본 브랜치
+`main`의 워크플로를 사용합니다. `kimpossible-TY`가 게시한 성공 상태 중, 동일 저장소에서
+`main`을 대상으로 열려 있고 초안이 아닌 PR의 현재 머리 SHA에 해당하는 이벤트만 두 OS의
+테스트를 시작합니다. 검증 단계는 머리와 현재 병합 후보의 최신 성공 상태 및 후보의 양쪽
+부모를 확인합니다. 병합 SHA 쪽 알림은 테스트를 시작하지 않습니다. 두 테스트는 실행
+이름 `runner-test final head <SHA>`의 전체 머리 SHA를 체크아웃합니다.
+
+병합 전 PR의 현재 머리 SHA로 Actions 실행을 찾고, 같은 실행의 `unittest (ubuntu-latest)`와
+`unittest (macos-latest)`가 모두 성공할 때까지 기다립니다. `omb-runner/merge` 성공은 게시기가
+완료되었다는 뜻입니다. 두 Actions 작업의 결과는 운영자가 직접 확인합니다. 대기 중 `main`이나
+PR 머리가 바뀌면 PR에 최신 `main`을 반영하고 게시기를 다시 실행합니다. 이 절차에 기존
+ruleset을 그대로 사용합니다.
+
+워크플로를 도입하는 첫 PR은 병합 전의 `main`에 새 `status` 트리거가 없으므로, 일반 PR의
+Ubuntu 결과를 확인하고 Linux와 macOS에서 현재 PR 머리 SHA를 각각 체크아웃해 아래 명령을
+Python 3.11로 실행합니다. 두 환경이 통과하고 기존 병합 게이트가 성공한 뒤 첫 PR을
+병합합니다. 이후 후보부터 `main`의 새 워크플로가 상태 게시를 받아 두 OS를 실행합니다.
+
+```sh
+cd runner
+PYTHONPATH=src OMB_TASK_PLANNER_BIN="$PWD/test/fixtures/task-planner" \
+  python3 -B -m unittest discover -s test
+```
+
 코드 후보의 게이트 회귀 테스트는 OrbStack 또는 Docker의 로컬 데몬에서 네트워크 없이
 실행합니다. 후보 소스를 읽기 전용으로 마운트하고 컨테이너에 GitHub·모델 자격
 증명을 전달하지 않습니다. 파일럿의 필수 테스트 모음은 병합 정책, 브랜치 검수,
