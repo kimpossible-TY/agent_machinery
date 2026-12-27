@@ -51,4 +51,14 @@ theorem spends_iff (b : Budget) (e : Event) :
 theorem last_failure (used : Nat) :
     (step ⟨0, used, .reviewing⟩ .repair).phase = .blocked := by rfl
 
+theorem ready_drift_reviews (b : Budget) (h : b.phase = .ready) :
+    (step b .drift).phase = .reviewing ∧
+      (step b .drift).remaining = b.remaining ∧ (step b .drift).used = b.used := by
+  rcases b with ⟨n, u, p⟩
+  cases p <;> simp [step] at h ⊢
+
+theorem clean_drift_repair_spends :
+    replay (initialBudget 1 1) [.clean, .drift, .repair] = ⟨0, 1, .reviewing⟩ := by
+  rfl
+
 end Review

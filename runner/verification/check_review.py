@@ -25,6 +25,8 @@ EXPECTED = {
         "spends_iff",
         "last_check",
         "last_failure",
+        "ready_drift_reviews",
+        "clean_drift_repair_spends",
     },
 }
 ALLOWED = {"propext", "Classical.choice", "Quot.sound"}
@@ -46,11 +48,11 @@ TRUSTED_HASHES = {
     "Specs/Eligibility.lean": "4046162144726183909c9c8496af788dfa43ffd60df032ac530b767e1d24cfe6",
     "Specs/RepairBudget.lean": "4d48e8ec8145564f2428d0e0c91197de61345f18f2b42dc23c7a7534f610e96a",
     "Model/Eligibility.lean": "b0b576a9e1af79402bd06c844a6d1b076390da69e84718557f9599a2f9c7cb8f",
-    "Model/RepairBudget.lean": "0c983b781431489af77aa57cfb91eafaa6a1b8c7dbdb335838ed7785602598e6",
+    "Model/RepairBudget.lean": "8a52d2b3cae8c56a6b614cbeec3da009418d6b4db6675212df808abd759f1970",
     "Proofs/Eligibility.lean": "fc28d210279a821b9c22abc11af31a4bb72a87ca1c2d39496021c9a335368dc2",
-    "Proofs/RepairBudget.lean": "52b302938e02fd870e021ba1ab676ddc02a07103c3a3586224bb59ff7443e9d7",
+    "Proofs/RepairBudget.lean": "a1db664d4b9bcee5a044c34d4d85ed6bdad2be8fec6e52cb381252c9efcddb39",
     "GenerateReview.lean": "c2ccd635bafd9ff3f12169d0d803e13b265491b8bff672c3d806b0ac926f809e",
-    "review-theorems.json": "2f598ce73a629337ce052d476889055f21f6cdb214a40a137276f56247fc3167",
+    "review-theorems.json": "b785d73a20afd10fc6f8ba1d7c0946d498244427fcb7d0e7eea0529cd01c6151",
     "lean-toolchain": "42779d67b81608af8a12aa4328d2ab47ca201925b3b2bd68369587b5340bb434",
 }
 

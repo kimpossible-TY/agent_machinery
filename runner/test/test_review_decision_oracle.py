@@ -25,6 +25,12 @@ def simulate(initial: Budget, events):
         if event == "resume" and phase == "awaitingVerification":
             phase = "reviewing"
             continue
+        if event == "drift" and phase == "ready":
+            # Publication was only proposed by decide as RECHECK_PUBLICATION.
+            # A candidate or base change before publication reopens review in
+            # the same budget epoch without refunding any reservation.
+            phase = "reviewing"
+            continue
         if phase != "reviewing" or event in ("drift", "resume"):
             continue
         action = actions_for(INPUTS[event], budget)
@@ -65,6 +71,27 @@ class ReviewDecisionOracle(unittest.TestCase):
     def test_verification_resume_allows_final_check_with_no_budget(self):
         self.assertEqual(simulate(Budget(0, 1), ("unverified", "resume", "clean")), (0, 0, "ready"))
         self.assertEqual(simulate(Budget(1, 0), ("unverified", "resume", "repair")), (0, 0, "blocked"))
+
+    def test_clean_drift_repair_spends_the_same_epoch_budget(self):
+        self.assertEqual(simulate(Budget(1, 1), ("clean", "drift", "repair")), (0, 1, "reviewing"))
+        self.assertEqual(simulate(Budget(1, 1), ("clean", "drift")), (1, 0, "reviewing"))
+        self.assertEqual(simulate(Budget(2, 1), ("repair", "clean", "drift", "repair")), (0, 1, "blocked"))
+        budget = Budget(1, 1)
+        self.assertIs(actions_for(CLEAN, budget), Action.RECHECK_PUBLICATION)
+        self.assertIs(actions_for(INPUTS["repair"], budget), Action.REPAIR)
+        reserved = budget.reserve("after-drift")
+        self.assertEqual(
+            (min(reserved.run_remaining, reserved.pr_remaining), len(reserved.reservations)),
+            (0, 1),
+        )
+        self.assertEqual(simulate(Budget(1, 2), ("repair", "clean", "drift", "clean")), (0, 1, "ready"))
+        self.assertEqual(
+            simulate(Budget(1, 1), ("clean", "drift", "drift", "repair")), (0, 1, "reviewing")
+        )
+        self.assertEqual(simulate(Budget(1, 1), ("clean", "resume", "repair")), (1, 0, "ready"))
+        self.assertEqual(simulate(Budget(0, 1), ("clean", "drift", "repair")), (0, 0, "blocked"))
+        self.assertEqual(simulate(Budget(1, 0), ("clean", "drift", "repair")), (0, 0, "blocked"))
+        self.assertEqual(simulate(Budget(1, 1), ("repair", "clean", "drift", "repair")), (0, 1, "blocked"))
 
     def test_resume_only_reopens_a_review_awaiting_verification(self):
         self.assertEqual(simulate(Budget(1, 1), ("unverified", "drift", "repair")), (1, 0, "awaitingVerification"))

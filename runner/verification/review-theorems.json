@@ -13,6 +13,8 @@
     "non_repair_preserves": "∀ (b : Budget) (e : Event), ¬ (b.phase = .reviewing ∧ e = .repair ∧ b.remaining > 0) → (step b e).remaining = b.remaining ∧ (step b e).used = b.used",
     "last_check": "∀ used : Nat, (step ⟨0, used, .reviewing⟩ .clean).phase = .ready",
     "spends_iff": "∀ (b : Budget) (e : Event), (step b e).used = b.used + 1 ↔ b.phase = .reviewing ∧ e = .repair ∧ b.remaining > 0",
-    "last_failure": "∀ used : Nat, (step ⟨0, used, .reviewing⟩ .repair).phase = .blocked"
+    "last_failure": "∀ used : Nat, (step ⟨0, used, .reviewing⟩ .repair).phase = .blocked",
+    "ready_drift_reviews": "∀ (b : Budget), b.phase = .ready → (step b .drift).phase = .reviewing ∧ (step b .drift).remaining = b.remaining ∧ (step b .drift).used = b.used",
+    "clean_drift_repair_spends": "replay (initialBudget 1 1) [.clean, .drift, .repair] = ⟨0, 1, .reviewing⟩"
   }
 }

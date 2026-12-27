@@ -31,6 +31,24 @@ class ReviewVerification(unittest.TestCase):
         self.assertRegex(proof, r"\btheorem\s+non_repair_preserves\b")
         self.assertIn("non_repair_preserves", check_review.EXPECTED["RepairBudget"])
 
+    def test_ready_drift_returns_to_reviewing_preserving_both_figures(self):
+        manifest = json.loads((VERIFICATION / "review-theorems.json").read_text())
+        self.assertEqual(
+            manifest["RepairBudget"].get("ready_drift_reviews"),
+            "∀ (b : Budget), b.phase = .ready → (step b .drift).phase = .reviewing ∧ "
+            "(step b .drift).remaining = b.remaining ∧ (step b .drift).used = b.used",
+        )
+        self.assertEqual(
+            manifest["RepairBudget"].get("clean_drift_repair_spends"),
+            "replay (initialBudget 1 1) [.clean, .drift, .repair] = ⟨0, 1, .reviewing⟩",
+        )
+        proof = (VERIFICATION / "Proofs" / "RepairBudget.lean").read_text()
+        self.assertRegex(proof, r"\btheorem\s+ready_drift_reviews\b")
+        self.assertRegex(proof, r"\btheorem\s+clean_drift_repair_spends\b")
+        for name in ("ready_drift_reviews", "clean_drift_repair_spends"):
+            self.assertIn(name, check_review.EXPECTED["RepairBudget"])
+        self.assertEqual(len(check_review.EXPECTED["RepairBudget"]), 11)
+
     def test_toolchain_pin_comes_from_trusted_baseline_before_compiling(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -457,7 +475,7 @@ class ReviewVerificationWithLean(unittest.TestCase):
         ), redirect_stdout(output):
             check_review.check(self.candidate, self.tmp)
         self.assertEqual(output.getvalue().splitlines(), [
-            "12 theorem contracts and axiom lists checked",
+            "14 theorem contracts and axiom lists checked",
             "eligibility.csv reproduced",
             "repair_traces.jsonl reproduced",
         ])
