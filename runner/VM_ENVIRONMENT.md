@@ -143,6 +143,16 @@ Docker 이미지
   도구명·기대값 외의 출력·경로·비밀을 표시하지 않습니다. 시간제한, 잘못된
   JSON/빈 응답, `check-authoring` 미지원은 서로 다른 상세 코드로 분리합니다.
 
+- **테스트 임시 저장소의 기준**: 운영용 `OMB_DIFF_BASE`는 상위 저장소의
+  기준 커밋을 가리키므로 `test_reader_invariants`의 임시 Git 저장소에는
+  그대로 넘기지 않는다. 그 테스트에서 `check-task-evidence.py`를 실행할 때만
+  서브프로세스 환경에서 이 변수를 제거해 저장소 자신의 `origin/main`과
+  대조하게 하며, 부모 환경·다른 검사·운영 정책은 바꾸지 않는다. 명시적
+  `--base`는 환경보다 우선한다. 재현:
+  `OMB_DIFF_BASE=<임시 저장소에 없는 커밋> PYTHONPATH=src:test python3 -B -m unittest -v test_reader_invariants.ReaderInvariants.test_external_diff_base_does_not_leak_into_temp_repo`
+  (정상 근거는 통과하고 잘못된 근거는 여전히 실패해야 하며, 수정 전에는
+  정상 케이스가 기준 커밋 오류로 실패한다).
+
 ## 한계와 #40 이후 연결 지점
 
 이 진단은 설치된 도구가 고정값과 일치하는지, 프로브가 실제로 동작하는지만
