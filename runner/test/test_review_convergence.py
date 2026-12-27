@@ -246,6 +246,28 @@ class ReviewConvergence(unittest.TestCase):
         self.assertIn("decide(", source)
         self.assertIn("progress(", source)
 
+    def test_old_shadow_paths_absent_and_new_module_importable(self):
+        # Regression guard for the #14/#27 path collision: the convergence
+        # module must live only under its new names, with no file, symlink
+        # or importable alias left at the old review_shadow paths.
+        import importlib.util
+
+        runner_root = Path(__file__).resolve().parents[1]
+        for old in (
+            runner_root / "src/omb_runner/review_shadow.py",
+            runner_root / "test/test_review_shadow.py",
+            runner_root / "REVIEW_SHADOW.md",
+        ):
+            self.assertFalse(old.exists() or old.is_symlink(), old)
+        for new in (
+            runner_root / "src/omb_runner/review_convergence.py",
+            runner_root / "test/test_review_convergence.py",
+            runner_root / "REVIEW_CONVERGENCE.md",
+        ):
+            self.assertTrue(new.is_file() and not new.is_symlink(), new)
+        self.assertIsNone(importlib.util.find_spec("omb_runner.review_shadow"))
+        self.assertIsNotNone(importlib.util.find_spec("omb_runner.review_convergence"))
+
 
 if __name__ == "__main__":
     unittest.main()
