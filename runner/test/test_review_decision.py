@@ -154,11 +154,42 @@ class ReviewDecision(unittest.TestCase):
             ((*recur_closed, row("7", "z")), Progress.ACTIVE),
             ((*recur, row("6", "y", "x")), Progress.RECURRENT),
             ((*recur, row("6", "x", base="new")), Progress.RECURRENT),
+            ((*recur, replace(recur[-1], base="new")), Progress.RECURRENT),
         ]:
             with self.subTest(history=history):
                 self.assertEqual(progress(history), expected)
         self.assertEqual(proposal(GOOD, history=progress((a, b, c, row("d", "", "1234")))), Action.RECHECK_PUBLICATION)
         self.assertEqual(proposal(GOOD, history=progress(recur_closed)), Action.RECHECK_PUBLICATION)
+
+    def test_base_refresh_with_same_head_and_repair_resets_only_the_stall(self):
+        a, b, c = row("a", "x"), row("b", "x"), row("c", "x")
+        stalled = (a, b, c)
+        budget = Budget(3, 3).reserve(b.repair_id).reserve(c.repair_id)
+        self.assertEqual(progress(stalled), Progress.STALLED)
+        self.assertEqual(proposal(FIX, budget, history=progress(stalled)), Action.REPLAN)
+        refreshed = replace(c, base="new")
+        history = (*stalled, refreshed, refreshed)
+        result = progress(history)
+        self.assertEqual(result, Progress.ACTIVE)
+        self.assertEqual(proposal(FIX, budget, history=result), Action.REPAIR)
+        self.assertEqual(proposal(FIX, budget.reserve("d"), history=result), Action.STOP)
+
+        d, e = row("d", "x", base="new"), row("e", "x", base="new")
+        self.assertEqual(progress((*history, d)), Progress.ACTIVE)
+        self.assertEqual(progress((*history, d, e)), Progress.STALLED)
+
+    def test_base_refresh_still_rejects_conflicting_or_incomplete_history(self):
+        a, b, c = row("a", "x"), row("b", "x"), row("c", "x")
+        refreshed = replace(c, base="new")
+        for invalid in (
+            replace(refreshed, head="d"),
+            replace(refreshed, repair_id=b.repair_id),
+            replace(refreshed, repair_id=" "),
+            replace(refreshed, complete=False),
+            replace(refreshed, open_ids=frozenset()),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(progress((a, b, c, invalid)), Progress.UNKNOWN)
 
     def test_initial_and_unseen_verified_closures_count_for_recurrence(self):
         initial_recur = (row("1", "", "x"), row("2", "x"), row("3", "", "x"), row("4", "x"))

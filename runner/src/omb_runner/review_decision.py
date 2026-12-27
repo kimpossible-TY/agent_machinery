@@ -57,7 +57,7 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
     if not rounds:
         return Progress.UNKNOWN
     seen = set()
-    repairs = set()
+    repair_heads = {}
     closed = set()
     reopened = set()
     previous = None
@@ -78,16 +78,23 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
                 return Progress.UNKNOWN
             continue
         seen.add(key)
-        if row.repair_id is not None:
-            if not _identity(row.repair_id) or row.repair_id in repairs:
+        repair_id = row.repair_id
+        if repair_id is not None:
+            if not _identity(repair_id):
                 return Progress.UNKNOWN
-            repairs.add(row.repair_id)
+            if repair_id in repair_heads:
+                # Refreshing the base can re-observe the repair on the unchanged head.
+                if previous is None or row.base == previous.base or row.head != previous.head:
+                    return Progress.UNKNOWN
+                if repair_heads[repair_id] != row.head:
+                    return Progress.UNKNOWN
+            repair_heads[repair_id] = row.head
         if previous is not None:
             if previous.open_ids - row.open_ids - row.verified_closed:
                 return Progress.UNKNOWN
             if row.base != previous.base:
                 flat = 0
-            elif row.repair_id is not None and row.head != previous.head:
+            elif repair_id is not None and row.head != previous.head:
                 if previous.open_ids and len(row.open_ids) >= len(previous.open_ids):
                     flat += 1
                 else:
