@@ -572,7 +572,8 @@ def _shebang_python(exe):
     return cand if "python" in Path(cand).name else None
 
 
-def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=None):
+def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=None,
+                      require_math_excerpts=False):
     name = "math-agent-linter"
     exp = tc["tools"][name]["version"]
     want_sha = expected_lock_sha256 or tc["tools"][name]["uv_lock_sha256"]
@@ -618,8 +619,49 @@ def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=No
     if digest != want_sha:
         return _check(name, "version_mismatch", "uv_lock_mismatch", exp, got,
                       checked=["exists", "commands", "package_version"])
-    return _check(name, "ok", "ok", exp, got,
-                  checked=["exists", "commands", "package_version", "uv_lock"])
+    checked = ["exists", "commands", "package_version", "uv_lock"]
+    if not require_math_excerpts:
+        return _check(name, "ok", "ok", exp, got, checked=checked)
+    # Opt-in #19 personalised-rendering capability (math profile only, when
+    # explicitly requested): version/lock equality alone is not evidence --
+    # an older installed 0.1.0 binary may lack these commands entirely.
+    # Probe the *actual* CLI with small harmless local invocations only:
+    #   * excerpt-heading on a temp fixture that carries a `==` heading
+    #     (real extraction path; contract: rc 0 on success, 2 on error);
+    #   * render-excerpt with a nonexistent target but all required
+    #     arguments present, which must stop at the CLI's own
+    #     "target file not found" check (rc 2) *before* any Typst compile
+    #     or PDF output -- proving the subcommand/argument contract is
+    #     dispatched, without rendering anything.
+    # A name merely printed in --help (or an argparse "invalid choice"
+    # rejection) therefore never passes. Failures here are environment
+    # errors (failed), not code defects or version mismatches.
+    with tempfile.TemporaryDirectory(prefix="omb-vm-env-") as td:
+        root = Path(td)
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        fixture = root / "probe.typ"
+        fixture.write_text("== 점검 제목\n\n본문 문장입니다.\n", encoding="utf-8")
+        rc, _out, _err = _run(runner, [exe, "excerpt-heading", str(fixture)])
+        if rc == "timeout":
+            return _check(name, "failed", "timeout", exp, got,
+                          checked=checked, unverified=["math_excerpts"])
+        if rc != 0:
+            return _check(name, "failed", "math_excerpts_unsupported", exp, got,
+                          checked=checked, unverified=["math_excerpts"])
+        missing = root / "missing.typ"
+        rc, out, err = _run(runner, [exe, "render-excerpt", str(missing),
+                                     "--repo-root", str(root),
+                                     "--output-pdf", str(root / "excerpt.pdf")])
+        if rc == "timeout":
+            return _check(name, "failed", "timeout", exp, got,
+                          checked=checked, unverified=["math_excerpts"])
+        if rc != 2 or "target file not found" not in (out + err).lower():
+            return _check(name, "failed", "math_excerpts_unsupported", exp, got,
+                          checked=checked, unverified=["math_excerpts"])
+    return _check(name, "ok", "ok", exp, got, checked=[*checked, "math_excerpts"])
 
 
 def check_docker(runner, which, tc, uid=None, gid=None):
@@ -738,7 +780,7 @@ def check_child_env(environ):
 
 def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
                     lock_path=None, expected_lock_sha256=None, uid=None, gid=None,
-                    ruby_prefix=None):
+                    ruby_prefix=None, require_math_excerpts=False):
     environ = dict(os.environ if environ is None else environ)
     runner = runner or _Runner(environ)
     if which is None:
@@ -771,7 +813,8 @@ def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
             checks.append(check_typst_lint(runner, which, tc))
         elif name == "math-agent-linter":
             checks.append(check_math_linter(runner, which, tc, lock_path,
-                                            expected_lock_sha256))
+                                            expected_lock_sha256,
+                                            require_math_excerpts=require_math_excerpts))
         elif name == "docker":
             checks.append(check_docker(runner, which, tc, uid, gid))
         elif name == "child-env":
@@ -798,6 +841,7 @@ def main(argv=None, runner=None, which=None, environ=None):
     want_all = False
     lock_path = None
     ruby_prefix = None
+    require_math_excerpts = False
     i = 0
     def defect(detail, profs=()):
         _emit({"ok": False, "status": "code_defect", "exit_code": EXIT["code_defect"],
@@ -823,6 +867,9 @@ def main(argv=None, runner=None, which=None, environ=None):
         elif a == "--all":
             want_all = True
             i += 1
+        elif a == "--require-math-excerpts":
+            require_math_excerpts = True
+            i += 1
         else:
             return defect("code_defect", profiles)
     if profiles and any(p not in PROFILES for p in profiles):
@@ -842,7 +889,8 @@ def main(argv=None, runner=None, which=None, environ=None):
     try:
         checks = run_diagnostics(selected, tc, runner=runner, which=which,
                                  environ=environ, lock_path=lock_path,
-                                 ruby_prefix=ruby_prefix)
+                                 ruby_prefix=ruby_prefix,
+                                 require_math_excerpts=require_math_excerpts)
     except Exception:
         return defect("code_defect", selected)
     status = _overall(checks)

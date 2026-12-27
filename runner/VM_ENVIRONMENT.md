@@ -16,6 +16,15 @@ python3 -I scripts/check-vm-environment.py --profile math || exit 1
 # 위 명령이 0이 아니면 모델로 넘어가지 마세요.
 ```
 
+#19 개인화 렌더링처럼 발췌(excerpt) 명령이 명시적으로 필요한 작업만 할 때,
+기본 프로필 의미는 바꾸지 않고 `--require-math-excerpts`를 추가로 명시합니다
+(math 프로필이 포함될 때만 적용되며, `core`/`lean`/`docker` 같은 무관한
+프로필에는 강제하지 않습니다).
+
+```sh
+python3 -I scripts/check-vm-environment.py --profile math --require-math-excerpts || exit 1
+```
+
 표준 라이브러리만 사용하며, 설치·네트워크·모델 호출을 하지 않습니다.
 stdout에는 비민감 JSON 한 줄만 출력되고, `PATH`나 환경변수 값은 표시하지
 않습니다. 종료 코드: `0` 정상, `1` 환경 누락, `2` 버전 차이, `3` 점검
@@ -95,6 +104,18 @@ Docker 이미지
 - **Math Agent Linter**: 네트워크·모델을 호출하지 않고 실행 파일의 실제
   명령 지원, 설치 환경의 패키지 버전, `uv.lock` 해시를 진단합니다.
   잠금 파일이 있는 것만으로 설치가 일치한다고 단정하지 않습니다.
+  `--require-math-excerpts`를 명시한 경우에만(기본 기준 불변) 위 검사에 더해
+  실제 CLI를 작고 무해한 로컬 명령으로 실행합니다. 임시 디렉터리의
+  `== 점검 제목` fixture로 `excerpt-heading <file>`(성공 시 rc 0)을 실제로
+  실행하고, `render-excerpt <없는 파일> --repo-root <임시> --output-pdf <임시>`
+  는 Typst 컴파일 전에 CLI가 스스로 반환하는 `target file not found`(rc 2)
+  지점까지만 디스패치되는지 확인합니다(전체 렌더링·PDF 생성은 하지 않음).
+  도움말에 이름만 인쇄되거나 argparse가 거부하는 설치본, 같은 버전·같은
+  락 해시라도 명령이 없는 옛 설치본은 `failed`/`math_excerpts_unsupported`
+  (환경 오류, 종료 코드 3)로 차단하며 `checked`에 `math_excerpts`를 넣지
+  않고 통과나 코드 결함으로 보고하지 않습니다. 타임아웃도 `failed`로
+  구분합니다. 이 검사가 없는 프로필·기본 실행에서는 `math_excerpts`를
+  요구하지 않으며, 전체 렌더링 동작 자체는 여전히 미검증(`unverified`)입니다.
 - **Docker**: `--profile docker`일 때만 `--pull=never --network none
   --read-only --cap-drop ALL --security-opt no-new-privileges`로,
   비공개 `0700` 임시 디렉터리의 마커를 read-only로 바인드해 host

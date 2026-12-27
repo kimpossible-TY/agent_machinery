@@ -557,6 +557,143 @@ class MathLinterTest(unittest.TestCase):
         c = self._check(h)
         self.assertEqual((c["status"], c["detail"]), ("version_mismatch", "package_version_mismatch"))
 
+    def _lock_kw(self, td):
+        lock = Path(td) / "uv.lock"
+        lock.write_bytes(b"excerpt-lock")
+        return {"lock_path": lock,
+                "expected_lock_sha256": hashlib.sha256(b"excerpt-lock").hexdigest()}
+
+    def _excerpt_handler(self, mode, seen=None):
+        def h(argv):
+            exe = Path(argv[0]).name
+            if exe != "math-agent-linter":
+                return ok_handler()(argv)
+            if "excerpt-heading" in argv:
+                if seen is not None:
+                    seen.append(list(argv))
+                if mode != "supported":
+                    return 2, "", "invalid choice: 'excerpt-heading'"
+                content = Path(argv[2]).read_text(encoding="utf-8")
+                return (0, "", "") if content.startswith("== ") else (2, "", "no heading")
+            if "render-excerpt" in argv:
+                if seen is not None:
+                    seen.append(list(argv))
+                if mode != "supported":
+                    return 2, "", "invalid choice: 'render-excerpt'"
+                target = Path(argv[2])
+                if not target.exists():
+                    return 2, "", f"Error: target file not found: {target}"
+                return 2, "", "must not render in probe"
+            if "--help" in argv:
+                names = "section-check document-check excerpt-heading render-excerpt"
+                if mode == "old":
+                    names = "section-check document-check reader-check"
+                return 0, names + "\n", ""
+            if "--version" in argv:
+                return 0, "math-agent-linter 0.1.0\n", ""
+            return ok_handler()(argv)
+        return h
+
+    def test_require_math_excerpts_supported_actual_commands_pass(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            kw = {**self._lock_kw(td), "require_math_excerpts": True}
+            c = self._check(self._excerpt_handler("supported", seen), kw)
+            pdf = Path(seen[-1][seen[-1].index("--output-pdf") + 1])
+            self.assertFalse(pdf.exists())
+        self.assertEqual(c["status"], "ok", c)
+        self.assertIn("math_excerpts", c["checked"])
+        self.assertEqual(c["unverified"], [])
+        self.assertTrue(any("excerpt-heading" in a for a in seen))
+        self.assertTrue(any("render-excerpt" in a for a in seen))
+
+    def test_require_math_excerpts_old_same_version_binary_fails_as_env_error(self):
+        # Same 0.1.0 version and same lock digest pass, but the installed
+        # binary lacks the excerpt commands: env failure, not a pass and
+        # not a code defect / version mismatch.
+        with tempfile.TemporaryDirectory() as td:
+            kw = {**self._lock_kw(td), "require_math_excerpts": True}
+            c = self._check(self._excerpt_handler("old"), kw)
+        self.assertEqual((c["status"], c["detail"]),
+                         ("failed", "math_excerpts_unsupported"))
+        self.assertIn("package_version", c["checked"])
+        self.assertIn("uv_lock", c["checked"])
+        self.assertIn("math_excerpts", c["unverified"])
+
+    def test_require_math_excerpts_help_name_only_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            kw = {**self._lock_kw(td), "require_math_excerpts": True}
+            c = self._check(self._excerpt_handler("help_only"), kw)
+        self.assertEqual((c["status"], c["detail"]),
+                         ("failed", "math_excerpts_unsupported"))
+
+    def test_require_math_excerpts_render_dispatch_not_help_only(self):
+        # excerpt-heading works but render-excerpt is only a help name:
+        # actual dispatch (target-not-found rc 2) is required.
+        base = self._excerpt_handler("supported")
+
+        def h(argv):
+            if "render-excerpt" in argv:
+                return 2, "", "invalid choice: 'render-excerpt'"
+            return base(argv)
+        with tempfile.TemporaryDirectory() as td:
+            kw = {**self._lock_kw(td), "require_math_excerpts": True}
+            c = self._check(h, kw)
+        self.assertEqual(c["detail"], "math_excerpts_unsupported")
+
+    def test_require_math_excerpts_timeout_is_failed_not_pass(self):
+        def h(argv):
+            if "excerpt-heading" in argv:
+                raise subprocess.TimeoutExpired(argv, 10)
+            return self._excerpt_handler("supported")(argv)
+        with tempfile.TemporaryDirectory() as td:
+            kw = {**self._lock_kw(td), "require_math_excerpts": True}
+            c = self._check(h, kw)
+        self.assertEqual((c["status"], c["detail"]), ("failed", "timeout"))
+        self.assertIn("math_excerpts", c["unverified"])
+
+    def test_without_require_math_excerpts_old_binary_unchanged(self):
+        # Original criteria preserved: no excerpt requirement by default,
+        # and no excerpt probes are issued at all.
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._lock_kw(td)
+            c = self._check(self._excerpt_handler("old", seen), kw)
+        self.assertEqual(c["status"], "ok", c)
+        self.assertNotIn("math_excerpts", c["checked"])
+        self.assertFalse(any("excerpt-heading" in a or "render-excerpt" in a
+                             for call in seen for a in call))
+
+    def test_require_math_excerpts_not_forced_on_unrelated_profile(self):
+        seen = []
+        checks, runner = run_profiles(
+            ["lean"], handler=self._excerpt_handler("old", seen),
+            require_math_excerpts=True)
+        self.assertEqual([c["name"] for c in checks], ["lean"])
+        self.assertEqual(checks[0]["status"], "ok")
+        self.assertFalse(any("math-agent-linter" in a[0] for a in runner.calls))
+
+    def test_cli_require_math_excerpts_flag(self):
+        # Supported binary via the CLI flag (default repo uv.lock digest is
+        # the pinned one); old binary is an environment failure (exit 3).
+        for mode, want_rc, want_status in (("supported", 0, "ok"),
+                                           ("old", 3, "failed")):
+            with self.subTest(mode=mode):
+                runner = FakeRunner(self._excerpt_handler(mode))
+                import io
+                from contextlib import redirect_stdout
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = M.main(["--profile", "math", "--require-math-excerpts"],
+                                runner=runner, which=which_from(ALL), environ={})
+                doc = json.loads(buf.getvalue())
+                self.assertEqual(rc, want_rc)
+                self.assertEqual(doc["status"], want_status)
+                math = [c for c in doc["checks"]
+                        if c["name"] == "math-agent-linter"][0]
+                if mode == "old":
+                    self.assertEqual(math["detail"], "math_excerpts_unsupported")
+
     def test_lock_missing_and_mismatch_never_pass(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "nope.lock"
