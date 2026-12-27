@@ -1,15 +1,12 @@
 """Shared path/command remapping between the host worktree and an isolated VM checkout."""
 from __future__ import annotations
 
-import base64
 import copy
-import json
 import os
 from pathlib import Path
 import re
 import shlex
 
-ENV_PATH_MAP = "OMB_VM_PATH_MAP"
 _SHELL_DELIMITERS = frozenset(" \t\r\n;|&()<>")
 
 
@@ -223,29 +220,6 @@ def remap_command(value: str, path_map: dict[str, str]) -> str:
     )
 
 
-def encode_path_map_env(path_map: dict[str, str]) -> str:
-    payload = json.dumps(path_map, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return "b64:" + base64.urlsafe_b64encode(payload).decode("ascii")
-
-
-def path_map_from_env(environ: dict[str, str] | None = None) -> dict[str, str]:
-    raw = (environ if environ is not None else os.environ).get(ENV_PATH_MAP)
-    if not raw:
-        return {}
-    try:
-        if raw.startswith("b64:"):
-            raw = base64.urlsafe_b64decode(raw[4:].encode("ascii")).decode("utf-8")
-        data = json.loads(raw)
-    except (ValueError, UnicodeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {
-        key: value for key, value in data.items()
-        if isinstance(key, str) and key and isinstance(value, str) and value
-    }
-
-
 def _remap_verifier_spec(spec: object, path_map: dict[str, str]) -> None:
     if not isinstance(spec, dict):
         return
@@ -281,42 +255,41 @@ def _remap_policy_actions(actions: object, path_map: dict[str, str]) -> None:
             _remap_policy_actions(rule, path_map)
 
 
-def remap_profile_paths(profile: object, path_map: dict[str, str] | None = None) -> object:
+def remap_profile_paths(profile: object, path_map: dict[str, str]) -> object:
     """Remap VM-relocatable paths/commands in a validated repo profile."""
     if not isinstance(profile, dict) or not profile:
         return profile
-    mapping = path_map_from_env() if path_map is None else path_map
-    if not mapping:
+    if not path_map:
         return profile
     out = copy.deepcopy(profile)
     gui_test = out.get("gui_test")
     if isinstance(gui_test, dict):
         for key in ("artifact_path", "acceptance_plan_path"):
             if isinstance(gui_test.get(key), str):
-                gui_test[key] = remap_path(gui_test[key], mapping)
+                gui_test[key] = remap_path(gui_test[key], path_map)
         for key in ("build_cmd", "launch_cmd"):
             if isinstance(gui_test.get(key), str):
-                gui_test[key] = remap_command(gui_test[key], mapping)
+                gui_test[key] = remap_command(gui_test[key], path_map)
         if isinstance(gui_test.get("design_skills"), list):
             gui_test["design_skills"] = [
-                remap_path(item, mapping) if isinstance(item, str) else item
+                remap_path(item, path_map) if isinstance(item, str) else item
                 for item in gui_test["design_skills"]
             ]
         if isinstance(gui_test.get("isolated_env"), dict):
             gui_test["isolated_env"] = {
-                key: remap_path(value, mapping) if isinstance(value, str) else value
+                key: remap_path(value, path_map) if isinstance(value, str) else value
                 for key, value in gui_test["isolated_env"].items()
             }
     policy = out.get("verification_policy")
     if isinstance(policy, dict) and isinstance(policy.get("stages"), dict):
         for actions in policy["stages"].values():
-            _remap_policy_actions(actions, mapping)
+            _remap_policy_actions(actions, path_map)
     invariants = out.get("invariant_rules")
     if isinstance(invariants, list):
         for rule in invariants:
             if isinstance(rule, dict) and isinstance(rule.get("commands"), list):
                 rule["commands"] = [
-                    remap_command(cmd, mapping) if isinstance(cmd, str) else cmd
+                    remap_command(cmd, path_map) if isinstance(cmd, str) else cmd
                     for cmd in rule["commands"]
                 ]
     return out

@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import repo_profile, store
+from . import integrations, repo_profile, store, vm_context
 
 KIND = "protected_spec_transition_v1"
 
@@ -25,34 +25,48 @@ def _item(conn, run):
     return rows[0][0] if len(rows) == 1 else None
 
 
-def _policy(config, repo, base):
-    """Only the recorded base blob or the operator's external profile can define scope."""
+def base_profile(repo, base):
+    """Read only the regular profile blob recorded in the exact base commit."""
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base or ""):
         raise ValueError("invalid_spec_base")
     name = ".omb-runner.json"
     entry = _git(repo, "ls-tree", base, "--", name)
-    if entry:
-        if not entry.startswith(("100644 blob ", "100755 blob ")):
-            raise ValueError("invalid_spec_profile")
-        source = Path(f"{base}:{name}")
-        raw = _git(repo, "cat-file", "blob", str(source))
-    else:
-        root = repo_profile.resolve_canonical_repo_root(repo)
-        source = config.state_dir / "repo-profiles" / f"{root.name}.json"
-        if source.parent.is_symlink() or source.is_symlink():
-            raise ValueError("invalid_spec_profile")
-        if not source.exists():
-            return {}
-        raw = repo_profile._read_regular_file_nofollow(source)
+    if not entry:
+        return None
+    if not entry.startswith(("100644 blob ", "100755 blob ")):
+        raise ValueError("invalid_spec_profile")
+    source = Path(f"{base}:{name}")
+    raw = _git(repo, "cat-file", "blob", str(source))
     return repo_profile._validate_profile_dict(json.loads(raw), source)
+
+
+def _policy(config, repo, run):
+    ctx = run["context"]
+    base = ctx.get("review_base_sha") or run["base_sha"]
+    vm = vm_context.for_run(repo, ctx)
+    if vm is not None and vm["protected_base"] != base:
+        raise ValueError("changed_vm_protected_base")
+    profile = base_profile(repo, base)
+    if profile is None:
+        if vm is not None:
+            return vm["operator_profile"]
+        root = repo_profile.resolve_canonical_repo_root(repo)
+        return repo_profile.load_operator_profile(config, root) or {}
+    return profile
+
+
+def modified_paths(repo, base):
+    """Collect protected-path changes, failing if Git cannot read the comparison."""
+    return [path for path in _git(repo, "diff", *integrations.CANONICAL_GIT_DIFF_FLAGS,
+                                 "--name-only", "--diff-filter=MDT", "-z", base, "--").split("\0")
+            if path]
 
 
 def guard_profile(config, repo, run, profile):
     """Keep base protections even if a candidate shadows or edits its profile."""
     if not (repo / ".git").exists() and not profile:
         return profile
-    base = run["context"].get("review_base_sha") or run["base_sha"]
-    trusted = _policy(config, repo, base)
+    trusted = _policy(config, repo, run)
     if not trusted.get("protected_spec_paths"):
         return profile
     patterns = set((profile or {}).get("protected_spec_paths") or [])
@@ -80,12 +94,12 @@ def _entries(repo, base, sha, patterns):
 
 def _scope(config, repo, run, sha, paths):
     base = run["context"].get("review_base_sha") or run["base_sha"]
-    policy = _policy(config, repo, base)
+    policy = _policy(config, repo, run)
     ref = (policy.get("branch_base_ref") or "").strip()
     patterns = sorted(policy.get("protected_spec_paths") or [])
     if not ref or not patterns or ref.startswith("-") or ref == "HEAD":
         raise ValueError("missing_spec_scope")
-    resolved_ref = repo_profile.resolve_base_ref_for_git(ref)
+    resolved_ref = vm_context.base_ref(vm_context.for_run(repo, run["context"]), ref)
     if _git(repo, "merge-base", "--all", resolved_ref, sha).splitlines() != [base]:
         raise ValueError("untrusted_spec_base")
     entries = _entries(repo, base, sha, patterns)

@@ -25,7 +25,7 @@ import time
 import zlib
 from typing import Any
 
-from . import design_skills, integrations, path_remap, repo_profile, store
+from . import design_skills, integrations, path_remap, repo_profile, spec_successors, store, vm_context
 from .archive import extract_gzip_tar, receive_archive
 from .atomic_write import write_json_atomic
 
@@ -829,26 +829,22 @@ def _repo_profile_data(repo: Path | None, *, config=None) -> dict | None:
     )
 
 
-def _effective_repo_profile(entries, repo: Path | None) -> tuple[dict | None, str | None]:
-    """Load the policy profile state_machine will actually enforce for argv."""
-    if repo is None:
-        return None, None
-    subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
-    repo_resolved = Path(repo).expanduser().resolve()
-    if subcmd == "review" and candidate_sha is not None and effective_stage == "merge":
+def _load_vm_profile(entries, repo: Path) -> tuple[dict | None, str | None]:
+    """Load the effective profile and, for a merge review, its trusted source commit."""
+    subcmd, stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    if subcmd == "review" and candidate_sha is not None and stage == "merge":
         if not explicit_base or not _SHA_RE.fullmatch(explicit_base):
-            return None, "merge review requires a full SHA --base"
+            raise ValueError("merge review requires a full SHA --base")
         try:
             from . import merge_gui
-            cfg = _repo_profile_config()
-            policy_commit = merge_gui.policy_commit(cfg, repo_resolved, explicit_base)
-            return repo_profile.load_merge_policy_profile(repo_resolved, policy_commit), None
-        except Exception as exc:
-            return None, f"invalid merge base policy: {exc}"
+            policy_commit = merge_gui.policy_commit(_repo_profile_config(), repo, explicit_base)
+            return repo_profile.load_merge_policy_profile(repo, policy_commit), policy_commit
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"invalid merge base policy: {exc}") from exc
     try:
-        return _repo_profile_data(repo_resolved), None
-    except Exception as exc:
-        return None, f"invalid repo profile: {exc}"
+        return _repo_profile_data(repo), None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid repo profile: {exc}") from exc
 
 
 def _effective_changed_paths(
@@ -859,6 +855,7 @@ def _effective_changed_paths(
     candidate_sha: str | None,
     explicit_base: str | None,
     profile: dict | None,
+    *, pinned_base: str | None = None,
 ) -> list[str] | None:
     """Best-effort changed paths matching state_machine; None means unknown (check all stage rules)."""
     if repo is None:
@@ -874,7 +871,7 @@ def _effective_changed_paths(
             base_ref = explicit_base or ((profile or {}).get("branch_base_ref") or None)
             if not base_ref or not repo_resolved.is_dir():
                 return None
-            base_sha = repo_profile.resolve_merge_base(repo_resolved, base_ref, "HEAD")
+            base_sha = pinned_base or repo_profile.resolve_merge_base(repo_resolved, base_ref, "HEAD")
             if not base_sha:
                 return None
             from .verifiers.common import collect_changed_paths
@@ -959,15 +956,10 @@ def _policy_blocker(
 def _repo_profile_blocker(
     repo: Path | None,
     *,
-    profile: dict | None = None,
+    profile: dict | None,
     stage: str | None = None,
     changed_paths: list[str] | None = None,
 ) -> str | None:
-    if profile is None:
-        try:
-            profile = _repo_profile_data(repo)
-        except ValueError as exc:
-            return f"invalid repo profile: {exc}"
     if not profile:
         return None
     reason = _policy_blocker(profile.get("verification_policy"), stage=stage,
@@ -1003,7 +995,7 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(repo), "rev-parse",
+            ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(repo), "rev-parse",
              "--verify", f"{ref}^{{commit}}"],
             capture_output=True, text=True, timeout=10, check=False,
             env=repo_profile.clean_git_env(),
@@ -1014,71 +1006,77 @@ def _resolve_ref_sha(repo: Path, ref: str) -> str | None:
     return sha if proc.returncode == 0 and _SHA_RE.fullmatch(sha) else None
 
 
-def _effective_profile_base_ref(entries, repo: Path | None) -> tuple[str | None, str | None]:
-    """Return (flag_to_inject, ref_name) when profile branch_base_ref is actually used."""
-    subcmd, effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
-    if explicit_base:
-        return None, None
-    if subcmd == "review":
-        target_flag = "--base"
-    elif subcmd == "start" and effective_stage == "pr":
-        target_flag = "--review-base"
-    else:
-        return None, None
-    profile, _err = _effective_repo_profile(entries, repo)
-    bref = (profile or {}).get("branch_base_ref") if isinstance(profile, dict) else None
-    if isinstance(bref, str) and bref.strip():
-        return target_flag, bref.strip()
-    return None, None
+def _prepare_run_inputs(entries, repo: Path, profile, merge_policy_commit,
+                        verify_specs) -> tuple[dict, dict[str, str], str | None]:
+    """Pin the run base, protected policy sources, and every ref needed by the VM."""
+    subcmd, stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
+    head = _resolve_ref_sha(repo, "HEAD")
+    if head is None:
+        raise ValueError("cannot resolve HEAD locally for VM sync")
+    refs: dict[str, str] = {}
+
+    def pin(ref: str) -> str:
+        ref = ref.strip()
+        if ref not in refs:
+            sha = _resolve_ref_sha(repo, ref)
+            if sha is None:
+                raise ValueError(f"cannot resolve base ref locally for VM sync: {ref}")
+            refs[ref] = sha
+        return refs[ref]
+
+    used_ref = explicit_base
+    if not used_ref and (subcmd == "review" or (subcmd == "start" and stage == "pr")):
+        used_ref = (profile or {}).get("branch_base_ref")
+    base = head
+    if used_ref:
+        pinned = pin(used_ref)
+        base = pinned if merge_policy_commit else repo_profile.resolve_merge_base(repo, pinned, head)
+        if not base:
+            raise ValueError(f"cannot resolve comparison base locally for VM sync: {used_ref}")
+    if merge_policy_commit:
+        pin(merge_policy_commit)
+
+    canonical = repo_profile.resolve_canonical_repo_root(repo)
+    trusted = spec_successors.base_profile(repo, base)
+    operator = {}
+    if trusted is None:
+        config = _repo_profile_config()
+        if any(config.state_dir.resolve().is_relative_to(root) for root in (repo, canonical)):
+            raise ValueError("VM operator profile state must be outside the host checkout")
+        trusted = repo_profile.load_operator_profile(config, canonical) or {}
+        operator = {key: trusted[key] for key in ("branch_base_ref", "protected_spec_paths") if key in trusted}
+    protected_refs = {}
+    for policy in (profile, trusted):
+        ref = (policy or {}).get("branch_base_ref")
+        if ref and policy.get("protected_spec_paths"):
+            sha = pin(ref)
+            if not repo_profile.resolve_merge_base(repo, sha, head, strict=True):
+                raise ValueError(f"cannot verify protected comparison base locally for VM sync: {ref}")
+            protected_refs[ref.strip()] = sha
+
+    for spec in verify_specs:
+        if spec.get("review_base"):
+            pin(spec["review_base"])
+
+    aliases = list(dict.fromkeys([*_repo_path_aliases(repo), *_repo_path_aliases(canonical)]))
+    data = dict(head=head, profile=profile, protected_base=base, operator_profile=operator,
+                base_refs=protected_refs, repo_aliases=aliases, merge_policy_commit=merge_policy_commit,
+                merge_profile_digest=vm_context.digest(profile) if merge_policy_commit else None)
+    return data, refs, refs[used_ref.strip()] if used_ref and not explicit_base else None
 
 
-def _collect_base_refs(entries, repo: Path | None) -> list[str]:
-    """Every base ref the VM run will actually resolve: effective CLI/profile base and verify-spec."""
-    refs: list[str] = []
-
-    def add(ref: object) -> None:
-        if isinstance(ref, str) and ref.strip() and ref.strip() not in refs:
-            refs.append(ref.strip())
-
-    subcmd, effective_stage, _candidate_sha, explicit_base = _subcmd_and_stage(entries)
-    profile: dict | None = None
-    if repo is not None:
-        profile, profile_err = _effective_repo_profile(entries, repo)
-        if profile_err:
-            raise ValueError(profile_err)
-    profile_ref = (profile or {}).get("branch_base_ref") if isinstance(profile, dict) else None
-    if explicit_base:
-        add(explicit_base)
-    elif subcmd == "review" or (subcmd == "start" and effective_stage == "pr"):
-        add(profile_ref)
-    # Protected-spec gating compares the profile branch_base_ref separately
-    # even when an explicit --base/--review-base was supplied.
-    if isinstance(profile, dict) and profile.get("protected_spec_paths"):
-        add(profile_ref)
-    spec_vals = [v for f, v, _t in entries if f == "--verify-spec" and v]
-    if spec_vals:
-        try:
-            for spec in _load_verify_spec_file(spec_vals[-1]):
-                add(spec.get("review_base"))
-        except (ValueError, OSError):
-            pass  # invalid spec is reported by the screening path
-    return refs
+def _workspace_path_map(cfg):
+    return {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
+            str(LOCAL_MACHINERY_ROOT.parent): cfg.remote_workspaces_root}
 
 
-def _base_ref_sha_map(entries, repo: Path | None) -> dict[str, str]:
-    """Map each collected base ref to its local commit SHA (pre-start)."""
-    if repo is None:
-        if _collect_base_refs(entries, None):
-            raise ValueError("base ref on the VM requires --repo to sync the base commit; use --local")
-        return {}
-    repo_resolved = Path(repo).expanduser().resolve()
-    result: dict[str, str] = {}
-    for ref in _collect_base_refs(entries, repo_resolved):
-        sha = _resolve_ref_sha(repo_resolved, ref)
-        if sha is None:
-            raise ValueError(f"cannot resolve base ref locally for VM sync: {ref}")
-        result[ref] = sha
-    return result
+def _bind_vm_inputs(cfg, data, remote_repo):
+    remote_repo = str(Path(remote_repo))
+    path_map = _workspace_path_map(cfg)
+    path_map.update(dict.fromkeys(data["repo_aliases"], remote_repo))
+    return dict(data, repo=remote_repo, path_map=path_map,
+                workspaces=cfg.remote_workspaces_root,
+                profile=path_remap.remap_profile_paths(data["profile"], path_map))
 
 
 def _effective_repo_value(entries, repo_raw: str | None) -> str | None:
@@ -1104,7 +1102,9 @@ def _effective_repo_value(entries, repo_raw: str | None) -> str | None:
     return None
 
 
-def _dispatch_blocker_reason(argv: list[str]) -> str | None:
+def _dispatch_blocker_reason(
+    argv: list[str], *, prepared=None, validated_verify_specs=None, cfg=None,
+) -> str | None:
     """Single VM-screening owner: returns why argv must not go to the VM.
 
     Shared by decide_dispatch (route local) and _validate_local_inputs
@@ -1142,9 +1142,13 @@ def _dispatch_blocker_reason(argv: list[str]) -> str | None:
         reason = _design_skills_blocker(vals["--gui-design-skill"], repo, label="--gui-design-skill")
         if reason:
             return reason
+    specs = []
     if vals.get("--verify-spec"):
         try:
-            specs = _load_verify_spec_file(vals["--verify-spec"][-1])
+            spec_path = vals["--verify-spec"][-1]
+            specs = _load_verify_spec_file(spec_path)
+            if validated_verify_specs is not None:
+                validated_verify_specs[spec_path] = specs
         except (ValueError, OSError) as exc:
             return f"invalid --verify-spec: {exc}"
         reason = _verify_spec_blocker(specs, repo=repo)
@@ -1152,11 +1156,29 @@ def _dispatch_blocker_reason(argv: list[str]) -> str | None:
             return reason
     if repo_raw:
         subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
-        profile, profile_err = _effective_repo_profile(entries, repo)
-        if profile_err:
-            return profile_err
+        try:
+            profile, policy_commit = _load_vm_profile(entries, repo)
+        except ValueError as exc:
+            return str(exc)
+        pinned_base = None
+        if (repo / ".git").exists():
+            try:
+                data, refs, injected = _prepare_run_inputs(entries, repo, profile, policy_commit, specs)
+                data["repo_aliases"] = list(dict.fromkeys([*data["repo_aliases"], *_repo_path_aliases(repo_raw)]))
+                if cfg is not None:
+                    placeholder = f"{cfg.remote_worktrees_root}/task-{'x' * 16}.{'x' * 8}"
+                    handoff = _bind_vm_inputs(cfg, data, placeholder)
+                    # Leave room below Linux's per-argument limit for quoting and argv.
+                    if len(shlex.quote(vm_context.encode(handoff))) > 65536:
+                        raise ValueError("VM run profile is too large to preserve in the SSH handoff")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return str(exc)
+            pinned_base = data["protected_base"]
+            if prepared is not None:
+                prepared.update(data=data, refs=refs, injected=injected, repo=repo)
         changed_paths = _effective_changed_paths(
             entries, repo, subcmd, effective_stage, candidate_sha, explicit_base, profile,
+            pinned_base=pinned_base,
         )
         reason = _repo_profile_blocker(
             repo, profile=profile, stage=effective_stage, changed_paths=changed_paths,
@@ -1262,7 +1284,7 @@ def decide_dispatch(
         return "local", cleaned
 
     if subcmd in ("start", "review"):
-        if _dispatch_blocker_reason(cleaned) is not None:
+        if _dispatch_blocker_reason(cleaned, cfg=cfg) is not None:
             return "local", cleaned
         entries = _tokenize_cli_args(cleaned)
         repo = _effective_repo_value(entries, _extract_opt_value(cleaned, "--repo"))
@@ -1482,7 +1504,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
         sha = _resolve_ref_sha(local_dir, str(ref))
         if sha is None:
             raise ValueError(f"cannot resolve base ref locally for VM sync: {ref}")
-        if sha not in preserve_shas and sha != head:
+        if sha not in preserve_shas:
             preserve_shas.append(sha)
 
     def git(*args, env=None):
@@ -1512,7 +1534,7 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
         f"else test \"$(git -C {mirror} remote get-url origin)\" = {shlex.quote(origin)}; "
         f"git -C {mirror} fetch origin; fi"
     ), timeout=180)
-    all_shas = [head, *preserve_shas]
+    all_shas = list(dict.fromkeys([head, *preserve_shas]))
     probe_script = (
         "import json, subprocess, sys\n"
         "mirror, shas = sys.argv[1], sys.argv[2:]\n"
@@ -1599,7 +1621,11 @@ def sync_repo_to_vm(cfg: RemoteVmConfig, ip: str, local_repo_path: str,
     target = _remote_checked(cfg, ip, f"mktemp -d {base}/task-{key}.XXXXXXXX")
     if not re.fullmatch(re.escape(f"{base}/task-{key}.") + r"[a-zA-Z0-9]{8}", target):
         raise ValueError("unexpected VM worktree path")
-    _remote_checked(cfg, ip, locked(f"git -C {mirror} worktree add --quiet --detach {target} {head}"))
+    # Even a commit already present in the mirror may become unreachable when
+    # origin moves. Retain each comparison commit for later timer/approval runs.
+    updates = "".join(f"update refs/omb-vm-base/{sha} {sha}\n" for sha in preserve_shas)
+    pin = f"printf '%s' {shlex.quote(updates)} | git -C {mirror} update-ref --stdin; " if updates else ""
+    _remote_checked(cfg, ip, locked(f"{pin}git -C {mirror} worktree add --quiet --detach {target} {head}"))
     if staged:
         _remote_checked(cfg, ip, f"git -C {target} apply --index --whitespace=nowarn -", staged)
     if working:
@@ -1710,6 +1736,8 @@ def _validate_local_inputs(
     inputs: list[tuple[str, str, list[str]]],
     *,
     validated_verify_specs: dict[str, list[dict]] | None = None,
+    prepared: dict | None = None,
+    cfg: RemoteVmConfig | None = None,
 ) -> str | None:
     """Validate every local precondition *before* starting (and billing) the VM.
 
@@ -1739,11 +1767,11 @@ def _validate_local_inputs(
     # requests, and external design/acceptance refs fail here -- before
     # ensure_vm_running bills the VM -- instead of on the Linux VM.
     flat: list[str] = [tok for _f, _v, toks in inputs for tok in toks]
-    reason = _dispatch_blocker_reason(flat)
+    reason = _dispatch_blocker_reason(flat, prepared=prepared,
+                                      validated_verify_specs=validated_verify_specs, cfg=cfg)
     if reason is not None:
         raise ValueError(f"{reason}; use --local")
-    # Validate plans structurally and verify-specs with the Runner normalizer;
-    # keep the validated verify-spec content for staging so it cannot drift.
+    # Verify-specs were validated and captured by screening. Validate staged plans too.
     for flag, val in staged:
         lp = Path(val).expanduser()
         if flag == "--plan":
@@ -1751,64 +1779,16 @@ def _validate_local_inputs(
                 json.loads(lp.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise ValueError(f"invalid JSON in staged input {flag}: {val}") from exc
-        elif flag == "--verify-spec":
-            specs = _load_verify_spec_file(val)
-            if validated_verify_specs is not None:
-                validated_verify_specs[val] = specs
     if local_repo:
         _validate_local_repo(local_repo)
-        # Every base the VM may resolve must resolve locally pre-start.
-        _base_ref_sha_map(inputs, Path(local_repo))
+    else:
+        subcmd, _, _, base = _subcmd_and_stage(inputs)
+        specs = (validated_verify_specs or {}).values()
+        if base or any(s.get("review_base") for batch in specs for s in batch):
+            raise ValueError("base ref on the VM requires --repo to sync the base commit; use --local")
+        if subcmd == "start" and any(flag == "--plan" for flag, _ in staged):
+            raise ValueError("start plan has no repository to sync; use --local")
     return local_repo
-
-
-_PROFILE_SYNC_SCRIPT = (
-    "import os, re, subprocess, sys\n"
-    "from pathlib import Path\n"
-    "mode, target, state = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}\n"
-    "out = subprocess.check_output(['git', '-C', target, 'rev-parse', "
-    "'--path-format=absolute', '--git-common-dir'], text=True, env=env).strip()\n"
-    "common = Path(out)\n"
-    "root = common.parent if common.name == '.git' else common\n"
-    "name = root.name\n"
-    "if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or name in ('.', '..'): sys.exit(2)\n"
-    "prof = Path(state) / 'repo-profiles'\n"
-    "if prof.is_symlink(): sys.exit(2)\n"
-    "prof.mkdir(parents=True, exist_ok=True, mode=0o700)\n"
-    "if prof.is_symlink(): sys.exit(2)\n"
-    "dst = prof / (name + '.json')\n"
-    "if dst.is_symlink(): sys.exit(2)\n"
-    "if mode == 'remove':\n"
-    "    dst.unlink(missing_ok=True)\n"
-    "    sys.exit(0)\n"
-    "if mode != 'write': sys.exit(2)\n"
-    "data = sys.stdin.buffer.read()\n"
-    "tmp = prof / ('.' + name + '.' + str(os.getpid()) + '.tmp')\n"
-    "fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
-    "try:\n"
-    "    with os.fdopen(fd, 'wb') as stream:\n"
-    "        stream.write(data)\n"
-    "        stream.flush()\n"
-    "        os.fsync(stream.fileno())\n"
-    "    if dst.is_symlink(): sys.exit(2)\n"
-    "    os.replace(tmp, dst)\n"
-    "finally:\n"
-    "    try: tmp.unlink()\n"
-    "    except FileNotFoundError: pass\n"
-)
-
-
-def _sync_profile_to_vm(cfg: RemoteVmConfig, ip: str, remote_repo: str, profile: dict,
-                        path_map: dict[str, str] | None = None) -> None:
-    """Install the host's effective profile where the VM Runner will load it."""
-    installed = path_remap.remap_profile_paths(profile, path_map) if path_map else profile
-    payload = json.dumps(installed, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    body = (
-        f"python3 -I -B -c {shlex.quote(_PROFILE_SYNC_SCRIPT)} "
-        f"write {shlex.quote(remote_repo)} {shlex.quote(cfg.remote_state_dir)}"
-    )
-    _remote_checked(cfg, ip, body, data=payload)
 
 
 def _entry_with_value(flag: str, value: str, original: list[str]) -> list[str]:
@@ -1822,39 +1802,31 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
         raise ValueError("use VM default selector state or run locally")
     inputs = _upload_arguments(args)
     validated_specs: dict[str, list[dict]] = {}
-    local_repo = _validate_local_inputs(inputs, validated_verify_specs=validated_specs)
-    # Base refs resolve to local SHAs pre-start; the SHAs are bundled by
-    # sync_repo_to_vm and rewritten into --base/--review-base (and staged
-    # verify-spec review_base fields) so the VM cannot drift to a stale
-    # mirror head or an advanced origin/<branch>.
-    base_sha_map = _base_ref_sha_map(inputs, Path(local_repo) if local_repo else None)
-    effective_profile: dict | None = None
-    if local_repo:
-        effective_profile, profile_err = _effective_repo_profile(inputs, Path(local_repo))
-        if profile_err:
-            raise ValueError(profile_err)
+    prepared: dict = {}
+    local_repo = _validate_local_inputs(
+        inputs, validated_verify_specs=validated_specs, prepared=prepared, cfg=cfg,
+    )
+    if local_repo and "data" not in prepared:
+        raise ValueError("cannot preserve VM repository inputs; use --local")
+    base_sha_map = prepared.get("refs", {})
     ip = ensure_vm_running(cfg)
     rewritten: list[str] = []
-    path_map = {str(Path.home() / "Developer"): cfg.remote_workspaces_root,
-                str(LOCAL_MACHINERY_ROOT.parent): cfg.remote_workspaces_root}
+    path_map = _workspace_path_map(cfg)
 
-    # First pass: sync --repo if present so path_map knows exact remote worktree path.
-    # (local_repo already derived from the upload parse above -- no re-parse.)
-    remote_repo: str | None = None
-    if local_repo and Path(local_repo).expanduser().is_dir():
-        remote_repo = sync_repo_to_vm(cfg, ip, local_repo,
-                                      preserve_refs=tuple(base_sha_map.values()))
-        for alias in _repo_path_aliases(local_repo):
-            path_map[alias] = remote_repo
-        if effective_profile is not None:
-            _sync_profile_to_vm(cfg, ip, remote_repo, effective_profile, path_map)
+    remote_repo = None
+    handoff = ""
+    if local_repo:
+        remote_repo = sync_repo_to_vm(cfg, ip, str(prepared["repo"]),
+                                      preserve_refs=tuple(dict.fromkeys(base_sha_map.values())))
+        data = _bind_vm_inputs(cfg, prepared["data"], remote_repo)
+        path_map = data["path_map"]
+        handoff = f"export {vm_context.ENV}={shlex.quote(vm_context.encode(data))}; "
 
     staging_local = Path(tempfile.mkdtemp(prefix="omb-vm-stage-"))
     remote_stage_dir: str | None = None
-    inject_base_flag, inject_base_ref = _effective_profile_base_ref(
-        inputs, Path(local_repo) if local_repo else None,
-    )
-    injected_base_sha = base_sha_map.get(inject_base_ref) if inject_base_ref else None
+    injected_base_sha = prepared.get("injected")
+    subcmd, _, _, _ = _subcmd_and_stage(inputs)
+    inject_base_flag = "--base" if subcmd == "review" else "--review-base"
 
     try:
         for idx, (matched_flag, val, original) in enumerate(inputs):
@@ -1912,40 +1884,27 @@ def run_remote_omb(cfg: RemoteVmConfig, args: list[str]) -> int:
                 continue
             rewritten.extend(original)
 
-        if inject_base_flag and injected_base_sha:
+        extra = []
+        if remote_repo and not any(flag == "--repo" for flag, _, _ in inputs):
+            extra.extend(["--repo", remote_repo])
+        if injected_base_sha:
+            extra.extend([inject_base_flag, injected_base_sha])
+        if extra:
             try:
                 sep_idx = rewritten.index("--")
             except ValueError:
                 sep_idx = len(rewritten)
-            rewritten[sep_idx:sep_idx] = [inject_base_flag, injected_base_sha]
+            rewritten[sep_idx:sep_idx] = extra
 
         rewritten_entries = _tokenize_cli_args(rewritten)
         rewritten_positionals = [v for f, v, _t in rewritten_entries if f is None and v]
         rewritten_flags = {f for f, _v, _t in rewritten_entries if f}
         use_tty = bool(rewritten_positionals and rewritten_positionals[0] == "watch"
                        or (rewritten_flags & {"--watch", "-w"})) and sys.stdin.isatty() and sys.stdout.isatty()
-        profile_ref_map: dict[str, str] = {}
-        if isinstance(effective_profile, dict):
-            bref = effective_profile.get("branch_base_ref")
-            if isinstance(bref, str) and bref.strip() in base_sha_map:
-                profile_ref_map[bref.strip()] = base_sha_map[bref.strip()]
-        stale_profile_cleanup = ""
-        if remote_repo and effective_profile is None:
-            key_match = re.search(r"/task-([0-9a-f]{16})\.", remote_repo)
-            if key_match and re.fullmatch(r"[0-9a-f]{16}", key_match.group(1)):
-                profiles_dir = f"{cfg.remote_state_dir}/repo-profiles"
-                stale_profile = f"{profiles_dir}/omb-{key_match.group(1)}.json"
-                stale_profile_cleanup = (
-                    f"if [ ! -L {shlex.quote(profiles_dir)} ]; then "
-                    f"rm -f -- {shlex.quote(stale_profile)}; fi; "
-                )
         remote_cmd = (
-            f"export PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin\"; "
+            f'export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin"; '
             f"export OMB_REMOTE_MACHINERY_ROOT={shlex.quote(cfg.remote_machinery_root)}; "
-            f"export {path_remap.ENV_PATH_MAP}={shlex.quote(path_remap.encode_path_map_env(path_map))}; "
-            + (f"export OMB_VM_BASE_REFS={shlex.quote(json.dumps(profile_ref_map, sort_keys=True))}; "
-               if profile_ref_map else "")
-            + stale_profile_cleanup
+            + handoff
             + f"{shlex.quote(cfg.remote_runner_bin)} "
             + " ".join(shlex.quote(a) for a in rewritten)
         )

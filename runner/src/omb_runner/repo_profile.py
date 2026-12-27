@@ -10,7 +10,7 @@ import sys
 import time
 
 from .config import RunnerConfig
-from . import path_remap
+from . import vm_context
 
 VALID_RULE_SCOPES = frozenset({"both", "gating", "push"})
 VALID_MATCH_SCOPES = frozenset({"gating", "push"})
@@ -36,30 +36,6 @@ def clean_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
         env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
-
-
-_VM_BASE_REFS_ENV = "OMB_VM_BASE_REFS"
-
-
-def _vm_base_ref_sha(ref: str) -> str | None:
-    """Return the host-resolved commit for a ref inside a VM run, if supplied."""
-    raw = os.environ.get(_VM_BASE_REFS_ENV)
-    if raw:
-        try:
-            mapping = json.loads(raw)
-        except ValueError:
-            mapping = None
-        if isinstance(mapping, dict):
-            mapped = mapping.get(str(ref).strip())
-            if isinstance(mapped, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", mapped.strip()):
-                return mapped.strip()
-    return None
-
-
-def resolve_base_ref_for_git(base_ref: str) -> str:
-    """Rewrite a VM-bound base ref name to its exact host-resolved commit."""
-    ref = base_ref.strip()
-    return _vm_base_ref_sha(ref) or ref
 
 
 def resolve_git_common_dir(repo_root: Path) -> Path | None:
@@ -102,16 +78,18 @@ def resolve_canonical_repo_root(repo_root: Path) -> Path:
     return root.resolve()
 
 
-def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -> str | None:
+def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD", *,
+                       strict: bool = False) -> str | None:
     """Resolve the merge-base commit between `base_ref` and `head_sha`, falling back to `base_ref^{commit}`."""
     if not isinstance(base_ref, str) or not base_ref.strip():
         return None
-    ref = resolve_base_ref_for_git(base_ref)
+    ref = base_ref.strip()
     root = Path(repo_root)
     env = clean_git_env()
     try:
         mb = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(root), "merge-base", ref, head_sha],
+            ["git", "--no-optional-locks", *(["--no-replace-objects"] if strict else []),
+             "-C", str(root), "merge-base", *(["--all"] if strict else []), ref, head_sha],
             capture_output=True,
             text=True,
             env=env,
@@ -119,8 +97,10 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
             check=False,
         )
         out = (mb.stdout or "").strip()
-        if mb.returncode == 0 and out:
+        if mb.returncode == 0 and out and "\n" not in out:
             return out
+        if strict:
+            return None
         rp = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
@@ -140,7 +120,7 @@ def resolve_merge_base(repo_root: Path, base_ref: str, head_sha: str = "HEAD") -
 def _read_regular_file_nofollow(path: Path) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -332,45 +312,45 @@ def _validate_profile_dict(data: object, source: Path) -> dict:
     return data
 
 
+def _read_profile(candidate: Path) -> dict | None:
+    if candidate.is_symlink():
+        raise ValueError(f"refusing symlink repo profile: {candidate}")
+    try:
+        raw = _read_regular_file_nofollow(candidate)
+    except FileNotFoundError:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
+    return _validate_profile_dict(loaded, candidate)
+
+
+def load_operator_profile(config: RunnerConfig, canonical_root: Path) -> dict | None:
+    profiles_dir = config.state_dir / "repo-profiles"
+    if profiles_dir.is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
+    return _read_profile(profiles_dir / f"{canonical_root.name}.json") if canonical_root.name else None
+
+
 def load_repo_profile(config: RunnerConfig, repo_root: Path) -> dict | None:
     """Load a repository profile from checkout, canonical root, or state_dir/repo-profiles."""
     repo_resolved = Path(repo_root).resolve()
     canonical_root = resolve_canonical_repo_root(repo_resolved)
-    repo_key = canonical_root.name
-
-    profiles_dir = config.state_dir / "repo-profiles"
-    if profiles_dir.is_symlink():
-        raise ValueError(f"refusing symlink repo-profiles directory: {profiles_dir}")
-
-    candidates: list[Path] = [repo_resolved / ".omb-runner.json"]
-    canonical_candidate = canonical_root / ".omb-runner.json"
-    if canonical_candidate != candidates[0]:
-        candidates.append(canonical_candidate)
-    if repo_key:
-        candidates.append(profiles_dir / f"{repo_key}.json")
-
-    for candidate in candidates:
-        if candidate.is_symlink():
-            raise ValueError(f"refusing symlink repo profile: {candidate}")
-        if not candidate.exists():
-            continue
-        if not candidate.is_file():
-            raise ValueError(f"repo profile is not a regular file: {candidate}")
-        raw = _read_regular_file_nofollow(candidate)
-        try:
-            loaded = json.loads(raw)
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON in repo profile {candidate}: {exc}") from exc
-        return path_remap.remap_profile_paths(_validate_profile_dict(loaded, candidate))
-
-    return None
+    if (config.state_dir / "repo-profiles").is_symlink():
+        raise ValueError(f"refusing symlink repo-profiles directory: {config.state_dir / 'repo-profiles'}")
+    for root in dict.fromkeys((repo_resolved, canonical_root)):
+        profile = _read_profile(root / ".omb-runner.json")
+        if profile is not None:
+            return profile
+    return load_operator_profile(config, canonical_root)
 
 
 def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
     """Load the profile blob from the trusted base tree."""
     def git(*args):
         return subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True,
+            ["git", "--no-replace-objects", "-C", str(repo), *args], capture_output=True,
             env=clean_git_env(), timeout=30, check=True,
         ).stdout
 
@@ -385,12 +365,15 @@ def load_merge_policy_profile(repo: Path, base_sha: str) -> dict:
         profile = json.loads(git("show", str(source)))
     except subprocess.SubprocessError as exc:
         raise ValueError(f"merge_base_profile_unreadable:{source}") from exc
-    return path_remap.remap_profile_paths(_validate_profile_dict(profile, source))
+    return _validate_profile_dict(profile, source)
 
 
 def load_run_profile(config: RunnerConfig, repo: Path, context: dict) -> dict | None:
+    vm = vm_context.for_run(repo, context)
+    if vm is not None:
+        return vm["profile"]
     if "verification_repo_profile" in context:
-        return path_remap.remap_profile_paths(context["verification_repo_profile"])
+        return context["verification_repo_profile"]
     return load_repo_profile(config, repo)
 
 

@@ -296,6 +296,66 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
             self.assertEqual(gate_run["state"], "DONE", gate_run["context"].get("gate_summary"))
             self.assertTrue(gate_run["context"]["gate_summary"]["passed"])
 
+    def test_resuming_gating_validates_required_stage_evidence(self):
+        class InterruptedBeforeGate(Exception):
+            pass
+
+        def interrupt_gating(*args):
+            raise InterruptedBeforeGate()
+
+        for evidence_state, expect_pass in (("legacy-failed", False), ("missing", False),
+                                            ("partial", False), ("legacy-passed", True), ("current", True)):
+            with self.subTest(evidence=evidence_state):
+                required = "echo required-stage" if expect_pass else "exit 23"
+                self.set_policy(pr_commands=[required])
+                run_id = f"required-stage-{evidence_state}"
+                with patch.dict(state_machine.HANDLERS, {"GATING": interrupt_gating}):
+                    with self.assertRaises(InterruptedBeforeGate):
+                        self.review("--run-id", run_id, "--test-cmd", "true")
+
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    run = store.load_run(conn, run_id)
+                    self.assertEqual(run["state"], "GATING")
+                    context = run["context"]
+                    self.assertEqual(context["task_snapshot"]["verification"], ["true"])
+                    evidence = context["verification_preflight"]
+                    stage_result, = [check for check in evidence["results"] if check["command"] == required]
+                    self.assertEqual(stage_result["exit_code"], 0 if expect_pass else 23)
+                    if evidence_state.startswith("legacy"):
+                        evidence.pop("snapshot_version")
+                        evidence["fingerprint"] = "0" * 64
+                    elif evidence_state == "missing":
+                        del context["verification_preflight"]
+                    elif evidence_state == "partial":
+                        evidence["failures"] = []
+                        evidence["results"].remove(stage_result)
+                    conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
+                                 (json.dumps(context), run_id))
+
+                # Open a fresh connection through the resume CLI, as after an interruption.
+                with (
+                    redirect_stdout(io.StringIO()) as stdout,
+                    patch.object(
+                        state_machine.integrations, "run_verification_command",
+                        wraps=state_machine.integrations.run_verification_command,
+                    ) as run_command,
+                ):
+                    rc = cli.main(["--state-dir", str(self.state), "resume", "--run-id", run_id])
+                result = json.loads(stdout.getvalue())
+                expected = "DONE" if expect_pass else "BLOCKED"
+                self.assertEqual((rc, result["state"]), (int(not expect_pass), expected), result)
+                gate = result["gate_summary"]
+                self.assertEqual(gate["passed"], expect_pass)
+                if expect_pass:
+                    self.assertIn(required, [check["command"] for check in gate["checks"]["verification"]])
+                    replayed = [call.args[0] for call in run_command.call_args_list]
+                    self.assertEqual(replayed, ["true", required] if evidence_state == "legacy-passed" else [])
+                elif evidence_state == "legacy-failed":
+                    self.assertTrue(any(
+                        failure.get("command") == required and failure.get("exit_code") == 23
+                        for failure in gate["failures"]
+                    ), gate)
+
     def test_failed_policy_command_blocks_before_required_model_verification(self):
         self.set_policy(pr_commands=["false"])
         verify_spec = self.root / "verify.json"

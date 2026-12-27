@@ -47,10 +47,13 @@ Use repository-relative paths for shell expansions. Task goals and evidence file
 are uploaded as supplied. The same remapping applies to CLI `--test-cmd`,
 `--gui-build-cmd`, `--gui-launch-cmd` (command remapping) and
 `--gui-artifact-path` / `--gui-design-skill` (path remapping), in both
-`--flag value` and `--flag=value` forms. Repo profiles installed for the VM
-(including canonical-worktree or `state_dir/repo-profiles` fallbacks) have their
-GUI paths, build/launch commands, policy verifier paths/commands, and invariant
-commands remapped to the isolated VM checkout when loaded there.
+`--flag value` and `--flag=value` forms. The host maps both the requested worktree
+and its canonical checkout to the same isolated VM checkout. This applies to
+paths and commands in the effective profile, including GUI settings, policy
+verifiers, and invariant checks. The initial SSH call hands the mapped profile
+and its checkout bindings to Runner, which records them with that run in its
+state database outside the checkout. Approval and timer resume use the recorded
+inputs. VM dispatch leaves the operator's shared `repo-profiles` directory alone.
 
 Before the VM is started, dispatch screens the effective inputs and routes
 locally (or fails, when `--vm` was forced): `--verify-spec` files are validated
@@ -68,9 +71,14 @@ submodules stay local. Every base the run may resolve (`--base`, `--review-base`
 per-spec `review_base`, repo-profile `branch_base_ref`) is resolved to a
 local commit before start; those commits are bundled into the VM mirror and
 the CLI/spec refs are rewritten to the exact SHAs, while any profile
-`branch_base_ref` name (including protected-spec gating under an explicit
-`--base`) is bound to the host-resolved commit on the VM, so local branches,
-tags, and unpushed bases resolve identically there.
+`branch_base_ref` used for protected specs is bound to the host-resolved commit
+for the life of the run. The host also checks the protected policy at the
+recorded review base, even when the candidate shadows it or the CLI supplies an
+explicit base. When the base has no regular profile blob, only the host's
+external operator profile can supply the trusted protected scope. Dispatch
+routes locally when these inputs cannot be pinned or the SSH handoff is too
+large. Explicit VM dispatch rejects the request before startup. An older VM run
+without a recorded handoff needs a new dispatch to establish these bindings.
 
 Non-interactive transfers (repo sync, staged uploads, machinery rsync,
 mirror export, `omb-vm ssh` commands) run under the shared admission lock
