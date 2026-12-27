@@ -35,6 +35,30 @@ _NESTED_LEVEL = re.compile(
 )
 _BLOCKING_PREFIX = re.compile(r"^\s*(?:BLOCKER|SHOULD[_ -]?FIX)(?:\s*[:：]|\s*\[)", re.I)
 
+# Match standalone observations about the previous run's downstream outcomes.
+# A location, cause, or other description of a candidate defect remains review evidence.
+_BLOCKING_LABEL = r"(?:BLOCKER|SHOULD[_ -]?FIX)\s*(?:\[[\w -]{1,80}\]\s*[:：]?|[:：])\s*"
+_MERGE_STATUS_EN = r"(?:`?omb-runner/merge`? status(?: publication)?|merge status(?: publication)?|status publication)"
+_DELIVERY_STEP_EN = rf"(?:{_MERGE_STATUS_EN}|PR(?: #\d+)?(?: merge)?|final gate (?:verdict|decision))"
+_DELIVERY_STEP_KO = r"(?:`?omb-runner/merge`?\s*)?(?:상태 게시|PR 병합|최종 게이트 판정)"
+_OLD_DELIVERY_OUTCOME = re.compile(
+    rf"{_BLOCKING_LABEL}(?:"
+    rf"(?:(?:the |this run's )?{_DELIVERY_STEP_EN}(?:(?:, | and ){_DELIVERY_STEP_EN})* "
+    r"(?:(?:(?:is|was|are|were) (?:still )?)?(?:pending|incomplete|unverified|missing)"
+    r"|(?:is|was|are|were|has|have) not (?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed)"
+    rf")|(?:could not|unable to) (?:verify|confirm) (?:the )?{_DELIVERY_STEP_EN})"
+    r"(?: (?:for|in) this (?:run|review))?"
+    rf"|(?:(?:이|이번|해당) (?:실행|검수)의 )?{_DELIVERY_STEP_KO}(?:(?:와 |과 |, | 및 ){_DELIVERY_STEP_KO})*"
+    r"(?:[이가은는])? (?:미완료|미확인|미검증|(?:완료(?: 여부)?[를을]? )?(?:확인|검증)하지 못함"
+    r"|(?:아직 |실제로 )?(?:완료|게시|병합)되지 (?:않음|않았다)))\s*[.]?",
+    re.I,
+)
+
+
+def is_stale_delivery_outcome_finding(item) -> bool:
+    """Recognize an old finding limited to the execution's own gate, status, or merge."""
+    return isinstance(item, str) and item.splitlines() == [item] and bool(_OLD_DELIVERY_OUTCOME.fullmatch(item.strip()))
+
 
 def _parse_location(location: str) -> tuple[str, int] | None:
     path, sep, line_str = location.rpartition(":")
@@ -287,7 +311,9 @@ def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | 
     return _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
 
 
-def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None) -> list[str]:
+def collect_blocking_findings(
+    finders: dict, *, expected_sha: str | None = None, discard_stale_delivery_outcomes: bool = False,
+) -> list[str]:
     """Return deduplicated non-advisory findings from completed Finders in original severity."""
     preserved: list[str] = []
     seen: set[str] = set()
@@ -302,6 +328,8 @@ def collect_blocking_findings(finders: dict, *, expected_sha: str | None = None)
             if stale else None
         )
         for index, item in enumerate(result.get("findings") or [], 1):
+            if discard_stale_delivery_outcomes and is_stale_delivery_outcome_finding(item):
+                continue
             entry = _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
             if not entry or entry in seen:
                 continue
@@ -336,6 +364,8 @@ def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) 
                             for role in ("finder1", "finder2", "synth"))
     for index, item in enumerate(result.get("findings") or [], 1):
         if item == "merge_review_diff_incomplete" or item in verdict_markers:
+            continue
+        if not stale and is_stale_delivery_outcome_finding(item):
             continue
         if isinstance(item, str) and item.startswith("review_status=incomplete: "):
             continue

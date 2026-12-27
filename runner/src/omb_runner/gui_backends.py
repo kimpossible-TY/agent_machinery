@@ -245,9 +245,15 @@ class GuiBackend(Protocol):
         ...
 
 
-def _safe_token(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
-    return cleaned[:48] or "gui"
+def gui_role_token(role: str) -> str:
+    """Keep standard report paths stable and isolate custom roles' files."""
+    if role in ("gui-background", "gui-live", "gui-design"):
+        return role
+    return "role-" + hashlib.sha256(role.encode("utf-8")).hexdigest()[:40]
+
+
+def _gui_session_id(run_id: str, role: str, attempt: int) -> str:
+    return "omb-" + hashlib.sha256(json.dumps([run_id, role, attempt]).encode()).hexdigest()[:60]
 
 
 def _parse_last_json_object(text: str) -> dict | None:
@@ -715,8 +721,8 @@ class AgentDesktopBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         ad_home = state_dir / "agent-desktop-home"
         bin_dir = state_dir / "bin"
@@ -902,8 +908,8 @@ class CuaDriverBackend:
         run_dir: Path,
         artifacts_dir: Path,
     ) -> GuiSessionHandle:
-        safe_role = _safe_token(role)
-        session_id = f"omb-{_safe_token(run_id)}-{safe_role}-a{attempt}"[:64]
+        safe_role = gui_role_token(role)
+        session_id = _gui_session_id(run_id, role, attempt)
         state_dir = run_dir / "gui-state" / safe_role
         bin_dir = state_dir / "bin"
         logs_dir = run_dir / "logs"

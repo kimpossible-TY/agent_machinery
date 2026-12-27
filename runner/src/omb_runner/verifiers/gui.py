@@ -2,13 +2,12 @@
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-import re
 import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import gui_backends, store
-from ..preflight import verifier_scope_id, verifier_scope_required, verifier_task
+from ..preflight import verification_result_current, verifier_scope_id, verifier_scope_required, verifier_task
 
 def _pkg():
     return sys.modules[__package__]
@@ -88,10 +87,6 @@ def _run_gui_external(
         encoding="utf-8",
     )
     return [], "paused_approval", "awaiting_external_gui_verification"
-
-def _safe_gui_token(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
-    return cleaned[:48] or "gui"
 
 def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
     raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path") or gui_cfg.get("acceptance_plan_path")
@@ -394,35 +389,39 @@ def clear_gui_background_state(ctx) -> None:
                gui_passed_cases={}, gui_deferred_cases=[])
 
 
-def gui_background_state_belongs_to(ctx, role: str) -> bool:
-    """Whether the singleton background evidence is owned by `role`.
-
-    Only the owning role's re-dispatch or discarded stale result may
-    invalidate the evidence. Another background role starting (or being
-    discarded) must preserve it until it produces replacement evidence.
-    Legacy unstamped state under a stale scope is unusable under the
-    current scope, so it counts as owned by the discarded role; unstamped
-    current-scope state is preserved rather than attributed by guesswork.
-    """
-    owner = gui_background_owner(ctx)
-    if owner is not None:
-        return owner == role
-    return bool(
-        verifier_scope_required(ctx)
-        and ctx.get("gui_background_scope") not in (None, verifier_scope_id(ctx))
-        and (ctx.get("gui_background_completed") or ctx.get("gui_background_failed")
-             or ctx.get("gui_passed_cases") or ctx.get("gui_deferred_cases"))
-    )
+def discard_stale_gui_background_state(ctx) -> None:
+    if not _background_scope_current(ctx):
+        clear_gui_background_state(ctx)
 
 
 def background_failure_blocks_live(ctx) -> bool:
-    return bool(ctx.get("gui_background_failed")) and _background_scope_current(ctx)
+    if ctx.get("gui_background_failed") and _background_scope_current(ctx):
+        return True
+    results = ctx.get("verification_results") or {}
+    for spec in ctx.get("verification_specs") or []:
+        if spec.get("strategy") != "gui-background" or not spec.get("required", True):
+            continue
+        result = results.get(spec["role"])
+        if not isinstance(result, dict) or result.get("verdict") != "fail" or not verification_result_current(ctx, result):
+            continue
+        if "gui_failed_cases" in result:
+            if result["gui_failed_cases"]:
+                return True
+        elif result.get("gui_mode") == "background" and any(
+            isinstance(finding, str) and finding.startswith("gui_cases_failed:")
+            for finding in result.get("findings") or []
+        ):
+            # Older scoped results stored the deterministic failure marker only in findings.
+            return True
+    return False
 
 
 def reuse_background_cases(ctx, spec):
+    results_path = ctx.get("gui_background_results_path")
     return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
             and not (ctx.get("merge_candidate") and spec.get("required", True))
-            and _background_scope_current(ctx))
+            and _background_scope_current(ctx)
+            and (not results_path or Path(results_path).is_file()))
 
 
 def skip_live_after_background(ctx, spec):
@@ -445,7 +444,8 @@ def _run_gui_verify(
     role = spec["role"]
     strategy = spec["strategy"]
     mode = "background" if strategy == "gui-background" else "live"
-    safe_role = _pkg()._safe_gui_token(role)
+    safe_role = gui_backends.gui_role_token(role)
+    discard_stale_gui_background_state(ctx)
     task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     run_dir = config.state_dir / "runs" / run_id
@@ -457,7 +457,9 @@ def _run_gui_verify(
 
     report_path = reports_dir / f"gui-{safe_role}-report.md"
     tier_results_path = reports_dir / f"gui-{safe_role}-acceptance-results.json"
-    unified_results_path = reports_dir / "acceptance-results.json"
+    unified_name = ("acceptance-results.json" if role == strategy
+                    else f"gui-{safe_role}-checked-acceptance-results.json")
+    unified_results_path = reports_dir / unified_name
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
@@ -524,11 +526,10 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return [], "done", None
 
-    if mode == "background" and gui_background_state_belongs_to(ctx, role):
+    if mode == "background" and gui_background_owner(ctx) == role:
         # Only the role that produced the recorded background evidence may
         # invalidate it by re-running. Starting another background role must
-        # not wipe the first role's evidence before producing a replacement;
-        # stale-scope state is already gated by _background_scope_current.
+        # not wipe the first role's evidence before producing a replacement.
         clear_gui_background_state(ctx)
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
@@ -1039,6 +1040,8 @@ def _run_gui_verify(
         "gui_backend": backend.name,
         "gui_mode": mode,
     }
+    if mode == "background":
+        results[role]["gui_failed_cases"] = failed_case_ids
     if (mode == "background" and final_verdict == "pass" and acceptance_check_ok is True
             and artifact_rel and gui_backends.trace_supports_receipt(
                 trace_audit.raw_events, backend.name, bound_plan["cases"])

@@ -101,7 +101,7 @@ def _run_gui_design(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
-    safe_role = _pkg()._safe_gui_token(role)
+    safe_role = _pkg().gui_backends.gui_role_token(role)
     task = verifier_task(ctx)
     repo_root = Path(run["repo_root"])
     canonical_root = Path(ctx.get("canonical_repo_root") or repo_root)
@@ -112,7 +112,7 @@ def _run_gui_design(
     for d in (reports_dir, logs_dir, artifacts_dir):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    report_path = reports_dir / "gui-design-review.md"
+    report_path = reports_dir / f"{safe_role}-review.md"
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)

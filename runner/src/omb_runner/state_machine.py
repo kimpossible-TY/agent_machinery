@@ -58,12 +58,13 @@ from . import work_items
 from . import verification_policy
 from . import verifiers
 from .verifiers.code_review import _discard_stale_finder_evidence, preserve_exhausted_deep_reviews
-from .verifiers.gui import clear_gui_background_state, gui_background_state_belongs_to
+from .verifiers.gui import clear_gui_background_state, discard_stale_gui_background_state, gui_background_owner
 from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import (
     MERGE_FINDINGS_VERSION,
     collect_blocking_findings,
     collect_merge_finder_defects,
+    is_stale_delivery_outcome_finding,
 )
 
 
@@ -91,16 +92,21 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
             return False
         if vr.get("verdict") != "unverified" or vr.get("incomplete_reason") != "merge_review_diff_incomplete":
             return False
-        if vr.get("findings") != ["merge_review_diff_incomplete"]:
-            return False
         if vr.get("unverified_items") != ["merge_review_diff_incomplete"]:
             return False
         role_sub = substeps.get(role)
-        # Finder evidence may already have been discarded into the stale
-        # audit; any retained defect there is a real defect, not a transient
-        # diff failure, even though the live finders dict is now empty.
+        # Discarded Finder evidence can survive in the stale audit even
+        # when the live finders dict is empty.
         audit = role_sub.get("stale_finder_defects") if isinstance(role_sub, dict) else None
-        if isinstance(audit, dict) and ((audit.get("findings") or []) or (audit.get("unverified_items") or [])):
+        audit = audit if isinstance(audit, dict) else {}
+        audited_findings = audit.get("findings") or []
+        if audit.get("unverified_items") or any(
+            not is_stale_delivery_outcome_finding(item) for item in audited_findings
+        ):
+            return False
+        # Older checkpoints copied downstream-outcome findings from the stale audit into the result.
+        retained_findings = [item for item in vr.get("findings") or [] if item not in audited_findings]
+        if retained_findings != ["merge_review_diff_incomplete"]:
             return False
         finders_done = role_sub.get("finders") if isinstance(role_sub, dict) else None
         if isinstance(finders_done, dict) and finders_done:
@@ -108,9 +114,11 @@ def _is_retryable_diff_incomplete_merge(previous: dict) -> bool:
                 return False
             if not isinstance(changed_paths, list) or not changed_paths:
                 return False
-            if collect_blocking_findings(finders_done, expected_sha=expected_sha):
-                return False
             current_scope = finder_results_current(prior_ctx, role_sub)
+            if collect_blocking_findings(
+                finders_done, expected_sha=expected_sha, discard_stale_delivery_outcomes=not current_scope,
+            ):
+                return False
             defect_findings, defect_unverified = collect_merge_finder_defects(
                 finders_done,
                 expected_sha=expected_sha,
@@ -2334,6 +2342,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    discard_stale_gui_background_state(ctx)
     if ctx.get("verification_results"):
         # Before discarding stale-scope results, salvage their concrete
         # defects into durable state: deep-review Finder/synth blocking
@@ -2350,7 +2359,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if strategy == "code-review-deep" or "merge_findings_version" in result_dict:
                 _discard_stale_finder_evidence(ctx, role, current_sha=run["current_sha"])
             if (strategy == "gui-background" or result_dict.get("gui_mode") == "background") \
-                    and gui_background_state_belongs_to(ctx, role):
+                    and gui_background_owner(ctx) == role:
                 # Only discard background evidence owned by the stale result;
                 # a current first background role's evidence must survive
                 # discarding another role's stale result.
@@ -2918,6 +2927,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    discard_stale_gui_background_state(ctx)
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "gate")

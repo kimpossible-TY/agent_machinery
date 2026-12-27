@@ -263,11 +263,13 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             ):
                 _, ctx = self._deliver_ctx()
                 sha = ctx["merge_candidate"]["candidate_sha"]
+                first_results = Path(tmp) / "first-background-results.json"
+                first_results.write_text("{}")
                 ctx.update(
                     verification_results={},
                     gui_background_completed=True,
                     gui_background_scope=verifier_scope_id(ctx),
-                    gui_background_results_path="/tmp/first-background-results.json",
+                    gui_background_results_path=str(first_results),
                     gui_passed_cases={"open": {"id": "open", "status": "passed"}},
                     gui_deferred_cases=[],
                 )
@@ -284,7 +286,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                 self.assertEqual(ctx["verification_results"]["gui-background-alt"]["verdict"], "blocked")
                 self.assertTrue(ctx["gui_background_completed"])
                 self.assertEqual(list(ctx["gui_passed_cases"]), ["open"])
-                self.assertEqual(ctx["gui_background_results_path"], "/tmp/first-background-results.json")
+                self.assertEqual(ctx["gui_background_results_path"], str(first_results))
 
                 # The optional live role still auto-skips on the first pass.
                 live = _run_gui_verify(
@@ -551,6 +553,147 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                             self.assertNotIn(str(unified), result["evidence"])
                         self.assertFalse(ctx.get("gui_passed_cases"))
                         self.assertFalse(skip_live_after_background(ctx, live))
+
+    def test_background_roles_keep_independent_evidence_and_required_failures(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.preflight import stamp_verifier_result
+
+        for first_fails, second_retries in ((False, True), (True, False), (False, False)):
+            with self.subTest(first_fails=first_fails, second_retries=second_retries), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, ctx = self._deliver_ctx()
+                sha = ctx["merge_candidate"]["candidate_sha"]
+                run = dict(run_id="multi-background", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+                cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+                first = dict(role="audit.native", strategy="gui-background", required=True)
+                second = dict(role="audit-native", strategy="gui-background", required=False)
+                live = dict(role="gui-live", strategy="gui-live", required=first_fails)
+                ctx["verification_specs"] = [first, second, live]
+                plan = _make_design_acceptance_plan(root, [{
+                    "id": "open", "feature_id": "app", "task_ref": run["task_id"],
+                    "role": "tester", "mode": "native_interaction", "preconditions": ["App installed"],
+                    "steps": ["Open the app"], "expected": ["Window appears"],
+                }], [{"id": "app", "required_modes": ["native_interaction"]}])
+                ctx["acceptance_plan_path"] = str(plan)
+                backend = gui_backends.BACKENDS["agent-desktop"]
+                trace = SimpleNamespace(policy_violations=(), total_calls=1, observation_calls=1, action_calls=0)
+                paths = []
+                artifacts = []
+                sessions = []
+
+                def fake_cli(request, config):
+                    role = request.step_name.removeprefix("verify:")
+                    path = Path(re.search(r"Write your acceptance results JSON to: `([^`]+)`", request.prompt)[1])
+                    paths.append(path)
+                    env = dict(request.env_overrides)
+                    artifacts.append(Path(env["OMB_GUI_ARTIFACTS_DIR"]))
+                    sessions.append(env["AGENT_DESKTOP_SESSION"])
+                    failed = role == first["role"] and first_fails
+                    transient = role == second["role"] and second_retries
+                    if not transient:
+                        bound = json.loads(Path(re.search(r"Bound plan JSON path: `([^`]+)`", request.prompt)[1]).read_text())
+                        row = dict(id="open", status="failed" if failed else "passed")
+                        if failed:
+                            row["blocker"] = {"reason": "App did not open", "owner": "worker", "next_action": "fix launch"}
+                        else:
+                            shot = artifacts[-1] / "window.png"
+                            shot.write_bytes(b"test capture")
+                            row.update(
+                                owner=bound["cases"][0]["owner"], mode="native_interaction", revision=sha,
+                                artifact_id=bound["artifact_id"], assignment_ref="assignment", result_ref=role,
+                                observed_at="2026-12-06T20:47:00+09:00", observed="Window appeared",
+                                evidence=[shot.name],
+                                contract_sha256=re.search(r"contract_sha256='([a-f0-9]{64})'", request.prompt)[1],
+                            )
+                        path.write_text(json.dumps({**bound, "cases": [row]}))
+                    return CliResult(
+                        status="transient_error" if transient else "ok", exit_code=int(transient),
+                        session_id=None, stdout_log_path=None, stderr_log_path=None, error_detail=None,
+                        retry_after_sec=None, structured_output=None if transient else {
+                            "verdict": "fail" if failed else "pass", "checked_sha": sha,
+                        },
+                    )
+
+                def dispatch(spec):
+                    result = verifiers._run_gui_verify(
+                        None, cfg, run, ctx, spec,
+                        pick_candidate_fn=lambda *_: {"id": "fake", "executor": "codex", "model": "m",
+                                                      "quota_group": "q"},
+                        next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                    )
+                    role = spec["role"]
+                    if role in ctx["verification_results"]:
+                        ctx["verification_results"][role] = stamp_verifier_result(ctx, ctx["verification_results"][role])
+                    return result[1]
+
+                with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                        patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                        patch.object(backend, "audit_trace", return_value=trace), \
+                        patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                        patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                        patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                        patch.object(verifiers, "run_cli", side_effect=fake_cli) as run_cli:
+                    self.assertEqual(dispatch(first), "done")
+                    self.assertEqual(ctx["verification_results"][first["role"]]["verdict"], "fail" if first_fails else "pass")
+                    original = paths[0].read_bytes()
+                    self.assertEqual(dispatch(second), "retry" if second_retries else "done")
+                    self.assertEqual(dispatch(live), "done")
+                    if first_fails:
+                        self.assertEqual(ctx["verification_results"][second["role"]]["verdict"], "pass")
+                        self.assertEqual(ctx["verification_results"][live["role"]]["verdict"], "unverified")
+                        ctx["live_gui_authorized"] = True
+                        self.assertEqual(dispatch(live), "done")
+                        self.assertIn("gui_live_skipped_due_to_gui_background_failure",
+                                      ctx["verification_results"][live["role"]]["findings"])
+                        first_result = ctx["verification_results"][first["role"]]
+                        first_result.pop("gui_failed_cases")
+                        self.assertEqual(dispatch(live), "done")
+                        first_result["verifier_scope"] = "previous-scope"
+                        ctx["live_gui_authorized"] = False
+                        self.assertEqual(dispatch(live), "paused_approval")
+                    else:
+                        self.assertEqual(ctx["verification_results"][live["role"]]["verdict"], "pass")
+                        live_source = paths[0] if second_retries else paths[1]
+                        self.assertIn(str(live_source), ctx["verification_results"][live["role"]]["evidence"])
+                        if not second_retries:
+                            for spec in (first, second):
+                                evidence = ctx["verification_results"][spec["role"]]["evidence"]
+                                checked = next(Path(p) for p in evidence if p.endswith("-checked-acceptance-results.json"))
+                                self.assertEqual(json.loads(checked.read_text())["cases"][0]["result_ref"], spec["role"])
+                    self.assertEqual(run_cli.call_count, 2)
+                    self.assertNotEqual(paths[0], paths[1])
+                    self.assertNotEqual(artifacts[0], artifacts[1])
+                    self.assertNotEqual(sessions[0], sessions[1])
+                    self.assertEqual(paths[0].read_bytes(), original)
+                    if not first_fails:
+                        live_source.unlink()
+                        self.assertEqual(dispatch(live), "paused_approval")
+
+    def test_custom_gui_design_reports_do_not_overwrite_each_other(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner.verifiers.gui_design import _run_gui_design
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repo_profile, "load_run_profile", return_value={}):
+            _, ctx = self._deliver_ctx()
+            sha = ctx["merge_candidate"]["candidate_sha"]
+            run = dict(run_id="design-roles", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=Path(tmp) / "state")
+            reports = {}
+            for role in ("audit.native", "audit-native"):
+                readiness = SimpleNamespace(reason=f"{role} unavailable", next_step=None)
+                with patch.object(gui_backends, "resolve_gui_backend", return_value=(None, readiness, None)):
+                    _, outcome, _ = _run_gui_design(
+                        None, cfg, run, ctx, dict(role=role, strategy="gui-design"),
+                        pick_candidate_fn=None, next_attempt_fn=None, now_fn=lambda: 100,
+                    )
+                self.assertEqual(outcome, "done")
+                reports[role] = Path(ctx["verification_results"][role]["evidence"][0])
+            for role, report in reports.items():
+                self.assertIn(f"reason={role} unavailable", report.read_text())
 
     def test_gui_design_prompt_uses_scoped_merge_goal(self):
         from types import SimpleNamespace

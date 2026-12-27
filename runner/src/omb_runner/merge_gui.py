@@ -61,8 +61,9 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
             or a["profile_id"] != spec["runner_gui_profile"] or not a["finished_at"]):
         raise ValueError("unverified_gui_attempt")
     root = config.state_dir.resolve() / "runs" / source
-    trace = root / "logs" / f"gui-{role}-attempt-{a['attempt']}.audit.jsonl"
-    report = root / "reports" / f"gui-{role}-acceptance-results.json"
+    role_token = gui_backends.gui_role_token(role)
+    trace = root / "logs" / f"gui-{role_token}-attempt-{a['attempt']}.audit.jsonl"
+    report = root / "reports" / f"gui-{role_token}-acceptance-results.json"
     data = report.read_bytes()
     trace_bytes = trace.read_bytes() if trace.resolve() == trace else b""
     if (report.resolve() != report or trace.resolve() != trace or not trace_bytes
@@ -72,7 +73,7 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
                 vr.get("gui_backend"), plan["cases"])
             or hashlib.sha256(data).hexdigest() != receipt.get("results_sha256")):
         raise ValueError("gui_record_changed")
-    artifacts = root / "reports" / "gui-artifacts" / role
+    artifacts = root / "reports" / "gui-artifacts" / role_token
     if (artifacts.resolve() != artifacts or not receipt.get("captures_sha256")
             or capture_digest(json.loads(data)["cases"], artifacts) != receipt["captures_sha256"]):
         raise ValueError("gui_capture_changed")

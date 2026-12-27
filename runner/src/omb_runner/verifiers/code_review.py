@@ -43,6 +43,7 @@ from .merge_findings import (
     collect_synth_blocking_findings,
     collect_unverified_items,
     enforce_merge_findings,
+    is_stale_delivery_outcome_finding,
 )
 
 _SANDBOX_NOTE = (
@@ -123,7 +124,9 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
         changed_files=changed_paths if isinstance(changed_paths, list) else [],
         include_verdict=False,
     )
-    blocking = collect_blocking_findings(finders, expected_sha=expected_sha)
+    blocking = collect_blocking_findings(
+        finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
+    )
     # The previous verdict and free-form unverified items depend on the old
     # prompt. Retain explicit findings and independently checked SHA/path defects.
     audit = sub.get("stale_finder_defects") or {}
@@ -180,7 +183,7 @@ def _record_incomplete_deep_review(
     role_sub = (ctx.get("verifier_substeps") or {}).get(role) or {}
     audit = role_sub.get("stale_finder_defects") or {}
     for item in audit.get("findings", []):
-        if item not in combined_findings:
+        if not is_stale_delivery_outcome_finding(item) and item not in combined_findings:
             combined_findings.append(item)
     for item in audit.get("unverified_items", []):
         if item not in unverified_items:

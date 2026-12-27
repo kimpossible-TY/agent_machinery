@@ -656,6 +656,80 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                     self.assertEqual(code, 0, retry)
                     self.assertNotEqual(retry["run_id"], first["run_id"])
 
+    def test_stale_delivery_outcome_findings_do_not_block_transient_diff_retry(self):
+        cases = (
+            ("finder", "SHOULD_FIX [publication]: 이번 실행의 omb-runner/merge 상태 게시 미완료", False),
+            ("synth", "BLOCKER: omb-runner/merge 상태 게시와 PR 병합 완료를 검증하지 못함", False),
+            ("cached", "SHOULD_FIX: The omb-runner/merge status was not published for this run.", False),
+            ("finder", "SHOULD_FIX [publication]: omb-runner/merge status is never published when the API times out", True),
+            ("synth", "BLOCKER: runner/bin/omb-github-merge-gate:34: omb-runner/merge status is not published.", True),
+            ("synth", "BLOCKER [runner/bin/omb-github-merge-gate:34]: omb-runner/merge status is not published.", True),
+        )
+        for index, (source, finding, defect) in enumerate(cases):
+            with self.subTest(source=source, finding=finding):
+                cand = self.commit("src/stale_outcome.py", f"case = {index}\n")
+
+                def seed(ctx):
+                    result = self.legacy_review(cand, verdict="fail", findings=[finding])
+                    if source == "finder":
+                        ctx["verifier_substeps"] = {"code-reviewer": {"finders": {"finder1": result}}}
+                    elif source == "synth":
+                        ctx["verification_results"] = {"code-reviewer": result}
+
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ):
+                    code, first = self.merge_review(cand)
+                self.assertEqual(code, 1, first)
+                self.assertEqual(first["state"], "BLOCKED")
+                if source == "cached":
+                    # Older runners already copied the stale finding into the cached result.
+                    with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                        ctx = store.load_run(conn, first["run_id"])["context"]
+                        ctx.setdefault("verifier_substeps", {}).setdefault("code-reviewer", {})["stale_finder_defects"] = {
+                            "findings": [finding], "unverified_items": [],
+                        }
+                        ctx["verification_results"]["code-reviewer"]["findings"].append(finding)
+                        with store.transaction(conn):
+                            conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
+                                         (json.dumps(ctx), first["run_id"]))
+                expected = ["merge_review_diff_incomplete", *([finding] if defect else [])]
+                self.assertEqual(first["verification_results"]["code-reviewer"]["findings"], expected)
+                if defect:
+                    code, retry = self.merge_review(cand)
+                    self.assertEqual(code, 1, retry)
+                    self.assertEqual(retry["run_id"], first["run_id"])
+                else:
+                    code, retry = self.run_deep_review(cand)
+                    self.assertEqual(code, 0, retry)
+                    self.assertNotEqual(retry["run_id"], first["run_id"])
+
+    def test_resumed_scope_discards_unstamped_background_even_without_an_owner(self):
+        for roles in ((), ("audit.native", "audit-native")):
+            with self.subTest(roles=roles):
+                cand = self.commit("src/legacy_gui.py", f"roles = {roles!r}\n")
+
+                def seed(ctx):
+                    ctx["verification_specs"].extend(
+                        {"role": role, "strategy": "gui-background", "read_only": True, "resources": []}
+                        for role in roles
+                    )
+                    ctx["verification_results"] = {
+                        role: {"verdict": "pass", "checked_sha": cand} for role in roles
+                    }
+                    ctx["gui_background_results_path"] = "/tmp/unstamped-background.json"
+
+                with self.resume_merge_checkpoint(seed), patch.object(
+                    verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+                ), patch.object(
+                    verifiers, "run_specialized_verifier", return_value=([], "paused_approval", "test_checkpoint"),
+                ):
+                    _, summary = self.merge_review(cand)
+                with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                    ctx = store.load_run(conn, summary["run_id"])["context"]
+                self.assertIsNone(ctx["gui_background_results_path"])
+                self.assertFalse(ctx["gui_background_completed"])
+
     def test_resumed_verifier_discards_only_state_owned_by_the_stale_result(self):
         for stale_role in ("gui-live", "gui-design", "gui-background"):
             with self.subTest(stale_role=stale_role):

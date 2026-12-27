@@ -76,7 +76,6 @@ from .gui import (
     _resolve_gui_plan_source,
     _run_gui_external,
     _run_gui_verify,
-    _safe_gui_token,
     _verify_gui_evidence_files,
 )
 from .gui_design import (
