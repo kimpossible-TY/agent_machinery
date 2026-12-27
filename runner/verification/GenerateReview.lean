@@ -1,40 +1,116 @@
+import Lean
 import Proofs.Eligibility
 import Proofs.RepairBudget
 
-open Review
+open Lean Meta
 
-private def bits := [false, true]
-private def shortName [Repr α] (v : α) : String :=
-  ((reprStr v).splitOn ".").getLast!
+/-! The reference tables are computed by kernel-style definitional reduction
+(`whnf` with all definitions transparent and smart unfolding disabled), never by
+executing the compiled implementation of candidate definitions. Attributes such
+as `@[implemented_by]` or `@[extern]` can change compiled execution without
+changing the kernel definition used by the proofs; reduction doesn't consult
+them. -/
 
-private def csv (xs : List String) := IO.println (String.intercalate "," xs)
+private def kernelWhnf (e : Expr) : MetaM Expr :=
+  withOptions (fun o => o.setBool `smartUnfolding false) do
+    withTransparency .all do
+      whnf e
 
-private def wordsOf (xs : List α) : Nat → List (List α)
+private def evalBool (e : Expr) : MetaM Bool := do
+  let e ← kernelWhnf e
+  if e.isConstOf ``Bool.true then return true
+  if e.isConstOf ``Bool.false then return false
+  throwError "expected kernel Bool, got {e}"
+
+private partial def evalNatKernel (e : Expr) : MetaM Nat := do
+  let e ← kernelWhnf e
+  match e with
+  | .lit (.natVal n) => return n
+  | _ =>
+    if e.isConstOf ``Nat.zero then return 0
+    if e.getAppFn.isConstOf ``Nat.succ then
+      return (← evalNatKernel e.appArg!) + 1
+    throwError "expected kernel Nat, got {e}"
+
+private def evalPhase (e : Expr) : MetaM String := do
+  let e ← kernelWhnf e
+  let fn := e.getAppFn
+  if fn.isConstOf ``Review.Phase.reviewing then return "reviewing"
+  if fn.isConstOf ``Review.Phase.awaitingVerification then return "awaitingVerification"
+  if fn.isConstOf ``Review.Phase.ready then return "ready"
+  if fn.isConstOf ``Review.Phase.blocked then return "blocked"
+  throwError "expected kernel Phase, got {e}"
+
+private def evalBudget (e : Expr) : MetaM (Nat × Nat × String) := do
+  let e ← kernelWhnf e
+  unless e.getAppFn.isConstOf ``Review.Budget.mk do
+    throwError "expected kernel Budget, got {e}"
+  let args := e.getAppArgs
+  unless args.size == 3 do
+    throwError "expected three Budget fields, got {args.size}"
+  let remaining ← evalNatKernel args[0]!
+  let used ← evalNatKernel args[1]!
+  let phase ← evalPhase args[2]!
+  return (remaining, used, phase)
+
+private def boolStr (b : Bool) : String :=
+  if b then "true" else "false"
+
+private def mkEvidence (bits : List Bool) : Expr :=
+  mkAppN (mkConst ``Review.Evidence.mk)
+    (bits.map (fun b => mkConst (if b then ``Bool.true else ``Bool.false))).toArray
+
+private partial def wordsOf {α : Type} (xs : List α) : Nat → List (List α)
   | 0 => [[]]
   | n + 1 =>
     let tails := wordsOf xs n
     xs.flatMap fun a => tails.map (a :: ·)
 
-private def gateTable : IO Unit := do
-  csv ["legacy_allows", "bound", "coverage_complete", "tests_passed", "no_blockers",
-    "no_should_fix", "no_required_unverified", "prior_resolved", "eligible"]
-  for row in wordsOf bits 8 do
-    let [a,b,c,d,e,f,g,h] := row | throw (IO.userError "bad row")
-    csv ((row ++ [eligible ⟨a,b,c,d,e,f,g,h⟩]).map toString)
+private def gateTable : MetaM (List String) := do
+  let mut rows := ["legacy_allows,bound,coverage_complete,tests_passed,no_blockers,no_should_fix,no_required_unverified,prior_resolved,eligible"]
+  for row in wordsOf [false, true] 8 do
+    let eligible ← evalBool (mkApp (mkConst ``Review.eligible) (mkEvidence row))
+    let fields := (row.map boolStr) ++ [boolStr eligible]
+    rows := rows ++ [String.intercalate "," fields]
+  return rows
 
-private def budgetTable : IO Unit := do
-  let alphabet : List Event := [.clean, .repair, .unverified, .resume, .drift]
+private def eventTable : List (String × Name) :=
+  [("clean", ``Review.Event.clean),
+   ("repair", ``Review.Event.repair),
+   ("unverified", ``Review.Event.unverified),
+   ("resume", ``Review.Event.resume),
+   ("drift", ``Review.Event.drift)]
+
+private def mkStart (n : Nat) : Expr :=
+  mkAppN (mkConst ``Review.Budget.mk)
+    #[mkRawNatLit n, mkRawNatLit 0, mkConst ``Review.Phase.reviewing]
+
+private def budgetTable : MetaM (List String) := do
+  let mut rows : Array String := #[]
   for n in List.range 4 do
     for length in List.range 5 do
-      for events in wordsOf alphabet length do
-        let b := replay ⟨n,0,.reviewing⟩ events
-        let names := String.intercalate "," (events.map fun e => "\"" ++ shortName e ++ "\"")
-        IO.println ("{\"initial\":" ++ toString n ++ ",\"events\":[" ++ names
-          ++ "],\"remaining\":" ++ toString b.remaining ++ ",\"used\":" ++ toString b.used
-          ++ ",\"phase\":\"" ++ shortName b.phase ++ "\"}")
+      for events in wordsOf eventTable length do
+        let eventExprs := events.map (fun (_, name) => mkConst name)
+        let eventsExpr ← mkListLit (mkConst ``Review.Event) eventExprs
+        let replayExpr := mkApp2 (mkConst ``Review.replay) (mkStart n) eventsExpr
+        let (remaining, used, phase) ← evalBudget replayExpr
+        let names := String.intercalate "," (events.map fun (name, _) => "\"" ++ name ++ "\"")
+        rows := rows.push ("{\"initial\":" ++ toString n ++ ",\"events\":[" ++ names
+          ++ "],\"remaining\":" ++ toString remaining ++ ",\"used\":" ++ toString used
+          ++ ",\"phase\":\"" ++ phase ++ "\"}")
+  return rows.toList
 
-def main (args : List String) : IO Unit := do
-  match args with
-  | ["eligibility"] => gateTable
-  | ["repair_traces"] => budgetTable
-  | _ => throw (IO.userError "expected eligibility or repair_traces")
+private def emitLines (lines : List String) : MetaM Unit := do
+  for line in lines do
+    IO.println line
+
+private def generate (table : String) : MetaM Unit := do
+  match table with
+  | "eligibility" => gateTable >>= emitLines
+  | "repair_traces" => budgetTable >>= emitLines
+  | _ => throwError "expected REVIEW_ORACLE_TABLE to be eligibility or repair_traces"
+
+run_meta do
+  let some table ← IO.getEnv "REVIEW_ORACLE_TABLE"
+    | throwError "REVIEW_ORACLE_TABLE is not set"
+  generate table

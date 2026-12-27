@@ -63,8 +63,11 @@ def check(root, tmp):
     shutil.copyfile(HERE / "lean-toolchain", tmp / "lean-toolchain")
     env = {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "LEAN_PATH": str(tmp)}
 
-    def lean(*args):
-        p = subprocess.run(["lean", *args], cwd=tmp, env=env, capture_output=True, check=False, timeout=120)
+    def lean(*args, extra_env=None):
+        run_env = env if extra_env is None else {**env, **extra_env}
+        p = subprocess.run(
+            ["lean", *args], cwd=tmp, env=run_env, capture_output=True, check=False, timeout=120
+        )
         if p.returncode:
             raise ValueError((p.stdout + p.stderr).decode(errors="replace")[-3000:])
         return p.stdout
@@ -94,7 +97,11 @@ def check(root, tmp):
         raise ValueError("GenerateReview.lean differs from trusted baseline (checker-owned generator)")
     shutil.copyfile(HERE / "GenerateReview.lean", tmp / "GenerateReview.lean")
     for file, count in TABLES.items():
-        output = lean("-DwarningAsError=true", "--run", "GenerateReview.lean", Path(file).stem)
+        output = lean(
+            "-DwarningAsError=true",
+            "GenerateReview.lean",
+            extra_env={"REVIEW_ORACLE_TABLE": Path(file).stem},
+        )
         if len(output.splitlines()) != count or output != (root / "oracle" / file).read_bytes():
             raise ValueError(f"reference mismatch: {file}")
         print(f"{file} reproduced")

@@ -61,7 +61,15 @@ class ReviewVerification(unittest.TestCase):
             self.assertIn("expected Lean 4.25.0", str(caught.exception))
             self.assertEqual(log.read_text().splitlines(), ["--version"])
 
-    def _prepare_generator_binding(self, base, *, tamper_generator, oracle_prefix):
+    def _prepare_generator_binding(
+        self,
+        base,
+        *,
+        tamper_generator,
+        oracle_prefix,
+        kernel_prefix="trusted",
+        runtime_prefix="trusted",
+    ):
         root = base / "candidate"
         trusted = base / "trusted"
         tmp = base / "compile"
@@ -90,21 +98,26 @@ class ReviewVerification(unittest.TestCase):
         lean = fake_bin / "lean"
         lean.write_text(
             "#!/bin/sh\n"
-            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            f"printf '%s|%s\\n' \"${{REVIEW_ORACLE_TABLE:-}}\" \"$*\" >> {shlex.quote(str(log))}\n"
             "if [ \"$1\" = \"--version\" ]; then\n"
             "  echo 'Lean (version 4.24.0, fake, commit 0)'\n"
             "  exit 0\n"
             "fi\n"
             "for a in \"$@\"; do last=$a; done\n"
             "case \"$*\" in\n"
-            "  *--run*)\n"
-            "    if grep -q CANDIDATE_GENERATOR_MARKER GenerateReview.lean; then prefix=candidate; else prefix=trusted; fi\n"
+            "  *Audit.lean*)\n"
+            f"{audit_lines}\n"
+            "    ;;\n"
+            "  *GenerateReview.lean*)\n"
+            "    if [ -n \"${REVIEW_ORACLE_TABLE:-}\" ]; then\n"
+            f"      prefix={kernel_prefix}\n"
+            "      last=\"$REVIEW_ORACLE_TABLE\"\n"
+            "    else\n"
+            f"      prefix={runtime_prefix}\n"
+            "    fi\n"
             "    if [ \"$last\" = eligibility ]; then n=257; else n=3124; fi\n"
             "    i=0\n"
             "    while [ \"$i\" -lt \"$n\" ]; do printf '%s\\n' \"$prefix-$last\"; i=$((i + 1)); done\n"
-            "    ;;\n"
-            "  *Audit.lean*)\n"
-            f"{audit_lines}\n"
             "    ;;\n"
             "esac\n"
             "exit 0\n"
@@ -126,7 +139,7 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("--run", log.read_text())
+            self.assertNotIn("GenerateReview.lean", log.read_text())
 
     def test_differing_candidate_generator_is_not_silently_verified(self):
         # Even when the candidate tables match the trusted generator output,
@@ -141,21 +154,76 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("--run", log.read_text())
+            self.assertNotIn("GenerateReview.lean", log.read_text())
 
     def test_trusted_generator_reproduces_candidate_tables(self):
         # Success boundary: identical trusted generator + tables reproduced
-        # by it (from the candidate Model/Proofs compiled above) passes.
+        # by it from the candidate Model/Proofs compiled above passes. The
+        # fake runtime path deliberately differs, so accepting the candidate
+        # proves the checker used kernel reduction rather than executing the
+        # compiled candidate implementation.
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp), tamper_generator=False, oracle_prefix="trusted"
+                Path(temp),
+                tamper_generator=False,
+                oracle_prefix="trusted",
+                kernel_prefix="trusted",
+                runtime_prefix="runtime",
             )
             with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
                 with redirect_stdout(io.StringIO()):
                     check_review.check(root, tmp)
             logged = log.read_text()
-            self.assertIn("--run GenerateReview.lean eligibility", logged)
-            self.assertIn("--run GenerateReview.lean repair_traces", logged)
+            self.assertIn("eligibility|-DwarningAsError=true GenerateReview.lean", logged)
+            self.assertIn("repair_traces|-DwarningAsError=true GenerateReview.lean", logged)
+            self.assertNotIn("--run", logged)
+
+    def test_kernel_reduction_ignores_runtime_implementation_override(self):
+        # A candidate can give a definition a different compiled runtime
+        # implementation (for example with @[implemented_by]) while the kernel
+        # definition proved by the theorems stays correct. The reference table
+        # must follow the kernel definition, not the runtime implementation.
+        # Before the fix the checker ran `--run` and accepted candidate tables
+        # matching the runtime implementation; now kernel reduction disagrees
+        # and verification fails.
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp),
+                tamper_generator=False,
+                oracle_prefix="runtime",
+                kernel_prefix="kernel",
+                runtime_prefix="runtime",
+            )
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("reference mismatch: eligibility.csv", str(caught.exception))
+            logged = log.read_text()
+            self.assertIn("eligibility|-DwarningAsError=true GenerateReview.lean", logged)
+            self.assertNotIn("--run", logged)
+
+    def test_oracle_content_mismatch_with_matching_row_count_fails(self):
+        # The generator and the candidate table have identical line counts;
+        # only the bytes differ. Verification must still fail. Removing the
+        # byte comparison and keeping the row-count check would let this pass.
+        for file, stem in (("eligibility.csv", "eligibility"), ("repair_traces.jsonl", "repair_traces")):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as temp:
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    Path(temp),
+                    tamper_generator=False,
+                    oracle_prefix="trusted",
+                    kernel_prefix="trusted",
+                )
+                (root / "oracle" / file).write_bytes(
+                    f"candidate-{stem}\n".encode() * check_review.TABLES[file]
+                )
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaises(ValueError) as caught:
+                        with redirect_stdout(io.StringIO()):
+                            check_review.check(root, tmp)
+                self.assertIn(f"reference mismatch: {file}", str(caught.exception))
+                self.assertIn(f"{stem}|-DwarningAsError=true GenerateReview.lean", log.read_text())
 
 
 if __name__ == "__main__":
