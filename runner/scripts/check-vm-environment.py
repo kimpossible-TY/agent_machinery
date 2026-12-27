@@ -71,6 +71,19 @@ _TYPST_LINT_JSON_KEYS = frozenset({
     "schema", "status", "passed", "pack", "pack_version", "tool_version",
     "catalog_sha256", "checked_files", "diagnostics",
     "configuration_failures", "parse_failures",
+    # Additional metadata fields present in the measured real CLI JSON.
+    "enabled_rules", "out_of_scope_count", "scoped_line_range",
+    "suppressed_count",
+})
+_TYPST_LINT_ENABLED_RULES = [
+    "authoring.clean-block-title",
+    "authoring.no-list-in-proof",
+    "authoring.no-scaffolding-label",
+    "authoring.require-block-title",
+    "authoring.require-paragraph-tab",
+]
+_TYPST_LINT_DIAGNOSTIC_KEYS = frozenset({
+    "column", "grade", "line", "path", "rule_id", "explanation", "source",
 })
 _CLEAN_FIXTURE = "= 점검 제목\n\n"
 _DIRTY_FIXTURE = "= 점검 제목\n본문 문장입니다.\n"
@@ -184,12 +197,15 @@ class _Runner:
     def __init__(self, environ):
         self.env = _clean_env(environ)
 
-    def __call__(self, argv, timeout=DEFAULT_TIMEOUT):
+    def __call__(self, argv, timeout=DEFAULT_TIMEOUT, env_override=None):
         # Enforce timeout and capture cap while reading (not only after the
         # child has produced unbounded output), and always reap the child.
         argv = [str(a) for a in argv]
+        env = dict(self.env)
+        if env_override:
+            env.update(env_override)
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, env=self.env)
+                                stdin=subprocess.DEVNULL, env=env)
         bufs = {0: bytearray(), 1: bytearray()}  # 0=stderr, 1=stdout
         def drain(stream, buf):
             try:
@@ -222,6 +238,39 @@ class _Runner:
             t.join(timeout=1)
         return rc, bytes(bufs[1]).decode("utf-8", "replace"), \
             bytes(bufs[0]).decode("utf-8", "replace")
+
+
+class _EnvOverrideRunner:
+    """Delegate to *inner* adding env_override only to calls through here.
+
+    The real _Runner accepts env_override directly. A test double with the
+    legacy (argv, timeout) signature is given the override as an attribute
+    (``env_override``) for that call only and cleared afterwards, so other
+    tool children never see it.
+    """
+
+    def __init__(self, inner, env_override):
+        self._inner = inner
+        self._env_override = dict(env_override)
+
+    def __call__(self, argv, timeout=DEFAULT_TIMEOUT):
+        if isinstance(self._inner, _Runner):
+            return self._inner(argv, timeout, env_override=self._env_override)
+        try:
+            return self._inner(argv, timeout, env_override=self._env_override)
+        except TypeError:
+            pass
+        try:
+            self._inner.env_override = dict(self._env_override)
+        except (AttributeError, TypeError):
+            return self._inner(argv, timeout)
+        try:
+            return self._inner(argv, timeout)
+        finally:
+            try:
+                del self._inner.env_override
+            except (AttributeError, TypeError):
+                pass
 
 
 def _run(runner, argv, timeout=DEFAULT_TIMEOUT):
@@ -296,12 +345,75 @@ def check_python(runner, which, tc):
                   checked=["exists", "version", "user_site_isolation"])
 
 
-def check_ruby(runner, which, tc):
-    exe = which("ruby")
+# Relative paths (under an operator-supplied --ruby-prefix) of the files an
+# unpacked Ubuntu 24.04 amd64 Ruby 3.2.3 tree needs: the ruby3.2 binary, its
+# shared library, and the stdlib/vendor_ruby directories on RUBYLIB.
+_RUBY_PREFIX_EXE = Path("bin") / "ruby3.2"
+_RUBY_PREFIX_LIBDIR = Path("lib") / "x86_64-linux-gnu"
+_RUBY_PREFIX_LIBRARY = _RUBY_PREFIX_LIBDIR / "libruby-3.2.so.3.2"
+_RUBY_PREFIX_RUBYLIB = (
+    Path("lib") / "ruby" / "3.2.0",
+    Path("lib") / "x86_64-linux-gnu" / "ruby" / "3.2.0",
+    Path("lib") / "ruby" / "vendor_ruby",
+)
+_RUBY_PREFIX_REQUIRED = (
+    _RUBY_PREFIX_EXE, _RUBY_PREFIX_LIBRARY, *_RUBY_PREFIX_RUBYLIB)
+
+
+def _validate_ruby_prefix(value):
+    """Return (resolved_root, env_override) or raise ValueError(detail_code).
+
+    Only generic detail codes are raised; the supplied path is never echoed.
+    Rejects relative roots, ".." parent escapes, missing required entries,
+    and any required entry resolving (through symlinks) outside the root.
+    """
+    if not isinstance(value, (str, os.PathLike)) or not str(value):
+        raise ValueError("ruby_prefix_invalid")
+    raw = Path(value)
+    if not raw.is_absolute():
+        raise ValueError("ruby_prefix_not_absolute")
+    if ".." in raw.parts:
+        raise ValueError("ruby_prefix_escapes")
+    try:
+        root = raw.resolve()
+    except (OSError, RuntimeError):
+        raise ValueError("ruby_prefix_invalid") from None
+    if not root.is_dir():
+        raise ValueError("ruby_prefix_missing")
+    for rel in _RUBY_PREFIX_REQUIRED:
+        candidate = root / rel
+        if not candidate.exists():
+            raise ValueError("ruby_prefix_missing")
+        resolved = candidate.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError("ruby_prefix_escapes")
+    if not (root / _RUBY_PREFIX_EXE).is_file() \
+            or not (root / _RUBY_PREFIX_LIBRARY).is_file():
+        raise ValueError("ruby_prefix_missing")
+    env_override = {
+        "LD_LIBRARY_PATH": str(root / _RUBY_PREFIX_LIBDIR),
+        "RUBYLIB": ":".join(str(root / rel) for rel in _RUBY_PREFIX_RUBYLIB),
+    }
+    return root, env_override
+
+
+def check_ruby(runner, which, tc, ruby_prefix=None):
     exp = tc["tools"]["ruby"]["version"]
-    if not exe:
-        return _check("ruby", "missing", "not_found", exp, None,
-                      unverified=["version", "json_yaml_load"])
+    if ruby_prefix is not None:
+        # Operator-supplied unpacked tree only: never fall back to a PATH
+        # ruby, and inject loader env only into this ruby3.2 child.
+        try:
+            root, env_override = _validate_ruby_prefix(ruby_prefix)
+        except ValueError as exc:
+            return _check("ruby", "failed", str(exc), exp, None,
+                          unverified=["version", "json_yaml_load"])
+        exe = str(root / _RUBY_PREFIX_EXE)
+        runner = _EnvOverrideRunner(runner, env_override)
+    else:
+        exe = which("ruby")
+        if not exe:
+            return _check("ruby", "missing", "not_found", exp, None,
+                          unverified=["version", "json_yaml_load"])
     rc, out, err = _run(runner, [exe, "--version"])
     if rc == "timeout":
         return _check("ruby", "failed", "timeout", exp, None, unverified=["version"])
@@ -350,16 +462,35 @@ def _typst_lint_contract_ok(doc, exp_version, filename, *, clean):
         return False
     if doc["configuration_failures"] != [] or doc["parse_failures"] != []:
         return False
+    # Measured metadata present on every real response (clean and dirty):
+    # the full enabled-rule catalogue, no scoping, nothing suppressed or
+    # out of scope. Anything else (or a missing key, caught above) fails.
+    if doc["enabled_rules"] != _TYPST_LINT_ENABLED_RULES:
+        return False
+    if not _is_int(doc["out_of_scope_count"]) or doc["out_of_scope_count"] != 0:
+        return False
+    if not _is_int(doc["suppressed_count"]) or doc["suppressed_count"] != 0:
+        return False
+    if doc["scoped_line_range"] is not None:
+        return False
     diags = doc["diagnostics"]
     if clean:
         return diags == []
-    if not isinstance(diags, list) or not diags:
+    if not isinstance(diags, list) or len(diags) != 1:
         return False
-    for d in diags:
-        if not isinstance(d, dict) or not isinstance(d.get("rule_id"), str) \
-                or not isinstance(d.get("path"), str):
-            return False
     first = diags[0]
+    if not isinstance(first, dict) or set(first) != set(_TYPST_LINT_DIAGNOSTIC_KEYS):
+        return False
+    if not _is_int(first["line"]) or first["line"] != 2:
+        return False
+    if not _is_int(first["column"]) or first["column"] != 1:
+        return False
+    if first["grade"] != "error":
+        return False
+    if not isinstance(first["explanation"], str) or not first["explanation"].strip():
+        return False
+    if not isinstance(first["source"], str) or not first["source"].strip():
+        return False
     return first.get("rule_id") == "authoring.require-paragraph-tab" \
         and first.get("path") == filename
 
@@ -582,6 +713,12 @@ def check_child_env(environ):
             if k == "PYTHONDONTWRITEBYTECODE" and v in ("1", "true", "True"):
                 continue
             leaks.append("python_env_leak")
+        elif k.startswith("LD_") or k.startswith("RUBY"):
+            # Loader hooks from the inherited environment are never allowed
+            # for tool/test children; the only LD_LIBRARY_PATH/RUBYLIB a
+            # child may see is computed by check_ruby for an explicit
+            # --ruby-prefix ruby3.2 process.
+            leaks.append("loader_env_leak")
         elif k == "OMB_RUNNER_GATE_TIMEOUT_SEC":
             if v != "600":
                 leaks.append("gate_timeout_leak")
@@ -600,7 +737,8 @@ def check_child_env(environ):
 
 
 def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
-                    lock_path=None, expected_lock_sha256=None, uid=None, gid=None):
+                    lock_path=None, expected_lock_sha256=None, uid=None, gid=None,
+                    ruby_prefix=None):
     environ = dict(os.environ if environ is None else environ)
     runner = runner or _Runner(environ)
     if which is None:
@@ -622,7 +760,7 @@ def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
         if name == "python":
             checks.append(check_python(runner, which, tc))
         elif name == "ruby":
-            checks.append(check_ruby(runner, which, tc))
+            checks.append(check_ruby(runner, which, tc, ruby_prefix=ruby_prefix))
         elif name == "lean":
             checks.append(_simple_version_check(
                 "lean", "lean", r"Lean \(version (\d+\.\d+\.\d+)", PINNED["lean"], runner, which))
@@ -659,6 +797,7 @@ def main(argv=None, runner=None, which=None, environ=None):
     profiles = []
     want_all = False
     lock_path = None
+    ruby_prefix = None
     i = 0
     def defect(detail, profs=()):
         _emit({"ok": False, "status": "code_defect", "exit_code": EXIT["code_defect"],
@@ -668,7 +807,7 @@ def main(argv=None, runner=None, which=None, environ=None):
 
     while i < len(argv):
         a = argv[i]
-        if a in ("--profile", "--toolchain", "--math-lock"):
+        if a in ("--profile", "--toolchain", "--math-lock", "--ruby-prefix"):
             if i + 1 >= len(argv):
                 return defect("code_defect")
             v = argv[i + 1]
@@ -676,6 +815,8 @@ def main(argv=None, runner=None, which=None, environ=None):
                 profiles.append(v)
             elif a == "--toolchain":
                 toolchain_path = Path(v)
+            elif a == "--ruby-prefix":
+                ruby_prefix = v
             else:
                 lock_path = Path(v)
             i += 2
@@ -700,7 +841,8 @@ def main(argv=None, runner=None, which=None, environ=None):
         selected = ["core", "lean", "math"]
     try:
         checks = run_diagnostics(selected, tc, runner=runner, which=which,
-                                 environ=environ, lock_path=lock_path)
+                                 environ=environ, lock_path=lock_path,
+                                 ruby_prefix=ruby_prefix)
     except Exception:
         return defect("code_defect", selected)
     status = _overall(checks)

@@ -64,11 +64,34 @@ Docker 이미지
   (rc 0)여야 하고, 제목 바로 아래 일반 문장이 오는 fixture는 rc 1,
   `status=1, passed=false`,
   `diagnostics[0].rule_id=authoring.require-paragraph-tab`이며
-  `path`가 해당 파일명인 실제 JSON이어야 합니다. 명령 부재/미지원,
+  `path`가 해당 파일명인 실제 JSON이어야 합니다. 실측 응답에는 위 필드들
+  외에 모든 응답에 `enabled_rules`(catalog 규칙 5개 전체 목록),
+  `out_of_scope_count=0`, `scoped_line_range=null`,
+  `suppressed_count=0`이 있고, dirty 응답의 `diagnostics[0]`에는
+  `grade="error"`, `line=2`, `column=1`과 문자열
+  `explanation`·`source`도 있습니다. 진단기는 최상위 키 집합
+  (`set(doc)==…`)과 이 메타데이터·진단 필드까지 엄격히 검증합니다.
+  범위 지정, 억제, 범위 밖 항목, 누락, 잘못된 타입은 정상 응답으로
+  오인하지 않습니다. 명령 부재/미지원,
   잘못된 버전·catalog, 실패·빈 응답·엉뚱한 JSON·경로·필드 타입·내용은
   통과시키지 않습니다. 대체 구현(가짜 린터)은 만들지 않습니다. 위
   catalog 등은 실측한 고정 기대값이며, 도구를 실제로 실행해 확인한
   항목과 구분합니다(`checked`/`unverified` 참조).
+- **격리 Ruby (`--ruby-prefix`)**: 시스템 Ruby가 없는 VM에서 운영자가
+  이미 승인해 압축 해제한 Ubuntu 24.04 amd64 Ruby 3.2.3 트리를 쓸 때만
+  `--ruby-prefix <절대경로>`를 명시합니다. 이 경우에만
+  `${PREFIX}/bin/ruby3.2`를 실행하고, 그 프로세스에만 계산된
+  `LD_LIBRARY_PATH=${PREFIX}/lib/x86_64-linux-gnu`와
+  `RUBYLIB=${PREFIX}/lib/ruby/3.2.0:${PREFIX}/lib/x86_64-linux-gnu/ruby/3.2.0:${PREFIX}/lib/ruby/vendor_ruby`를
+  주입합니다. 지정 경로는 절대경로여야 하고, `..` 상위 이탈, 누락된
+  실행 파일·`libruby-3.2.so.3.2`·표준 라이브러리 디렉터리, 심볼릭 링크를
+  따라 루트 밖으로 빠져나가는 항목은 거부합니다(경로는 출력하지 않음).
+  명시하지 않으면 기존처럼 PATH의 `ruby`를 쓰고 로더 환경을 주입하지
+  않으며, 다른 프로필은 이 인수에 의존하지 않습니다. 임의 환경의
+  `LD_LIBRARY_PATH`/`RUBYLIB` 등 `LD_*`/`RUBY*` 로더 훅은 일반 허용하지
+  않고 다른 도구 자식에게 넘기지 않으며, `child-env` 검사는 상속 환경의
+  이런 누출을 보고합니다. 진단기는 설치나 사용자 설정 변경을 하지 않고
+  운영자가 승인한 압축 해제본에 대한 명시적 호출만 지원합니다.
 - **Math Agent Linter**: 네트워크·모델을 호출하지 않고 실행 파일의 실제
   명령 지원, 설치 환경의 패키지 버전, `uv.lock` 해시를 진단합니다.
   잠금 파일이 있는 것만으로 설치가 일치한다고 단정하지 않습니다.
@@ -84,7 +107,8 @@ Docker 이미지
   변수와 `PYTHON*`/`RUBY*`/`LD_*` 등의 로더 훅을 전달하지 않습니다.
   (2) `child-env` 검사는 그 자체 정리와 무관하게 **상속 환경**을 검사합니다:
   `OMB_`가 아닌 토큰도 포함해 인증·시간제한·DB·슬롯 누출, 게이트 타임아웃
-  `600` 이탈, Python 경로 변수와 `PYTHONNOUSERSITE=1` 비활성 상태를 모두
+  `600` 이탈, Python 경로 변수와 `PYTHONNOUSERSITE=1` 비활성 상태,
+  `LD_*`/`RUBY*` 로더 훅 누출을 모두
   범주별로 보고합니다(값은 표시하지 않음). 실제 러너의 정확한 메모리 보호
   키(`OMB_SUBPROCESS_NICE`, `OMB_MAX_SUBPROCESS_RSS_MB`,
   `OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE`,

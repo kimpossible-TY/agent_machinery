@@ -36,9 +36,14 @@ class FakeRunner:
     def __init__(self, handler):
         self.handler = handler
         self.calls = []
+        self.env_overrides = []
 
-    def __call__(self, argv, timeout=10.0):
+    def __call__(self, argv, timeout=10.0, env_override=None):
         self.calls.append(list(argv))
+        override = env_override
+        if override is None:
+            override = getattr(self, "env_override", None)
+        self.env_overrides.append(dict(override) if override else None)
         return self.handler(list(argv))
 
 
@@ -58,9 +63,23 @@ def _authoring_doc(filename, clean):
         "catalog_sha256": CATALOG_SHA256,
         "checked_files": [filename],
         "diagnostics": [] if clean else [{
-            "rule_id": "authoring.require-paragraph-tab", "path": filename}],
+            "column": 1, "grade": "error", "line": 2,
+            "path": filename,
+            "rule_id": "authoring.require-paragraph-tab",
+            "explanation": "문단 앞에 탭을 붙여야 합니다.",
+            "source": "본문 문장입니다."}],
         "configuration_failures": [],
         "parse_failures": [],
+        "enabled_rules": [
+            "authoring.clean-block-title",
+            "authoring.no-list-in-proof",
+            "authoring.no-scaffolding-label",
+            "authoring.require-block-title",
+            "authoring.require-paragraph-tab",
+        ],
+        "out_of_scope_count": 0,
+        "scoped_line_range": None,
+        "suppressed_count": 0,
     }
     return doc
 
@@ -89,9 +108,9 @@ def ok_handler(extra=None):
             return 0, "Python 3.12.3\n", ""
         if exe == "python3":
             return 0, json.dumps({"user_site": False}), ""
-        if exe == "ruby" and "--version" in argv:
+        if exe in ("ruby", "ruby3.2") and "--version" in argv:
             return 0, "ruby 3.2.3p270 (2023-12-25) [x86_64-linux]\n", ""
-        if exe == "ruby":
+        if exe in ("ruby", "ruby3.2"):
             return 0, json.dumps({"ok": True, "yaml": {"a": 1}}), ""
         if exe == "lean":
             return 0, "Lean (version 4.24.0, x86_64-unknown-linux-gnu)\n", ""
@@ -227,6 +246,124 @@ class VersionProbesTest(unittest.TestCase):
             runner([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2)
 
 
+def _make_ruby_prefix(root):
+    (root / "bin").mkdir(parents=True)
+    exe = root / "bin" / "ruby3.2"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    libdir = root / "lib" / "x86_64-linux-gnu"
+    libdir.mkdir(parents=True)
+    (libdir / "libruby-3.2.so.3.2").write_bytes(b"lib")
+    (root / "lib" / "ruby" / "3.2.0").mkdir(parents=True)
+    (libdir / "ruby" / "3.2.0").mkdir(parents=True)
+    (root / "lib" / "ruby" / "vendor_ruby").mkdir(parents=True)
+    return root
+
+
+class RubyPrefixTest(unittest.TestCase):
+    def _expected_override(self, root):
+        resolved = root.resolve()
+        return {
+            "LD_LIBRARY_PATH": str(resolved / "lib" / "x86_64-linux-gnu"),
+            "RUBYLIB": ":".join(str(resolved / p) for p in (
+                Path("lib/ruby/3.2.0"),
+                Path("lib/x86_64-linux-gnu/ruby/3.2.0"),
+                Path("lib/ruby/vendor_ruby"))),
+        }
+
+    def test_prefix_ruby_child_only_gets_computed_loader_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_ruby_prefix(Path(td) / "prefix")
+            # Arbitrary inherited loader env must never pass through.
+            env = {"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "1",
+                   "LD_LIBRARY_PATH": "/evil-lib", "RUBYLIB": "/evil-ruby"}
+            checks, runner = run_profiles(
+                ["core"], present={"python3"}, environ=env,
+                ruby_prefix=str(root))
+            ruby = [c for c in checks if c["name"] == "ruby"][0]
+            self.assertEqual(ruby["status"], "ok", ruby)
+            ruby_calls = [(a, e) for a, e in zip(runner.calls, runner.env_overrides)
+                          if Path(a[0]).name == "ruby3.2"]
+            self.assertEqual(len(ruby_calls), 2)
+            for argv, override in ruby_calls:
+                self.assertEqual(argv[0], str(root.resolve() / "bin" / "ruby3.2"))
+                self.assertEqual(override, self._expected_override(root))
+            # No other child (python) received any override.
+            for argv, override in zip(runner.calls, runner.env_overrides):
+                if Path(argv[0]).name != "ruby3.2":
+                    self.assertIsNone(override)
+            self.assertNotIn("/evil-lib", json.dumps(runner.env_overrides))
+            self.assertNotIn(str(root), json.dumps(checks))
+
+    def test_default_ruby_uses_path_without_loader_env(self):
+        checks, runner = run_profiles(["core"], present={"python3", "ruby"},
+                                      environ={"PATH": FAKE_PATH,
+                                               "PYTHONNOUSERSITE": "1"})
+        ruby = [c for c in checks if c["name"] == "ruby"][0]
+        self.assertEqual(ruby["status"], "ok")
+        self.assertTrue(all(o is None for o in runner.env_overrides))
+
+    def test_invalid_prefixes_never_run_ruby_or_pass(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            good = _make_ruby_prefix(base / "good-prefix-sentinel")
+            missing_lib = _make_ruby_prefix(base / "missing-lib")
+            (missing_lib / "lib" / "x86_64-linux-gnu" / "libruby-3.2.so.3.2").unlink()
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "secret").write_text("x", encoding="utf-8")
+            escape = _make_ruby_prefix(base / "escape-prefix")
+            stdlib = escape / "lib" / "ruby" / "3.2.0"
+            stdlib.rmdir()
+            stdlib.symlink_to(outside, target_is_directory=True)
+            exe_escape = _make_ruby_prefix(base / "exe-escape")
+            target = base / "evil-ruby"
+            target.write_text("#!/bin/sh\n", encoding="utf-8")
+            (exe_escape / "bin" / "ruby3.2").unlink()
+            (exe_escape / "bin" / "ruby3.2").symlink_to(target)
+            cases = {
+                "relative": "relative/prefix",
+                "dotdot": str(good) + "/../good-prefix-sentinel",
+                "missing_root": str(base / "nope-sentinel"),
+                "missing_library": str(missing_lib),
+                "symlinked_stdlib_escape": str(escape),
+                "symlinked_exe_escape": str(exe_escape),
+                "file_not_dir": str(good / "bin" / "ruby3.2"),
+            }
+            for name, prefix in cases.items():
+                with self.subTest(case=name):
+                    checks, runner = run_profiles(
+                        ["core"], present={"python3", "ruby"},
+                        environ={"PYTHONNOUSERSITE": "1"}, ruby_prefix=prefix)
+                    ruby = [c for c in checks if c["name"] == "ruby"][0]
+                    self.assertEqual(ruby["status"], "failed")
+                    self.assertTrue(ruby["detail"].startswith("ruby_prefix"))
+                    self.assertFalse(any(Path(a[0]).name in ("ruby", "ruby3.2")
+                                         for a in runner.calls))
+                    blob = json.dumps(checks)
+                    self.assertNotIn("sentinel", blob)
+                    self.assertNotIn(prefix, blob)
+
+    def test_other_profiles_do_not_depend_on_ruby_prefix(self):
+        checks, runner = run_profiles(["lean"], ruby_prefix="relative/bad")
+        self.assertEqual(checks[0]["status"], "ok")
+        self.assertTrue(all(o is None for o in runner.env_overrides))
+
+    def test_real_runner_injects_override_only_when_wrapped(self):
+        runner = M._Runner({"PATH": os.environ.get("PATH", ""),
+                            "LD_LIBRARY_PATH": "/evil", "RUBYLIB": "/evil"})
+        self.assertNotIn("LD_LIBRARY_PATH", runner.env)
+        self.assertNotIn("RUBYLIB", runner.env)
+        wrapped = M._EnvOverrideRunner(
+            runner, {"LD_LIBRARY_PATH": "/computed", "RUBYLIB": "/computed-ruby"})
+        code = "import os,json;print(json.dumps([os.environ.get('LD_LIBRARY_PATH'),os.environ.get('RUBYLIB')]))"
+        rc, out, _ = wrapped([sys.executable, "-c", code], timeout=10)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), ["/computed", "/computed-ruby"])
+        rc, out, _ = runner([sys.executable, "-c", code], timeout=10)
+        self.assertEqual(json.loads(out), [None, None])
+
+
 class TypstLintTest(unittest.TestCase):
     def _math(self, handler):
         checks, runner = run_profiles(["math"], handler=handler)
@@ -318,6 +455,19 @@ class TypstLintTest(unittest.TestCase):
             ("parse_failures", lambda d: d.update(parse_failures=[{}])),
             ("extra_key", lambda d: d.update(hello=1)),
             ("missing_key", lambda d: d.pop("passed")),
+            ("missing_enabled_rules", lambda d: d.pop("enabled_rules")),
+            ("enabled_rules_wrong", lambda d: d.update(enabled_rules=["authoring.other"])),
+            ("enabled_rules_extra", lambda d: d["enabled_rules"].append("authoring.extra")),
+            ("enabled_rules_type", lambda d: d.update(enabled_rules="authoring.require-paragraph-tab")),
+            ("missing_out_of_scope", lambda d: d.pop("out_of_scope_count")),
+            ("out_of_scope_count", lambda d: d.update(out_of_scope_count=1)),
+            ("out_of_scope_bool", lambda d: d.update(out_of_scope_count=True)),
+            ("missing_scoped_range", lambda d: d.pop("scoped_line_range")),
+            ("scoped_range_list", lambda d: d.update(scoped_line_range=[2, 2])),
+            ("scoped_range_str", lambda d: d.update(scoped_line_range="2-2")),
+            ("missing_suppressed", lambda d: d.pop("suppressed_count")),
+            ("suppressed_count", lambda d: d.update(suppressed_count=1)),
+            ("suppressed_bool", lambda d: d.update(suppressed_count=False)),
         ]
         for name, mut in cases:
             with self.subTest(case=name):
@@ -341,6 +491,22 @@ class TypstLintTest(unittest.TestCase):
             ("catalog", lambda d: d.update(catalog_sha256="0" * 64)),
             ("checked_files", lambda d: d.update(checked_files=["clean.typ"])),
             ("passed", lambda d: d.update(passed=True)),
+            ("enabled_rules", lambda d: d.update(enabled_rules=[])),
+            ("out_of_scope_count", lambda d: d.update(out_of_scope_count=2)),
+            ("scoped_line_range", lambda d: d.update(scoped_line_range=[1, 1])),
+            ("suppressed_count", lambda d: d.update(suppressed_count=1)),
+            ("missing_enabled_rules", lambda d: d.pop("enabled_rules")),
+            ("diag_grade", lambda d: d["diagnostics"][0].update(grade="warning")),
+            ("diag_line", lambda d: d["diagnostics"][0].update(line=1)),
+            ("diag_line_bool", lambda d: d["diagnostics"][0].update(line=True)),
+            ("diag_column", lambda d: d["diagnostics"][0].update(column=2)),
+            ("diag_no_explanation", lambda d: d["diagnostics"][0].pop("explanation")),
+            ("diag_explanation_type", lambda d: d["diagnostics"][0].update(explanation=1)),
+            ("diag_explanation_empty", lambda d: d["diagnostics"][0].update(explanation="")),
+            ("diag_no_source", lambda d: d["diagnostics"][0].pop("source")),
+            ("diag_source_type", lambda d: d["diagnostics"][0].update(source=None)),
+            ("diag_extra_key", lambda d: d["diagnostics"][0].update(extra=1)),
+            ("diag_extra_diagnostic", lambda d: d["diagnostics"].append(dict(d["diagnostics"][0]))),
         ]
         for name, mut in cases:
             with self.subTest(case=name):
@@ -539,6 +705,18 @@ class ChildEnvTest(unittest.TestCase):
         ce = [c for c in checks if c["name"] == "child-env"][0]
         self.assertEqual(ce["status"], "ok")
 
+    def test_loader_env_leak_flagged_without_values(self):
+        for key in ("LD_LIBRARY_PATH", "LD_PRELOAD", "RUBYLIB", "RUBYOPT"):
+            with self.subTest(key=key):
+                env = {"PYTHONNOUSERSITE": "1", key: SECRET, "PATH": FAKE_PATH}
+                checks, _ = run_profiles(["core"], environ=env)
+                blob = json.dumps(checks)
+                self.assertNotIn(SECRET, blob)
+                self.assertNotIn(FAKE_PATH, blob)
+                ce = [c for c in checks if c["name"] == "child-env"][0]
+                self.assertEqual(ce["status"], "failed")
+                self.assertIn("loader_env_leak", ce["detail"])
+
     def test_memory_keys_exact_only_token_not_exempt(self):
         env = {"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "1",
                "OMB_MAX_SUBPROCESS_RSS_MB": "8192", "OMB_SUBPROCESS_NICE": "10",
@@ -585,6 +763,22 @@ class CliTest(unittest.TestCase):
         self.assertEqual(len(r.stdout.strip().splitlines()), 1)
         doc = json.loads(r.stdout)
         self.assertEqual(doc["status"], "code_defect")
+        self.assertFalse(doc["ok"])
+
+    def test_ruby_prefix_without_value_is_code_defect(self):
+        r = self.run_cli("--profile", "core", "--ruby-prefix")
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual(json.loads(r.stdout)["status"], "code_defect")
+
+    def test_ruby_prefix_missing_dir_fails_ruby_without_printing_path(self):
+        r = self.run_cli("--profile", "core",
+                         "--ruby-prefix", "/sentinel-no-such-ruby-prefix")
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+        doc = json.loads(r.stdout)
+        ruby = [c for c in doc["checks"] if c["name"] == "ruby"][0]
+        self.assertEqual(ruby["status"], "failed")
+        self.assertTrue(ruby["detail"].startswith("ruby_prefix"))
+        self.assertNotIn("sentinel-no-such-ruby-prefix", r.stdout)
         self.assertFalse(doc["ok"])
 
     def test_missing_toolchain_is_code_defect(self):
