@@ -317,11 +317,14 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
         # into candidates: an exact redelivery of an already accepted
         # report is skipped wherever it arrives; the first report for a
         # (base, head) key establishes that candidate; a repeat report is
-        # a supplement only while that key is pending, with the same
-        # repair id and open set and strictly more verified closures.
-        # Anything else on a known key conflicts, as ``progress`` rejects
-        # it.  Supplements may arrive after intervening candidates or a
-        # base refresh; they update the original candidate in place.
+        # a supplement when repair id and open set match that key and
+        # verified closures strictly grow on the accepted evidence --
+        # whether the candidate is still pending, was already released
+        # by an earlier supplement, or never had a hold.  Anything else
+        # on a known key conflicts, as ``progress`` rejects it.
+        # Supplements may arrive after intervening candidates or a base
+        # refresh; they update only their own (base, head) candidate in
+        # place and never migrate another candidate's pending hold.
         key = (row.base_id, row.candidate_id)
         decision_report = (
             row.base_id, row.candidate_id, row.open_ids, row.verified_closed,
@@ -333,7 +336,6 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
         valid_supplementary = (
             known is not None
             and not redelivery
-            and key in pending
             and row.repair_id == known.repair_id
             and row.open_ids == known.open_ids
             and known.verified_closed < row.verified_closed
@@ -373,11 +375,14 @@ def observe(scope: TrustScope, rounds: tuple[ShadowRound, ...]) -> ShadowReport:
                 repair_heads.setdefault(row.repair_id, row.candidate_id)
         elif valid_supplementary:
             supplement_delta = row.verified_closed - known.verified_closed
-            missing = pending[key] - row.verified_closed
+            # Only this key's own hold can shrink; a supplement to a
+            # never-held or already-released candidate leaves every
+            # other candidate's pending entry untouched.
+            missing = pending.get(key, frozenset()) - row.verified_closed
             if missing:
                 pending[key] = missing
             else:
-                del pending[key]
+                pending.pop(key, None)
             candidate_latest[key] = row
             accepted.add(decision_report)
         pending_after_update = bool(pending)

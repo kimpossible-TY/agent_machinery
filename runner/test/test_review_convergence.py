@@ -861,8 +861,67 @@ class ReviewConvergence(unittest.TestCase):
         self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
 
         full = rnd(4, "h2", "", "AB")
+        # The (base-2, fix-h2, [], COMPLETE) delivery keeps the same
+        # input as before, but its contract reading changes: it is not a
+        # contradictory report for (base-2, h2).  That candidate's first
+        # report retained no hold, yet ``progress`` accepts a complete
+        # same-repair/same-open strict-monotonic supplement for a
+        # candidate whether it is pending, already released, or never
+        # held.  Crucially it is credited only to (base-2, h2): ending
+        # there still leaves (base-1, h2)'s B pending, so every prefix
+        # is UNKNOWN.  Only the later exactly-attributed (base-1, h2)
+        # full supplement cures that hold and turns the last prefix
+        # ACTIVE -- the base-2 report alone never closes base-1.
+        base2_full = replace(full, base_id="base-2")
+        rows = (*history, base2_full)
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertFalse(report.determinate)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.UNKNOWN,
+             Progress.UNKNOWN, Progress.UNKNOWN],
+        )
+        self.assertEqual(
+            [o.proposed_action for o in report.observations],
+            [Action.REPAIR, None, None, None, None],
+        )
+        self.assertEqual(
+            [o.undetermined for o in report.observations],
+            [False, True, True, True, True],
+        )
+        self.assertEqual(
+            [o.verified_closed_count for o in report.observations],
+            [0, None, None, None, None],
+        )
+        self.assertIsNone(report.cumulative_verified_closed)
+
+        rows = (*rows, replace(full, sequence=5, round_id="round-5"))
+        report = observe(SCOPE, rows)
+        self.assert_matches_decision_per_prefix(rows, report)
+        self.assertTrue(report.determinate, report.undetermined_reasons)
+        self.assertEqual(
+            [o.progress for o in report.observations],
+            [Progress.ACTIVE, Progress.UNKNOWN, Progress.UNKNOWN,
+             Progress.UNKNOWN, Progress.UNKNOWN, Progress.ACTIVE],
+        )
+        self.assertEqual(
+            [o.proposed_action for o in report.observations],
+            [Action.REPAIR, None, None, None, None, Action.REPAIR],
+        )
+        # The final cure reports only its own delta (B over the accepted
+        # partial A); the base-2 closures are credited once, at base-2.
+        self.assertEqual(report.observations[-1].new_obligations, 0)
+        self.assertEqual(report.observations[-1].verified_closed_count, 1)
+        self.assertEqual(report.observations[-1].recurrent_count, 0)
+        self.assertEqual(report.cumulative_new_obligations, 2)
+        self.assertEqual(report.cumulative_verified_closed, 2)
+        self.assertEqual(report.cumulative_recurrences, 0)
+
+        # Negative controls: wrong repair, changed open set, or an
+        # unverified supplement contradict their own candidate, so the
+        # trailing exact full supplement cannot cure them either.
         for invalid in (
-            replace(full, base_id="base-2"),
             replace(full, repair_id="other"),
             rnd(4, "h2", "B", "A"),
             replace(full, verification_status=VerificationStatus.UNVERIFIED),
@@ -894,6 +953,48 @@ class ReviewConvergence(unittest.TestCase):
         self.assertFalse(report.determinate)
         self.assertEqual(report.observations[-1].progress, Progress.UNKNOWN)
         self.assertIsNone(report.observations[-1].proposed_action)
+
+    def test_late_supplement_to_released_candidate_matches_early_final_evidence(self):
+        # A candidate whose hold was already released accepts a later
+        # complete supplement iff base/head/repair/open match exactly
+        # and the accepted verified_closed set is retained and strictly
+        # grows -- the same rule ``progress`` applies to a never-held
+        # candidate.  Its final judgement must equal the history whose
+        # candidate carried that same final evidence from the start,
+        # without recounting the retained closure.
+        late_rows = (
+            rnd(0, "h1", "A", new_fix=False),
+            rnd(1, "h2", ""),
+            rnd(2, "h2", "", "A"),
+            rnd(3, "h3", "A"),
+            rnd(4, "h2", "", "AZ"),
+        )
+        early_rows = (
+            rnd(0, "h1", "A", new_fix=False),
+            rnd(1, "h2", "", "AZ"),
+            rnd(2, "h3", "A"),
+        )
+        late = observe(SCOPE, late_rows)
+        early = observe(SCOPE, early_rows)
+        self.assert_matches_decision_per_prefix(late_rows, late)
+        self.assert_matches_decision_per_prefix(early_rows, early)
+        self.assertTrue(late.determinate, late.undetermined_reasons)
+        self.assertTrue(early.determinate, early.undetermined_reasons)
+        # The late supplement reports only the newly delivered Z.
+        self.assertEqual(late.observations[-1].verified_closed_count, 1)
+        self.assertEqual(late.observations[-1].new_obligations, 0)
+        self.assertEqual(late.observations[-1].recurrent_count, 0)
+        for attr in ("progress", "proposed_action"):
+            self.assertEqual(getattr(late.observations[-1], attr),
+                             getattr(early.observations[-1], attr))
+        for attr in ("cumulative_new_obligations",
+                     "cumulative_verified_closed", "cumulative_recurrences"):
+            self.assertEqual(getattr(late, attr), getattr(early, attr))
+        self.assertEqual(
+            (late.cumulative_new_obligations,
+             late.cumulative_verified_closed, late.cumulative_recurrences),
+            (1, 2, 1),
+        )
 
     def test_late_closure_counts_recurrence_at_the_original_candidate(self):
         # The cure for h2 arrives after h3/h4/h5.  It must be credited
