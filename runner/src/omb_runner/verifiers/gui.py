@@ -457,9 +457,12 @@ def _run_gui_verify(
 
     report_path = reports_dir / f"gui-{safe_role}-report.md"
     tier_results_path = reports_dir / f"gui-{safe_role}-acceptance-results.json"
-    unified_name = ("acceptance-results.json" if role == strategy
-                    else f"gui-{safe_role}-checked-acceptance-results.json")
-    unified_results_path = reports_dir / unified_name
+    checked_results_path = reports_dir / f"gui-{safe_role}-checked-acceptance-results.json"
+    shared_unified_path = (
+        reports_dir / "acceptance-results.json"
+        if role == strategy == "gui-live"
+        else None
+    )
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
@@ -715,15 +718,29 @@ def _run_gui_verify(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
-    session = backend.prepare_session(
-        config,
-        run_id=run_id,
-        role=role,
-        attempt=attempt,
-        mode=mode,
-        run_dir=run_dir,
-        artifacts_dir=artifacts_dir,
-    )
+    try:
+        session = backend.prepare_session(
+            config,
+            run_id=run_id,
+            role=role,
+            attempt=attempt,
+            mode=mode,
+            run_dir=run_dir,
+            artifacts_dir=artifacts_dir,
+        )
+    except OSError as exc:
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "blocked",
+            "findings": [f"gui_session_prepare_failed:{exc}"],
+            "checked_sha": run["current_sha"],
+            "evidence": [],
+            "unverified_items": [f"{role}:audit_log"],
+            "next_action": "restore a writable GUI session/audit log path and re-run",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
 
     isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
     env_pairs: list[tuple[str, str]] = list(session.env_overrides)
@@ -858,7 +875,7 @@ def _run_gui_verify(
     final_verdict = llm_verdict
     acceptance_check_ok: bool | None = None
     tier_data: dict | None = None
-    unified_results_written = False
+    checked_results_written = False
     failed_case_ids: list[str] = []
     deferred_case_ids: list[str] = []
 
@@ -922,15 +939,15 @@ def _run_gui_verify(
 
                 if not deferred_case_ids and not failed_case_ids:
                     # All required cases passed in Tier 1 -> run full acceptance-check immediately.
-                    unified_results_path.write_text(
+                    checked_results_path.write_text(
                         json.dumps(tier_data, indent=2, ensure_ascii=False) + "\n",
                         encoding="utf-8",
                     )
-                    unified_results_written = True
+                    checked_results_written = True
                     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                         config,
                         str(bound_plan_path),
-                        str(unified_results_path),
+                        str(checked_results_path),
                     )
                     acceptance_check_ok = rc_ac == 0
                     if not acceptance_check_ok:
@@ -972,18 +989,18 @@ def _run_gui_verify(
                     current_sha=run["current_sha"],
                     artifact_id=artifact_id or str(bound_plan.get("artifact_id") or ""),
                 )
-                unified_results_path.write_text(
-                    json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                unified_results_written = True
+                payload = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+                checked_results_path.write_text(payload, encoding="utf-8")
+                if shared_unified_path is not None:
+                    shared_unified_path.write_text(payload, encoding="utf-8")
+                checked_results_written = True
                 for row in merged.get("cases") or []:
                     if isinstance(row, dict) and row.get("status") == "failed":
                         failed_case_ids.append(str(row.get("id")))
                 rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(
                     config,
                     str(bound_plan_path),
-                    str(unified_results_path),
+                    str(checked_results_path),
                 )
                 acceptance_check_ok = rc_ac == 0
                 if failed_case_ids:
@@ -1005,7 +1022,7 @@ def _run_gui_verify(
         report_path,
         session.audit_log_path,
         tier_results_path if tier_results_path.is_file() else None,
-        unified_results_path if unified_results_written else None,
+        checked_results_path if checked_results_written else None,
         build_log_path,
     ):
         if ev_path is not None and str(ev_path) not in evidence:

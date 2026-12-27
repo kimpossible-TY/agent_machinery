@@ -256,6 +256,12 @@ def _gui_session_id(run_id: str, role: str, attempt: int) -> str:
     return "omb-" + hashlib.sha256(json.dumps([run_id, role, attempt]).encode()).hexdigest()[:60]
 
 
+def _reset_session_logs(*paths: Path) -> None:
+    """Clear stale logs left by an interrupted run reusing an uncommitted attempt number."""
+    for path in dict.fromkeys(paths):
+        path.unlink(missing_ok=True)
+
+
 def _parse_last_json_object(text: str) -> dict | None:
     stripped = (text or "").strip()
     if not stripped:
@@ -732,6 +738,7 @@ class AgentDesktopBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.trace.jsonl"
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "agent-desktop"
         _write_executable_script(
             shim_path,
@@ -918,6 +925,7 @@ class CuaDriverBackend:
 
         audit_log_path = logs_dir / f"gui-{safe_role}-attempt-{attempt}.audit.jsonl"
         trace_path = audit_log_path
+        _reset_session_logs(audit_log_path, trace_path)
         shim_path = bin_dir / "cua-driver"
         _write_executable_script(
             shim_path,

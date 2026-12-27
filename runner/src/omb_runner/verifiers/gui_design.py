@@ -188,19 +188,33 @@ def _run_gui_design(
 
     step_name = f"verify:{role}"
     attempt = next_attempt_fn(conn, run_id, step_name)
-    session = (
-        backend.prepare_session(
-            config,
-            run_id=run_id,
-            role=role,
-            attempt=attempt,
-            mode="background",
-            run_dir=run_dir,
-            artifacts_dir=artifacts_dir,
+    try:
+        session = (
+            backend.prepare_session(
+                config,
+                run_id=run_id,
+                role=role,
+                attempt=attempt,
+                mode="background",
+                run_dir=run_dir,
+                artifacts_dir=artifacts_dir,
+            )
+            if backend is not None
+            else None
         )
-        if backend is not None
-        else None
-    )
+    except OSError as exc:
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "blocked",
+            "findings": [f"gui_session_prepare_failed:{exc}"],
+            "checked_sha": run["current_sha"],
+            "evidence": [],
+            "unverified_items": [f"{role}:audit_log"],
+            "next_action": "restore a writable GUI session/audit log path and re-run",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
 
     isolated_env_cfg = gui_cfg.get("isolated_env") if isinstance(gui_cfg.get("isolated_env"), dict) else {}
     env_pairs: list[tuple[str, str]] = list(session.env_overrides) if session is not None else [("OMB_GUI_ARTIFACTS_DIR", str(artifacts_dir))]

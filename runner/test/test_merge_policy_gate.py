@@ -685,6 +685,18 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             ("finder", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않았고, PR #38이 병합되지 않음", False),
             ("synth", "SHOULD_FIX: omb-runner/merge 상태가 게시되지 않았고 PR #38이 병합되지 않았음", False),
             ("finder", "SHOULD_FIX: 최종 게이트 판정과 PR 병합을 확인하지 못함", False),
+            # Trailing `yet` in English and `에서`/`에서는` run phrasing in Korean.
+            ("finder", "SHOULD_FIX: The omb-runner/merge status has not been published yet.", False),
+            ("finder", "SHOULD_FIX: The omb-runner/merge status has not been published yet for this run.", False),
+            ("finder", "SHOULD_FIX: The omb-runner/merge status has not been published yet and PR #38 has not been merged yet.", False),
+            ("synth", "SHOULD_FIX: 이 실행에서 omb-runner/merge 상태 게시를 확인하지 못함.", False),
+            ("finder", "SHOULD_FIX: 이번 실행에서는 PR #38 병합과 omb-runner/merge 상태 게시를 확인하지 못했음.", False),
+            ("synth", "SHOULD_FIX: 해당 검수에서 omb-runner/merge 상태 게시를 검증하지 못했다.", False),
+            # Trailing `yet` or `에서` paired with a cause/location/implementation defect stays blocking.
+            ("finder", "SHOULD_FIX: The omb-runner/merge status has not been published yet because runner/bin/merge-gate.py:34 failed.", True),
+            ("synth", "BLOCKER: runner/bin/omb-github-merge-gate:34: 이 실행에서 omb-runner/merge 상태 게시를 확인하지 못함.", True),
+            ("finder", "SHOULD_FIX: 이 실행에서 omb-runner/merge 상태 게시 구현이 예외를 삼킴.", True),
+            ("synth", "SHOULD_FIX: The omb-runner/merge status has not yet been published yet.", True),
         )
         for index, (source, finding, defect) in enumerate(cases):
             with self.subTest(source=source, finding=finding):

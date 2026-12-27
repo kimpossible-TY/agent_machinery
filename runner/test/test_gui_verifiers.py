@@ -538,7 +538,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                     cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
                     reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
                     tier = reports / f"gui-{role}-acceptance-results.json"
-                    unified = reports / "acceptance-results.json"
+                    unified = reports / f"gui-{role}-checked-acceptance-results.json"
                     plan = _make_design_acceptance_plan(root, cases, features)
                     cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
                     live = dict(role="gui-live", strategy="gui-live", required=False)
@@ -736,6 +736,189 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                     if not first_fails:
                         live_source.unlink()
                         self.assertEqual(dispatch(live), "paused_approval")
+
+    def test_resumed_gui_attempt_clears_stale_audit_and_trace_logs(self):
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.verifiers.gui_design import _run_gui_design
+
+        for backend_name in ("agent-desktop", "cua"):
+            with self.subTest(backend=backend_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if backend_name == "agent-desktop":
+                    mock_bin = _make_mock_agent_desktop(root, granted=True)
+                    cfg = cfg_mod.RunnerConfig(state_dir=root / "state", agent_desktop_bin=mock_bin)
+                    backend = gui_backends.BACKENDS["agent-desktop"]
+                    shim_name = "agent-desktop"
+                    call_args = ["snapshot", "--app", "Demo", "-i"]
+                else:
+                    mock_bin = _make_mock_cua_driver(root, ready=True)
+                    cfg = cfg_mod.RunnerConfig(state_dir=root / "state", cua_driver_bin=mock_bin)
+                    backend = gui_backends.BACKENDS["cua"]
+                    shim_name = "cua-driver"
+                    call_args = ["call", "get_window_state", '{"pid": 123}']
+
+                run_dir = cfg.state_dir / "runs" / "resume-audit"
+                artifacts_dir = run_dir / "reports" / "gui-artifacts" / "gui-background"
+                first = backend.prepare_session(
+                    cfg, run_id="resume-audit", role="gui-background", attempt=1,
+                    mode="background", run_dir=run_dir, artifacts_dir=artifacts_dir,
+                )
+                env = {**os.environ, **dict(first.env_overrides)}
+                subprocess.run([str(first.bin_dir / shim_name), *call_args], env=env, check=True, capture_output=True)
+                if first.trace_path != first.audit_log_path:
+                    first.trace_path.write_text('{"stale": true}\n', encoding="utf-8")
+                self.assertEqual(backend.audit_trace(first).total_calls, 1)
+
+                resumed = backend.prepare_session(
+                    cfg, run_id="resume-audit", role="gui-background", attempt=1,
+                    mode="background", run_dir=run_dir, artifacts_dir=artifacts_dir,
+                )
+                self.assertFalse(resumed.audit_log_path.exists())
+                self.assertFalse(resumed.trace_path.exists())
+                self.assertEqual(backend.audit_trace(resumed).total_calls, 0)
+
+                # End-to-end via _run_gui_verify: a crashed attempt's log must not satisfy the resumed attempt.
+                _, ctx = self._deliver_ctx()
+                sha = ctx["merge_candidate"]["candidate_sha"]
+                run = dict(run_id="resume-audit-e2e", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+                spec = dict(role="gui-background", strategy="gui-background", required=False)
+                cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
+                calls = []
+
+                def crash_then_noop(request, config):
+                    calls.append(request.attempt)
+                    if len(calls) == 1:
+                        shim_env = {**os.environ, **dict(request.env_overrides)}
+                        subprocess.run(
+                            [str(Path(dict(request.env_overrides)["PATH"].split(":")[0]) / shim_name), *call_args],
+                            env=shim_env, check=True, capture_output=True,
+                        )
+                        raise RuntimeError("interrupted before commit_step")
+                    return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                                     stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                                     structured_output={"verdict": "pass", "checked_sha": sha})
+
+                with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                        patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                        patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                        patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                        patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                        patch.object(verifiers, "run_cli", side_effect=crash_then_noop):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted before commit_step"):
+                        verifiers._run_gui_verify(None, cfg, run, ctx, spec, pick_candidate_fn=lambda *_: cand,
+                                                  next_attempt_fn=lambda *_: 1, now_fn=lambda: 100)
+                    stale_audit = cfg.state_dir / "runs" / run["run_id"] / "logs" / "gui-gui-background-attempt-1.audit.jsonl"
+                    self.assertTrue(stale_audit.is_file())
+                    _, outcome, _ = verifiers._run_gui_verify(None, cfg, run, ctx, spec, pick_candidate_fn=lambda *_: cand,
+                                                              next_attempt_fn=lambda *_: 1, now_fn=lambda: 101)
+                    self.assertEqual(outcome, "done")
+                    result = ctx["verification_results"]["gui-background"]
+                    self.assertEqual(result["verdict"], "unverified", result)
+                    self.assertTrue(any("gui_no_tool_calls_recorded" in f for f in result["findings"]), result)
+                    self.assertFalse(stale_audit.exists())
+
+                    # Unremovable audit log path fails closed as blocked in both gui and gui-design.
+                    stale_audit.mkdir(parents=True)
+                    _, outcome, _ = verifiers._run_gui_verify(None, cfg, run, ctx, spec, pick_candidate_fn=lambda *_: cand,
+                                                              next_attempt_fn=lambda *_: 1, now_fn=lambda: 102)
+                    self.assertEqual(outcome, "done")
+                    self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "blocked")
+                    self.assertTrue(any("gui_session_prepare_failed" in f for f in ctx["verification_results"]["gui-background"]["findings"]))
+
+                    design_spec = dict(role="gui-design-reviewer", strategy="gui-design", required=False)
+                    design_audit = cfg.state_dir / "runs" / run["run_id"] / "logs" / "gui-gui-design-reviewer-attempt-1.audit.jsonl"
+                    design_audit.mkdir(parents=True)
+                    _, outcome, _ = _run_gui_design(None, cfg, run, ctx, design_spec, pick_candidate_fn=lambda *_: cand,
+                                                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 103)
+                    self.assertEqual(outcome, "done")
+                    self.assertEqual(ctx["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
+                    self.assertTrue(any("gui_session_prepare_failed" in f for f in ctx["verification_results"]["gui-design-reviewer"]["findings"]))
+
+    def test_default_gui_background_and_live_keep_independent_checked_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.preflight import stamp_verifier_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, ctx = self._deliver_ctx()
+            sha = ctx["merge_candidate"]["candidate_sha"]
+            run = dict(run_id="default-both", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+            reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            bg_spec = dict(role="gui-background", strategy="gui-background", required=True)
+            live_spec = dict(role="gui-live", strategy="gui-live", required=True)
+            ctx["verification_specs"] = [bg_spec, live_spec]
+            ctx["live_gui_authorized"] = True
+            plan = _make_design_acceptance_plan(root, [{
+                "id": "open", "feature_id": "app", "task_ref": run["task_id"],
+                "role": "tester", "mode": "native_interaction", "preconditions": ["App installed"],
+                "steps": ["Open the app"], "expected": ["Window appears"],
+            }], [{"id": "app", "required_modes": ["native_interaction"]}])
+            ctx["acceptance_plan_path"] = str(plan)
+            backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(policy_violations=(), total_calls=1,
+                                                            observation_calls=1, action_calls=0, raw_events=()),
+            )
+
+            def fake_cli(request, config):
+                role = request.step_name.removeprefix("verify:")
+                path = Path(re.search(r"Write your acceptance results JSON to: `([^`]+)`", request.prompt)[1])
+                bound = json.loads(Path(re.search(r"Bound plan JSON path: `([^`]+)`", request.prompt)[1]).read_text())
+                shot = reports / "gui-artifacts" / role / "window.png"
+                shot.write_bytes(b"test capture")
+                path.write_text(json.dumps({
+                    **{k: bound[k] for k in ("schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id")},
+                    "cases": [{
+                        "id": "open", "owner": bound["cases"][0]["owner"], "mode": "native_interaction",
+                        "revision": sha, "artifact_id": bound["artifact_id"], "status": "passed",
+                        "assignment_ref": "assignment", "result_ref": role,
+                        "observed_at": "2026-12-06T20:47:00+09:00", "observed": f"passed in {role}",
+                        "evidence": [shot.name],
+                        "contract_sha256": re.search(r"contract_sha256='([a-f0-9]{64})'", request.prompt)[1],
+                    }],
+                }), encoding="utf-8")
+                return CliResult(status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                                 stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                                 structured_output={"verdict": "pass", "checked_sha": sha})
+
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                    patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli):
+                for spec in (bg_spec, live_spec):
+                    _, outcome, _ = verifiers._run_gui_verify(
+                        None, cfg, run, ctx, spec,
+                        pick_candidate_fn=lambda *_: {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"},
+                        next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                    )
+                    self.assertEqual(outcome, "done")
+                    ctx["verification_results"][spec["role"]] = stamp_verifier_result(
+                        ctx, ctx["verification_results"][spec["role"]]
+                    )
+
+            bg_ev = ctx["verification_results"]["gui-background"]["evidence"]
+            live_ev = ctx["verification_results"]["gui-live"]["evidence"]
+            bg_checked = reports / "gui-gui-background-checked-acceptance-results.json"
+            live_checked = reports / "gui-gui-live-checked-acceptance-results.json"
+            shared_unified = reports / "acceptance-results.json"
+
+            self.assertIn(str(bg_checked), bg_ev)
+            self.assertNotIn(str(shared_unified), bg_ev)
+            self.assertIn(str(live_checked), live_ev)
+            self.assertNotIn(str(bg_checked), live_ev)
+            self.assertEqual(json.loads(bg_checked.read_text())["cases"][0]["result_ref"], "gui-background")
+            self.assertEqual(json.loads(live_checked.read_text())["cases"][0]["result_ref"], "gui-live")
+            self.assertEqual(json.loads(shared_unified.read_text())["cases"][0]["result_ref"], "gui-live")
 
     def test_custom_gui_design_reports_do_not_overwrite_each_other(self):
         from types import SimpleNamespace
