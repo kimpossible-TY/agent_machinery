@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from contextlib import closing, redirect_stdout
 
 from omb_runner import cli as runner_cli
@@ -11,7 +12,7 @@ from omb_runner.config import RunnerConfig
 from omb_runner import store
 
 
-class DashboardTests(unittest.TestCase):
+class DashboardTests(IsolatedRunnerTestCase):
     def _seed_db(self, root: Path) -> tuple[Path, Path]:
         sdir = root / "rstate"
         db_path = sdir / "runner.sqlite3"

@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import bootstrap
 from omb_runner.cli import main as runner_main
@@ -37,7 +38,7 @@ def _write_exec(path: Path, body: str = "exit 0\n") -> str:
     return str(path)
 
 
-class BootstrapInitDoctorTests(unittest.TestCase):
+class BootstrapInitDoctorTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

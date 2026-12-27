@@ -5,10 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 
 from .config import RunnerConfig
+from .process_groups import terminate_process_group, wait_group
+from . import repo_profile
 
 
 class IntegrationError(RuntimeError):
@@ -312,10 +313,11 @@ def run_verification_command(
     env_overrides: dict[str, str] | None = None,
 ) -> tuple[int, bool]:
     log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {**repo_profile.clean_git_env(), "NO_COLOR": "1"}
+    for k, v in (env_overrides or {}).items():
+        env[str(k)] = str(v)
     fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "NO_COLOR": "1", **(env_overrides or {})}
-    with log_path.open("wb") as out_f:
+    with os.fdopen(fd, "wb") as out_f:
         proc = subprocess.Popen(
             _resolve_shell_command(command),
             cwd=repo_root,
@@ -325,21 +327,16 @@ def run_verification_command(
             env=env,
             start_new_session=True,
         )
+
+        # Shared policy (process_groups.wait_group): the group outlives
+        # its leader when the command backgrounds work, so one deadline
+        # covers both the leader wait and the group-exit probe.
         try:
-            code = proc.wait(timeout=timeout_sec)
+            code = wait_group(proc, timeout_sec)
             return code, False
         except subprocess.TimeoutExpired:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait(timeout=5)
+            terminate_process_group(proc)
             return -1, True
+        except BaseException:
+            terminate_process_group(proc)
+            raise

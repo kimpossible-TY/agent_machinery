@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import state_machine, store
@@ -67,7 +68,7 @@ def _make_decision() -> dict:
     }
 
 
-class StateMachineIntegrationTests(unittest.TestCase):
+class StateMachineIntegrationTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv, *, now_val=1000):
         buf = io.StringIO()
         with redirect_stdout(buf):

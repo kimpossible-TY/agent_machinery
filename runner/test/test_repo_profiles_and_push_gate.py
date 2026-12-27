@@ -10,6 +10,7 @@ import tempfile
 import sys
 import time
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 import omb_runner
@@ -127,7 +128,7 @@ def _record_run(
     )
 
 
-class RepoProfilesAndPushGateTests(unittest.TestCase):
+class RepoProfilesAndPushGateTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

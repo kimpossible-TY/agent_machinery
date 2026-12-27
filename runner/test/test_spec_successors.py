@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 
 from omb_runner import store
 from test_protected_spec_guard import _git, _init_repo, _commit_file
@@ -12,7 +13,7 @@ from test_protected_spec_guard import _git, _init_repo, _commit_file
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class SpecSuccessorTests(unittest.TestCase):
+class SpecSuccessorTests(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
