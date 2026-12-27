@@ -49,6 +49,58 @@ class ReviewVerification(unittest.TestCase):
             self.assertIn(name, check_review.EXPECTED["RepairBudget"])
         self.assertEqual(len(check_review.EXPECTED["RepairBudget"]), 11)
 
+    def test_resolved_toolchain_executable_version_is_checked_before_compiling(self):
+        # The PATH shim reports the pinned version, but --print-prefix resolves
+        # to a separate toolchain used for compilation and replay. Verification
+        # must check the resolved executable's version before compiling with it.
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                base, tamper_generator=False, oracle_prefix="trusted",
+            )
+            prefix = base / "prefix"
+            prefix_bin = prefix / "bin"
+            prefix_bin.mkdir(parents=True)
+            shim = base / "bin" / "lean"
+            shim_text = shim.read_text().replace(
+                f"  printf '%s\\n' {shlex.quote(str(base))}\n",
+                f"  printf '%s\\n' {shlex.quote(str(prefix))}\n",
+            )
+            shim.write_text(shim_text)
+            resolved_log = base / "resolved-lean.log"
+            resolved = prefix_bin / "lean"
+            resolved.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(resolved_log))}\n"
+                "if [ \"$1\" = \"--version\" ]; then\n"
+                "  echo 'Lean (version 4.25.0, fake, commit 0)'\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            resolved.chmod(0o755)
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("expected Lean 4.24.0", str(caught.exception))
+            self.assertEqual(resolved_log.read_text().splitlines(), ["--version"])
+
+    def test_review_document_matches_ready_phase_contract(self):
+        rows = {
+            (row["initial"], tuple(row["events"])): row
+            for row in map(json.loads, (VERIFICATION / "oracle" / "repair_traces.jsonl").read_text().splitlines())
+        }
+        self.assertEqual(rows[(1, ("clean", "unverified"))]["phase"], "ready")
+        self.assertEqual(rows[(1, ("clean", "resume", "repair"))]["phase"], "ready")
+        self.assertEqual(rows[(1, ("clean", "drift"))]["phase"], "reviewing")
+        review = (VERIFICATION / "REVIEW.md").read_text()
+        self.assertIn("게시 전 재확인 상태에서 `drift`가 아닌 사건은 상태와 두 수치를 유지", review)
+        self.assertIn(
+            "게시 전 재확인 상태 뒤에 후속 사건이 없거나 `drift`가 아닌 사건만 남으면 이력은 `ready`로 끝난다.",
+            review,
+        )
+        self.assertNotIn("이후 사건이 없을 때만", review)
+
     def test_toolchain_pin_comes_from_trusted_baseline_before_compiling(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()

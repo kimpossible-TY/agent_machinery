@@ -225,14 +225,20 @@ def check(root, tmp):
             raise ValueError((p.stdout + p.stderr).decode(errors="replace")[-3000:])
         return p.stdout
 
-    version = lean("--version").decode()
-    if f"version {expected_version}," not in version:
-        raise ValueError(f"expected Lean {expected_version}, got {version.strip()}")
+    def require_pinned_version():
+        version = lean("--version").decode()
+        if f"version {expected_version}," not in version:
+            raise ValueError(f"expected Lean {expected_version}, got {version.strip()}")
+
+    require_pinned_version()
     # Resolve an elan shim before the build can change files used for toolchain selection.
     prefix = Path(os.fsdecode(lean("--print-prefix").rstrip(b"\r\n")))
     if not prefix.is_absolute():
         raise ValueError(f"expected absolute Lean toolchain prefix, got {prefix}")
     executable = str(prefix / "bin" / "lean")
+    # Compilation and replay use the resolved executable, not the PATH shim,
+    # so verify its version before the first compilation.
+    require_pinned_version()
 
     build = tmp / "build"
     build.mkdir()
