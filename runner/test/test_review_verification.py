@@ -38,12 +38,15 @@ class ReviewVerification(unittest.TestCase):
             tmp = base / "compile"
             fake_bin = base / "bin"
             shutil.copytree(VERIFICATION, root)
-            trusted.mkdir()
+            shutil.copytree(VERIFICATION, trusted)
             tmp.mkdir()
             fake_bin.mkdir()
-            shutil.copyfile(VERIFICATION / "review-theorems.json", trusted / "review-theorems.json")
-            (trusted / "lean-toolchain").write_text("leanprover/lean4:v4.25.0\n")
-            (root / "lean-toolchain").write_text("leanprover/lean4:v4.25.0\n")
+            for side in (root, trusted):
+                (side / "lean-toolchain").write_text("leanprover/lean4:v4.25.0\n")
+            hashes = {
+                **check_review.TRUSTED_HASHES,
+                "lean-toolchain": hashlib.sha256((trusted / "lean-toolchain").read_bytes()).hexdigest(),
+            }
             log = base / "lean.log"
             lean = fake_bin / "lean"
             lean.write_text(
@@ -56,7 +59,9 @@ class ReviewVerification(unittest.TestCase):
             )
             lean.chmod(0o755)
             path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
-            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.object(
+                check_review, "TRUSTED_HASHES", hashes
+            ), mock.patch.dict(os.environ, {"PATH": path}):
                 with self.assertRaises(ValueError) as caught:
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
@@ -111,7 +116,12 @@ class ReviewVerification(unittest.TestCase):
             f"  printf '%s\\n' {shlex.quote(str(base))}\n"
             "  exit 0\n"
             "fi\n"
-            "case \"$*\" in *--stdin) cat >/dev/null ;; *) exit 0 ;; esac\n"
+            "case \"$*\" in *--stdin)\n"
+            "  cat >/dev/null\n"
+            f"  printf '%s\\n' \"REVIEW_MODULES=$REVIEW_MODULES\" >> {shlex.quote(str(log))}\n"
+            "  ;;\n"
+            "*) exit 0 ;;\n"
+            "esac\n"
             f"{audit_lines}\n"
             "for table in eligibility repair_traces; do\n"
             "  if [ \"$table\" = eligibility ]; then n=257; else n=3124; fi\n"
@@ -137,7 +147,7 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("--stdin", log.read_text())
+            self.assertFalse(log.exists())
 
     def test_differing_candidate_generator_is_not_silently_verified(self):
         # Even when the candidate tables match the trusted generator output,
@@ -152,7 +162,7 @@ class ReviewVerification(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         check_review.check(root, tmp)
             self.assertIn("GenerateReview.lean differs", str(caught.exception))
-            self.assertNotIn("--stdin", log.read_text())
+            self.assertFalse(log.exists())
 
     def test_trusted_generator_reproduces_candidate_tables(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -186,6 +196,176 @@ class ReviewVerification(unittest.TestCase):
                             check_review.check(root, tmp)
                 self.assertIn(f"reference mismatch: {file}", str(caught.exception))
                 self.assertIn("-DwarningAsError=true --stdin", log.read_text())
+
+    def test_changed_manifest_is_rejected_by_hash_before_parsing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "candidate"
+            trusted = base / "trusted"
+            tmp = base / "compile"
+            shutil.copytree(VERIFICATION, root)
+            shutil.copytree(VERIFICATION, trusted)
+            tmp.mkdir()
+            for side in (root, trusted):
+                (side / "review-theorems.json").write_text("not json\n")
+            with mock.patch.object(check_review, "HERE", trusted):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("trusted baseline hash mismatch: review-theorems.json", str(caught.exception))
+
+    def test_untrusted_toolchain_pin_is_rejected_before_any_lean_invocation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "candidate"
+            trusted = base / "trusted"
+            tmp = base / "compile"
+            fake_bin = base / "bin"
+            shutil.copytree(VERIFICATION, root)
+            shutil.copytree(VERIFICATION, trusted)
+            tmp.mkdir()
+            fake_bin.mkdir()
+            for side in (root, trusted):
+                (side / "lean-toolchain").write_text("leanprover/lean4:v4.25.0\n")
+            log = base / "lean.log"
+            lean = fake_bin / "lean"
+            lean.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+                "if [ \"$1\" = \"--version\" ]; then\n"
+                "  echo 'Lean (version 4.25.0, fake, commit 0)'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$1\" = \"--print-prefix\" ]; then\n"
+                f"  printf '%s\\n' {shlex.quote(str(base))}\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            lean.chmod(0o755)
+            path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                with self.assertRaises(ValueError) as caught:
+                    with redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+            self.assertIn("trusted baseline hash mismatch: lean-toolchain", str(caught.exception))
+            self.assertFalse(log.exists())
+
+    def test_trusted_baseline_files_are_read_once_from_verified_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp),
+                tamper_generator=False,
+                oracle_prefix="trusted",
+            )
+            original = Path.read_bytes
+            counts = {}
+
+            def counting(target):
+                try:
+                    rel = target.relative_to(trusted).as_posix()
+                except ValueError:
+                    rel = None
+                if rel is not None:
+                    counts[rel] = counts.get(rel, 0) + 1
+                return original(target)
+
+            with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}), \
+                    mock.patch.object(Path, "read_bytes", counting), \
+                    mock.patch.object(Path, "read_text", side_effect=AssertionError("baseline read twice")):
+                with redirect_stdout(io.StringIO()):
+                    check_review.check(root, tmp)
+            self.assertEqual(counts, {rel: 1 for rel in check_review.TRUSTED_HASHES})
+
+    def test_module_inventory_is_shared_by_candidate_compile_and_replay(self):
+        modules = [
+            "Specs/Eligibility",
+            "Specs/RepairBudget",
+            "Model/Eligibility",
+            "Model/RepairBudget",
+            "Proofs/Eligibility",
+            "Proofs/RepairBudget",
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            root, trusted, tmp, log, path = self._prepare_generator_binding(
+                Path(temp),
+                tamper_generator=False,
+                oracle_prefix="trusted",
+            )
+            with mock.patch.object(check_review, "HERE", trusted), \
+                    mock.patch.dict(os.environ, {"PATH": path}):
+                with redirect_stdout(io.StringIO()):
+                    check_review.check(root, tmp)
+            lines = log.read_text().splitlines()
+            compiled = [line.split()[-1] for line in lines if line.endswith(".lean")]
+            self.assertEqual(compiled, [f"{module}.lean" for module in modules])
+            module_logs = [line.split("=", 1)[1] for line in lines if line.startswith("REVIEW_MODULES=")]
+            self.assertEqual(module_logs, [",".join(modules)])
+
+    def test_candidate_symlinks_outside_root_are_rejected_before_compilation(self):
+        paths = (
+            "Proofs/Eligibility.lean",
+            "GenerateReview.lean",
+            "review-theorems.json",
+            "lean-toolchain",
+            "oracle/eligibility.csv",
+        )
+        for rel in paths:
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    base,
+                    tamper_generator=False,
+                    oracle_prefix="trusted",
+                )
+                target = root / rel
+                external = base / "external"
+                external.write_bytes(target.read_bytes())
+                target.unlink()
+                target.symlink_to(external)
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaises(ValueError) as caught:
+                        with redirect_stdout(io.StringIO()):
+                            check_review.check(root, tmp)
+                self.assertIn(rel, str(caught.exception))
+                self.assertIn("regular file", str(caught.exception))
+                self.assertFalse(log.exists())
+
+    def test_oversized_candidate_files_are_rejected_before_compilation(self):
+        for rel in ("Proofs/Eligibility.lean", "oracle/eligibility.csv"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    Path(temp),
+                    tamper_generator=False,
+                    oracle_prefix="trusted",
+                )
+                (root / rel).write_bytes(b"x" * (2 * 1024 * 1024))
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaises(ValueError) as caught:
+                        with redirect_stdout(io.StringIO()):
+                            check_review.check(root, tmp)
+                self.assertIn("size limit", str(caught.exception))
+                self.assertIn(rel, str(caught.exception))
+                self.assertFalse(log.exists())
+
+    def test_non_regular_candidate_files_are_rejected_before_compilation(self):
+        for rel in ("Proofs/Eligibility.lean", "oracle/eligibility.csv"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    Path(temp),
+                    tamper_generator=False,
+                    oracle_prefix="trusted",
+                )
+                target = root / rel
+                target.unlink()
+                target.mkdir()
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaises(ValueError) as caught:
+                        with redirect_stdout(io.StringIO()):
+                            check_review.check(root, tmp)
+                self.assertIn("regular file", str(caught.exception))
+                self.assertIn(rel, str(caught.exception))
+                self.assertFalse(log.exists())
 
 
 @unittest.skipUnless(shutil.which("lean"), "requires the pinned Lean toolchain")

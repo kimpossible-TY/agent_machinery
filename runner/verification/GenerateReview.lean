@@ -3,18 +3,18 @@ import Lean.Replay
 
 open Lean Meta
 
-/-! The checker reads the six compiler outputs as declaration data. In
-particular, it does not import their environment extensions or generated code.
-Replay checks the declarations in the kernel against the trusted Lean library. -/
-private def replayReview (build : System.FilePath) (env : Environment) : IO Environment := do
+/-! The checker reads the compiler outputs named by its own ordered module
+inventory as declaration data. In particular, it does not import their
+environment extensions or generated code. Replay checks the declarations in
+the kernel against the trusted Lean library. -/
+private def replayReview (build : System.FilePath) (env : Environment) (modules : List String) : IO Environment := do
   let mut constants : Std.HashMap Name ConstantInfo := {}
-  for group in ["Specs", "Model", "Proofs"] do
-    for name in ["Eligibility", "RepairBudget"] do
-      let (data, _) ← readModuleData (build / group / (name ++ ".olean"))
-      for constant in data.constants do
-        if constants.contains constant.name || env.contains constant.name then
-          throw <| IO.userError s!"duplicate declaration {constant.name}"
-        constants := constants.insert constant.name constant
+  for moduleName in modules do
+    let (data, _) ← readModuleData (build / (moduleName ++ ".olean"))
+    for constant in data.constants do
+      if constants.contains constant.name || env.contains constant.name then
+        throw <| IO.userError s!"duplicate declaration {constant.name}"
+      constants := constants.insert constant.name constant
   return (← env.replay constants).registerNamespace `Review
 
 private def audit (source : String) : MetaM Unit := do
@@ -130,7 +130,12 @@ run_meta do
     | throwError "REVIEW_BUILD is not set"
   let some source ← IO.getEnv "REVIEW_AUDIT"
     | throwError "REVIEW_AUDIT is not set"
-  let env ← replayReview build (← getEnv)
+  let some moduleSpec ← IO.getEnv "REVIEW_MODULES"
+    | throwError "REVIEW_MODULES is not set"
+  let modules := (moduleSpec.splitOn ",").filter (fun name => name != "")
+  if modules.isEmpty then
+    throwError "REVIEW_MODULES is empty"
+  let env ← replayReview build (← getEnv) modules
   withEnv env do
     audit source
     gateTable >>= emitLines
