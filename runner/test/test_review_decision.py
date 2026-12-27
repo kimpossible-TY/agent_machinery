@@ -263,6 +263,55 @@ class ReviewDecision(unittest.TestCase):
                 self.assertEqual(progress(recovered), Progress.ACTIVE)
                 self.assertEqual(proposal(FIX, Budget(1, 1), history=progress(recovered)), Action.REPAIR)
 
+    def test_replaying_accepted_reports_preserves_the_final_candidate(self):
+        opened = row("h1", "AB")
+        gap = row("h2")
+        partial = row("h2", "", "A")
+        full = row("h2", "", "AB")
+        refreshed = replace(full, base="new", verified_closed=frozenset())
+        for history in (
+            (opened, gap, partial, full, partial, gap),
+            (opened, gap, partial, full, refreshed, opened, partial, gap, full),
+        ):
+            with self.subTest(history=history):
+                result = progress(history)
+                self.assertEqual(result, Progress.ACTIVE)
+                self.assertEqual(proposal(GOOD, Budget(0, 0), history=result), Action.RECHECK_PUBLICATION)
+
+    def test_late_closure_after_base_refresh_only_cures_the_original_gap(self):
+        opened = row("h1", "AB")
+        gap = row("h2")
+        partial = row("h2", "", "A")
+        full = row("h2", "", "AB")
+        refreshed = replace(gap, base="new")
+        history = (opened, gap, refreshed, partial)
+        self.assertEqual(progress(history), Progress.UNKNOWN)
+        for invalid in (
+            replace(full, base="new"),
+            replace(full, repair_id="other"),
+            row("h2", "B", "A"),
+            replace(full, complete=False),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(progress((*history, invalid)), Progress.UNKNOWN)
+                self.assertEqual(progress((*history, invalid, full)), Progress.UNKNOWN)
+        result = progress((*history, full, partial, refreshed))
+        self.assertEqual(result, Progress.ACTIVE)
+        self.assertEqual(proposal(GOOD, Budget(0, 0), history=result), Action.RECHECK_PUBLICATION)
+        # A previously unaccepted subset is still a contradictory report.
+        self.assertEqual(progress((*history, full, row("h2", "", "B"))), Progress.UNKNOWN)
+
+    def test_late_closure_counts_recurrence_at_the_original_candidate(self):
+        opened = row("h1", "A")
+        gap = row("h2")
+        full = row("h2", "", "A")
+        reopened = row("h3", "A", base="new")
+        closed_again = row("h4", "", "A", base="new")
+        reopened_again = row("h5", "A", base="new")
+        result = progress((opened, gap, reopened, closed_again, reopened_again, full))
+        self.assertEqual(result, Progress.RECURRENT)
+        self.assertEqual(proposal(FIX, history=result), Action.REPLAN)
+
     def test_stall_counts_empty_front_interval_but_not_empty_empty(self):
         empty_front = (row("1", ""), row("2", "A"), row("3", "A"))
         self.assertEqual(progress(empty_front), Progress.STALLED)
