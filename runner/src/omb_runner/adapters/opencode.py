@@ -1,4 +1,6 @@
 """OpenCode (`opencode run`) CLI adapter."""
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 import json
 import os
@@ -6,31 +8,28 @@ from pathlib import Path
 
 from ..config import RunnerConfig
 from ..opencode_stream import (
-    RESET_EVENT_TYPES,
-    EarlyDiagnosticBuffer,
+    INCOMPLETE_LOG,
+    MAX_PARSE_STDOUT_BYTES,
+    TAIL_BYTES,
+    OpenCodeStreamReducer,
     as_object,
+    consume_oversized_line_is_child,
     decode_event_line,
-    event_kind,
     extract_single_json_object,
-    finishes_response,
-    find_structured_payload,
-    has_response_text,
-    is_child_line,
-    is_diagnostic_event,
     message_id_string,
     normalize_session_id,
     parse_envelope_output,
-    response_key,
-    response_message_id,
+    parse_single_envelope,
+    read_tail,
 )
 from ..utf8_safe import sanitize_utf8_value
-from ..envelope import extract_session_id_from_obj, is_error_envelope
-from .base import (
-    AdapterCommand,
-    CliRequest,
+from ..envelope import (
     extract_last_expected_result,
+    extract_session_id_from_obj,
+    is_error_envelope,
     looks_like_expected_result,
 )
+from .base import AdapterCommand, CliRequest
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MCP_RESERVED_KEYS = frozenset({"servers", "enabled", "disabled"})
@@ -58,6 +57,7 @@ class OpenCodeReviewProgress:
     report_is_current: bool = False
     provider_error: str | None = None
     _identity: _ReviewIdentity | None = field(default=None, init=False, repr=False, compare=False)
+    _may_be_single_envelope: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def raw_session_id(self) -> str | None:
@@ -90,10 +90,20 @@ def _sanitize_progress(progress: OpenCodeReviewProgress) -> OpenCodeReviewProgre
 
 
 def _extract_progress_report(raw_text: str) -> dict | None:
-    """Parse the sole top-level JSON object in a finished report text."""
-    report = extract_single_json_object(raw_text)
-    if isinstance(report, dict) and not is_error_envelope(report):
-        return sanitize_utf8_value(report)
+    """Extract a verifier result from finished report text.
+
+    Uses the shared ``extract_last_expected_result`` contract first so prose
+    with auxiliary JSON snippets alongside a valid verifier verdict succeeds
+    consistently across all adapters. Falls back to ``extract_single_json_object``
+    only when no full verifier-schema object is present (preserving sole partial
+    objects while still rejecting ambiguous multi-object or truncated payloads).
+    """
+    report = extract_last_expected_result(raw_text, "verifier")
+    if isinstance(report, dict):
+        return report
+    single = extract_single_json_object(raw_text)
+    if isinstance(single, dict) and not is_error_envelope(single):
+        return sanitize_utf8_value(single)
     return None
 
 
@@ -102,37 +112,59 @@ EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
 
 
-def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
-                       provider_retry_only=True, active_key=None,
-                       response_has_content=False, processed_until=0,
-                       final=False, failed=False, seen_keys=(), invalid_stream=False):
-    """Recover diagnostics from bounded complete records, retaining response history."""
-    parent = normalize_session_id(session_id)
-    result = OpenCodeReviewProgress(session_id=parent, provider_error=provider_error)
+def _verifier_candidate(value):
+    return extract_last_expected_result(value, "verifier")
+
+
+def _iter_bytes_lines(data: bytes, start_offset: int):
+    """Yield ``(line_start_offset, raw_line)`` using strict ``b"\\n"`` framing."""
+    offset = 0
+    total = len(data)
+    while offset < total:
+        nl = data.find(b"\n", offset)
+        if nl < 0:
+            yield start_offset + offset, data[offset:]
+            break
+        end = nl + 1
+        yield start_offset + offset, data[offset:end]
+        offset = end
+
+
+def _overflow_progress(
+    stream,
+    size: int,
+    reducer: OpenCodeStreamReducer,
+    *,
+    processed_until: int = 0,
+    final: bool = False,
+    allow_active_response: bool = True,
+    may_be_single_envelope: bool = False,
+) -> OpenCodeReviewProgress:
+    """Recover diagnostics from bounded complete records via the shared reducer."""
+    reducer.collect_chunks = False
+    reducer.max_chunk_bytes = None
+    if not allow_active_response:
+        reducer.clear_active_preserve_seen()
     if not final:
+        result = OpenCodeReviewProgress(session_id=reducer.parent, provider_error=reducer.provider_error)
+        result._may_be_single_envelope = may_be_single_envelope
         return _sanitize_progress(result)
+
     window = 256 * 1024
-    retry_only = provider_retry_only
-    seen_keys = set(seen_keys)
-
-    def _reset_response():
-        nonlocal active_key, response_has_content
-        active_key = None
-        response_has_content = False
-        seen_keys.clear()
-
-    parent_known = parent is not None
+    parent_known = reducer.parent is not None
     parent_end_offset = 0
 
-    def _append_error(event):
-        text = json.dumps(event, ensure_ascii=False)
-        if result.provider_error:
-            result.provider_error = (result.provider_error + "\n" + text)[-65536:]
-        else:
-            result.provider_error = text[-65536:]
-
-    if not parent:
-        pre_start = EarlyDiagnosticBuffer(65536)
+    if not parent_known:
+        # Re-scan from byte 0 up to the bounded opening window to establish the
+        # parent session and preserve pre-parent diagnostics in order without
+        # duplicating any records read before overflow.
+        opening_reducer = OpenCodeStreamReducer(
+            resume_session_id=None,
+            failed=reducer.failed,
+            candidate_fn=_verifier_candidate,
+            diagnostic_limit=TAIL_BYTES,
+            collect_chunks=False,
+        )
         stream.seek(0)
         opening = stream.read(min(size, window))
         offset = 0
@@ -154,33 +186,19 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
                 event = decode_event_line(raw)
             except (ValueError, UnicodeError, RecursionError):
                 continue
-            if not isinstance(event, dict):
+            if event is None:
                 continue
-            sid = extract_session_id_from_obj(event)
-            kind = event_kind(event)
-            if kind == "step_start" and sid:
-                parent = sid
-                result.session_id = sid
+            opening_reducer.feed_event(event)
+            if opening_reducer.parent is not None:
                 parent_end_offset = next_offset
-                matching = pre_start.matching(parent)
-                if matching:
-                    if not all(ekind == "retry" for _, ekind in matching):
-                        retry_only = False
-                    joined = "\n".join(text for text, _ in matching)
-                    if result.provider_error:
-                        result.provider_error = (result.provider_error + "\n" + joined)[-65536:]
-                    else:
-                        result.provider_error = joined[-65536:]
                 break
-            if is_diagnostic_event(event, failed=failed):
-                pre_start.append(sid, json.dumps(event, ensure_ascii=False), kind)
-        if parent is None:
-            if pre_start:
-                startup = "\n".join(pre_start.texts())[-65536:]
-                if result.provider_error:
-                    result.provider_error = (result.provider_error + "\n" + startup)[-65536:]
-                else:
-                    result.provider_error = startup
+        reducer = opening_reducer
+        if reducer.parent is None:
+            result = OpenCodeReviewProgress(
+                session_id=None,
+                provider_error=reducer.finalize_provider_error(),
+            )
+            result._may_be_single_envelope = may_be_single_envelope
             return _sanitize_progress(result)
 
     tail_start = max(0, size - window)
@@ -188,115 +206,66 @@ def _overflow_progress(stream, size, *, session_id=None, provider_error=None,
     if parent_known and scan_start > processed_until:
         # Skipping an unread gap invalidates any pre-gap active response so
         # a later finish cannot certify text across unobserved events.
-        _reset_response()
+        reducer.reset_response()
     stream.seek(scan_start)
-    if scan_start > 0 and scan_start < size:
+    if 0 < scan_start < size:
         stream.seek(scan_start - 1)
         if stream.read(1) != b"\n":
-            # Bound the boundary alignment to the snapshot: never read
-            # past ``size`` into a concurrently growing log.
+            # Bound alignment to the snapshot: never read into a growing log.
             stream.readline(max(0, size - stream.tell()))
             scan_start = stream.tell()
     data = stream.read(max(0, size - scan_start))
-    offset = scan_start
-    for raw in data.splitlines(keepends=True):
-        line_start = offset
-        offset += len(raw)
+    for line_start, raw in _iter_bytes_lines(data, scan_start):
         if not raw.strip():
             continue
         try:
             event = decode_event_line(raw)
         except (ValueError, UnicodeError, RecursionError):
-            if is_child_line(raw, parent):
-                continue
-            invalid_stream = True
-            _reset_response()
+            reducer.feed_corrupt_line()
             continue
-        if event is None or not isinstance(event, dict):
-            # Corrupt/non-JSON lines reset response tracking so stale text
-            # cannot certify a retry across them.
-            _reset_response()
+        if event is None:
+            reducer.feed_non_json_line()
             continue
-        sid = extract_session_id_from_obj(event)
-        kind = event_kind(event)
-        diagnostic = is_diagnostic_event(event, failed=failed)
-        if sid != parent and (sid or not (diagnostic or is_error_envelope(event) or kind in RESET_EVENT_TYPES)):
-            continue
-        if event.get("type") is not None and kind is None:
-            _reset_response()
-            continue
-        if diagnostic:
-            if kind != "retry":
-                retry_only = False
-            _reset_response()
-            if line_start >= processed_until:
-                _append_error(event)
-            continue
-        if kind in RESET_EVENT_TYPES:
-            if kind == "step_start" and sid == parent:
-                invalid_stream = False
-            _reset_response()
-            continue
-        if invalid_stream:
-            continue
-        if kind in (None, "text"):
-            part = event.get("part")
-            payload, error = find_structured_payload(event, part, _verifier_candidate)
-            text = as_object(part).get("text")
-            if error or (payload is None and not isinstance(text, str)):
-                _reset_response()
-                continue
-            key = response_key(event, part)
-            if key != active_key:
-                if key in seen_keys:
-                    continue
-                active_key = key
-                response_has_content = False
-                seen_keys.add(key)
-            response_has_content |= payload is not None or has_response_text(text)
-        elif kind == "step_finish":
-            if response_has_content and retry_only and finishes_response(event, active_key[0]):
-                result.provider_error = None
-            _reset_response()
-        elif kind not in ("thinking", "reasoning", "background_wait"):
-            _reset_response()
+        reducer.feed_event(
+            event,
+            record_diagnostic=(not parent_known) or (line_start >= processed_until),
+        )
+
+    result = OpenCodeReviewProgress(
+        session_id=reducer.parent,
+        provider_error=reducer.finalize_provider_error(),
+    )
+    result._may_be_single_envelope = may_be_single_envelope
     return _sanitize_progress(result)
-
-
-def _verifier_candidate(value):
-    return extract_last_expected_result(value, "verifier")
 
 
 def read_review_progress(path: Path, *, final=False, failed=False, resume_session_id=None) -> OpenCodeReviewProgress:
     """Read a snapshot of complete events from the standalone parent session."""
     progress = OpenCodeReviewProgress(session_id=normalize_session_id(resume_session_id))
-    invalid_stream = False
-    chunks: list[str] = []
-    message_size = job_size = 0
-    message_id = None
-    part_id = None
-    seen_keys: set[tuple] = set()
-    structured_report = None
-    pre_parent_errors = EarlyDiagnosticBuffer(65536)
-    provider_retry_only = True
-    text_since_failure = False
+    reducer = OpenCodeStreamReducer(
+        resume_session_id=resume_session_id,
+        failed=failed,
+        candidate_fn=_verifier_candidate,
+        diagnostic_limit=TAIL_BYTES,
+        collect_chunks=True,
+        max_chunk_bytes=EGM_EVENT_LIMIT,
+    )
+    job_size = 0
     with path.open("rb") as stream:
         remaining = size = os.fstat(stream.fileno()).st_size
+        may_be_single_envelope = 0 < size <= MAX_PARSE_STDOUT_BYTES
+        saw_non_blank_line = False
+        saw_complete_json_line = False
 
         def _overflow(processed_until=None, *, allow_active_response=True):
-            active = allow_active_response and not invalid_stream and message_id is not None
             return _overflow_progress(
-                stream, size,
-                session_id=progress.session_id,
-                provider_error=progress.provider_error,
-                provider_retry_only=provider_retry_only,
-                active_key=(message_id, part_id) if active else None,
-                response_has_content=active and text_since_failure,
+                stream,
+                size,
+                reducer,
                 processed_until=stream.tell() if processed_until is None else processed_until,
                 final=final,
-                failed=failed,
-                seen_keys=seen_keys,
-                invalid_stream=invalid_stream,
+                allow_active_response=allow_active_response,
+                may_be_single_envelope=may_be_single_envelope,
             )
 
         if remaining > EGM_LOG_LIMIT:
@@ -308,27 +277,27 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 return _overflow()
             line_start = stream.tell()
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            if line.strip():
+                if not saw_non_blank_line:
+                    saw_non_blank_line = True
+                    if not line.lstrip().startswith(b"{"):
+                        may_be_single_envelope = False
+                elif saw_complete_json_line:
+                    may_be_single_envelope = False
             if len(line) > EGM_EVENT_LIMIT:
-                if is_child_line(line, progress.session_id):
-                    # A child's oversized record must not discard an
-                    # already-completed parent report: skip the rest
-                    # of this record (bounded by the snapshot) and
-                    # keep scanning the parent stream.
-                    consumed = len(line)
-                    while not line.endswith(b"\n") and consumed < remaining:
-                        line = stream.readline(min(remaining - consumed, EGM_EVENT_LIMIT + 1))
-                        if not line:
-                            break
-                        consumed += len(line)
-                    remaining -= consumed
+                is_child, extra_consumed = consume_oversized_line_is_child(
+                    line,
+                    stream,
+                    remaining - len(line),
+                    reducer.parent,
+                    stop_on_invalid=True,
+                )
+                if is_child:
+                    # A complete, proven child record must not discard an
+                    # already-completed parent report.
+                    remaining -= len(line) + extra_consumed
                     continue
-                invalid_stream = True
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
-                text_since_failure = False
+                reducer.feed_corrupt_line()
                 return _overflow(line_start)
             if not final and not line.endswith(b"\n"):
                 break
@@ -336,74 +305,22 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
             try:
                 event = decode_event_line(line)
             except (ValueError, UnicodeError, RecursionError):
-                if not is_child_line(line, progress.session_id):
-                    invalid_stream = True
-                    progress.waiting_jobs.clear()
-                    chunks.clear()
-                    message_id = None
-                    part_id = None
-                    seen_keys.clear()
-                    structured_report = None
-                    text_since_failure = False
+                reducer.feed_corrupt_line()
+                progress.waiting_jobs.clear()
                 continue
             if event is None:
-                if line.strip() and progress.session_id:
-                    progress.report_is_current = False
-                    progress.waiting_jobs.clear()
-                    chunks.clear()
-                    message_id = None
-                    part_id = None
-                    seen_keys.clear()
-                    structured_report = None
-                    text_since_failure = False
+                if line.strip():
+                    outcome = reducer.feed_non_json_line()
+                    if outcome.response_invalidated:
+                        progress.report_is_current = False
+                        progress.waiting_jobs.clear()
                 continue
-            kind, sid = event_kind(event), extract_session_id_from_obj(event)
-            diagnostic = is_diagnostic_event(event, failed=failed)
-            established = bool(progress.session_id)
-            if not established and kind == "step_start" and isinstance(sid, str):
-                progress.session_id = sid
-                # Provider failures may precede the first step_start. Keep
-                # those belonging to this parent (or unattributed), but
-                # never let a child session's error authorize a quota pause
-                # or establish the parent identity.
-                matching = pre_parent_errors.matching(sid)
-                if matching:
-                    provider_retry_only = all(ekind == "retry" for _, ekind in matching)
-                    progress.provider_error = ("\n".join(text for text, _ in matching))[-65536:]
-            elif not established and diagnostic:
-                pre_parent_errors.append(sid, json.dumps(event, ensure_ascii=False), kind)
+            saw_complete_json_line = True
+            outcome = reducer.feed_event(event)
+            progress.session_id = reducer.parent
+            if outcome.ignored:
                 continue
-            if sid and not progress.session_id:
-                continue
-            if progress.session_id and sid != progress.session_id:
-                if sid or not (diagnostic or is_error_envelope(event) or kind in RESET_EVENT_TYPES):
-                    continue
-            if kind == "step_start" and sid and sid == progress.session_id:
-                invalid_stream = False
-            if diagnostic and kind not in ("error", "retry"):
-                kind = "error"
-            if kind in ("error", "retry"):
-                if kind != "retry":
-                    provider_retry_only = False
-                text_since_failure = False
-                progress.provider_error = ((progress.provider_error or "") + "\n" + json.dumps(event, ensure_ascii=False))[-65536:]
-            elif kind == "step_start":
-                text_since_failure = False
-            if not progress.session_id:
-                continue
-            if event.get("type") is not None and kind is None:
-                # Malformed non-string type: fail closed like the
-                # envelope/worker parsers -- never adopt structured
-                # payloads, never mark text-since-failure.
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
-                progress.report_is_current = False
-                text_since_failure = False
-                continue
-            if kind == "background_wait":
+            if outcome.kind == "background_wait":
                 jobs = event.get("jobs")
                 progress.waiting_jobs = {
                     job["id"]: job["title"] for job in jobs
@@ -417,155 +334,98 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
-            part = event.get("part")
-            if kind == "step_finish" and part is None:
-                part = event
-            if kind not in (None, "text", "step_finish", "reasoning", "thinking"):
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
+            if outcome.kind == "tool_use":
+                part = event.get("part")
+                if isinstance(part, dict) and part.get("tool") == "subagent":
+                    state = as_object(part.get("state"))
+                    metadata = as_object(as_object(state.get("metadata")).get("metadata"))
+                    child = metadata.get("sessionID")
+                    title = as_object(state.get("input")).get("description")
+                    if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
+                        if child not in progress.launched_jobs:
+                            job_size += len(child) + len(title) + 1
+                            if job_size > EGM_EVENT_LIMIT:
+                                return _overflow()
+                            progress.launched_jobs[child] = title
+            if outcome.chunk_limit_exceeded:
+                return _overflow(allow_active_response=False)
+            if outcome.response_invalidated:
                 progress.report_is_current = False
-            if kind == "step_finish" or (kind in ("thinking", "reasoning") and not message_id):
-                progress.report_is_current = False
-            if kind == "step_finish" and not isinstance(part, dict):
-                # Malformed step_finish (non-None non-dict part) closes and
-                # discards buffered chunks without ever certifying them.
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
-                continue
-            if kind in (None, "text") and not invalid_stream:
-                structured_candidate, structured_error = find_structured_payload(
-                    event, part, _verifier_candidate)
-                if structured_error:
-                    chunks.clear()
-                    message_id = None
-                    part_id = None
-                    seen_keys.clear()
-                    structured_report = None
-                    text_since_failure = False
-                    progress.report_is_current = False
-                    continue
-                if structured_candidate is not None:
-                    skey = response_key(event, part if isinstance(part, dict) else {})
-                    if message_id is not None and skey != (message_id, part_id) and skey in seen_keys:
-                        continue
-                    if message_id is not None and (message_id, part_id) != skey:
-                        seen_keys.add((message_id, part_id))
-                    structured_report = structured_candidate
-                    chunks.clear()
-                    message_id, part_id = skey
-                    seen_keys.add(skey)
-                    text_since_failure = True
-                    progress.report_is_current = False
-                    continue
-            if kind in (None, "text") and not (isinstance(part, dict) and isinstance(part.get("text"), str)):
-                # Malformed text invalidates any prior report/message.
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
-                text_since_failure = False
-                progress.report_is_current = False
-                continue
-            if not isinstance(part, dict):
-                continue
-            if kind == "tool_use" and part.get("tool") == "subagent":
-                state = as_object(part.get("state"))
-                metadata = as_object(as_object(state.get("metadata")).get("metadata"))
-                child = metadata.get("sessionID")
-                title = as_object(state.get("input")).get("description")
-                if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
-                    if child not in progress.launched_jobs:
-                        job_size += len(child) + len(title) + 1
-                        if job_size > EGM_EVENT_LIMIT:
-                            return _overflow()
-                        progress.launched_jobs[child] = title
-            if invalid_stream:
-                continue
-            if kind in (None, "text") and isinstance(part.get("text"), str):
-                progress.report_is_current = False
-                # Fragments join only within the same part; a new part in
-                # the same message replaces, never extends, the prior part.
-                new_part = part.get("id") if isinstance(part.get("id"), str) else None
-                mid = response_message_id(event, part)
-                key = (mid, new_part)
-                if message_id is not None and key != (message_id, part_id) and key in seen_keys:
-                    # Trailing fragment of a superseded part must not
-                    # discard the current response (parity with
-                    # parse_envelope_output's seen-key guard).
-                    continue
-                if structured_report is not None and key == (message_id, part_id):
-                    # Same part as the structured payload: structured
-                    # precedence within the part (parity with
-                    # parse_envelope_output).
-                    continue
-                if mid != message_id or new_part != part_id:
-                    chunks.clear()
-                    structured_report = None
-                    message_id = mid
-                    part_id = new_part
-                    seen_keys.add(key)
-                    text_since_failure = False
-                text_since_failure |= has_response_text(part["text"])
-                message_size = (message_size if chunks else 0) + len(part["text"]) + 1
-                if message_size > EGM_EVENT_LIMIT:
-                    return _overflow(allow_active_response=False)
-                chunks.append(part["text"])
-            if kind == "step_finish":
-                if structured_report is not None and isinstance(part, dict) \
-                        and message_id is not None and finishes_response(event, message_id):
-                    if provider_retry_only and text_since_failure:
-                        progress.provider_error = None
-                        text_since_failure = False
+            if outcome.completed:
+                report = (
+                    outcome.completed_structured
+                    if outcome.completed_structured is not None
+                    else _extract_progress_report("".join(outcome.completed_chunks))
+                )
+                if isinstance(report, dict):
                     progress.pending_at_report.clear()
-                    # Only a real string id is reported; missing or
-                    # malformed ids stay None and can never collide
-                    # with a transcript message id of "_default".
-                    progress.report_message_id = message_id_string(message_id)
-                    progress.report = structured_report
+                    progress.report_message_id = message_id_string(outcome.completed_key[0])
+                    progress.report = report
                     progress.report_timestamp = event.get("timestamp")
                     progress.report_is_current = True
-                elif message_id is not None and finishes_response(event, message_id):
-                    if provider_retry_only and text_since_failure:
-                        # Recovered retry: text was emitted after it and
-                        # the step completed, so it must not poison quota
-                        # classification even if the text is not valid JSON.
-                        progress.provider_error = None
-                        text_since_failure = False
-                    report = _extract_progress_report("".join(chunks))
-                    if isinstance(report, dict):
-                        progress.pending_at_report.clear()
-                        progress.report_message_id = message_id_string(message_id)
-                        progress.report = report
-                        progress.report_timestamp = event.get("timestamp")
-                        progress.report_is_current = True
-                chunks.clear()
-                message_id = None
-                part_id = None
-                seen_keys.clear()
-                structured_report = None
-                text_since_failure = False
-    if not progress.session_id and not progress.provider_error:
-        # Shared startup-attribution rule (see worker_output): when no
-        # step_start ever establishes a parent session, diagnostics that
-        # preceded it cannot be child-session failures (children only
-        # exist after a parent step starts), so the buffered startup
-        # failures are the provider error. Once a parent is established,
-        # child-session diagnostics are excluded by exact id above.
-        if pre_parent_errors:
-            progress.provider_error = "\n".join(pre_parent_errors.texts())[-65536:]
-    if invalid_stream:
-        return _sanitize_progress(OpenCodeReviewProgress(
+
+    progress.session_id = reducer.parent
+    progress.provider_error = reducer.finalize_provider_error()
+    if reducer.invalid_stream:
+        failed_progress = OpenCodeReviewProgress(
             session_id=progress.session_id,
             provider_error=progress.provider_error,
-        ))
+        )
+        failed_progress._may_be_single_envelope = may_be_single_envelope
+        return _sanitize_progress(failed_progress)
+    progress._may_be_single_envelope = may_be_single_envelope
     return _sanitize_progress(progress)
+
+
+def read_verifier_output(
+    adapter: OpencodeAdapter,
+    req: CliRequest,
+    stdout_path: Path,
+    *,
+    exit_code: int | None,
+    timed_out: bool = False,
+    review_deadline_detail: str | None = None,
+    last_message_path: str | None = None,
+) -> tuple[OpenCodeReviewProgress, str | None, dict | None]:
+    """Resolve OpenCode verifier progress and legacy single-envelope fallback.
+
+    Single-envelope fallback runs only when the file could actually be a single
+    JSON envelope (not a multi-line JSONL stream), keeping resumed and
+    non-resumed verifiers on the same bounded tail-diagnostic path.
+    """
+    progress = read_review_progress(
+        stdout_path,
+        final=True,
+        failed=exit_code != 0,
+        resume_session_id=req.resume_session_id,
+    )
+    session_id = progress.session_id
+    structured = progress.report if progress.report_is_current else None
+    if (
+        not timed_out
+        and not review_deadline_detail
+        and structured is None
+        and progress._may_be_single_envelope
+        and stdout_path.is_file()
+        and stdout_path.stat().st_size <= MAX_PARSE_STDOUT_BYTES
+    ):
+        stdout_tail = read_tail(stdout_path, MAX_PARSE_STDOUT_BYTES)
+        kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
+        parent_raw = normalize_session_id(req.resume_session_id)
+        envelope_sid = extract_session_id_from_obj(envelope) if isinstance(envelope, dict) else None
+        foreign = bool(parent_raw and envelope_sid and envelope_sid != parent_raw)
+        if kind == "diagnostic":
+            if not foreign:
+                progress.provider_error = sanitize_utf8_value(
+                    json.dumps(envelope, ensure_ascii=False)
+                )[-TAIL_BYTES:]
+        elif kind == "incomplete":
+            if not foreign:
+                merged = ((progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-TAIL_BYTES:]
+                progress.provider_error = sanitize_utf8_value(merged)
+        elif kind == "legacy" and exit_code == 0 and not req.egm_required_jobs and not foreign:
+            session_id, structured = adapter.parse_output(req, stdout_tail, last_message_path)
+    return progress, session_id, structured
 
 
 def completed_review_jobs(progress, transcript):
@@ -789,18 +649,16 @@ class OpencodeAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        # Both worker and verifier use the shared framing: worker_output
-        # enforces completion on the original stream, and the envelope parser
-        # applies parent-session filtering, reset rules, and structured_output
-        # precedence identically for both result kinds.
+        # Both worker and verifier enforce step completion when step protocol
+        # events are present; worker_output never retains step_start/step_finish
+        # lines so its retained output stays non-protocol while direct adapter
+        # calls reject unfinished step_start + text streams consistently.
         sid, result = parse_envelope_output(
             stdout_tail,
             resume_session_id=req.resume_session_id,
             extract_session_id=extract_session_id_from_obj,
             try_decode=lambda value: extract_last_expected_result(value, req.result_kind),
             matches=lambda item: looks_like_expected_result(item, req.result_kind) and not is_error_envelope(item),
-            # worker_output already enforces completion on the original stream;
-            # verifier parse_output must enforce the step protocol here.
-            require_step_completion=req.result_kind != "worker",
+            require_step_completion=True,
         )
         return sanitize_utf8_value(sid), sanitize_utf8_value(result)

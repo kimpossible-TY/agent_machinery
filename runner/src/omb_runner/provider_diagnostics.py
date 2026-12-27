@@ -13,23 +13,44 @@ AUTH_ERR_RE = re.compile(
     r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired[_ ]?(?:token|credentials)|authentication failed|auth(?:entication)? required|provider\.auth|session(?: has)? expired|please reauthenticate|credential chain failed)",
     re.IGNORECASE,
 )
+TRANSIENT_TRANSPORT_RE = re.compile(
+    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed)",
+    re.IGNORECASE,
+)
+_TRANSIENT_5XX_CODE_RE = re.compile(r"\b50[234]\b")
+_TRANSIENT_5XX_TEXT_RE = re.compile(r"(?:bad gateway|service unavailable|gateway timeout)", re.IGNORECASE)
 TRANSIENT_ERR_RE = re.compile(
-    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b.*(?:bad gateway|service unavailable|gateway timeout))",
+    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b(?:(?!\b50[234]\b|bad gateway|service unavailable|gateway timeout)[^\n])*+(?:bad gateway|service unavailable|gateway timeout))",
     re.IGNORECASE,
 )
 # Bound provider-supplied numbers before conversion. A unit must match in
 # full so "ms" cannot turn a short retry into a wait measured in minutes.
+# Possessive quantifiers avoid O(N^2) backtracking on long whitespace runs.
 RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*"
+    r"(?:retry[- ]after|try again in|resets? in)\s*+(?:[:=]\s*+)?"
     r"([0-9]{1,13}(?:\.[0-9]{1,9})?)(?!\d|\.\d)"
-    r"(?:[ \t]*(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))?\b",
+    r"(?:[ \t]*+(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h))?\b",
     re.IGNORECASE,
 )
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})(?!\d)", re.IGNORECASE)
+RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*+[:=]\s*+(\d{10,13})(?!\d)", re.IGNORECASE)
 RESET_DATE_RE = re.compile(
-    r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
+    r"try again (?:at|on)\s++([A-Za-z]{3,9}\s++\d{1,2}(?:st|nd|rd|th)?,\s++\d{4}\s++\d{1,2}:\d{2}\s*+(?:AM|PM))",
     re.IGNORECASE,
 )
+
+
+def _has_transient_error(text: str) -> bool:
+    if TRANSIENT_TRANSPORT_RE.search(text):
+        return True
+    # Fast linear precheck: only inspect lines that contain a 5xx reason phrase,
+    # then check whether a 502/503/504 status code precedes it on the same line.
+    if not _TRANSIENT_5XX_TEXT_RE.search(text):
+        return False
+    for line in text.split("\n"):
+        code_match = _TRANSIENT_5XX_CODE_RE.search(line)
+        if code_match and _TRANSIENT_5XX_TEXT_RE.search(line, code_match.end()):
+            return True
+    return False
 
 
 def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
@@ -72,6 +93,6 @@ def provider_failure(text, *, now=None):
         return "quota_429", "quota_or_rate_limit_detected", parse_retry_after_sec(text, now=now)
     if AUTH_ERR_RE.search(text):
         return "auth_error", "authentication_error_detected", None
-    if TRANSIENT_ERR_RE.search(text):
+    if _has_transient_error(text):
         return "transient_error", "transient_transport_error", None
     return None

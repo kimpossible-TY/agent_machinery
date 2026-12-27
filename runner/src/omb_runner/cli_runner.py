@@ -18,15 +18,11 @@ from typing import BinaryIO
 
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.base import extract_last_expected_result
-from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress
-from .envelope import extract_session_id_from_obj, normalize_session_id
+from .adapters.opencode import OpenCodeReviewProgress, completed_review_jobs, read_review_progress, read_verifier_output
 from .opencode_stream import (
-    INCOMPLETE_LOG,
     MAX_PARSE_STDOUT_BYTES,
     TAIL_BYTES,
     diagnostic_tail as _diagnostic_tail,
-    parse_single_envelope,
-    plain_diagnostics,
     read_tail as _read_tail,
     worker_output,
 )
@@ -592,44 +588,17 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     # snapshot; the legacy 16 MiB tail parse must never re-derive
     # session/report from child events on timeout/deadline paths.
     if req.executor == "opencode" and req.result_kind == "verifier":
-        # Bind the output and child evidence to the same complete parent message.
-        progress = read_review_progress(stdout_path, final=True, failed=exit_code != 0, resume_session_id=req.resume_session_id)
-        session_id, structured = progress.session_id, progress.report if progress.report_is_current else None
-        # A resumed session seeds progress.session_id before any event
-        # is read, so the legacy single-envelope fallback must also
-        # run for resumed verifiers (session may come only from resume).
-        if (not timed_out and not review_deadline_detail and structured is None
-                and (not progress.session_id or req.resume_session_id)
-                and stdout_path.stat().st_size <= MAX_PARSE_STDOUT_BYTES):
-            stdout_tail = _read_tail(stdout_path, MAX_PARSE_STDOUT_BYTES)
-            # Non-streaming OpenCode versions return a single JSON envelope.
-            # Shared classification (parse_single_envelope) applies the same
-            # diagnostic/completion rules as the JSONL worker path.
-            kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
-            # The fallback must obey the same session attribution as
-            # the main scan: an envelope carrying a *different* (raw)
-            # session id is a child session's output -- never adopt
-            # its diagnostic, and never let it establish the result.
-            parent_raw = normalize_session_id(req.resume_session_id)
-            envelope_sid = extract_session_id_from_obj(envelope) if isinstance(envelope, dict) else None
-            foreign = bool(parent_raw and envelope_sid and envelope_sid != parent_raw)
-            if kind == "invalid":
-                if exit_code != 0 and not foreign:
-                    plain = plain_diagnostics(
-                        stdout_tail,
-                        parent_session_id=progress.raw_session_id)
-                    progress.provider_error = (
-                        ((progress.provider_error or "") + "\n" + plain)[-65536:] if plain
-                        else progress.provider_error)
-            elif kind == "diagnostic":
-                if not foreign:
-                    progress.provider_error = json.dumps(envelope, ensure_ascii=False)
-            elif kind == "incomplete":
-                if not foreign:
-                    progress.provider_error = (
-                        (progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-65536:]
-            elif exit_code == 0 and not req.egm_required_jobs and not foreign:
-                session_id, structured = adapter.parse_output(req_with_schema, stdout_tail, cmd.last_message_path)
+        # Bind the output, child evidence, and single-envelope fallback inside
+        # the OpenCode adapter owner.
+        progress, session_id, structured = read_verifier_output(
+            adapter,
+            req_with_schema,
+            stdout_path,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            review_deadline_detail=review_deadline_detail,
+            last_message_path=cmd.last_message_path,
+        )
     elif req.executor == "opencode" and req.result_kind == "worker":
         parent, output, failure = (
             (req.resume_session_id, "", None) if timed_out else

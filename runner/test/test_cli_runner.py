@@ -1065,10 +1065,15 @@ print(json.dumps({{
             chunks = [json.dumps(direct), json.dumps(result)[:20], json.dumps(result)[20:]]
             messages = [dict(type="text", sessionID="parent", part=dict(messageID=str(int(i > 0)), text=t))
                         for i, t in enumerate(chunks)]
-            stream = "\n".join(json.dumps(event) for event in [events[0], *messages])
+            # Direct adapter calls enforce step completion (review
+            # [unfinished-worker-output]): a step_start stream needs a
+            # matching step_finish to certify the assembled chunks.
+            finish_m1 = dict(type="step_finish", sessionID="parent",
+                             part=dict(messageID="1", reason="stop"))
+            stream = "\n".join(json.dumps(event) for event in [events[0], *messages, finish_m1])
             self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], result)
             same_message = dict(type="text", sessionID="parent", part=dict(messageID="1", text=json.dumps(direct)))
-            stream += "\n" + json.dumps(same_message)
+            stream = "\n".join(json.dumps(event) for event in [events[0], *messages, same_message, finish_m1])
             self.assertEqual(OpencodeAdapter().parse_output(req, stream, None)[1], direct)
             for kind in ("step_start", "tool_use"):
                 reset = json.dumps({"type": kind, "sessionID": "parent"})

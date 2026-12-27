@@ -1,16 +1,140 @@
 """Provider-agnostic JSON envelope primitives shared by every adapter.
 
-This module is the single owner for error-envelope detection and
-session-id extraction so adapter modules never import provider-specific
-stream helpers (and vice versa).
+This module is the single owner for error-envelope detection,
+session-id extraction, ordered envelope channel scanning, expected
+result extraction, and ``\\n``-delimited JSONL framing so adapter
+modules never import provider-specific stream helpers (and vice versa).
 """
 from __future__ import annotations
 
 import json
 import re
 
+from .utf8_safe import sanitize_utf8_value
+
 SESSION_ID_KEYS = ("session_id", "sessionId", "sessionID", "thread_id", "threadId", "conversation_id", "conversationId")
 SESSION_NESTED_KEYS = ("thread", "session", "conversation", "metadata")
+WORKER_RESULT_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
+VERIFIER_RESULT_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
+
+
+def decode_json_value(text: str):
+    """Safely decode JSON text, returning None on syntax or recursion errors."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def decode_json_object(text: str) -> dict | None:
+    """Safely decode a JSON object, returning None on errors or non-dict values."""
+    value = decode_json_value(text)
+    return value if isinstance(value, dict) else None
+
+
+def iter_jsonl_objects(text: str):
+    """Yield decoded JSON dicts from ``\\n``-framed JSONL, or None on framing errors.
+
+    Uses ``split("\\n")`` rather than ``splitlines()`` so unescaped U+2028/U+2029
+    separators inside valid JSON strings never split a record. Blank lines are
+    skipped as framing; non-blank non-JSON/malformed/deeply-nested lines yield
+    ``None`` so callers fail closed or reset prior state consistently.
+    """
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            yield None
+            continue
+        yield decode_json_object(line)
+
+
+def looks_like_worker_result(obj) -> bool:
+    return isinstance(obj, dict) and WORKER_RESULT_KEYS.issubset(obj.keys())
+
+
+def looks_like_verifier_result(obj) -> bool:
+    return isinstance(obj, dict) and VERIFIER_RESULT_KEYS.issubset(obj.keys())
+
+
+def looks_like_expected_result(obj, result_kind: str = "worker") -> bool:
+    if result_kind == "verifier":
+        return looks_like_verifier_result(obj)
+    return looks_like_worker_result(obj)
+
+
+def extract_last_expected_result(value, result_kind: str = "worker") -> dict | None:
+    """Return the last valid expected JSON dict in value, rejecting error envelopes."""
+    if isinstance(value, dict):
+        if is_error_envelope(value):
+            return None
+        return sanitize_utf8_value(value) if looks_like_expected_result(value, result_kind) else None
+    if not isinstance(value, str) or not value:
+        return None
+    objects = extract_json_objects(value)
+    if objects is None:
+        return None
+    last_match: dict | None = None
+    for obj in objects:
+        if is_error_envelope(obj):
+            last_match = None
+        elif looks_like_expected_result(obj, result_kind):
+            last_match = obj
+    return sanitize_utf8_value(last_match) if last_match is not None else None
+
+
+def scan_envelope_channels(
+    obj,
+    keys: tuple[str, ...],
+    candidate_fn,
+    *,
+    part=None,
+    skip_part_keys: frozenset[str] = frozenset(),
+    check_self_first: bool = False,
+) -> tuple[dict | None, bool]:
+    """Scan ordered ``(obj, part)`` payload channels with fail-closed error policy.
+
+    Every channel in ``keys`` across ``(obj, part)`` is inspected for error
+    envelopes (including stringified or truncated error payloads) even after a
+    higher-priority channel produces a valid candidate, so conflicting error
+    channels always fail closed across all adapters and stream parsers.
+    """
+    if not isinstance(obj, dict) or is_error_envelope(obj):
+        return None, True
+    sources = (obj, part) if isinstance(part, dict) else (obj,)
+    candidate = candidate_fn(obj) if check_self_first else None
+    for key in keys:
+        for source in sources:
+            if (source is part and key in skip_part_keys) or key not in source:
+                continue
+            value = source[key]
+            if is_error_envelope(value) or stringified_error_envelope(value):
+                return None, True
+            if candidate is None:
+                candidate = candidate_fn(value)
+    if candidate is None and not check_self_first:
+        candidate = candidate_fn(obj)
+    return candidate, False
+
+
+def extract_expected_from_envelope(
+    obj: dict,
+    keys: tuple[str, ...],
+    result_kind: str = "worker",
+) -> dict | None:
+    """Extract the expected result dict from obj or its ordered payload keys."""
+    part = obj.get("part") if isinstance(obj, dict) else None
+    candidate, has_error = scan_envelope_channels(
+        obj,
+        keys,
+        lambda val: extract_last_expected_result(val, result_kind),
+        part=part,
+        check_self_first=True,
+    )
+    if has_error:
+        return None
+    return sanitize_utf8_value(candidate) if candidate is not None else None
 
 
 def is_error_envelope(obj) -> bool:
