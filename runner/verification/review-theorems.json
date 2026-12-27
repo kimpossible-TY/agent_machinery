@@ -9,7 +9,7 @@
     "exhausted_never_repairs": "∀ (b : Budget) (e : Event), b.remaining = 0 → (step b e).used = b.used",
     "step_conserves": "∀ (b : Budget) (e : Event), b.remaining + b.used = (step b e).remaining + (step b e).used",
     "replay_conserves": "∀ (b : Budget) (events : List Event), b.remaining + b.used = (replay b events).remaining + (replay b events).used",
-    "repairs_bounded": "∀ (n : Nat) (events : List Event), (replay ⟨n, 0, .reviewing⟩ events).used ≤ n",
+    "repairs_bounded": "∀ (runRemaining prRemaining : Nat) (events : List Event), (replay (initialBudget runRemaining prRemaining) events).used ≤ min runRemaining prRemaining",
     "non_repair_preserves": "∀ (b : Budget) (e : Event), ¬ (b.phase = .reviewing ∧ e = .repair ∧ b.remaining > 0) → (step b e).remaining = b.remaining ∧ (step b e).used = b.used",
     "last_check": "∀ used : Nat, (step ⟨0, used, .reviewing⟩ .clean).phase = .ready",
     "spends_iff": "∀ (b : Budget) (e : Event), (step b e).used = b.used + 1 ↔ b.phase = .reviewing ∧ e = .repair ∧ b.remaining > 0",

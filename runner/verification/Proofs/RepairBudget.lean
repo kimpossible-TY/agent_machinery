@@ -25,10 +25,12 @@ theorem replay_conserves (b : Budget) (events : List Event) :
   | cons e es ih =>
     exact Eq.trans (step_conserves b e) (ih (step b e))
 
-theorem repairs_bounded (n : Nat) (events : List Event) :
-    (replay ⟨n, 0, .reviewing⟩ events).used ≤ n := by
-  have h := replay_conserves ⟨n, 0, .reviewing⟩ events
-  simp only [Conserves, Nat.add_zero] at h
+theorem repairs_bounded (runRemaining prRemaining : Nat) (events : List Event) :
+    (replay (initialBudget runRemaining prRemaining) events).used ≤ min runRemaining prRemaining := by
+  have h := replay_conserves (initialBudget runRemaining prRemaining) events
+  change min runRemaining prRemaining =
+    (replay (initialBudget runRemaining prRemaining) events).remaining +
+    (replay (initialBudget runRemaining prRemaining) events).used at h
   omega
 
 theorem non_repair_preserves (b : Budget) (e : Event)

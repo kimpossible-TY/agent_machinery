@@ -103,8 +103,8 @@ private def eventTable : List (String × Name) :=
    ("drift", `Review.Event.drift)]
 
 private def mkStart (n : Nat) : Expr :=
-  mkAppN (mkConst `Review.Budget.mk)
-    #[mkRawNatLit n, mkRawNatLit 0, mkConst `Review.Phase.reviewing]
+  -- Equal limits give a representative for each projected initial budget.
+  mkApp2 (mkConst `Review.initialBudget) (mkRawNatLit n) (mkRawNatLit n)
 
 private def budgetTable : MetaM (List String) := do
   let mut rows : Array String := #[]

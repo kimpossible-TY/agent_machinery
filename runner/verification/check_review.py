@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -43,13 +44,13 @@ SOURCE_FILES = [f"{module}.lean" for module in MODULES]
 # both the baseline files and this table together.
 TRUSTED_HASHES = {
     "Specs/Eligibility.lean": "4046162144726183909c9c8496af788dfa43ffd60df032ac530b767e1d24cfe6",
-    "Specs/RepairBudget.lean": "c4b4398e6d9a2a9af3094399590db3b3b4c623f6d3d96326e6b8d26d0b4f3ce4",
+    "Specs/RepairBudget.lean": "4d48e8ec8145564f2428d0e0c91197de61345f18f2b42dc23c7a7534f610e96a",
     "Model/Eligibility.lean": "b0b576a9e1af79402bd06c844a6d1b076390da69e84718557f9599a2f9c7cb8f",
     "Model/RepairBudget.lean": "0c983b781431489af77aa57cfb91eafaa6a1b8c7dbdb335838ed7785602598e6",
     "Proofs/Eligibility.lean": "fc28d210279a821b9c22abc11af31a4bb72a87ca1c2d39496021c9a335368dc2",
-    "Proofs/RepairBudget.lean": "9cc0f48c7571746d80c65be45fa88b1900a7465e25fb6e4daba7092eb0cd04a4",
-    "GenerateReview.lean": "758fdd4b22273bb1307f15c5f9d163e9119bf45863989de2e16b6f39762d79e9",
-    "review-theorems.json": "eac9a7116afe0174c68722e997d28045ee8b0653a73889afa0a1031ac8f6128a",
+    "Proofs/RepairBudget.lean": "52b302938e02fd870e021ba1ab676ddc02a07103c3a3586224bb59ff7443e9d7",
+    "GenerateReview.lean": "c2ccd635bafd9ff3f12169d0d803e13b265491b8bff672c3d806b0ac926f809e",
+    "review-theorems.json": "2f598ce73a629337ce052d476889055f21f6cdb214a40a137276f56247fc3167",
     "lean-toolchain": "42779d67b81608af8a12aa4328d2ab47ca201925b3b2bd68369587b5340bb434",
 }
 
@@ -102,57 +103,72 @@ def pinned_version(data):
     return match.group(1)
 
 
-def read_candidate_file(root, rel, limit, *, missing, too_large):
-    """Read one bounded regular file strictly inside the candidate root."""
-    path = root / rel
+@contextmanager
+def open_candidate_directory(start, parts, *, missing, unsafe, dir_fd=None):
+    """Pin each directory before looking up its next component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = None
+    try:
+        for part in (start, *parts):
+            try:
+                child = os.open(part, flags, dir_fd=dir_fd if fd is None else fd)
+            except FileNotFoundError as exc:
+                raise ValueError(missing) from exc
+            except OSError as exc:
+                raise ValueError(unsafe) from exc
+            previous, fd = fd, child
+            if previous is not None:
+                os.close(previous)
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def read_candidate_file(root_fd, rel, limit, *, missing, too_large):
+    """Read one bounded regular file relative to the opened candidate root."""
     parts = Path(rel).parts
     if not parts or Path(rel).is_absolute() or ".." in parts:
         raise ValueError(f"invalid candidate path: {rel}")
-    current = root
-    for index, part in enumerate(parts):
-        current = current / part
+    unsafe = f"{rel} is not a regular file inside candidate root"
+    with open_candidate_directory(".", parts[:-1], dir_fd=root_fd, missing=missing, unsafe=unsafe) as parent:
+        name = parts[-1]
         try:
-            info = os.lstat(current)
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except OSError as exc:
             raise ValueError(missing) from exc
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"{rel} is not a regular file inside candidate root")
-        if index < len(parts) - 1:
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError(f"{rel} is not a regular file inside candidate root")
-        elif not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{rel} is not a regular file inside candidate root")
-        elif info.st_size > limit:
-            raise ValueError(too_large)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise ValueError(f"{rel} could not be opened as a regular file") from exc
-    try:
-        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{rel} is not a regular file inside candidate root")
+            raise ValueError(unsafe)
         if info.st_size > limit:
             raise ValueError(too_large)
-        chunks = []
-        remaining = limit + 1
-        while remaining:
-            chunk = os.read(fd, min(remaining, 65536))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b"".join(chunks)
-    finally:
-        os.close(fd)
-    if len(data) > limit:
-        raise ValueError(too_large)
-    return data
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            fd = os.open(name, flags, dir_fd=parent)
+        except OSError as exc:
+            raise ValueError(f"{rel} could not be opened as a regular file") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(unsafe)
+            if info.st_size > limit:
+                raise ValueError(too_large)
+            chunks = []
+            remaining = limit + 1
+            while remaining:
+                chunk = os.read(fd, min(remaining, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            os.close(fd)
+        if not remaining:
+            raise ValueError(too_large)
+        return b"".join(chunks)
 
 
 def check(root, tmp):
-    root = Path(root).resolve()
+    root = Path(root)
     tmp = Path(tmp)
     if set(TABLE_LIMITS) != set(TABLES):
         raise ValueError("table inventory mismatch")
@@ -165,28 +181,35 @@ def check(root, tmp):
     if {k: set(v) for k, v in manifest.items()} != EXPECTED:
         raise ValueError("changed theorem set")
     expected_version = pinned_version(trusted_bytes["lean-toolchain"])
-    for rel in baseline_files():
-        trusted = trusted_bytes[rel]
-        candidate = read_candidate_file(
-            root,
-            rel,
-            len(trusted),
-            missing=f"{rel} differs from trusted baseline (missing from candidate source)",
-            too_large=f"{rel} differs from trusted baseline (size limit)",
-        )
-        if candidate != trusted:
-            raise ValueError(f"{rel} differs from trusted baseline")
-    generator = trusted_bytes["GenerateReview.lean"]
+    start = root.anchor or "."
+    parts = root.parts[1:] if root.anchor else root.parts
     tables = {}
-    for file, limit in TABLE_LIMITS.items():
-        rel = f"oracle/{file}"
-        tables[file] = read_candidate_file(
-            root,
-            rel,
-            limit,
-            missing=f"reference table missing: {rel}",
-            too_large=f"reference table size limit exceeded: {rel}",
-        )
+    with open_candidate_directory(
+        start, parts,
+        missing=f"candidate root is missing: {root}",
+        unsafe=f"candidate root must be opened without symbolic links: {root}",
+    ) as root_fd:
+        for rel in baseline_files():
+            trusted = trusted_bytes[rel]
+            candidate = read_candidate_file(
+                root_fd,
+                rel,
+                len(trusted),
+                missing=f"{rel} differs from trusted baseline (missing from candidate source)",
+                too_large=f"{rel} differs from trusted baseline (size limit)",
+            )
+            if candidate != trusted:
+                raise ValueError(f"{rel} differs from trusted baseline")
+        for file, limit in TABLE_LIMITS.items():
+            rel = f"oracle/{file}"
+            tables[file] = read_candidate_file(
+                root_fd,
+                rel,
+                limit,
+                missing=f"reference table missing: {rel}",
+                too_large=f"reference table size limit exceeded: {rel}",
+            )
+    generator = trusted_bytes["GenerateReview.lean"]
     (tmp / "lean-toolchain").write_bytes(trusted_bytes["lean-toolchain"])
     env = {"PATH": os.environ["PATH"], "HOME": str(Path.home())}
     executable = "lean"
@@ -255,11 +278,11 @@ def check(root, tmp):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--source", type=Path, default=HERE, help="candidate verification directory to compile")
+    parser.add_argument("--source", type=Path, default=HERE, help="candidate verification directory (no symlinks)")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory() as temp:
-            check(args.source.resolve(), Path(temp).resolve())
+            check(args.source, Path(temp).resolve())
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"verification failed: {exc}", file=sys.stderr)
         return 1

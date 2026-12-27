@@ -18,8 +18,8 @@ INPUTS = {
 }
 
 
-def simulate(initial, events):
-    budget = Budget(initial, initial)
+def simulate(initial: Budget, events):
+    budget = initial
     phase = "reviewing"
     for seq, event in enumerate(events):
         if event == "resume" and phase == "awaitingVerification":
@@ -33,7 +33,7 @@ def simulate(initial, events):
         elif event == "unverified":
             expected = Action.VERIFY
         else:
-            expected = Action.REPAIR if budget.pr_remaining else Action.STOP
+            expected = Action.REPAIR if min(budget.run_remaining, budget.pr_remaining) else Action.STOP
         if action is not expected:
             raise AssertionError((initial, events, seq, event, action, expected))
         if action is Action.REPAIR:
@@ -44,7 +44,7 @@ def simulate(initial, events):
             phase = "awaitingVerification"
         else:
             phase = "blocked"
-    return budget.pr_remaining, len(budget.reservations), phase
+    return min(budget.run_remaining, budget.pr_remaining), len(budget.reservations), phase
 
 
 def actions_for(evidence, budget, history=Progress.ACTIVE):
@@ -59,17 +59,17 @@ class ReviewDecisionOracle(unittest.TestCase):
 
     def test_verification_resume_can_reserve_a_repair_without_refunding_budget(self):
         trace = ("unverified", "resume", "repair")
-        self.assertEqual(simulate(1, trace), (0, 1, "reviewing"))
-        self.assertEqual(simulate(2, ("repair", *trace)), (0, 2, "reviewing"))
+        self.assertEqual(simulate(Budget(1, 2), trace), (0, 1, "reviewing"))
+        self.assertEqual(simulate(Budget(3, 2), ("repair", *trace)), (0, 2, "reviewing"))
 
     def test_verification_resume_allows_final_check_with_no_budget(self):
-        self.assertEqual(simulate(0, ("unverified", "resume", "clean")), (0, 0, "ready"))
-        self.assertEqual(simulate(0, ("unverified", "resume", "repair")), (0, 0, "blocked"))
+        self.assertEqual(simulate(Budget(0, 1), ("unverified", "resume", "clean")), (0, 0, "ready"))
+        self.assertEqual(simulate(Budget(1, 0), ("unverified", "resume", "repair")), (0, 0, "blocked"))
 
     def test_resume_only_reopens_a_review_awaiting_verification(self):
-        self.assertEqual(simulate(1, ("unverified", "drift", "repair")), (1, 0, "awaitingVerification"))
-        self.assertEqual(simulate(0, ("repair", "resume", "clean")), (0, 0, "blocked"))
-        self.assertEqual(simulate(1, ("clean", "resume", "repair")), (1, 0, "ready"))
+        self.assertEqual(simulate(Budget(1, 1), ("unverified", "drift", "repair")), (1, 0, "awaitingVerification"))
+        self.assertEqual(simulate(Budget(0, 0), ("repair", "resume", "clean")), (0, 0, "blocked"))
+        self.assertEqual(simulate(Budget(1, 1), ("clean", "resume", "repair")), (1, 0, "ready"))
 
     def test_every_gate_key_once(self):
         bits = {"true": True, "false": False}
@@ -84,15 +84,21 @@ class ReviewDecisionOracle(unittest.TestCase):
                 self.assertEqual(Evidence(*(bits[s] for s in key)).eligible, bits[row["eligible"]], key)
         self.assertFalse(remaining)
 
-    def test_every_short_repair_trace_once(self):
+    def test_every_short_repair_trace_for_each_run_and_pr_limit(self):
         symbols = (*INPUTS, "resume", "drift")
         remaining = {(n, trace) for n in range(4) for k in range(5) for trace in product(symbols, repeat=k)}
+        caps_by_initial = {n: [] for n in range(4)}
+        for run_cap, pr_cap in product(range(4), repeat=2):
+            caps_by_initial[min(run_cap, pr_cap)].append(Budget(run_cap, pr_cap))
         self.assertEqual(len(remaining), 3124)
         with (ORACLE / "repair_traces.jsonl").open() as stream:
             for line in stream:
                 row = json.loads(line)
-                key = (row["initial"], tuple(row["events"]))
+                initial, events = row["initial"], tuple(row["events"])
+                key = (initial, events)
                 self.assertIn(key, remaining)
                 remaining.remove(key)
-                self.assertEqual(simulate(*key), (row["remaining"], row["used"], row["phase"]), key)
+                expected = (row["remaining"], row["used"], row["phase"])
+                for budget in caps_by_initial[initial]:
+                    self.assertEqual(simulate(budget, events), expected, (budget, events))
         self.assertFalse(remaining)

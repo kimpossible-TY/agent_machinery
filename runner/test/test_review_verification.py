@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -32,7 +33,7 @@ class ReviewVerification(unittest.TestCase):
 
     def test_toolchain_pin_comes_from_trusted_baseline_before_compiling(self):
         with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
+            base = Path(temp).resolve()
             root = base / "candidate"
             trusted = base / "trusted"
             tmp = base / "compile"
@@ -140,7 +141,7 @@ class ReviewVerification(unittest.TestCase):
         # oracle tables passed without the trusted generator being bound.
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp), tamper_generator=True, oracle_prefix="candidate"
+                Path(temp).resolve(), tamper_generator=True, oracle_prefix="candidate"
             )
             with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
                 with self.assertRaises(ValueError) as caught:
@@ -155,7 +156,7 @@ class ReviewVerification(unittest.TestCase):
         # than pass silently.
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp), tamper_generator=True, oracle_prefix="trusted"
+                Path(temp).resolve(), tamper_generator=True, oracle_prefix="trusted"
             )
             with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
                 with self.assertRaises(ValueError) as caught:
@@ -167,7 +168,7 @@ class ReviewVerification(unittest.TestCase):
     def test_trusted_generator_reproduces_candidate_tables(self):
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp),
+                Path(temp).resolve(),
                 tamper_generator=False,
                 oracle_prefix="trusted",
             )
@@ -183,7 +184,7 @@ class ReviewVerification(unittest.TestCase):
         for file, stem in (("eligibility.csv", "eligibility"), ("repair_traces.jsonl", "repair_traces")):
             with self.subTest(file=file), tempfile.TemporaryDirectory() as temp:
                 root, trusted, tmp, log, path = self._prepare_generator_binding(
-                    Path(temp),
+                    Path(temp).resolve(),
                     tamper_generator=False,
                     oracle_prefix="trusted",
                 )
@@ -199,7 +200,7 @@ class ReviewVerification(unittest.TestCase):
 
     def test_changed_manifest_is_rejected_by_hash_before_parsing(self):
         with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
+            base = Path(temp).resolve()
             root = base / "candidate"
             trusted = base / "trusted"
             tmp = base / "compile"
@@ -216,7 +217,7 @@ class ReviewVerification(unittest.TestCase):
 
     def test_untrusted_toolchain_pin_is_rejected_before_any_lean_invocation(self):
         with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
+            base = Path(temp).resolve()
             root = base / "candidate"
             trusted = base / "trusted"
             tmp = base / "compile"
@@ -254,7 +255,7 @@ class ReviewVerification(unittest.TestCase):
     def test_trusted_baseline_files_are_read_once_from_verified_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp),
+                Path(temp).resolve(),
                 tamper_generator=False,
                 oracle_prefix="trusted",
             )
@@ -288,7 +289,7 @@ class ReviewVerification(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temp:
             root, trusted, tmp, log, path = self._prepare_generator_binding(
-                Path(temp),
+                Path(temp).resolve(),
                 tamper_generator=False,
                 oracle_prefix="trusted",
             )
@@ -312,7 +313,7 @@ class ReviewVerification(unittest.TestCase):
         )
         for rel in paths:
             with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
-                base = Path(temp)
+                base = Path(temp).resolve()
                 root, trusted, tmp, log, path = self._prepare_generator_binding(
                     base,
                     tamper_generator=False,
@@ -331,11 +332,75 @@ class ReviewVerification(unittest.TestCase):
                 self.assertIn("regular file", str(caught.exception))
                 self.assertFalse(log.exists())
 
+    def test_cli_rejects_symlink_in_candidate_root_path_before_compilation(self):
+        for rel in ("source", "source/verification"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                root, _, _, log, path = self._prepare_generator_binding(
+                    base, tamper_generator=False, oracle_prefix="trusted",
+                )
+                if rel == "source/verification":
+                    external = base / "external"
+                    external.mkdir()
+                    root.rename(external / "verification")
+                    root = external
+                (base / "source").symlink_to(root, target_is_directory=True)
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(VERIFICATION / "check_review.py"), "--source", rel],
+                    cwd=base, env={**os.environ, "PATH": path}, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("candidate root", result.stderr)
+                self.assertFalse(log.exists())
+
+    def test_symlinked_candidate_subdirectories_are_rejected_before_compilation(self):
+        for rel in ("Specs", "Model", "Proofs", "oracle"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    base, tamper_generator=False, oracle_prefix="trusted",
+                )
+                target = root / rel
+                external = base / "external"
+                target.rename(external)
+                target.symlink_to(external, target_is_directory=True)
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaisesRegex(ValueError, rf"{rel}/.*regular file"):
+                        check_review.check(root, tmp)
+                self.assertFalse(log.exists())
+
+    def test_open_candidate_file_keeps_directories_bound_during_path_replacement(self):
+        for rel in ("lean-toolchain", "Specs/RepairBudget.lean", "oracle/repair_traces.jsonl"):
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                root, trusted, tmp, log, path = self._prepare_generator_binding(
+                    base, tamper_generator=False, oracle_prefix="trusted",
+                )
+                target = root / rel
+                replacement = base / "replacement"
+                replacement.mkdir()
+                original_open = os.open
+                swapped = False
+
+                def open_after_swap(file, flags, *args, **kwargs):
+                    nonlocal swapped
+                    if not swapped and Path(file).name == target.name:
+                        target.parent.rename(base / "original")
+                        target.parent.symlink_to(replacement, target_is_directory=True)
+                        swapped = True
+                    return original_open(file, flags, *args, **kwargs)
+
+                with mock.patch.object(check_review, "HERE", trusted), mock.patch.dict(os.environ, {"PATH": path}):
+                    with mock.patch.object(os, "open", side_effect=open_after_swap), redirect_stdout(io.StringIO()):
+                        check_review.check(root, tmp)
+                self.assertTrue(swapped)
+                self.assertIn("-DwarningAsError=true --stdin", log.read_text())
+
     def test_oversized_candidate_files_are_rejected_before_compilation(self):
         for rel in ("Proofs/Eligibility.lean", "oracle/eligibility.csv"):
             with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
                 root, trusted, tmp, log, path = self._prepare_generator_binding(
-                    Path(temp),
+                    Path(temp).resolve(),
                     tamper_generator=False,
                     oracle_prefix="trusted",
                 )
@@ -352,7 +417,7 @@ class ReviewVerification(unittest.TestCase):
         for rel in ("Proofs/Eligibility.lean", "oracle/eligibility.csv"):
             with self.subTest(rel=rel), tempfile.TemporaryDirectory() as temp:
                 root, trusted, tmp, log, path = self._prepare_generator_binding(
-                    Path(temp),
+                    Path(temp).resolve(),
                     tamper_generator=False,
                     oracle_prefix="trusted",
                 )
@@ -371,7 +436,7 @@ class ReviewVerification(unittest.TestCase):
 @unittest.skipUnless(shutil.which("lean"), "requires the pinned Lean toolchain")
 class ReviewVerificationWithLean(unittest.TestCase):
     def setUp(self):
-        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.candidate = base / "candidate"
         self.trusted = base / "trusted"
         self.tmp = base / "check"
@@ -421,6 +486,19 @@ class ReviewVerificationWithLean(unittest.TestCase):
 
         self._check()
         self.assertIn("proof initializer executed", self._compiled_probe("import Proofs.RepairBudget\n"))
+
+    def test_either_limit_bounds_the_replay(self):
+        self._check()
+        self._compiled_probe(
+            "import Proofs.RepairBudget\n"
+            "open Review\n"
+            "example : (replay (initialBudget 0 1) [.repair]).phase = .blocked := rfl\n"
+            "example : (replay (initialBudget 1 0) [.repair]).phase = .blocked := rfl\n"
+            "example : (replay (initialBudget 1 3) [.repair, .repair]).used ≤ 1 := "
+            "repairs_bounded 1 3 [.repair, .repair]\n"
+            "example : (replay (initialBudget 3 1) [.repair, .repair]).used ≤ 1 := "
+            "repairs_bounded 3 1 [.repair, .repair]\n"
+        )
 
     def test_oracles_follow_kernel_with_distinct_compiled_implementations(self):
         self._modify_baseline(
