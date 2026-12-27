@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from test_github_merge_gate import GATE
@@ -13,7 +14,7 @@ import test_merge_policy_gate as fixtures
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class EvidenceTest(unittest.TestCase):
+class EvidenceTest(IsolatedRunnerTestCase):
     def test_mixed_evidence_binds_log_and_screenshot(self):
         from tempfile import TemporaryDirectory
         from omb_runner.verifiers.gui import capture_digest
@@ -33,7 +34,7 @@ class EvidenceTest(unittest.TestCase):
             self.assertIsNone(capture_digest(rows, root))
 
 
-class MergeGuiTest(unittest.TestCase):
+class MergeGuiTest(IsolatedRunnerTestCase):
     git = fixtures.MergePolicyGateTest.git
     commit = fixtures.MergePolicyGateTest.commit
     profile = fixtures.MergePolicyGateTest.profile

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -60,7 +61,7 @@ def _seed_readiness(root: Path, profiles: list[str], now: int = 1000) -> Path:
     return rpath
 
 
-class CodeTestIsolatedTests(unittest.TestCase):
+class CodeTestIsolatedTests(IsolatedRunnerTestCase):
     def _run_cli(self, argv: list[str], *, now_val: int = 1000) -> tuple[int, dict]:
         buf = io.StringIO()
         with redirect_stdout(buf):

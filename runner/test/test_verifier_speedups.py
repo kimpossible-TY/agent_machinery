@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
 
 from omb_runner import state_machine, store, verifiers
@@ -34,7 +35,7 @@ def _init_repo(repo: Path) -> tuple[str, str]:
     return base, head
 
 
-class VerifierSpeedupTests(unittest.TestCase):
+class VerifierSpeedupTests(IsolatedRunnerTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

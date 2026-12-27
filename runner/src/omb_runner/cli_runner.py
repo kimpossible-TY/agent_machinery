@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
+import stat
 import subprocess
 import sys
 import time
@@ -18,6 +18,8 @@ from typing import BinaryIO
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
+from .process_groups import terminate_process_group as _terminate_process_group
+from .process_groups import wait_group as _wait_group
 
 TAIL_BYTES = 65536
 MAX_PARSE_STDOUT_BYTES = 16 * 1024 * 1024  # Bounded full stdout read for large structured CLI responses
@@ -141,70 +143,82 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
         return stream.read(max_bytes).decode("utf-8", errors="replace")
 
 
-def _terminate_process_group(proc: subprocess.Popen) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = None
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            pass
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
 def _build_spawn_argv(argv: list[str], nice_level: int) -> list[str]:
     if nice_level > 0 and os.path.isfile(NICE_BIN) and os.access(NICE_BIN, os.X_OK):
         return [NICE_BIN, "-n", str(nice_level), *argv]
     return list(argv)
 
 
-def _host_memory_pressure_level() -> int | None:
-    """Return macOS kernel VM pressure level (1=normal, 2=warn, 4=critical) or None."""
-    if sys.platform != "darwin":
+def _linux_memory_pressure_level(
+    critical_avail_mb: int = 3072,
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Return Linux memory pressure level (1=normal, 2=warn, 4=critical) from /proc/meminfo."""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(meminfo_path, flags)
+    except OSError:
         return None
     try:
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        val = ctypes.c_int(0)
-        size = ctypes.c_size_t(ctypes.sizeof(val))
-        rc = libc.sysctlbyname(
-            b"kern.memorystatus_vm_pressure_level",
-            ctypes.byref(val),
-            ctypes.byref(size),
-            None,
-            0,
-        )
-        if rc != 0:
+        # procfs reports st_size == 0; only the mode is authoritative here.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        return int(val.value)
-    except (OSError, AttributeError, ValueError):
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(16384).decode("utf-8", errors="replace")
+    except OSError:
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) < 2:
+                return None
+            try:
+                avail_kb = int(parts[1])
+            except ValueError:
+                return None
+            if avail_kb < 0:
+                return None
+            avail_mb = avail_kb / 1024.0
+            if avail_mb < critical_avail_mb:
+                return MEMORY_PRESSURE_CRITICAL_LEVEL
+            if avail_mb < critical_avail_mb * 1.5:
+                return 2
+            return 1
+    return None
+
+
+def _host_memory_pressure_level(linux_critical_mem_available_mb: int = 3072) -> int | None:
+    """Return host memory pressure level (1=normal, 2=warn, 4=critical) or None."""
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val = ctypes.c_int(0)
+            size = ctypes.c_size_t(ctypes.sizeof(val))
+            rc = libc.sysctlbyname(
+                b"kern.memorystatus_vm_pressure_level",
+                ctypes.byref(val),
+                ctypes.byref(size),
+                None,
+                0,
+            )
+            if rc != 0:
+                return None
+            return int(val.value)
+        except (OSError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        return _linux_memory_pressure_level(linux_critical_mem_available_mb)
+    return None
 
 
 def _process_group_rss_mb(pid: int) -> float | None:
     """Return aggregate resident memory (MB) across the process group of `pid`."""
-    try:
-        pgid = os.getpgid(pid)
-    except OSError:
-        return None
+    # start_new_session makes the original PID the PGID even after leader exit.
+    pgid = pid
     try:
         completed = subprocess.run(
             ["/bin/ps", "-o", "rss=", "-g", str(pgid)],
@@ -242,7 +256,7 @@ def _wait_with_memory_guard(
     """
     if max_rss_mb <= 0 and report_ready is None:
         try:
-            return proc.wait(timeout=timeout_sec), None, None
+            return _wait_group(proc, timeout_sec), None, None
         except subprocess.TimeoutExpired:
             return None, "timeout", None
 
@@ -254,7 +268,7 @@ def _wait_with_memory_guard(
         if remaining <= 0:
             return None, "timeout", None
         try:
-            return proc.wait(timeout=min(step, remaining)), None, None
+            return _wait_group(proc, min(step, remaining)), None, None
         except subprocess.TimeoutExpired:
             if time.monotonic() >= deadline:
                 return None, "timeout", None
@@ -450,7 +464,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
 
     if config.block_on_critical_memory_pressure:
-        pressure = _host_memory_pressure_level()
+        pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
         if pressure is not None and pressure >= MEMORY_PRESSURE_CRITICAL_LEVEL:
             with stderr_path.open("ab") as err_f:
                 err_f.write(
@@ -494,72 +508,76 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
                     retry_after_sec=None,
                 )
 
-            if cmd.stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-            watch_egm = (
-                req.egm_checked_sha and req.result_kind == "verifier"
-                and req.executor == "opencode" and req.read_only and not req.resume_session_id
-            )
+            try:
+                if cmd.stdin_text is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                watch_egm = (
+                    req.egm_checked_sha and req.result_kind == "verifier"
+                    and req.executor == "opencode" and req.read_only and not req.resume_session_id
+                )
 
-            def capture_egm_failure() -> bool:
-                nonlocal review_deadline_report
-                review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
-                return review_deadline_report is not None
+                def capture_egm_failure() -> bool:
+                    nonlocal review_deadline_report
+                    review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
+                    return review_deadline_report is not None
 
-            started = time.monotonic()
-            deadline = started + req.timeout_sec
-            midpoint_logged = False
+                started = time.monotonic()
+                deadline = started + req.timeout_sec
+                midpoint_logged = False
 
-            def observe_review() -> bool:
-                nonlocal midpoint_logged
-                elapsed = time.monotonic() - started
-                if not midpoint_logged and elapsed >= req.egm_observe_after_sec:
-                    midpoint_logged = True
-                    verdict = None
-                    if watch_egm:
-                        progress = read_review_progress(stdout_path)
-                        report = _checked_egm_report(req, progress)
-                        if report and progress.report_is_current:
-                            verdict = report["verdict"]
-                    _log_review_deadline(err_f, "egm_midpoint", elapsed_sec=round(elapsed, 1), verdict=verdict)
-                return False
+                def observe_review() -> bool:
+                    nonlocal midpoint_logged
+                    elapsed = time.monotonic() - started
+                    if not midpoint_logged and elapsed >= req.egm_observe_after_sec:
+                        midpoint_logged = True
+                        verdict = None
+                        if watch_egm:
+                            progress = read_review_progress(stdout_path)
+                            report = _checked_egm_report(req, progress)
+                            if report and progress.report_is_current:
+                                verdict = report["verdict"]
+                        _log_review_deadline(err_f, "egm_midpoint", elapsed_sec=round(elapsed, 1), verdict=verdict)
+                    return False
 
-            poll_review = None
-            if req.egm_observe_after_sec is not None:
-                poll_review = observe_review
-            elif watch_egm and not req.egm_required_jobs:
-                poll_review = capture_egm_failure
-            exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
-                proc,
-                req.timeout_sec,
-                config.max_subprocess_rss_mb,
-                report_ready=poll_review,
-            )
-            if kill_reason == EGM_REPORT_READY:
-                review_deadline_detail = EGM_REPORT_READY
-            elif kill_reason == "timeout" and watch_egm:
-                try:
-                    exit_code, kill_reason, rss_exceeded_mb, review_deadline_report, review_deadline_detail = (
-                        _review_deadline(req, config, proc, stdout_path, err_f, deadline)
-                    )
-                except OSError:
-                    review_deadline_detail = EGM_DEADLINE_UNVERIFIED
-            if kill_reason is not None:
-                timed_out = True
-                if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
-                    err_f.write(
-                        f"\n[omb-runner] terminating process group: RSS {rss_exceeded_mb:.0f}MB exceeded limit {config.max_subprocess_rss_mb}MB\n".encode(
-                            "utf-8", errors="replace"
+                poll_review = None
+                if req.egm_observe_after_sec is not None:
+                    poll_review = observe_review
+                elif watch_egm and not req.egm_required_jobs:
+                    poll_review = capture_egm_failure
+                exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
+                    proc,
+                    req.timeout_sec,
+                    config.max_subprocess_rss_mb,
+                    report_ready=poll_review,
+                )
+                if kill_reason == EGM_REPORT_READY:
+                    review_deadline_detail = EGM_REPORT_READY
+                elif kill_reason == "timeout" and watch_egm:
+                    try:
+                        exit_code, kill_reason, rss_exceeded_mb, review_deadline_report, review_deadline_detail = (
+                            _review_deadline(req, config, proc, stdout_path, err_f, deadline)
                         )
-                    )
+                    except OSError:
+                        review_deadline_detail = EGM_DEADLINE_UNVERIFIED
+                if kill_reason is not None:
+                    timed_out = True
+                    if kill_reason == "rss_exceeded" and rss_exceeded_mb is not None:
+                        err_f.write(
+                            f"\n[omb-runner] terminating process group: RSS {rss_exceeded_mb:.0f}MB exceeded limit {config.max_subprocess_rss_mb}MB\n".encode(
+                                "utf-8", errors="replace"
+                            )
+                        )
+                    _terminate_process_group(proc)
+                    exit_code = proc.returncode
+                    if review_deadline_detail:
+                        _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
+            except BaseException:
                 _terminate_process_group(proc)
-                exit_code = proc.returncode
-                if review_deadline_detail:
-                    _log_review_deadline(err_f, "egm_standalone_termination", exit_code=exit_code)
+                raise
 
     stdout_for_parse = _read_tail(stdout_path, max_bytes=MAX_PARSE_STDOUT_BYTES)
     stdout_tail = (
