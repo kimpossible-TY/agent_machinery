@@ -17,6 +17,9 @@ OWNER = "kimpossible-TY"
 CONTEXT = "omb-runner/merge"
 TARGET = f"https://github.com/{REPO}/pull/31"
 BASE, HEAD, MERGE = (digit * 40 for digit in "abc")
+MERGED = "d" * 40
+PUBLISHED_AT = "2026-12-27T04:00:00Z"
+HEAD_STATUSES = f"commits/{HEAD}/statuses?per_page=100"
 
 
 class RunnerCIWorkflowTests(unittest.TestCase):
@@ -52,6 +55,8 @@ class RunnerCIWorkflowTests(unittest.TestCase):
         self.assertNotIn("uses: actions/checkout", gate)
         self.assertNotIn("GH_TOKEN", tests)
         self.assertNotIn(": write", self.workflow)
+        self.assertNotIn("concurrency:", self.workflow)
+        self.assertIn("fail-fast: false", tests)
         self.assertIn('python-version: "3.11"', tests)
         self.assertIn("working-directory: runner", tests)
         self.assertIn("PYTHONPATH: src", tests)
@@ -79,16 +84,25 @@ class RunnerCIWorkflowTests(unittest.TestCase):
             "pulls/31": {
                 "state": "open", "draft": False, "user": {"login": OWNER},
                 "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
-                "head": {"sha": HEAD, "repo": {"full_name": REPO}},
+                "head": {"ref": "feature", "sha": HEAD, "repo": {"full_name": REPO}},
                 "merge_commit_sha": MERGE,
             },
-            f"commits/{HEAD}/statuses?per_page=100": [
-                [{"context": "other-ci"}], [self.status(102, "2026-12-27T04:00:00Z")],
+            HEAD_STATUSES: [
+                [{"context": "other-ci"}], [self.status(102, PUBLISHED_AT)],
             ],
-            f"commits/{MERGE}/statuses?per_page=100": [[self.status(101, "2026-12-27T04:00:00Z")]],
+            f"commits/{MERGE}/statuses?per_page=100": [[self.status(101, PUBLISHED_AT)]],
             f"git/commits/{MERGE}": {"parents": [{"sha": BASE}, {"sha": HEAD}]},
             "git/ref/heads/main": {"object": {"sha": BASE}},
         }
+
+    def merged_responses(self, **changes):
+        responses = self.responses()
+        pull = responses["pulls/31"]
+        pull.update({"state": "closed", "merged": True, "merged_at": PUBLISHED_AT,
+                     "merge_commit_sha": MERGED, **changes})
+        pull["base"]["sha"] = MERGED
+        # The source branch is gone. The PR snapshot still names its final head.
+        return {"pulls/31": pull, HEAD_STATUSES: responses[HEAD_STATUSES]}
 
     def resolve(self, event, responses):
         script = re.search(r"^ +python3 - <<'PY'\n(.*?)^ +PY$", self.workflow, re.M | re.S)
@@ -103,7 +117,12 @@ class RunnerCIWorkflowTests(unittest.TestCase):
             self.assertEqual(command[3:], ["--paginate", "--slurp"] if "/statuses?" in resource else [])
             self.assertEqual(timeout, 60)
             calls.append(resource)
-            return json.dumps(responses[resource]).encode()
+            response = responses[resource]
+            if resource.startswith("pulls/") and isinstance(response, list):
+                response = response.pop(0)
+            if isinstance(response, subprocess.CalledProcessError):
+                raise response
+            return json.dumps(response).encode()
 
         with tempfile.TemporaryDirectory() as directory:
             event_path = Path(directory) / "event.json"
@@ -120,9 +139,82 @@ class RunnerCIWorkflowTests(unittest.TestCase):
         # The merge notification can be delivered first, when the head status does not yet exist.
         self.assertEqual(self.resolve(self.event(MERGE, 101), {"pulls/31": responses["pulls/31"]}),
                          ("", ["pulls/31"]))
-        self.assertEqual(self.resolve(self.event(), responses), (f"sha={HEAD}\n", list(responses)))
+        self.assertEqual(self.resolve(self.event(), responses), (f"sha={HEAD}\n", [*responses, "pulls/31"]))
         # A merge notification delivered after the head still cannot select tests.
         self.assertEqual(self.resolve(self.event(MERGE, 101), responses), ("", ["pulls/31"]))
+
+    def test_delayed_event_selects_final_head_after_merge_without_branch_or_synthetic_ref(self):
+        # GitHub can record a merge commit, a squash/rebase result, or the head itself.
+        for merge_sha, merged_at in ((MERGE, PUBLISHED_AT), (MERGED, "2026-12-27T04:00:05Z"), (HEAD, PUBLISHED_AT)):
+            with self.subTest(merge_sha=merge_sha):
+                responses = self.merged_responses(merge_commit_sha=merge_sha, merged_at=merged_at)
+                self.assertEqual(self.resolve(self.event(), responses), (f"sha={HEAD}\n", list(responses)))
+                for other_sha in (MERGE, MERGED):
+                    self.assertEqual(self.resolve(self.event(other_sha, 101), responses), ("", ["pulls/31"]))
+
+    def test_merge_during_open_validation_selects_the_same_head(self):
+        for change in ("main advanced", "merge object unavailable", "candidate unavailable", "open checks passed"):
+            with self.subTest(change=change):
+                responses = self.responses()
+                pull = responses["pulls/31"]
+                responses["pulls/31"] = [pull, self.merged_responses()["pulls/31"]]
+                if change == "main advanced":
+                    responses["git/ref/heads/main"]["object"]["sha"] = MERGED
+                elif change == "merge object unavailable":
+                    responses[f"git/commits/{MERGE}"] = subprocess.CalledProcessError(1, "gh api")
+                elif change == "candidate unavailable":
+                    pull["merge_commit_sha"] = None
+                self.assertEqual(self.resolve(self.event(), responses)[0], f"sha={HEAD}\n")
+
+    def test_an_open_candidate_that_becomes_ineligible_is_rejected(self):
+        new_head = {"sha": MERGED, "repo": {"full_name": REPO}}
+        for change in (
+            {"state": "closed", "merged": False}, {"head": new_head}, {"merge_commit_sha": MERGED},
+            {"state": "closed", "merged": True, "merged_at": PUBLISHED_AT, "head": new_head},
+        ):
+            with self.subTest(change=change):
+                responses = self.responses()
+                pull = responses["pulls/31"]
+                responses["pulls/31"] = [pull, {**pull, **change}]
+                self.assertEqual(self.resolve(self.event(), responses)[0], "")
+
+    def test_merged_pull_still_requires_author_repository_base_and_final_head(self):
+        for change in (
+            {"merged": False}, {"merged_at": None}, {"draft": True}, {"user": {"login": "other"}},
+            {"head": {"sha": MERGED, "repo": {"full_name": REPO}}},
+            {"head": {"sha": HEAD, "repo": {"full_name": "fork/agent_machinery"}}},
+            {"base": {"ref": "main", "repo": {"full_name": "fork/agent_machinery"}}},
+            {"base": {"ref": "release", "repo": {"full_name": REPO}}},
+        ):
+            with self.subTest(change=change):
+                responses = self.merged_responses(**change)
+                self.assertEqual(self.resolve(self.event(), responses), ("", ["pulls/31"]))
+
+    def test_merged_head_requires_the_latest_owner_success_for_this_pr_before_merge(self):
+        for change in (
+            {"id": 103}, {"state": "failure"}, {"state": "pending"}, {"creator": {"login": "other"}},
+            {"target_url": TARGET.replace("/31", "/32")}, {"created_at": "2026-12-27T04:00:01Z"},
+            {"created_at": None},
+        ):
+            with self.subTest(change=change):
+                responses = self.merged_responses()
+                statuses = responses[HEAD_STATUSES]
+                statuses[0].insert(0, {**statuses[1][0], **change})
+                self.assertEqual(self.resolve(self.event(), responses), ("", list(responses)))
+
+        # Even with the same head in two PRs, a status for another PR is unusable.
+        responses = self.merged_responses()
+        responses["pulls/32"] = responses.pop("pulls/31")
+        event = {**self.event(), "target_url": TARGET.replace("/31", "/32")}
+        self.assertEqual(self.resolve(event, responses), ("", ["pulls/32", HEAD_STATUSES]))
+
+    def test_api_failure_is_reported_if_the_pr_is_still_open(self):
+        responses = self.responses()
+        error = subprocess.CalledProcessError(1, "gh api")
+        responses[f"git/commits/{MERGE}"] = error
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.resolve(self.event(), responses)
+        self.assertIs(raised.exception, error)
 
     def test_unrelated_failed_or_malformed_events_use_no_api(self):
         for change in (
@@ -142,7 +234,6 @@ class RunnerCIWorkflowTests(unittest.TestCase):
             (("base", "ref"), "release"), (("user", "login"), "another-author"),
             (("head", "repo", "full_name"), "fork/agent_machinery"),
             (("base", "repo", "full_name"), "fork/agent_machinery"),
-            (("merge_commit_sha",), None),
         ):
             with self.subTest(path=path, value=value):
                 pull = self.responses()["pulls/31"]
@@ -173,6 +264,13 @@ class RunnerCIWorkflowTests(unittest.TestCase):
         self.assertEqual(self.resolve(self.event(), responses)[0], "")
         responses["pulls/31"]["base"]["sha"] = "d" * 40
         self.assertEqual(self.resolve(self.event(), responses)[0], "")
+
+        for merge_sha in (None, HEAD):
+            with self.subTest(merge_sha=merge_sha):
+                responses = self.responses()
+                responses["pulls/31"]["merge_commit_sha"] = merge_sha
+                self.assertEqual(self.resolve(self.event(), responses),
+                                 ("", ["pulls/31", HEAD_STATUSES, "pulls/31"]))
 
 
 if __name__ == "__main__":

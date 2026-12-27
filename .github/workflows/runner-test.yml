@@ -29,7 +29,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
       # The status workflow is loaded from main. Resolve the candidate before checking out any PR code.
-      - name: Validate the current PR head status
+      - name: Validate the PR head status
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,6 +70,45 @@ jobs:
                       and (status.get("creator") or {}).get("login") == OWNER)
 
 
+          def eligible_pull(number, sha):
+              pull = api(f"pulls/{number}")
+              base, head = pull.get("base") or {}, pull.get("head") or {}
+              if (pull.get("draft") is not False or (pull.get("user") or {}).get("login") != OWNER
+                      or base.get("ref") != "main" or head.get("sha") != sha
+                      or (base.get("repo") or {}).get("full_name") != REPO
+                      or (head.get("repo") or {}).get("full_name") != REPO):
+                  return None
+              state = pull.get("state")
+              merged_at = pull.get("merged_at")
+              if state == "open" or (state == "closed" and pull.get("merged") is True
+                                     and isinstance(merged_at, str) and merged_at):
+                  return pull
+              return None
+
+
+          def open_candidate_matches(pull, sha, target_url, head_status):
+              merge = pull.get("merge_commit_sha")
+              if not valid_sha(merge) or merge == sha:
+                  return False
+              merge_status = latest_gate_status(merge)
+              if (not trusted_success(merge_status, target_url)
+                      or merge_status["created_at"] > head_status["created_at"]):
+                  return False
+
+              parents = [parent["sha"] for parent in api(f"git/commits/{merge}")["parents"]]
+              main = api("git/ref/heads/main")["object"]["sha"]
+              return pull["base"].get("sha") == main and parents == [main, sha]
+
+
+          def merged_head_matches(pull, head_status):
+              # Both publishers attest the exact head before merging. After merge, GitHub's
+              # merge_commit_sha describes the result, and the test merge may be unavailable.
+              published_at = head_status.get("created_at")
+              return (pull is not None and pull["state"] == "closed"
+                      and isinstance(published_at, str) and bool(published_at)
+                      and published_at <= pull["merged_at"])
+
+
           def resolve(event):
               sha = event.get("sha")
               target_url = event.get("target_url")
@@ -84,29 +123,32 @@ jobs:
               if target is None:
                   return None
 
-              pull = api(f"pulls/{target[1]}")
-              base, head = pull.get("base") or {}, pull.get("head") or {}
-              merge = pull.get("merge_commit_sha")
-              if (pull.get("state") != "open" or pull.get("draft") is not False
-                      or (pull.get("user") or {}).get("login") != OWNER
-                      or base.get("ref") != "main" or head.get("sha") != sha
-                      or (base.get("repo") or {}).get("full_name") != REPO
-                      or (head.get("repo") or {}).get("full_name") != REPO
-                      or not valid_sha(merge) or merge == sha):
+              number = target[1]
+              pull = eligible_pull(number, sha)
+              if pull is None:
                   return None
 
               head_status = latest_gate_status(sha)
               if (not trusted_success(head_status, target_url)
                       or head_status.get("id") != status_id):
                   return None
-              merge_status = latest_gate_status(merge)
-              if (not trusted_success(merge_status, target_url)
-                      or merge_status["created_at"] > head_status["created_at"]):
-                  return None
+              if pull["state"] == "closed":
+                  return sha if merged_head_matches(pull, head_status) else None
 
-              parents = [parent["sha"] for parent in api(f"git/commits/{merge}")["parents"]]
-              main = api("git/ref/heads/main")["object"]["sha"]
-              if base.get("sha") == main and parents == [main, sha]:
+              try:
+                  open_match = open_candidate_matches(pull, sha, target_url, head_status)
+              except subprocess.CalledProcessError:
+                  # Recover if merging made the test merge unavailable during validation.
+                  if merged_head_matches(eligible_pull(number, sha), head_status):
+                      return sha
+                  raise
+
+              current = eligible_pull(number, sha)
+              if merged_head_matches(current, head_status):
+                  return sha
+              if (open_match and current is not None and current["state"] == "open"
+                      and current.get("merge_commit_sha") == pull.get("merge_commit_sha")
+                      and current["base"].get("sha") == pull["base"].get("sha")):
                   return sha
               return None
 
@@ -116,7 +158,7 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                   print(f"sha={sha}", file=output)
           else:
-              print("No current PR head success for this status event.")
+              print("No verified PR head success for this status event.")
           PY
 
   unittest:
