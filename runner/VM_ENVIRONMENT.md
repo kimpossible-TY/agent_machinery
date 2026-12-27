@@ -24,8 +24,9 @@ stdout에는 비민감 JSON 한 줄만 출력되고, `PATH`나 환경변수 값�
 
 ## 프로필
 
-명시적으로 요청한 프로필만 요구합니다. 프로필을 주지 않으면 전체를
-점검합니다.
+명시적으로 요청한 프로필만 요구합니다. 프로필을 주지 않으면
+`core`+`lean`+`math`만 점검하며 Docker는 실행하지 않습니다. Docker는
+`--all` 또는 `--profile docker`에서만 점검합니다.
 
 | 프로필 | 점검 항목 |
 | --- | --- |
@@ -53,8 +54,21 @@ Docker 이미지
 
 - **typst-lint**: 버전 문자열만으로 통과시키지 않습니다. 공개 `6840f3e`
   버전과 Mac 도구는 버전 문자열이 같아도 기능이 다릅니다. 격리된 임시
-  `.typ` fixture로 실제 `check-authoring`와 JSON 계약을 확인합니다.
-  대체 구현을 만들지 않습니다.
+  디렉터리(`0700`)에서 실제 도구로
+  `check-authoring <절대경로 파일> --root <임시 디렉터리> --format json`을
+  실행합니다. 제목(`= 점검 제목`)과 끝 줄바꿈만 있는 `clean.typ`은
+  `schema=1, status=0, passed=true, pack=authoring,
+  pack_version=0.1.0-authoring, tool_version=0.4.0-rules,
+  catalog_sha256=efab3016…ac13, checked_files=["clean.typ"],
+  diagnostics=[], configuration_failures=[], parse_failures=[]`
+  (rc 0)여야 하고, 제목 바로 아래 일반 문장이 오는 fixture는 rc 1,
+  `status=1, passed=false`,
+  `diagnostics[0].rule_id=authoring.require-paragraph-tab`이며
+  `path`가 해당 파일명인 실제 JSON이어야 합니다. 명령 부재/미지원,
+  잘못된 버전·catalog, 실패·빈 응답·엉뚱한 JSON·경로·필드 타입·내용은
+  통과시키지 않습니다. 대체 구현(가짜 린터)은 만들지 않습니다. 위
+  catalog 등은 실측한 고정 기대값이며, 도구를 실제로 실행해 확인한
+  항목과 구분합니다(`checked`/`unverified` 참조).
 - **Math Agent Linter**: 네트워크·모델을 호출하지 않고 실행 파일의 실제
   명령 지원, 설치 환경의 패키지 버전, `uv.lock` 해시를 진단합니다.
   잠금 파일이 있는 것만으로 설치가 일치한다고 단정하지 않습니다.
@@ -63,11 +77,26 @@ Docker 이미지
   비공개 `0700` 임시 디렉터리의 마커를 read-only로 바인드해 host
   UID:GID로 읽고 일치 여부를 확인합니다. 임의 저장소·홈 마운트나 권한
   상승은 하지 않습니다.
-- **child 환경**: 테스트가 상속하는 `OMB_*` 타임아웃·DB·슬롯·인증 변수와
-  Python 사용자 패키지 관련 변수 누출을 점검합니다(값은 표시하지 않음).
-  실제 러너의 메모리 보호 설정은 보존하며 실패로 보지 않습니다. 과거
+- **child 환경**: 두 가지를 구분합니다. (1) 프로브가 도구 자식에 전달하는
+  환경은 allowlist(`PATH`·`HOME`·로케일·`TMPDIR`·`TERM`과 정확한 메모리
+  보호 키만, 그리고 강제 `PYTHONNOUSERSITE=1`/`PYTHONDONTWRITEBYTECODE=1`)로
+  제한하며, `OMB_*` 여부와 무관하게 GitHub·모델 제공자·인증·시간제한·DB·슬롯
+  변수와 `PYTHON*`/`RUBY*`/`LD_*` 등의 로더 훅을 전달하지 않습니다.
+  (2) `child-env` 검사는 그 자체 정리와 무관하게 **상속 환경**을 검사합니다:
+  `OMB_`가 아닌 토큰도 포함해 인증·시간제한·DB·슬롯 누출, 게이트 타임아웃
+  `600` 이탈, Python 경로 변수와 `PYTHONNOUSERSITE=1` 비활성 상태를 모두
+  범주별로 보고합니다(값은 표시하지 않음). 실제 러너의 정확한 메모리 보호
+  키(`OMB_SUBPROCESS_NICE`, `OMB_MAX_SUBPROCESS_RSS_MB`,
+  `OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE`,
+  `OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB`)는 보존하며 실패로 보지 않지만,
+  부분 문자열이 겹치는 다른 키(예: 토큰)가 면제되지는 않습니다. 과거
   `OMB_RUNNER_GATE_TIMEOUT_SEC=2600`이 기본 600 검사를 깨뜨린 사례가 이
   점검의 계기입니다.
+- **도구 경로·출력·시간**: 진단은 trusted checkout에서 실행하고, 도구는
+  절대경로로 resolve된 것만 신뢰합니다(상대 PATH 항목/현재 디렉터리 해석은
+  거부). 각 프로브는 시간제한을 적용해 자식을 정리하고, 출력을 절단해
+  도구명·기대값 외의 출력·경로·비밀을 표시하지 않습니다. 시간제한, 잘못된
+  JSON/빈 응답, `check-authoring` 미지원은 서로 다른 상세 코드로 분리합니다.
 
 ## 한계와 #40 이후 연결 지점
 

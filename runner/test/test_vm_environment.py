@@ -42,6 +42,44 @@ class FakeRunner:
         return self.handler(list(argv))
 
 
+CATALOG_SHA256 = "efab3016a52370af8fda206b095a7561e0a0259f3b256ffa88b67ae7aa17ac13"
+CLEAN_TYP = "= 점검 제목\n\n"
+DIRTY_TYP = "= 점검 제목\n본문 문장입니다.\n"
+
+
+def _authoring_doc(filename, clean):
+    doc = {
+        "schema": 1,
+        "status": 0 if clean else 1,
+        "passed": bool(clean),
+        "pack": "authoring",
+        "pack_version": "0.1.0-authoring",
+        "tool_version": "0.4.0-rules",
+        "catalog_sha256": CATALOG_SHA256,
+        "checked_files": [filename],
+        "diagnostics": [] if clean else [{
+            "rule_id": "authoring.require-paragraph-tab", "path": filename}],
+        "configuration_failures": [],
+        "parse_failures": [],
+    }
+    return doc
+
+
+def _real_authoring_response(argv):
+    """Test double shaped like the measured Mac typst-lint contract."""
+    if "--format" not in argv or argv[argv.index("--format") + 1] != "json":
+        return 2, "", "error: --format json is required"
+    if "--root" not in argv:
+        return 2, "", "error: --root is required"
+    fpath = Path(argv[argv.index("check-authoring") + 1])
+    content = fpath.read_text(encoding="utf-8")
+    if content == CLEAN_TYP:
+        return 0, json.dumps(_authoring_doc(fpath.name, True)), ""
+    if content == DIRTY_TYP:
+        return 1, json.dumps(_authoring_doc(fpath.name, False)), ""
+    return 1, "", "unexpected fixture"
+
+
 def ok_handler(extra=None):
     def handler(argv):
         exe = Path(argv[0]).name
@@ -62,7 +100,7 @@ def ok_handler(extra=None):
         if exe == "typst-lint" and "--version" in argv:
             return 0, "typst-lint 0.4.0-rules\n", ""
         if exe == "typst-lint" and "check-authoring" in argv:
-            return 0, json.dumps({"diagnostics": []}), ""
+            return _real_authoring_response(argv)
         if exe == "math-agent-linter" and "--help" in argv:
             return 0, "section-check document-check reader-check\n", ""
         if exe == "math-agent-linter" and "--version" in argv:
@@ -136,7 +174,8 @@ class VersionProbesTest(unittest.TestCase):
             lock.write_bytes(b"lock-bytes")
             sha = hashlib.sha256(b"lock-bytes").hexdigest()
             checks, _ = run_profiles(["core", "lean", "math", "docker"], lock_path=lock,
-                                     expected_lock_sha256=sha, environ={"PATH": FAKE_PATH},
+                                     expected_lock_sha256=sha,
+                                     environ={"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "1"},
                                      uid=1000, gid=1000)
         self.assertTrue(all(c["status"] == "ok" for c in checks), checks)
         self.assertEqual(len(checks), 8)
@@ -179,6 +218,14 @@ class VersionProbesTest(unittest.TestCase):
         checks, _ = run_profiles(["lean"], handler=h)
         self.assertEqual((checks[0]["status"], checks[0]["detail"]), ("failed", "timeout"))
 
+    def test_real_runner_caps_output_and_enforces_timeout(self):
+        runner = M._Runner({"PATH": os.environ.get("PATH", "")})
+        rc, out, _err = runner([sys.executable, "-c", "print('x' * 200000)"], timeout=10)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out), 65536)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runner([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2)
+
 
 class TypstLintTest(unittest.TestCase):
     def _math(self, handler):
@@ -208,6 +255,118 @@ class TypstLintTest(unittest.TestCase):
             return ok_handler()(argv)
         c, _ = self._math(h)
         self.assertEqual(c["detail"], "invalid_json_contract")
+
+    def _contract_handler(self, clean_mut=None, dirty_mut=None, clean_rc=0,
+                          dirty_rc=1, raw_clean=None, raw_dirty=None):
+        def h(argv):
+            if Path(argv[0]).name == "typst-lint" and "check-authoring" in argv:
+                fname = Path(argv[argv.index("check-authoring") + 1]).name
+                if fname == "clean.typ":
+                    if raw_clean is not None:
+                        return clean_rc, raw_clean, ""
+                    doc = _authoring_doc(fname, True)
+                    if clean_mut:
+                        clean_mut(doc)
+                    return clean_rc, json.dumps(doc), ""
+                if raw_dirty is not None:
+                    return dirty_rc, raw_dirty, ""
+                doc = _authoring_doc(fname, False)
+                if dirty_mut:
+                    dirty_mut(doc)
+                return dirty_rc, json.dumps(doc), ""
+            return ok_handler()(argv)
+        return h
+
+    def test_probe_uses_measured_cli_and_both_fixtures(self):
+        seen = []
+
+        def h(argv):
+            if Path(argv[0]).name == "typst-lint" and "check-authoring" in argv:
+                fpath = Path(argv[argv.index("check-authoring") + 1])
+                seen.append((list(argv), fpath.read_text(encoding="utf-8")))
+            return ok_handler()(argv)
+        c, _ = self._math(h)
+        self.assertEqual(c["status"], "ok")
+        self.assertEqual([content for _, content in seen], [CLEAN_TYP, DIRTY_TYP])
+        for argv, _content in seen:
+            fpath = Path(argv[argv.index("check-authoring") + 1])
+            self.assertTrue(fpath.is_absolute())
+            self.assertEqual(argv[argv.index("--format") + 1], "json")
+            root = Path(argv[argv.index("--root") + 1])
+            self.assertTrue(root.is_absolute())
+            self.assertEqual(root, fpath.parent)
+
+    def test_clean_contract_mutations_never_pass(self):
+        cases = [
+            ("schema", lambda d: d.update(schema=2)),
+            ("schema_type", lambda d: d.update(schema="1")),
+            ("status", lambda d: d.update(status=1)),
+            ("status_bool", lambda d: d.update(status=True)),
+            ("passed", lambda d: d.update(passed=False)),
+            ("passed_int", lambda d: d.update(passed=1)),
+            ("pack", lambda d: d.update(pack="other")),
+            ("pack_version", lambda d: d.update(pack_version="9.9.9")),
+            ("tool_version", lambda d: d.update(tool_version="0.4.0")),
+            ("catalog", lambda d: d.update(catalog_sha256="0" * 64)),
+            ("checked_files_name", lambda d: d.update(checked_files=["other.typ"])),
+            ("checked_files_abs", lambda d: d.update(checked_files=["/tmp/clean.typ"])),
+            ("checked_files_extra", lambda d: d.update(checked_files=["clean.typ", "x.typ"])),
+            ("checked_files_type", lambda d: d.update(checked_files="clean.typ")),
+            ("diagnostics", lambda d: d.update(diagnostics=[{"rule_id": "x"}])),
+            ("diagnostics_type", lambda d: d.update(diagnostics={})),
+            ("config_failures", lambda d: d.update(configuration_failures=[{}])),
+            ("parse_failures", lambda d: d.update(parse_failures=[{}])),
+            ("extra_key", lambda d: d.update(hello=1)),
+            ("missing_key", lambda d: d.pop("passed")),
+        ]
+        for name, mut in cases:
+            with self.subTest(case=name):
+                c, _ = self._math(self._contract_handler(clean_mut=mut))
+                self.assertEqual((c["status"], c["detail"]),
+                                 ("failed", "invalid_json_contract"))
+        for name, raw in [("empty", ""), ("not_json", "not json"),
+                          ("list_doc", "[]"), ("wrong_keys", json.dumps({"hello": 1}))]:
+            with self.subTest(case=name):
+                c, _ = self._math(self._contract_handler(raw_clean=raw))
+                self.assertEqual((c["status"], c["detail"]),
+                                 ("failed", "invalid_json_contract"))
+
+    def test_dirty_fixture_must_show_measured_failure(self):
+        cases = [
+            ("wrong_rule", lambda d: d["diagnostics"][0].update(
+                rule_id="authoring.other")),
+            ("wrong_path", lambda d: d["diagnostics"][0].update(path="other.typ")),
+            ("abs_path", lambda d: d["diagnostics"][0].update(path="/tmp/dirty.typ")),
+            ("no_diagnostics", lambda d: d.update(diagnostics=[])),
+            ("catalog", lambda d: d.update(catalog_sha256="0" * 64)),
+            ("checked_files", lambda d: d.update(checked_files=["clean.typ"])),
+            ("passed", lambda d: d.update(passed=True)),
+        ]
+        for name, mut in cases:
+            with self.subTest(case=name):
+                c, _ = self._math(self._contract_handler(dirty_mut=mut))
+                self.assertEqual((c["status"], c["detail"]),
+                                 ("failed", "invalid_json_contract"))
+        # A dirty fixture that the tool passes (rc=0) is not evidence either.
+        c, _ = self._math(self._contract_handler(dirty_rc=0))
+        self.assertEqual(c["detail"], "invalid_json_contract")
+
+    def test_check_authoring_timeout_separated(self):
+        def h(argv):
+            if Path(argv[0]).name == "typst-lint" and "check-authoring" in argv:
+                raise subprocess.TimeoutExpired(argv, 10)
+            return ok_handler()(argv)
+        c, _ = self._math(h)
+        self.assertEqual((c["status"], c["detail"]), ("failed", "timeout"))
+
+    def test_wrong_version_never_runs_check_authoring(self):
+        def h(argv):
+            if Path(argv[0]).name == "typst-lint" and "--version" in argv:
+                return 0, "typst-lint 9.9.9\n", ""
+            return ok_handler()(argv)
+        c, runner = self._math(h)
+        self.assertEqual(c["status"], "version_mismatch")
+        self.assertFalse(any("check-authoring" in a for a in runner.calls))
 
 
 class MathLinterTest(unittest.TestCase):
@@ -321,11 +480,88 @@ class ChildEnvTest(unittest.TestCase):
         ce = [c for c in checks if c["name"] == "child-env"][0]
         self.assertEqual(ce["detail"], "python_env_leak")
 
+    def test_clean_env_is_allowlist_only(self):
+        src = {
+            "PATH": FAKE_PATH, "HOME": "/home/x", "LANG": "C.UTF-8", "TMPDIR": "/tmp",
+            "OMB_MAX_SUBPROCESS_RSS_MB": "8192", "OMB_SUBPROCESS_NICE": "10",
+            "GITHUB_TOKEN": SECRET, "GH_TOKEN": SECRET, "OPENAI_API_KEY": SECRET,
+            "ANTHROPIC_API_KEY": SECRET, "AWS_SECRET_ACCESS_KEY": SECRET,
+            "DATABASE_URL": SECRET, "FOO_TOKEN": SECRET, "OMB_API_TOKEN": SECRET,
+            "OMB_RUNNER_DB": SECRET, "OMB_SLOT_X": SECRET, "MY_TIMEOUT": SECRET,
+            "PYTHONPATH": "/x", "RUBYOPT": "-r/x", "RUBYLIB": "/x",
+            "LD_PRELOAD": "/x.so", "NODE_OPTIONS": "--require /x",
+        }
+        cleaned = M._clean_env(src)
+        for k in ("GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                  "AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "FOO_TOKEN",
+                  "OMB_API_TOKEN", "OMB_RUNNER_DB", "OMB_SLOT_X", "MY_TIMEOUT",
+                  "PYTHONPATH", "RUBYOPT", "RUBYLIB", "LD_PRELOAD", "NODE_OPTIONS"):
+            self.assertNotIn(k, cleaned)
+        self.assertNotIn(SECRET, json.dumps(cleaned))
+        self.assertEqual(cleaned["PATH"], FAKE_PATH)
+        self.assertEqual(cleaned["OMB_MAX_SUBPROCESS_RSS_MB"], "8192")
+        self.assertEqual(cleaned["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(cleaned["PYTHONDONTWRITEBYTECODE"], "1")
+
+    def test_child_env_flags_non_omb_secrets(self):
+        for key in ("GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                    "AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "CUSTOM_TOKEN",
+                    "OMB_RUNNER_DB", "SOME_SLOT"):
+            with self.subTest(key=key):
+                env = {"PYTHONNOUSERSITE": "1", key: SECRET, "PATH": FAKE_PATH}
+                checks, _ = run_profiles(["core"], environ=env)
+                blob = json.dumps(checks)
+                self.assertNotIn(SECRET, blob)
+                ce = [c for c in checks if c["name"] == "child-env"][0]
+                self.assertEqual(ce["status"], "failed")
+                self.assertIn("leak", ce["detail"])
+
+    def test_child_env_reports_all_leak_categories(self):
+        env = {"PYTHONPATH": "/x", "GITHUB_TOKEN": SECRET, "OMB_API_TOKEN": SECRET,
+               "OMB_RUNNER_GATE_TIMEOUT_SEC": "2600", "PATH": FAKE_PATH}
+        checks, _ = run_profiles(["core"], environ=env)
+        ce = [c for c in checks if c["name"] == "child-env"][0]
+        for category in ("python_env_leak", "sensitive_env_leak",
+                         "omb_sensitive_leak", "gate_timeout_leak"):
+            self.assertIn(category, ce["detail"])
+
+    def test_child_env_requires_user_site_disabled(self):
+        for env in ({"PATH": FAKE_PATH},
+                    {"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "0"},
+                    {"PATH": FAKE_PATH, "PYTHONUSERBASE": "/x",
+                     "PYTHONNOUSERSITE": "1"}):
+            checks, _ = run_profiles(["core"], environ=env)
+            ce = [c for c in checks if c["name"] == "child-env"][0]
+            self.assertEqual(ce["status"], "failed")
+            self.assertIn("python_env_leak", ce["detail"])
+        checks, _ = run_profiles(
+            ["core"], environ={"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "1"})
+        ce = [c for c in checks if c["name"] == "child-env"][0]
+        self.assertEqual(ce["status"], "ok")
+
+    def test_memory_keys_exact_only_token_not_exempt(self):
+        env = {"PATH": FAKE_PATH, "PYTHONNOUSERSITE": "1",
+               "OMB_MAX_SUBPROCESS_RSS_MB": "8192", "OMB_SUBPROCESS_NICE": "10",
+               "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE": "1",
+               "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB": "3072",
+               "OMB_MAX_TOKEN": SECRET}
+        checks, _ = run_profiles(["core"], environ=env)
+        ce = [c for c in checks if c["name"] == "child-env"][0]
+        self.assertEqual(ce["status"], "failed")
+        self.assertIn("omb_sensitive_leak", ce["detail"])
+
 
 class ProfileSelectionTest(unittest.TestCase):
     def test_only_requested_profile_required(self):
         checks, _ = run_profiles(["lean"], present=set())
         self.assertEqual([c["name"] for c in checks], ["lean"])
+
+    def test_relative_tool_path_is_not_trusted(self):
+        runner = FakeRunner(ok_handler())
+        checks = M.run_diagnostics(["lean"], TC, runner=runner,
+                                   which=lambda n: "lean", environ={})
+        self.assertEqual(checks[0]["status"], "missing")
+        self.assertEqual(runner.calls, [])
 
     def test_no_secret_in_any_output(self):
         def h(argv):
@@ -355,6 +591,13 @@ class CliTest(unittest.TestCase):
         r = self.run_cli("--toolchain", "/nonexistent/VM_TOOLCHAIN.json")
         self.assertEqual(r.returncode, 4)
         self.assertEqual(json.loads(r.stdout)["status"], "code_defect")
+
+    def test_default_profile_excludes_docker(self):
+        r = self.run_cli()
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["profiles"], ["core", "lean", "math"])
+        self.assertNotIn("docker", [c["name"] for c in doc["checks"]])
 
     def test_lean_profile_single_json_no_secret(self):
         r = self.run_cli("--profile", "lean", env={"OMB_API_TOKEN": SECRET})

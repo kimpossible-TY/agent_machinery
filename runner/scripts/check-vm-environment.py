@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 # Pinned values (VM_TOOLCHAIN.json must match these exactly; see validation).
@@ -39,10 +40,40 @@ PROFILES = {
 ALL_CHECKS = ["python", "ruby", "lean", "typst", "typst-lint",
               "math-agent-linter", "docker", "child-env"]
 EXIT = {"ok": 0, "missing": 1, "version_mismatch": 2, "failed": 3, "code_defect": 4}
-# Runner memory-protection keys are preserved and never flagged by child-env.
-_MEMORY_MARKERS = ("MAX_", "MEM", "RSS", "NICE", "BLOCK_ON", "THROTTL")
-_SENSITIVE_MARKERS = ("TIMEOUT", "_DB", "SLOT", "AUTH", "TOKEN", "SECRET",
-                      "PASSWORD", "CREDENTIAL", "API_KEY")
+# Runner memory-protection keys (src/omb_runner/config.py) are preserved and
+# never flagged/leaked by child-env. Exact keys only: a marker such as
+# "MAX_..._TOKEN" must not be exempted by containing a memory substring.
+_MEMORY_ENV_KEYS = frozenset({
+    "OMB_SUBPROCESS_NICE",
+    "OMB_MAX_SUBPROCESS_RSS_MB",
+    "OMB_BLOCK_ON_CRITICAL_MEMORY_PRESSURE",
+    "OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB",
+})
+_SENSITIVE_MARKERS = ("TIMEOUT", "_DB", "DB_", "DATABASE", "SLOT", "AUTH",
+                      "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL",
+                      "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY",
+                      "COOKIE", "_SESSION")
+_SENSITIVE_PREFIXES = ("GITHUB_", "GH_", "OPENAI_", "ANTHROPIC_", "OPENROUTER_")
+# Tool children get an allowlist only (see _clean_env): execution basics plus
+# the exact memory-protection keys above. Everything else -- GitHub/model
+# provider/auth/timeout/DB/slot variables, PYTHON*/RUBY*/LD_* loader hooks --
+# is dropped and never printed.
+_ALLOWED_CHILD_ENV_KEYS = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM",
+}) | _MEMORY_ENV_KEYS
+# Measured typst-lint authoring JSON contract (real Mac tool 0.4.0-rules).
+# These are expectations checked against the tool's actual output, not a
+# substitute for running it.
+_TYPST_LINT_CATALOG_SHA256 = \
+    "efab3016a52370af8fda206b095a7561e0a0259f3b256ffa88b67ae7aa17ac13"
+_TYPST_LINT_PACK_VERSION = "0.1.0-authoring"
+_TYPST_LINT_JSON_KEYS = frozenset({
+    "schema", "status", "passed", "pack", "pack_version", "tool_version",
+    "catalog_sha256", "checked_files", "diagnostics",
+    "configuration_failures", "parse_failures",
+})
+_CLEAN_FIXTURE = "= 점검 제목\n\n"
+_DIRTY_FIXTURE = "= 점검 제목\n본문 문장입니다.\n"
 DOCKER_MARKER = "omb-vm-environment-marker-v1\n"
 DEFAULT_TIMEOUT = 10.0
 DOCKER_TIMEOUT = 30.0
@@ -132,14 +163,16 @@ def _check(name, status, detail, expected=None, observed=None, checked=(), unver
 
 
 def _clean_env(environ):
-    """Probe-child env: drop sensitive/timeout and PYTHON* leaks, never printed."""
-    out = {}
-    for k, v in environ.items():
-        if k.startswith("PYTHON"):
-            continue
-        if k.startswith("OMB_") and any(m in k for m in _SENSITIVE_MARKERS):
-            continue
-        out[k] = v
+    """Probe-child env (allowlist only), never printed.
+
+    This is the probe's *own* self-cleaning for tool children: only PATH/
+    locale/TMPDIR/HOME basics and the exact memory-protection keys pass.
+    GitHub, model-provider, auth, timeout, DB and slot variables -- OMB_ or
+    not -- and loader hooks (PYTHON*/RUBY*/LD_*) never reach a tool child.
+    check_child_env() separately reports leaks in the *inherited* source
+    environment, so this cleaning does not mask a test-child leak.
+    """
+    out = {k: v for k, v in environ.items() if k in _ALLOWED_CHILD_ENV_KEYS}
     out["PYTHONNOUSERSITE"] = "1"
     out["PYTHONDONTWRITEBYTECODE"] = "1"
     return out
@@ -152,9 +185,43 @@ class _Runner:
         self.env = _clean_env(environ)
 
     def __call__(self, argv, timeout=DEFAULT_TIMEOUT):
-        p = subprocess.run([str(a) for a in argv], capture_output=True, text=True,
-                           timeout=timeout, env=self.env, stdin=subprocess.DEVNULL)
-        return p.returncode, p.stdout[:65536], p.stderr[:65536]
+        # Enforce timeout and capture cap while reading (not only after the
+        # child has produced unbounded output), and always reap the child.
+        argv = [str(a) for a in argv]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, env=self.env)
+        bufs = {0: bytearray(), 1: bytearray()}  # 0=stderr, 1=stdout
+        def drain(stream, buf):
+            try:
+                while True:
+                    chunk = stream.read1(8192)
+                    if not chunk:
+                        break
+                    if len(buf) < 65536:
+                        buf.extend(chunk[:65536 - len(buf)])
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        threads = [threading.Thread(target=drain, args=(proc.stdout, bufs[1]), daemon=True),
+                   threading.Thread(target=drain, args=(proc.stderr, bufs[0]), daemon=True)]
+        for t in threads:
+            t.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            for t in threads:
+                t.join(timeout=1)
+            raise
+        for t in threads:
+            t.join(timeout=1)
+        return rc, bytes(bufs[1]).decode("utf-8", "replace"), \
+            bytes(bufs[0]).decode("utf-8", "replace")
 
 
 def _run(runner, argv, timeout=DEFAULT_TIMEOUT):
@@ -262,6 +329,72 @@ def check_ruby(runner, which, tc):
                   checked=["exists", "version", "json_yaml_load"])
 
 
+def _typst_lint_contract_ok(doc, exp_version, filename, *, clean):
+    """Strictly validate the measured authoring JSON contract for one fixture."""
+    if not isinstance(doc, dict) or set(doc) != set(_TYPST_LINT_JSON_KEYS):
+        return False
+    if not _is_int(doc["schema"]) or doc["schema"] != 1:
+        return False
+    want_status = 0 if clean else 1
+    if not _is_int(doc["status"]) or doc["status"] != want_status:
+        return False
+    if doc["passed"] is not (True if clean else False):
+        return False
+    if doc["pack"] != "authoring" or doc["pack_version"] != _TYPST_LINT_PACK_VERSION:
+        return False
+    if doc["tool_version"] != exp_version:
+        return False
+    if doc["catalog_sha256"] != _TYPST_LINT_CATALOG_SHA256:
+        return False
+    if doc["checked_files"] != [filename]:
+        return False
+    if doc["configuration_failures"] != [] or doc["parse_failures"] != []:
+        return False
+    diags = doc["diagnostics"]
+    if clean:
+        return diags == []
+    if not isinstance(diags, list) or not diags:
+        return False
+    for d in diags:
+        if not isinstance(d, dict) or not isinstance(d.get("rule_id"), str) \
+                or not isinstance(d.get("path"), str):
+            return False
+    first = diags[0]
+    return first.get("rule_id") == "authoring.require-paragraph-tab" \
+        and first.get("path") == filename
+
+
+def _probe_typst_lint_fixture(runner, exe, root, filename, content, exp, observed, *, clean):
+    """Run one measured fixture; return None on pass or a failed _check."""
+    fixture = root / filename
+    fixture.write_text(content, encoding="utf-8")
+    rc, out, err = _run(runner, [exe, "check-authoring", str(fixture),
+                                 "--root", str(root), "--format", "json"])
+    if rc == "timeout":
+        return _check("typst-lint", "failed", "timeout", exp, observed,
+                      checked=["version"], unverified=["check_authoring", "json_contract"])
+    if rc == "os_error":
+        return _check("typst-lint", "failed", "exec_failed", exp, observed,
+                      checked=["version"], unverified=["check_authoring", "json_contract"])
+    want_rc = 0 if clean else 1
+    combined = (out + err).lower()
+    if rc != want_rc and rc not in (0, 1) and any(s in combined for s in (
+            "unknown", "unrecognized", "unexpected argument", "no such",
+            "invalid choice", "unsupported")):
+        return _check("typst-lint", "failed", "check_authoring_unsupported", exp,
+                      observed, checked=["version"],
+                      unverified=["check_authoring", "json_contract"])
+    try:
+        doc = json.loads(out) if out.strip() else None
+    except (ValueError, TypeError):
+        doc = None
+    if rc != want_rc or not _typst_lint_contract_ok(doc, exp, filename, clean=clean):
+        return _check("typst-lint", "failed", "invalid_json_contract", exp,
+                      observed, checked=["version", "check_authoring"],
+                      unverified=["json_contract"])
+    return None
+
+
 def check_typst_lint(runner, which, tc):
     exe = which("typst-lint")
     exp = tc["tools"]["typst-lint"]["version"]
@@ -271,43 +404,23 @@ def check_typst_lint(runner, which, tc):
         base["unverified"] = sorted(set(base["unverified"]) |
                                     {"check_authoring", "json_contract"})
         return base
+    # Semantic expectation (supported subcommand, real rule behaviour) is
+    # only established by running both measured fixtures; the version string
+    # alone -- identical in the public build without check-authoring -- is not.
     with tempfile.TemporaryDirectory(prefix="omb-vm-env-") as td:
         root = Path(td)
         try:
             os.chmod(root, 0o700)
         except OSError:
             pass
-        fixture = root / "fixture.typ"
-        fixture.write_text("= 점검 제목\n본문 문장입니다.\n", encoding="utf-8")
-        rc, out, err = _run(runner, [exe, "check-authoring", str(fixture)])
-    combined = (out + err).lower()
-    if rc == "timeout":
-        return _check("typst-lint", "failed", "timeout", exp, base["observed"],
-                      checked=["version"], unverified=["check_authoring", "json_contract"])
-    if rc == "os_error":
-        return _check("typst-lint", "failed", "exec_failed", exp, base["observed"],
-                      checked=["version"], unverified=["check_authoring", "json_contract"])
-    if rc != 0 and any(s in combined for s in
-                       ("unknown", "unrecognized", "unexpected argument", "no such", "invalid choice")):
-        return _check("typst-lint", "failed", "check_authoring_unsupported", exp,
-                      base["observed"], checked=["version"],
-                      unverified=["check_authoring", "json_contract"])
-    try:
-        doc = json.loads(out)
-    except (ValueError, TypeError):
-        return _check("typst-lint", "failed", "invalid_json_contract", exp,
-                      base["observed"], checked=["version", "check_authoring"],
-                      unverified=["json_contract"])
-    keys = {"diagnostics", "findings", "results", "files", "passed", "ok",
-            "status", "errors", "messages"}
-    valid = isinstance(doc, list) or (isinstance(doc, dict) and bool(set(doc) & keys))
-    if not valid:
-        return _check("typst-lint", "failed", "invalid_json_contract", exp,
-                      base["observed"], checked=["version", "check_authoring"],
-                      unverified=["json_contract"])
-    if rc != 0:
-        return _check("typst-lint", "failed", "check_authoring_failed", exp,
-                      base["observed"], checked=["version"])
+        bad = _probe_typst_lint_fixture(runner, exe, root, "clean.typ",
+                                        _CLEAN_FIXTURE, exp, base["observed"], clean=True)
+        if bad is not None:
+            return bad
+        bad = _probe_typst_lint_fixture(runner, exe, root, "dirty.typ",
+                                        _DIRTY_FIXTURE, exp, base["observed"], clean=False)
+        if bad is not None:
+            return bad
     return _check("typst-lint", "ok", "ok", exp, base["observed"],
                   checked=["exists", "version", "check_authoring", "json_contract"])
 
@@ -345,7 +458,7 @@ def check_math_linter(runner, which, tc, lock_path=None, expected_lock_sha256=No
     # Package version without network/model: installed env metadata, or --version.
     got = None
     interp = _shebang_python(exe)
-    if interp:
+    if interp and Path(interp).is_absolute():
         snippet = ("import json,importlib.metadata;"
                    "print(json.dumps({'v': importlib.metadata.version('math-agent-linter')}))")
         rc2, out2, _ = _run(runner, [interp, "-I", "-B", "-c", snippet])
@@ -444,23 +557,46 @@ def check_docker(runner, which, tc, uid=None, gid=None):
                   checked=["exists", "daemon", "image", "marker_read"])
 
 
+def _is_sensitive_env_key(k):
+    ku = k.upper()
+    return ku.startswith(_SENSITIVE_PREFIXES) \
+        or any(m in ku for m in _SENSITIVE_MARKERS)
+
+
 def check_child_env(environ):
+    """Report leaks in the *inherited* (source) environment, by category.
+
+    Distinct from _clean_env(): the probe cleans its own tool children, but
+    that must not mask a test child that would inherit the source env.
+    Every leak category present is reported (values/key names are never
+    printed); the exact runner memory-protection keys are preserved.
+    """
     leaks = []
     for k in sorted(environ):
-        if any(m in k for m in _MEMORY_MARKERS) and k.startswith("OMB_"):
+        v = environ[k]
+        if k in _MEMORY_ENV_KEYS:
             continue
-        if k in ("PYTHONPATH", "PYTHONUSERBASE", "PYTHONHOME") \
-                or (k == "PYTHONNOUSERSITE" and environ[k] not in ("1", "true", "True")):
+        if k.startswith("PYTHON"):
+            if k == "PYTHONNOUSERSITE" and v in ("1", "true", "True"):
+                continue
+            if k == "PYTHONDONTWRITEBYTECODE" and v in ("1", "true", "True"):
+                continue
             leaks.append("python_env_leak")
-        elif k == "OMB_RUNNER_GATE_TIMEOUT_SEC" and environ[k] != "600":
-            leaks.append("gate_timeout_leak")
-        elif k.startswith("OMB_") and any(m in k for m in _SENSITIVE_MARKERS):
-            leaks.append("omb_sensitive_leak")
+        elif k == "OMB_RUNNER_GATE_TIMEOUT_SEC":
+            if v != "600":
+                leaks.append("gate_timeout_leak")
+        elif _is_sensitive_env_key(k):
+            leaks.append("omb_sensitive_leak" if k.startswith("OMB_")
+                         else "sensitive_env_leak")
+    if environ.get("PYTHONNOUSERSITE") not in ("1", "true", "True"):
+        # User-site packages must actually be disabled for the test child.
+        leaks.append("python_env_leak")
     if leaks:
-        return _check("child-env", "failed", leaks[0], None, None,
+        return _check("child-env", "failed", ",".join(sorted(set(leaks))), None, None,
                       checked=["env_key_names_only"], unverified=[])
     return _check("child-env", "ok", "ok", None, None,
-                  checked=["timeout_db_slot_auth_absent", "python_env_absent"])
+                  checked=["timeout_db_slot_auth_absent", "python_env_absent",
+                           "python_user_site_disabled"])
 
 
 def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
@@ -470,6 +606,10 @@ def run_diagnostics(profiles, tc, runner=None, which=None, environ=None,
     if which is None:
         path = environ.get("PATH")
         which = lambda n: shutil.which(n, path=path)  # noqa: E731
+    # Trusted tool paths only: never execute a bare/relative name resolved
+    # through a relative PATH entry or the current directory.
+    _which = which
+    which = lambda n: (p if (p := _which(n)) and Path(str(p)).is_absolute() else None)  # noqa: E731
     wanted = []
     for p in profiles:
         for c in PROFILES[p]:
@@ -550,7 +690,14 @@ def main(argv=None, runner=None, which=None, environ=None):
         tc = load_toolchain(toolchain_path)
     except ToolchainError:
         return defect("code_defect", profiles)
-    selected = ["core", "lean", "math", "docker"] if (want_all or not profiles) else profiles
+    # Default (no profile) never starts Docker: it runs only under --all or
+    # an explicit --profile docker.
+    if want_all:
+        selected = ["core", "lean", "math", "docker"]
+    elif profiles:
+        selected = profiles
+    else:
+        selected = ["core", "lean", "math"]
     try:
         checks = run_diagnostics(selected, tc, runner=runner, which=which,
                                  environ=environ, lock_path=lock_path)
