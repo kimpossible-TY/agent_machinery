@@ -99,6 +99,40 @@ class CliRunnerTests(IsolatedRunnerTestCase):
                     self.assertEqual(progress.session_id, "parent")
                     self.assertIsNone(progress.report)
 
+    def test_overflow_recovers_parent_error_beyond_opening_window_without_promoting_others(self):
+        from omb_runner.adapters.opencode import read_review_progress
+        start = {"type": "step_start", "sessionID": "parent"}
+        events = [
+            {"type": "error", "sessionID": "child", "message": "CHILDERR 401"},
+            {"type": "error", "message": "UNATTRMARK 402"},
+        ]
+        # Unattributed padding pushes the parent-attributed error and the
+        # first step_start beyond the 256 KiB opening window.
+        events += [{"type": "retry", "message": "pad"}] * 9000
+        events += [
+            {"type": "error", "sessionID": "parent", "message": "PARENTERR 429 after256k"},
+            start,
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "log"
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            self.assertGreater(path.stat().st_size, 256 * 1024)
+            with patch("omb_runner.adapters.opencode.EGM_LOG_LIMIT", 1):
+                progress = read_review_progress(path, final=True)
+        self.assertEqual(progress.session_id, "parent")
+        self.assertIn("PARENTERR", progress.provider_error or "")
+        self.assertNotIn("CHILDERR", progress.provider_error or "")
+        self.assertNotIn("UNATTRMARK", progress.provider_error or "")
+
+    def test_can_keep_egm_failure_returns_bool_for_empty_sets(self):
+        from omb_runner.adapters.opencode import OpenCodeReviewProgress
+        from omb_runner.cli_runner import _can_keep_egm_failure
+        req = CliRequest(run_id="r", step_name="s", repo_root=".", executor="opencode",
+                         model="opencode/test", effort="default", prompt="t",
+                         egm_checked_sha="x")
+        result = _can_keep_egm_failure(req, OpenCodeReviewProgress(), None)
+        self.assertIs(result, False)
+
     def test_review_requires_matching_top_level_message_and_parent(self):
         from omb_runner.adapters.opencode import read_review_progress
         from omb_runner.opencode_stream import worker_output

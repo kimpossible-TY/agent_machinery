@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from ..config import RunnerConfig
-from ..envelope import iter_jsonl_objects
+from ..envelope import iter_jsonl_objects, scan_envelope_channels
 from ..utf8_safe import sanitize_utf8_value
 from .base import (
     AdapterCommand,
@@ -102,10 +102,19 @@ class CodexAdapter:
                     turn_open = True
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
-                        candidate = extract_last_expected_result(item.get("text"), req.result_kind)
-                        if candidate is None:
-                            candidate = extract_last_expected_result(item.get("message"), req.result_kind)
-                        fallback_struct = candidate
+                        # Common fail-closed channel policy: an error on the
+                        # item itself or in either text/message channel
+                        # (error object, stringified or truncated error)
+                        # rejects the whole item instead of falling back to
+                        # the other channel. The ``v is item`` guard keeps
+                        # the scanner's self-fallback from treating the
+                        # item dict itself as a payload channel.
+                        candidate, has_error = scan_envelope_channels(
+                            item,
+                            ("text", "message"),
+                            lambda v: None if v is item else extract_last_expected_result(v, req.result_kind),
+                        )
+                        fallback_struct = None if has_error else candidate
                     else:
                         fallback_struct = None
                 else:

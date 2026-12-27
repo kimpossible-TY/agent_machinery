@@ -125,6 +125,44 @@ class VerifierJsonTests(unittest.TestCase):
             self.assertEqual(progress.report, VERIFIER)
 
 
+class PlainBracketDiagnosticTests(unittest.TestCase):
+    def test_plain_bracket_prefix_diagnostics_kept(self):
+        from omb_runner.opencode_stream import plain_diagnostics
+        cases = [
+            ("[429] Too Many Requests", "quota_429"),
+            ("[503] Service Unavailable", "transient_error"),
+            ("[502] Bad Gateway", "transient_error"),
+            ("[12345] HTTP 429 rate limit exceeded", "quota_429"),
+            ('["provider"] HTTP 429 rate limit exceeded', "quota_429"),
+        ]
+        for line, kind in cases:
+            with self.subTest(line=line):
+                kept = plain_diagnostics(line)
+                self.assertIn(line, kept)
+                failure = provider_failure(kept)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure[0], kind)
+
+    def test_structured_json_still_excluded_from_plain_diagnostics(self):
+        from omb_runner.opencode_stream import plain_diagnostics
+        # Complete JSON arrays/objects and partial (multi-line) JSON stay
+        # structured: text inside them is not a plain diagnostic.
+        self.assertEqual(plain_diagnostics('["429"]'), "")
+        self.assertEqual(plain_diagnostics('[\n"429 Too Many Requests",\n]'), "")
+        self.assertEqual(plain_diagnostics(
+            json.dumps({"type": "text", "sessionID": "parent",
+                        "part": {"text": "429 Too Many Requests"}})), "")
+        # Other-session error envelopes stay excluded.
+        child = json.dumps([{"is_error": True, "sessionID": "child", "message": "429"}])
+        self.assertEqual(plain_diagnostics(child, parent_session_id="parent"), "")
+        # A bracket prefix does not swallow a following parent error record.
+        parent_err = json.dumps({"is_error": True, "sessionID": "parent", "result": "429"})
+        kept = plain_diagnostics("[429] Too Many Requests\n" + parent_err,
+                                 parent_session_id="parent")
+        self.assertIn("[429] Too Many Requests", kept)
+        self.assertIn("429", kept)
+
+
 class DiagnosticCostTests(unittest.TestCase):
     def test_linear_on_adversarial_diagnostics(self):
         for label, text in [("5xx", "502 " * 20_000),
@@ -200,6 +238,70 @@ class EnvelopeChannelTests(unittest.TestCase):
             with self.subTest(adapter=adapter.name):
                 self.assertIsNone(adapter.parse_output(
                     req(), json.dumps(envelope), None)[1])
+
+    def test_part_error_envelope_fails_closed_all_adapters(self):
+        # The part's own is_error/status must never be unwrapped for its
+        # (or the outer envelope's) payload channels.
+        for part in ({"is_error": True, "text": json.dumps(WORKER)},
+                     {"status": "error", "structured_output": WORKER}):
+            with self.subTest(part=part):
+                self.assertIsNone(extract_expected_from_envelope(
+                    {"part": part, "text": json.dumps(WORKER)}, ("text",)))
+                self.assertIsNone(extract_expected_from_envelope(
+                    {"part": part, "structured_output": WORKER}, ("structured_output", "text")))
+        for adapter in (AgyAdapter(), CursorAdapter()):
+            with self.subTest(adapter=adapter.name):
+                self.assertIsNone(adapter.parse_output(
+                    req(), json.dumps({"part": {"is_error": True}, "result": WORKER}), None)[1])
+                self.assertIsNone(adapter.parse_output(
+                    req(), json.dumps({"part": {"status": "error", "result": WORKER}}), None)[1])
+        # OpenCode: part error rejects both part text and event channels.
+        for text_ev in (
+            ev("text", part={"messageID": "m", "is_error": True, "text": json.dumps(WORKER)}),
+            ev("text", structured_output=WORKER,
+               part={"messageID": "m", "status": "error", "text": json.dumps(WORKER)}),
+        ):
+            with self.subTest(text_ev=text_ev):
+                self.assertIsNone(OpencodeAdapter().parse_output(
+                    req(), stream(START, text_ev, FINISH), None)[1])
+
+    def test_codex_agent_message_channel_policy(self):
+        adapter = CodexAdapter()
+
+        def codex(item):
+            events = [
+                {"type": "thread.started", "thread_id": "thr-1"},
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": item},
+                {"type": "turn.completed"},
+            ]
+            return adapter.parse_output(
+                req(), "\n".join(json.dumps(e) for e in events), None)
+
+        error_items = [
+            {"type": "agent_message", "is_error": True, "text": json.dumps(WORKER)},
+            {"type": "agent_message", "status": "error", "text": json.dumps(WORKER)},
+            {"type": "agent_message", "text": {"is_error": True}, "message": json.dumps(WORKER)},
+            {"type": "agent_message", "text": json.dumps(WORKER), "message": {"is_error": True}},
+            {"type": "agent_message", "text": '{"is_error": true}', "message": json.dumps(WORKER)},
+            {"type": "agent_message", "text": json.dumps(WORKER), "message": '{"status": "error"}'},
+            {"type": "agent_message", "text": '{"is_error": true', "message": json.dumps(WORKER)},
+            {"type": "agent_message", "text": json.dumps(WORKER), "message": '{"is_error": true'},
+            {"type": "agent_message", "text": '{"status": "completed"', "message": json.dumps(WORKER)},
+        ]
+        for item in error_items:
+            with self.subTest(item=item):
+                self.assertEqual(codex(item), ("thr-1", None))
+        # Valid text->message fallback and text priority are preserved.
+        self.assertEqual(codex({"type": "agent_message", "text": "", "message": json.dumps(WORKER)}),
+                         ("thr-1", WORKER))
+        self.assertEqual(codex({"type": "agent_message", "text": "hello", "message": json.dumps(WORKER)}),
+                         ("thr-1", WORKER))
+        self.assertEqual(codex({"type": "agent_message", "message": json.dumps(WORKER)}),
+                         ("thr-1", WORKER))
+        self.assertEqual(codex({"type": "agent_message", "text": WORKER,
+                                "message": json.dumps(dict(WORKER, test_summary="second"))}),
+                         ("thr-1", WORKER))
 
 
 class JsonlFramingTests(unittest.TestCase):

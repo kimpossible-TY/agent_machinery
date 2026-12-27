@@ -102,6 +102,8 @@ def scan_envelope_channels(
     """
     if not isinstance(obj, dict) or is_error_envelope(obj):
         return None, True
+    if isinstance(part, dict) and is_error_envelope(part):
+        return None, True
     sources = (obj, part) if isinstance(part, dict) else (obj,)
     candidate = candidate_fn(obj) if check_self_first else None
     for key in keys:

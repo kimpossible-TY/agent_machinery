@@ -19,10 +19,6 @@ TRANSIENT_TRANSPORT_RE = re.compile(
 )
 _TRANSIENT_5XX_CODE_RE = re.compile(r"\b50[234]\b")
 _TRANSIENT_5XX_TEXT_RE = re.compile(r"(?:bad gateway|service unavailable|gateway timeout)", re.IGNORECASE)
-TRANSIENT_ERR_RE = re.compile(
-    r"(?:\bECONNRESET\b|\bETIMEDOUT\b|\bEPIPE\b|\bECONNREFUSED\b|socket hang up|connection reset|socket connection was closed unexpectedly|fetch failed|\b50[234]\b(?:(?!\b50[234]\b|bad gateway|service unavailable|gateway timeout)[^\n])*+(?:bad gateway|service unavailable|gateway timeout))",
-    re.IGNORECASE,
-)
 # Bound provider-supplied numbers before conversion. A unit must match in
 # full so "ms" cannot turn a short retry into a wait measured in minutes.
 # Possessive quantifiers avoid O(N^2) backtracking on long whitespace runs.

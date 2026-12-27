@@ -155,31 +155,35 @@ def _overflow_progress(
     parent_end_offset = 0
 
     if not parent_known:
-        # Re-scan from byte 0 up to the bounded opening window to establish the
-        # parent session and preserve pre-parent diagnostics in order without
-        # duplicating any records read before overflow.
+        # Re-scan from byte 0 line by line to establish the parent session
+        # and preserve pre-parent diagnostics in order without duplicating
+        # any records read before overflow. The scan continues past the
+        # 256 KiB opening window until the first parent step_start (or the
+        # snapshot end) so parent-attributed errors before it are not
+        # missed; each line read is bounded and oversized lines are
+        # consumed in bounded chunks and skipped. Only diagnostics whose
+        # session id is the established parent are promoted: unattributed
+        # and child errors buffered before step_start never become the
+        # parent's provider error on this overflow path.
         opening_reducer = OpenCodeStreamReducer(
             resume_session_id=None,
             failed=reducer.failed,
             candidate_fn=_verifier_candidate,
             diagnostic_limit=TAIL_BYTES,
             collect_chunks=False,
+            promote_unattributed_pre_parent=False,
         )
         stream.seek(0)
-        opening = stream.read(min(size, window))
-        offset = 0
-        opening_len = len(opening)
-        while offset < opening_len:
-            newline = opening.find(b"\n", offset)
-            if newline < 0:
-                if size > window:
-                    break
-                raw = opening[offset:]
-                next_offset = opening_len
-            else:
-                raw = opening[offset:newline]
-                next_offset = newline + 1
-            offset = next_offset
+        while stream.tell() < size:
+            raw = stream.readline(min(size - stream.tell(), EGM_EVENT_LIMIT + 1))
+            if not raw:
+                break
+            if len(raw) > EGM_EVENT_LIMIT:
+                while not raw.endswith(b"\n") and stream.tell() < size:
+                    raw = stream.readline(min(size - stream.tell(), 65536))
+                    if not raw:
+                        break
+                continue
             if not raw.strip():
                 continue
             try:
@@ -190,7 +194,7 @@ def _overflow_progress(
                 continue
             opening_reducer.feed_event(event)
             if opening_reducer.parent is not None:
-                parent_end_offset = next_offset
+                parent_end_offset = stream.tell()
                 break
         reducer = opening_reducer
         if reducer.parent is None:

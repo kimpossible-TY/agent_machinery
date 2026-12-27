@@ -294,7 +294,7 @@ def _checked_egm_report(req: CliRequest, progress: OpenCodeReviewProgress) -> di
 
 def _can_keep_egm_failure(req: CliRequest, progress: OpenCodeReviewProgress, report: dict | None) -> bool:
     # A wait event cannot prove any required child result was incorporated.
-    return (
+    return bool(
         not req.egm_required_jobs
         and progress.waiting_on_launched_titles()
         and progress.report_is_current and report is not None

@@ -92,6 +92,22 @@ PY
         self.assertLessEqual(float(lines[1][1]), float(lines[2][1]))
         self.assertTrue((self.root / "state" / "locks" / "qg-aws-bedrock.lock").exists())
 
+    def test_provider_failure_transient_classification_without_duplicate_regex(self):
+        from omb_runner import provider_diagnostics
+        # The unused duplicate TRANSIENT_ERR_RE was removed after a full
+        # caller check; transport and coded-5xx classification are preserved.
+        self.assertFalse(hasattr(provider_diagnostics, "TRANSIENT_ERR_RE"))
+        self.assertEqual(provider_diagnostics.provider_failure("ECONNRESET socket hang up")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("socket connection was closed unexpectedly")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("502 Bad Gateway")[0],
+                         "transient_error")
+        self.assertEqual(provider_diagnostics.provider_failure("504 Gateway Timeout")[0],
+                         "transient_error")
+        self.assertIsNone(provider_diagnostics.provider_failure("502"))
+        self.assertIsNone(provider_diagnostics.provider_failure("Service Unavailable"))
+
     def test_econnreset_classified_as_transient_error_but_429_wins_when_both_present(self):
         script_reset = _write_exec_script(
             self.root / "fake-reset",

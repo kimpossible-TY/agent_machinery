@@ -98,9 +98,12 @@ class EarlyDiagnosticBuffer:
         self.items = []
         self.size = 0
 
-    def matching(self, parent):
+    def matching(self, parent, *, include_unattributed=True):
         """Entries attributable to parent (or unattributed); clears buffer."""
-        result = [(text, kind) for sid, text, kind in self.items if sid in (None, parent)]
+        result = [
+            (text, kind) for sid, text, kind in self.items
+            if sid == parent or (include_unattributed and sid is None)
+        ]
         self.clear()
         return result
 
@@ -690,6 +693,7 @@ class OpenCodeStreamReducer:
         format_diagnostic=None,
         collect_chunks: bool = True,
         max_chunk_bytes: int | None = None,
+        promote_unattributed_pre_parent: bool = True,
     ):
         self.parent = normalize_session_id(resume_session_id)
         self.session_id = self.parent
@@ -704,6 +708,7 @@ class OpenCodeStreamReducer:
         )
         self.collect_chunks = collect_chunks
         self.max_chunk_bytes = max_chunk_bytes
+        self.promote_unattributed_pre_parent = promote_unattributed_pre_parent
 
         self.saw_step_protocol = False
         self.stream_started = False
@@ -825,7 +830,10 @@ class OpenCodeStreamReducer:
                 self.session_id = None
             self.reset_response()
             if just_established:
-                matching = self.pre_parent_errors.matching(self.parent)
+                matching = self.pre_parent_errors.matching(
+                    self.parent,
+                    include_unattributed=self.promote_unattributed_pre_parent,
+                )
                 if matching:
                     if not all(ekind == "retry" for _, ekind in matching):
                         self.failure_retry_only = False
@@ -1190,6 +1198,36 @@ _JSON_SCALAR_START = re.compile(
 )
 
 
+def _is_plain_bracket_prefix(stripped: str) -> bool:
+    """True for ``[429] prose`` / ``["provider"] prose`` style plain notices.
+
+    A bracket segment that closes on the same line and is followed by
+    non-JSON prose cannot be a structured JSON record, so the line is a
+    plain diagnostic rather than the start of a JSON array. A closed
+    segment followed only by a JSON delimiter (or nothing) stays JSON.
+    """
+    depth = 0
+    in_string = escaped = False
+    for idx, ch in enumerate(stripped):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                rest = stripped[idx + 1:].strip()
+                return bool(rest) and rest[0] not in ",}]:"
+    return False
+
+
 def plain_diagnostics(text: str, parent_session_id=None, *, clipped=False) -> str:
     """Keep plain notices and complete error envelopes attributable to the parent."""
     parent = normalize_session_id(parent_session_id)
@@ -1201,7 +1239,7 @@ def plain_diagnostics(text: str, parent_session_id=None, *, clipped=False) -> st
         if not stripped:
             continue
         opener = stripped.startswith("{")
-        if stripped.startswith("["):
+        if stripped.startswith("[") and not _is_plain_bracket_prefix(stripped):
             rest = stripped[1:].lstrip()
             opener = not rest or rest[0] in '{["]' or bool(_JSON_SCALAR_START.match(rest))
         continuation = (
