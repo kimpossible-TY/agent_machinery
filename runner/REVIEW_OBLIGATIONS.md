@@ -1,41 +1,42 @@
 # 검증 의무 원장 계약 (`review_obligations`)
 
-`runner/src/omb_runner/review_obligations.py`는 이미 외부에서 검수·정규화된 원인 ID와 해결 근거 digest를 호출자가 넘긴 전용 SQLite 연결에 저장하는 **Shadow 전용 원장**이다. 승인, 병합, 재시도, 수리 실행, 정책 변경 권한을 부여하지 않는다(`shadow_only=True`, `authorizes_merge=False`). 기존 Runner 실행기와 병합·검수 정책 동작은 변경하지 않는다.
+`runner/src/omb_runner/review_obligations.py`는 외부에서 검수·정규화된 원인 ID와
+해결 근거 digest를 호출자가 넘긴 전용 SQLite 연결에 저장하는 **Shadow 전용 원장**이다.
+승인·병합·재시도·수리 실행 권한을 부여하지 않는다(`shadow_only=True`, `authorizes_merge=False`).
 
-## 책임 경계: 누가 검증하는가
+## 누가 무엇을 검증하는가
 
 | 계층 | 책임 | 하지 않는 일 |
 |---|---|---|
-| 외부 호출자·상위 검수 계층 (#24·#25 등) | 보고서 파싱, 지적 원문·위치 해석, 원인 ID 지정, `verified-fix/v1` 판독, Git 후보·시도·스냅샷·출처 진위 검증, 정규화 입력 생성(`provenance_verified=True`) | 원장의 SQLite 상태 직접 수정 |
-| 검증 의무 원장 (`review_obligations.py`) | `(repo, pr, cause_id)` 기반 의무 정체성 안정화, 관측과 종결 증거의 분리 저장, 스칼라·식별자·경로·토큰 차단, 미검증 출처 및 외부 증거 거부, 회차 원자성·멱등 재전송·순서 역전/충돌 거부, 종결 조건 강제, 이력 단절·추적 누락 노출 | 보고서 파싱, 문구·위치·태그 유사성 자동 병합, `verified-fix/v1` 판독, 수렴 의사결정·예산 계산(#27), 승인/병합 권한 부여, 네트워크·실모델·운영 DB 접근 |
+| 외부 호출자·상위 검수 (#24·#25) | 보고서 파싱, 원문·위치 해석, 원인(`규칙/행동/반례`) ID 지정, 출처·시도·후보 진위와 `provenance_verified=True` 확인, 정규화 회차 생성 | 원장 테이블 직접 수정 |
+| 이 원장 | `(repo, pr, cause_id)` 정체성 안정화, 관측·종결 증거 분리 저장, 스칼라·경로·토큰 차단, 외부 증거 거부, 회차 원자성·멱등·순서 검사, 종결 조건과 상태 투영 | 보고서 파싱, 문구·위치·태그 유사 병합, 종결 문구 해석, 수렴·예산 판정(#27), 권한 부여 |
 
-## 의무 정체성과 저장 금지 규칙
+## 정체성과 저장 규칙
 
-- **의무 정체성**: 신뢰된 `(repo, pr, cause_id)`로 결정적 ID(`obl_<sha256>`)를 생성한다. `cause_id`는 `규칙/행동/반례` 3단 형식(`REVIEW_DATA.md`와 동일)만 허용한다.
-- **관측 분리 보존**: 같은 원인에 대한 여러 관측(`attempt_id`, `ref`, `observation_digest`, `severity`, 선택적 `related_prior_obligation_id`)을 `obligation_observations`에 모두 보존한다. 문구 digest·위치·태그가 같아도 다른 `cause_id`는 합치지 않는다.
-- **저장 금지**: 지적 원문, 근거 문장, 로컬 절대 경로(`/...`, `~/...`, `C:\...`, `file://...`), 인증 토큰(`ghp_`, `github_pat_`, `sk-`, `AKIA...` 등)은 입력 검증 단계에서 거부한다.
+- 의무 ID는 신뢰된 `(repo, pr, cause_id)`만으로 결정한다(`obl_<sha256>`). 관측(`attempt_id`, `ref`, `observation_digest`, `severity`, `related_prior_obligation_id`)은 별도 행으로 모두 보존한다.
+- 한 회차는 `Round` 하나로 받는다. 회차 행에 출처(`source_id`, `run_id`), 스코프, `base/head/candidate/policy/spec` 식별자를, 관측·종결 행에 각 `attempt/ref/digest`를 연결한다. 종결 증거는 이 맥락에 사전 결합되어야 한다.
+- 지적 원문, 로컬 절대 경로, 토큰 형태의 입력은 저장 전에 거부한다. 미검증 출처, 다른 repo·PR·스코프·기준·후보·정책·명세·의무를 가리키는 증거는 거부한다.
 
-## 종결 및 상태 전이 규칙
+## 종결 조건과 상태
 
-- **즉시 거부(트랜잭션 롤백)**:
-  - `provenance_verified`가 정확히 `True`가 아닌 회차·관측·종결 증거(`UnverifiedProvenanceError`).
-  - 다른 저장소·PR·스코프·기준(`base_sha`)·후보(`candidate_sha`)·정책(`policy_id`)·명세(`spec_id`)·의무 ID 또는 미존재/비차단 의무를 가리키는 증거(`ForeignEvidenceError`).
-  - 잘못된 스칼라(`bool`/`int` 혼용 등), 빈 ID, 형식 오류(`ValidationError`).
-  - 같은 `round_id` 또는 같은 `(repo, pr, scope, round_seq)`의 내용 불일치(`RoundConflictError`), `round_seq` 역전 또는 과거 회차 분기(`RoundOrderingError`).
-- **종결 불인정(기록하되 `credited=False`, 추적 누락에 노출)**:
-  - 같은 회차의 차단(`BLOCKER`, `SHOULD_FIX`) 재지적은 종결 증거보다 우선한다.
-  - 불완전 회차(`complete=False`), 근거 없는 소멸, 일반 `PASS`, 마지막 지적과 동일한 `candidate_sha`의 종결 시도는 종결이 되지 않는다.
-  - `policy_id`, `spec_id`, `base_sha` 변경 회차 또는 기존 의무의 활성 맥락과 불일치한 종결 시도는 자동 종결하지 않으며 변경 사실을 `tracking_gaps`에 남긴다.
-- **재발과 미확정 구별 및 유지**:
-  - `verified_closed` 이후 차단 재지적은 **재발(`reopened`, `reopen_count += 1`)**이다.
-  - 이전 `open` 또는 `uncertain` 의무가 재지적·검증 종결 없이 사라지면 **미확정(`uncertain`)**이 되며, 이후 회차·새 `run_id`·재시작에서도 검증 종결 전까지 유실되지 않는다. `uncertain`에서 다시 지적되어도 재발로 세지 않는다.
-  - 선행 회차 누락(`missing_predecessor_link`, `unverified_predecessor`, `sequence_gap`, `missing_initial_rounds`)은 숨기지 않고 `tracking_gaps`에 노출한다.
+순수 함수 `closure_rejection`이 실제 원장에서 호출하는 인정 조건이다(Lean 대조용 동형 명세).
 
-## 조회 및 검증
+1. 같은 회차의 차단(`BLOCKER`, `SHOULD_FIX`) 재지적이 종결 증거보다 항상 우선한다.
+2. 불완전 회차, 근거 없는 소멸, 일반 `PASS`는 종결이 아니다.
+3. 이미 검증 종결된 의무, 마지막으로 열린 맥락(`base/policy/spec`)과 달라진 회차, 마지막으로 열린 후보와 같은 후보에 대한 증거는 인정하지 않는다.
+4. 인정된 경우에만 `verified_closed`가 된다. 거부된 종결 시도는 audit 행으로 남지만 종결이 아니다.
 
-- `get_scope_state`: 확인된 미해결(`confirmed_open`), 검증된 종결(`verified_closed`), 미확정(`uncertain`), 재발(`reopened`), 추적 누락(`tracking_gaps`)을 반환한다.
-- `get_round_history` / `get_decision_rounds`: 시간순 회차 이력과 `#27 Round` 호환 입력(`base`, `head`, `open_ids`, `verified_closed`, `complete`, `repair_id`)을 제공한다.
-- `get_observations` / `get_closures`: 보존된 관측과 종결 감사 기록을 조회한다.
+상태 전이는 저장값을 다시 읽어 순차 투영한다. 검증 종결 후의 차단 재지적은 재발(`reopened`, `reopen_count` 증가)이고, 종결 없이 사라진 의무는 미확정(`uncertain`)이다. 미확정은 새 `run_id`·재시작 후에도 유실되지 않으며 재발로 세지 않는다. 정책·명세·기준 변경 뒤에는 재관측된 맥락에서만 종결할 수 있다.
+
+## 원자성과 이력
+
+- 한 회차 기록은 호출자 연결의 한 트랜잭션 안에서 완료되며 중간 실패 시 전체 롤백한다. 호출자가 이미 트랜잭션 중이면 savepoint로 그 경계만 되돌린다.
+- 같은 회차의 정확히 같은 재전송은 멱등하게 반환한다. 키가 같은데 내용이 다르면 충돌, 순서가 역전되거나 낡은 선행 회차를 가리키면 거부한다.
+- 선행 회차 누락·미검증, 순번 공백, 맥락 변경 같은 이력 단절은 숨기지 않고 `tracking_gaps`에 노출한다.
+
+## 조회
+
+`get_scope_state(conn, repo=, pr=, scope=)` 한 번으로 확인된 미해결, 검증된 종결, 미확정, 재발, 추적 누락, 관측·종결 audit, 회차 이력을 읽는다. 각 회차는 `as_round_kwargs()`로 #27 `Round` 호환 입력(`base`, `head`, `open_ids`, `verified_closed`, `complete`, `repair_id`)을 제공한다. 이력 단절이 있으면 `complete=False`로 낮춘다.
 
 ```sh
 cd runner && PYTHONPATH=src python3 -B -m unittest discover -s test -p test_review_obligations.py
