@@ -1,6 +1,7 @@
 """Compile in an empty tree and compare actual theorem types, axioms and table bytes."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,28 @@ EXPECTED = {
 }
 ALLOWED = {"propext", "Classical.choice", "Quot.sound"}
 TABLES = {"eligibility.csv": 257, "repair_traces.jsonl": 3124}
+SOURCE_FILES = [
+    "Specs/Eligibility.lean",
+    "Specs/RepairBudget.lean",
+    "Model/Eligibility.lean",
+    "Model/RepairBudget.lean",
+    "Proofs/Eligibility.lean",
+    "Proofs/RepairBudget.lean",
+]
+# SHA-256 values for the reviewed baseline live in the checker itself. A new
+# source enters the baseline only through a separate code review that updates
+# both the baseline files and this table together.
+TRUSTED_HASHES = {
+    "Specs/Eligibility.lean": "4046162144726183909c9c8496af788dfa43ffd60df032ac530b767e1d24cfe6",
+    "Specs/RepairBudget.lean": "c4b4398e6d9a2a9af3094399590db3b3b4c623f6d3d96326e6b8d26d0b4f3ce4",
+    "Model/Eligibility.lean": "b0b576a9e1af79402bd06c844a6d1b076390da69e84718557f9599a2f9c7cb8f",
+    "Model/RepairBudget.lean": "0c983b781431489af77aa57cfb91eafaa6a1b8c7dbdb335838ed7785602598e6",
+    "Proofs/Eligibility.lean": "fc28d210279a821b9c22abc11af31a4bb72a87ca1c2d39496021c9a335368dc2",
+    "Proofs/RepairBudget.lean": "9cc0f48c7571746d80c65be45fa88b1900a7465e25fb6e4daba7092eb0cd04a4",
+    "GenerateReview.lean": "4e8f59ee9e556fb9c2bb369c33c3f80dc661306bf09d23b21151d4b8757649c9",
+    "review-theorems.json": "eac9a7116afe0174c68722e997d28045ee8b0653a73889afa0a1031ac8f6128a",
+    "lean-toolchain": "42779d67b81608af8a12aa4328d2ab47ca201925b3b2bd68369587b5340bb434",
+}
 
 
 def verify_axioms(text, names):
@@ -81,10 +104,35 @@ def check(root, tmp):
     if not prefix.is_absolute():
         raise ValueError(f"expected absolute Lean toolchain prefix, got {prefix}")
     executable = str(prefix / "bin" / "lean")
-    generator = (HERE / "GenerateReview.lean").read_bytes()
-    if (root / "GenerateReview.lean").read_bytes() != generator:
-        raise ValueError("GenerateReview.lean differs from trusted baseline (checker-owned generator)")
-    tables = {file: (root / "oracle" / file).read_bytes() for file in TABLES}
+    # Read each reviewed baseline input once, pin it to the hash table owned
+    # by this checker, and require the candidate bytes to match it exactly.
+    # Only these verified bytes are compiled below. Anything else arriving
+    # through --source is a trust rejection before compilation, never a
+    # proof judgement, and Lean source or .olean files are never imported
+    # from the candidate tree.
+    trusted_bytes = {}
+    for rel, digest in TRUSTED_HASHES.items():
+        try:
+            data = (HERE / rel).read_bytes()
+        except OSError as exc:
+            raise ValueError(f"trusted baseline missing: {rel}") from exc
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"trusted baseline hash mismatch: {rel}")
+        trusted_bytes[rel] = data
+    for rel in [*SOURCE_FILES, "GenerateReview.lean"]:
+        try:
+            candidate = (root / rel).read_bytes()
+        except OSError as exc:
+            raise ValueError(f"{rel} differs from trusted baseline (missing from candidate source)") from exc
+        if candidate != trusted_bytes[rel]:
+            raise ValueError(f"{rel} differs from trusted baseline")
+    generator = trusted_bytes["GenerateReview.lean"]
+    tables = {}
+    for file in TABLES:
+        try:
+            tables[file] = (root / "oracle" / file).read_bytes()
+        except OSError as exc:
+            raise ValueError(f"reference table missing: oracle/{file}") from exc
 
     build = tmp / "build"
     build.mkdir()
@@ -93,11 +141,12 @@ def check(root, tmp):
         (build / group).mkdir()
         for module in EXPECTED:
             path = Path(group) / f"{module}.lean"
-            data = (root / path).read_text()
-            if re.search(r"\b(axiom|sorry|admit)\b", data):
-                raise ValueError(f"incomplete or assumed proof in {path}")
-            (build / path).write_text(data)
+            (build / path).write_bytes(trusted_bytes[path.as_posix()])
             modules.append(path)
+    # Proof completeness is never judged by searching source text. The real
+    # compiler turns warnings such as an unfinished proof into errors here,
+    # and the replayed audit below rechecks the declarations and their axiom
+    # dependencies through #print axioms.
     for path in modules:
         lean(
             "-DwarningAsError=true", "-o", str(path.with_suffix(".olean")), str(path),

@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -79,6 +80,10 @@ class ReviewVerification(unittest.TestCase):
         fake_bin.mkdir()
         for name in ("review-theorems.json", "lean-toolchain", "GenerateReview.lean"):
             shutil.copyfile(VERIFICATION / name, trusted / name)
+        for rel in check_review.SOURCE_FILES:
+            target = trusted / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(VERIFICATION / rel, target)
         if tamper_generator:
             with (root / "GenerateReview.lean").open("a") as handle:
                 handle.write("\n-- CANDIDATE_GENERATOR_MARKER\n")
@@ -188,19 +193,35 @@ class ReviewVerificationWithLean(unittest.TestCase):
     def setUp(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.candidate = base / "candidate"
+        self.trusted = base / "trusted"
         self.tmp = base / "check"
         shutil.copytree(VERIFICATION, self.candidate)
+        shutil.copytree(VERIFICATION, self.trusted)
         self.tmp.mkdir()
+        self._hash_overrides = {}
 
     def _check(self):
+        # An approved synthetic fixture becomes the reviewed baseline for this
+        # run only, by updating files on both sides together with the checker
+        # hash table. The product code itself has no test bypass and the
+        # external --source binding stays fully in force.
+        hashes = {**check_review.TRUSTED_HASHES, **self._hash_overrides}
         output = io.StringIO()
-        with redirect_stdout(output):
+        with mock.patch.object(check_review, "HERE", self.trusted), mock.patch.object(
+            check_review, "TRUSTED_HASHES", hashes
+        ), redirect_stdout(output):
             check_review.check(self.candidate, self.tmp)
         self.assertEqual(output.getvalue().splitlines(), [
             "12 theorem contracts and axiom lists checked",
             "eligibility.csv reproduced",
             "repair_traces.jsonl reproduced",
         ])
+
+    def _modify_baseline(self, rel, transform):
+        for root in (self.trusted, self.candidate):
+            path = root / rel
+            path.write_bytes(transform(path.read_bytes()))
+        self._hash_overrides[rel] = hashlib.sha256((self.trusted / rel).read_bytes()).hexdigest()
 
     def _compiled_probe(self, source):
         build = self.tmp / "build"
@@ -213,24 +234,29 @@ class ReviewVerificationWithLean(unittest.TestCase):
         return probe.stdout.splitlines()
 
     def test_proof_initializer_runs_on_normal_import_only(self):
-        proof = self.candidate / "Proofs" / "RepairBudget.lean"
-        with proof.open("a") as handle:
-            handle.write('\ninitialize IO.println "proof initializer executed"\n')
+        self._modify_baseline(
+            "Proofs/RepairBudget.lean",
+            lambda data: data + b'\ninitialize IO.println "proof initializer executed"\n',
+        )
 
         self._check()
         self.assertIn("proof initializer executed", self._compiled_probe("import Proofs.RepairBudget\n"))
 
     def test_oracles_follow_kernel_with_distinct_compiled_implementations(self):
-        eligibility = self.candidate / "Model" / "Eligibility.lean"
-        eligibility.write_text(eligibility.read_text().replace(
-            "def eligible",
-            "def runtimeEligible (_ : Evidence) : Bool := true\n\n@[implemented_by runtimeEligible]\ndef eligible",
-        ))
-        budget = self.candidate / "Model" / "RepairBudget.lean"
-        budget.write_text(budget.read_text().replace(
-            "def replay",
-            "def runtimeReplay (b : Budget) (_ : List Event) : Budget := b\n\n@[implemented_by runtimeReplay]\ndef replay",
-        ))
+        self._modify_baseline(
+            "Model/Eligibility.lean",
+            lambda data: data.replace(
+                b"def eligible",
+                b"def runtimeEligible (_ : Evidence) : Bool := true\n\n@[implemented_by runtimeEligible]\ndef eligible",
+            ),
+        )
+        self._modify_baseline(
+            "Model/RepairBudget.lean",
+            lambda data: data.replace(
+                b"def replay",
+                b"def runtimeReplay (b : Budget) (_ : List Event) : Budget := b\n\n@[implemented_by runtimeReplay]\ndef replay",
+            ),
+        )
 
         self._check()
         self.assertEqual(self._compiled_probe(
@@ -248,6 +274,52 @@ class ReviewVerificationWithLean(unittest.TestCase):
             '{"initial":1,"events":["repair"],"remaining":0,"used":1,"phase":"reviewing"}',
             (self.candidate / "oracle" / "repair_traces.jsonl").read_text().splitlines(),
         )
+
+    def test_benign_comment_words_verify_with_real_lean(self):
+        # Words in a comment are not a proof judgement. Only the compiler
+        # diagnostics and the axiom audit decide completeness.
+        self._modify_baseline(
+            "Proofs/Eligibility.lean",
+            lambda data: data + b"\n-- This proof uses no axiom. sorry admit\n",
+        )
+        self._check()
+
+    def test_unfinished_proof_fails_compiler_diagnostics(self):
+        self._modify_baseline(
+            "Proofs/Eligibility.lean",
+            lambda data: data.replace(b"  decide\n", b"  sorry\n"),
+        )
+        with self.assertRaises(ValueError) as caught:
+            self._check()
+        self.assertIn("sorry", str(caught.exception))
+
+    def test_unapproved_axiom_fails_axiom_audit(self):
+        def transform(data):
+            data = data.replace(
+                b"theorem all_clear",
+                b"axiom fixtureBadAxiom : False\n\ntheorem all_clear",
+            )
+            return data.replace(b"  decide\n", b"  exact False.elim fixtureBadAxiom\n")
+
+        self._modify_baseline("Proofs/Eligibility.lean", transform)
+        with self.assertRaises(ValueError) as caught:
+            self._check()
+        self.assertIn("unapproved axioms", str(caught.exception))
+        self.assertIn("fixtureBadAxiom", str(caught.exception))
+
+    def test_external_source_comment_is_trust_rejection_not_proof_judgement(self):
+        # The same benign comment arriving only through --source is rejected
+        # by the byte binding before any compilation, with the file named.
+        proof = self.candidate / "Proofs" / "Eligibility.lean"
+        with proof.open("a") as handle:
+            handle.write("\n-- This proof uses no axiom.\n")
+        with self.assertRaises(ValueError) as caught:
+            self._check()
+        self.assertIn("Proofs/Eligibility.lean", str(caught.exception))
+        self.assertTrue(
+            any(word in str(caught.exception) for word in ("differ", "trusted", "baseline", "match"))
+        )
+        self.assertFalse((self.tmp / "build").exists())
 
 
 if __name__ == "__main__":
