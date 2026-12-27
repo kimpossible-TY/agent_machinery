@@ -327,7 +327,8 @@ def _resolve_work_item(task: dict, requested: str | None) -> str | None:
 def _vm_run_inputs(config, run):
     repo = Path(run["repo_root"])
     ctx = run["context"]
-    vm = vm_context.for_run(repo, ctx)
+    recorded_root = run.get("canonical_repo_root")
+    vm = vm_context.for_run(repo, ctx, canonical=Path(recorded_root) if recorded_root else None)
     if vm is not None:
         canonical = repo_profile.resolve_canonical_repo_root(repo)
         if repo.resolve() != repo or str(canonical) != run["canonical_repo_root"]:
@@ -335,6 +336,11 @@ def _vm_run_inputs(config, run):
         _check_vm_state_location(config, repo, canonical)
         if vm["protected_base"] != (ctx.get("review_base_sha") or run["base_sha"]):
             raise ValueError("changed_vm_protected_base")
+        policy = (vm["profile"] or {}).get("verification_policy")
+        if policy != ctx.get("verification_policy") or (
+            policy is not None and vm["profile"] != ctx.get("verification_repo_profile")
+        ):
+            raise ValueError("changed_vm_verification_profile")
     return vm
 
 
@@ -2925,20 +2931,31 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not isinstance(ctx.get("verification_policy"), dict) or not isinstance(plan, dict):
             return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
                                      context=ctx, now=now)
+        base_sha = _policy_base_sha(run, ctx)
+        try:
+            expected_plan = _verification_plan(
+                ctx["verification_policy"], plan["stage"], plan["changed_paths"],
+                ctx["explicit_verification_specs"], base_sha,
+            )
+        except (KeyError, TypeError, ValueError, RunnerError):
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_plan",
+                                     context=ctx, now=now)
         recorded = preflight if isinstance(preflight, dict) else {}
         results = recorded.get("results")
         successful = {r["command"] for r in results if isinstance(r, dict)
-                      and isinstance(r.get("command"), str) and r.get("exit_code") == 0
+                      and isinstance(r.get("command"), str) and type(r.get("exit_code")) is int
+                      and r["exit_code"] == 0
                       and r.get("timed_out") is False} if isinstance(results, list) else set()
-        stage_commands = plan.get("test_commands")
-        complete = (isinstance(stage_commands, list)
-                    and all(isinstance(cmd, str) and cmd in successful
-                            for cmd in [*stage_commands, *task.get("verification", [])])
-                    and isinstance(plan.get("verification_specs"), list)
-                    and plan["verification_specs"] == ctx.get("verification_specs")
-                    and recorded.get("base_sha") == _policy_base_sha(run, ctx)
-                    and all(isinstance(recorded.get(key), list)
-                            for key in ("results", "failures", "invariant_results", "warnings")))
+        shaped = all(isinstance(recorded.get(key), list)
+                     for key in ("results", "failures", "invariant_results", "warnings"))
+        if recorded.get("failures") and not shaped:
+            return store.commit_step(conn, run_id, next_state="BLOCKED", reason="invalid_verification_preflight",
+                                     context=ctx, now=now)
+        required_commands = [*expected_plan["test_commands"], *task.get("verification", [])]
+        complete = (shaped and plan == expected_plan
+                    and all(cmd in successful for cmd in required_commands)
+                    and expected_plan["verification_specs"] == ctx.get("verification_specs")
+                    and recorded.get("base_sha") == base_sha)
         if not recorded or (not recorded.get("failures") and (legacy_mismatch or not complete)):
             # Rebuild the stage plan before trusting its tests or verifier results.
             for key in ("verification_preflight", "verification_preflight_invalidated",
@@ -3679,8 +3696,13 @@ def _resume_run_impl(conn, config: RunnerConfig, run_id: str, *, now_fn=time.tim
     now = int(now_fn())
     run = store.load_run(conn, run_id)
     if run["state"] == "PAUSED_QUOTA":
-        _vm_run_inputs(config, run)
         if run["resume_after"] is not None and now < run["resume_after"]:
+            return build_summary(conn, run_id)
+        try:
+            _vm_run_inputs(config, run)
+        except (OSError, ValueError) as exc:
+            store.commit_step(conn, run_id, next_state="BLOCKED", reason=str(exc),
+                              context=run["context"], now=now, pause_reason=None, resume_after=None)
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
         task = ctx["task_snapshot"]

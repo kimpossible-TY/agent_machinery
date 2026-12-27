@@ -53,7 +53,9 @@ paths and commands in the effective profile, including GUI settings, policy
 verifiers, and invariant checks. The initial SSH call hands the mapped profile
 and its checkout bindings to Runner, which records them with that run in its
 state database outside the checkout. Approval and timer resume use the recorded
-inputs. VM dispatch leaves the operator's shared `repo-profiles` directory alone.
+inputs. An invalid binding rejects approval or blocks the affected run at
+timer resume. Other due runs continue using their own bindings. VM dispatch
+leaves the operator's shared `repo-profiles` directory alone.
 
 Before the VM is started, dispatch screens the effective inputs and routes
 locally (or fails, when `--vm` was forced): `--verify-spec` files are validated

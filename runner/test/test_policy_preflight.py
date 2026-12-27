@@ -303,8 +303,8 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         def interrupt_gating(*args):
             raise InterruptedBeforeGate()
 
-        for evidence_state, expect_pass in (("legacy-failed", False), ("missing", False),
-                                            ("partial", False), ("legacy-passed", True), ("current", True)):
+        for evidence_state, expect_pass in (("legacy-failed", False), ("missing", False), ("partial", False),
+                                            ("partial-plan", False), ("legacy-passed", True), ("current", True)):
             with self.subTest(evidence=evidence_state):
                 required = "echo required-stage" if expect_pass else "exit 23"
                 self.set_policy(pr_commands=[required])
@@ -326,9 +326,11 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                         evidence["fingerprint"] = "0" * 64
                     elif evidence_state == "missing":
                         del context["verification_preflight"]
-                    elif evidence_state == "partial":
+                    elif evidence_state in ("partial", "partial-plan"):
                         evidence["failures"] = []
                         evidence["results"].remove(stage_result)
+                        if evidence_state == "partial-plan":
+                            context["verification_plan"]["test_commands"] = []
                     conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
                                  (json.dumps(context), run_id))
 

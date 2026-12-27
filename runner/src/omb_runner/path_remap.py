@@ -25,7 +25,7 @@ def repo_path_aliases(repo_path: Path | str) -> list[str]:
             aliases.append(p)
 
     add(str(resolved))
-    if raw.is_absolute():
+    if raw.is_absolute() and ".." not in raw.parts:
         add(str(raw))
     resolved_str = str(resolved)
     for real_prefix, alias_prefix in (("/private/tmp", "/tmp"), ("/private/var", "/var")):

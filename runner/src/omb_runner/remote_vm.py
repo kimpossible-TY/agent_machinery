@@ -1168,6 +1168,7 @@ def _dispatch_blocker_reason(
                 if cfg is not None:
                     placeholder = f"{cfg.remote_worktrees_root}/task-{'x' * 16}.{'x' * 8}"
                     handoff = _bind_vm_inputs(cfg, data, placeholder)
+                    vm_context.validate(handoff, Path(placeholder), data["head"])
                     # Leave room below Linux's per-argument limit for quoting and argv.
                     if len(shlex.quote(vm_context.encode(handoff))) > 65536:
                         raise ValueError("VM run profile is too large to preserve in the SSH handoff")

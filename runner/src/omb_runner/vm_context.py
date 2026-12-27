@@ -29,15 +29,19 @@ def digest(data):
     return hashlib.sha256(encode(data).encode()).hexdigest()
 
 
-def _isolated_checkout(repo):
+def _isolated_checkout(repo, canonical=None):
     match = _TASK.fullmatch(repo.name)
     if not match:
         return False
+    mirror = repo.parent / f"omb-{match[1]}"
+    if canonical == mirror:
+        return True
     from .repo_profile import resolve_canonical_repo_root
-    return resolve_canonical_repo_root(repo) == repo.parent / f"omb-{match[1]}"
+    return resolve_canonical_repo_root(repo) == mirror
 
 
-def _validate(data, repo, head):
+def validate(data, repo, head):
+    """Check the handoff before dispatch and again when Runner receives it."""
     if (not isinstance(data, dict) or data.keys() != FIELDS
             or data["repo"] != str(repo) or data["head"] != head
             or not _sha(head) or not _sha(data["protected_base"])
@@ -68,20 +72,20 @@ def receive(repo, head):
         if _isolated_checkout(repo):
             raise ValueError("missing_vm_run_context")
         return {}
-    data = _validate(json.loads(raw), repo, head)
+    data = validate(json.loads(raw), repo, head)
     return {"vm_inputs": data, "vm_inputs_digest": digest(data)}
 
 
-def for_run(repo, context):
+def for_run(repo, context, *, canonical=None):
     """Use recorded evidence only, including during timer resume and approval."""
     if "vm_inputs" not in context and "vm_inputs_digest" not in context:
-        if _isolated_checkout(repo):
+        if _isolated_checkout(repo, canonical):
             raise ValueError("missing_vm_run_context")
         return None
     data = context.get("vm_inputs")
     if (not isinstance(data, dict) or context.get("vm_inputs_digest") != digest(data)):
         raise ValueError("invalid_vm_run_context")
-    return _validate(data, repo, data.get("head"))
+    return validate(data, repo, data.get("head"))
 
 
 def base_ref(inputs, ref):

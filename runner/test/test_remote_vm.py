@@ -54,6 +54,13 @@ def _flock_free_path(bin_dir: Path) -> str:
 _REAL_SUBPROCESS_RUN = subprocess.run
 
 
+def _install_offline_runner_source(machinery: Path) -> None:
+    """Expose Runner code while keeping writable VM state under the fixture root."""
+    runner = machinery / "runner"
+    runner.mkdir(parents=True, exist_ok=True)
+    (runner / "src").symlink_to(vm.LOCAL_MACHINERY_ROOT / "runner/src", target_is_directory=True)
+
+
 def _make_db(path: Path, run_ids: list[str]) -> None:
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
@@ -130,7 +137,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             (local / "visible").write_text("new")
             (local / "state").mkdir()
             (local / "state/private.db").write_text("secret")
-            (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
+            _install_offline_runner_source(root / "tools")
             cfg = RemoteVmConfig(enabled=True, project="test", remote_worktrees_root=str(root / "remote"),
                                  remote_machinery_root=str(root / "tools"))
 
@@ -148,7 +155,11 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 return subprocess.run(["/bin/sh", "-ec", command], input=kwargs.get("stdin_data"),
                                       env=env, capture_output=True)
             with patch.object(vm, "_ssh_exec", side_effect=offline_ssh):
+                locks = Path(cfg.remote_state_dir) / "locks"
+                self.assertTrue(locks.resolve().is_relative_to(root.resolve()))
                 dst = Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(local)))
+                self.assertTrue((locks / "admission.lock").is_file())
+                self.assertTrue((locks / "transfer.activity").is_file())
                 self.assertEqual((dst / "a").read_text(), "working\n")
                 self.assertEqual(subprocess.check_output(["git", "-C", dst, "show", ":a"]), b"index\n")
                 self.assertFalse((dst / "gone").exists())
@@ -1380,8 +1391,6 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 cfg = RemoteVmConfig(enabled=True, project="test",
                                      remote_worktrees_root=str(root / remote_name),
                                      remote_machinery_root=str(root / "tools"))
-                if not (root / "tools").exists():
-                    (root / "tools").symlink_to(vm.LOCAL_MACHINERY_ROOT, target_is_directory=True)
 
                 def offline_ssh(_cfg, _ip, command, **kwargs):
                     env = dict(vm.repo_profile.clean_git_env(), GIT_ALLOW_PROTOCOL="file",
@@ -1394,6 +1403,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     return Path(vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo),
                                                   preserve_refs=preserve_refs))
 
+            _install_offline_runner_source(root / "tools")
             dst1 = run_sync("remote-both", (base_sha,))
             self.assertEqual(subprocess.check_output(
                 ["git", "-C", str(dst1), "rev-parse", "HEAD"],
@@ -1770,7 +1780,7 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         shared = state / "repo-profiles" / ("omb-" + hashlib.sha256(origin.encode()).hexdigest()[:16] + ".json")
         shared.parent.mkdir(parents=True)
         shared.write_text("{}")
-        (state.parent / "src").symlink_to(vm.LOCAL_MACHINERY_ROOT / "runner/src")
+        _install_offline_runner_source(Path(cfg.remote_machinery_root))
         env = dict(vm.repo_profile.clean_git_env(), HOME=str(root), GIT_ALLOW_PROTOCOL="file",
                    GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{bare}.insteadOf", GIT_CONFIG_VALUE_0=origin,
                    AGENT_MACHINERY_ROOT=str(vm.LOCAL_MACHINERY_ROOT),
@@ -1828,7 +1838,8 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     "verification_policy": policy,
                     "gui_test": {"artifact_path": f"{repo}/dist/{name}", "build_cmd": f"make -C {repo}"},
                 }))
-                rc = vm.run_remote_omb(cfg, ["review", "--repo", str(wt), "--base", "main", "--run-id", name])
+                repo_arg = wt if name == "second" else wt / ".." / wt.name
+                rc = vm.run_remote_omb(cfg, ["review", "--repo", str(repo_arg), "--base", "main", "--run-id", name])
                 self.assertEqual(rc, 0, (launches[-1].stderr, launches[-1].stdout[:1800]))
             self.assertEqual(shared.read_text(), "{}")
             with closing(store.connect(db)) as conn:
@@ -1861,6 +1872,18 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                     self.assertEqual(resumed["state"], "DONE", resumed["context"].get("gate_summary"))
                     self.assertEqual(resumed["context"]["gate_summary"]["checks"]["verification"][0]["command"],
                                      run["context"]["gate_summary"]["checks"]["verification"][0]["command"])
+                    ctx = resumed["context"]
+                    ctx.pop("verification_preflight")
+                    ctx["paused_from_state"] = "VERIFYING"
+                    if run["run_id"] == "first":
+                        del ctx["vm_inputs"]["path_map"]
+                    conn.execute("UPDATE runs SET state='PAUSED_QUOTA', resume_after=1, context_json=? WHERE run_id=?",
+                                 (json.dumps(ctx), run["run_id"]))
+
+            rc, result = run_cli("resume", "--due")
+            self.assertEqual(rc, 0, result)
+            self.assertEqual({r["run_id"]: r["state"] for r in result["runs"]},
+                             {"first": "BLOCKED", "second": "DONE"})
 
     def test_vm_trusted_protected_base_survives_separate_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1906,16 +1929,19 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 approval = ["approve", "--run-id", name, "--run-now"]
                 if successors:
                     approval.append("--allow-spec-successors")
-                for damage in ("missing_refs", "wrong_checkout", "missing_handoff"):
+                for damage in ("missing_refs", "wrong_checkout", "missing_handoff", "changed_profile"):
                     with self.subTest(run=name, damage=damage):
                         damaged = json.loads(json.dumps(ctx))
                         if damage == "missing_refs":
                             damaged["vm_inputs"]["base_refs"] = {}
                         elif damage == "wrong_checkout":
                             damaged["vm_inputs"]["path_map"][str(repo)] = "/another/worktree"
-                        else:
+                            damaged["vm_inputs_digest"] = vm.vm_context.digest(damaged["vm_inputs"])
+                        elif damage == "missing_handoff":
                             damaged.pop("vm_inputs")
                             damaged.pop("vm_inputs_digest")
+                        else:
+                            damaged.pop("verification_policy")
                         with closing(store.connect(db)) as conn:
                             conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
                                          (json.dumps(damaged), name))
@@ -1923,6 +1949,18 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                         self.assertEqual(rc, 2, invalid)
                         with closing(store.connect(db)) as conn:
                             self.assertEqual(store.load_run(conn, name)["state"], "PAUSED_APPROVAL")
+
+                        if damage == "missing_handoff":
+                            # The recorded canonical root still identifies the VM run
+                            # even when the checkout no longer has its Git link.
+                            git_link = Path(run["repo_root"]) / ".git"
+                            aside = git_link.with_name(".git-disconnected")
+                            git_link.rename(aside)
+                            try:
+                                rc, invalid = run_cli("approve", "--run-id", name)
+                                self.assertEqual(rc, 2, invalid)
+                            finally:
+                                aside.rename(git_link)
                 with closing(store.connect(db)) as conn:
                     conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), name))
 
