@@ -240,6 +240,29 @@ class ReviewDecision(unittest.TestCase):
         refreshed_full = (*refreshed_gap, replace(row("h1", "", "A", base="new"), base="new"))
         self.assertEqual(progress(refreshed_full), Progress.ACTIVE)
 
+    def test_supplementary_closure_is_bound_to_the_candidate_with_the_gap(self):
+        h1 = row("h1", "AB")
+        h2 = row("h2", "B")
+        for base2, base3 in (("base", "base"), ("new", "new"), ("base", "new")):
+            h2_variant = replace(h2, base=base2)
+            h3 = replace(row("h3", "C"), base=base3)
+            cured = replace(row("h3", "C", "AB"), base=base3)
+            history = (h1, h2_variant, h3, cured)
+            with self.subTest(base2=base2, base3=base3):
+                # h3's evidence covers its own gap (B) but cannot erase h2's
+                # outstanding obligation (A).
+                self.assertEqual(progress(history), Progress.UNKNOWN)
+                self.assertEqual(proposal(GOOD, Budget(0, 0), history=progress(history)), Action.VERIFY)
+                self.assertEqual(proposal(FIX, history=progress(history)), Action.VERIFY)
+                # Each gap can still be cured by its own candidate's closure.
+                recovered = (
+                    h1,
+                    replace(row("h2", "B", "A"), base=base2),
+                    replace(row("h3", "C", "B"), base=base3),
+                )
+                self.assertEqual(progress(recovered), Progress.ACTIVE)
+                self.assertEqual(proposal(FIX, Budget(1, 1), history=progress(recovered)), Action.REPAIR)
+
     def test_stall_counts_empty_front_interval_but_not_empty_empty(self):
         empty_front = (row("1", ""), row("2", "A"), row("3", "A"))
         self.assertEqual(progress(empty_front), Progress.STALLED)

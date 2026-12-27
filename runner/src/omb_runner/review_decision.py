@@ -66,8 +66,7 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
     # IDs whose disappearance from `previous` lacked closure evidence, tied to
     # the candidate that first dropped them. Only a complete, otherwise
     # identical retransmission of that same candidate can cure them.
-    pending: set[str] = set()
-    pending_key = None
+    pending: dict[tuple[str, str, str | None], set[str]] = {}
     for row in rounds:
         key = (row.base, row.head)
         if (
@@ -81,11 +80,15 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
         if key in seen:
             if row == previous:
                 continue
+            candidate = (
+                (previous.base, previous.head, previous.repair_id)
+                if previous is not None
+                else None
+            )
             if (
-                pending
-                and key == pending_key
-                and previous is not None
+                previous is not None
                 and key == (previous.base, previous.head)
+                and candidate in pending
                 and row.repair_id == previous.repair_id
                 and row.open_ids == previous.open_ids
                 and previous.verified_closed <= row.verified_closed
@@ -93,9 +96,9 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
                 # Supplementary closure for the same final candidate: reflect
                 # it without recounting this repair interval, stall or
                 # recurrence. Partial evidence stays pending.
-                pending -= row.verified_closed
-                if not pending:
-                    pending_key = None
+                pending[candidate] -= row.verified_closed
+                if not pending[candidate]:
+                    del pending[candidate]
                 closed.update(row.verified_closed - previous.verified_closed)
                 previous = row
                 continue
@@ -115,8 +118,7 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
         if previous is not None:
             missing = previous.open_ids - row.open_ids - row.verified_closed
             if missing:
-                pending |= missing
-                pending_key = key
+                pending[(row.base, row.head, row.repair_id)] = set(missing)
             if row.base != previous.base:
                 flat = 0
             elif repair_id is not None and row.head != previous.head:
