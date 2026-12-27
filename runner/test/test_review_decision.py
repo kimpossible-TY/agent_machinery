@@ -191,6 +191,77 @@ class ReviewDecision(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertEqual(progress((a, b, c, invalid)), Progress.UNKNOWN)
 
+    def test_history_recovery_from_supplementary_closure_on_same_candidate(self):
+        gap = (row("h1", "AB"), row("h2", ""))
+        partial = (*gap, row("h2", "", "A"))
+        exhausted = Budget(0, 0)
+        for history in (gap, partial):
+            with self.subTest(history=history):
+                self.assertEqual(progress(history), Progress.UNKNOWN)
+                self.assertEqual(proposal(GOOD, exhausted, history=progress(history)), Action.VERIFY)
+                self.assertEqual(proposal(FIX, history=progress(history)), Action.VERIFY)
+        full = row("h2", "", "AB")
+        recovered = (*gap, full)
+        self.assertEqual(progress(recovered), Progress.ACTIVE)
+        self.assertEqual(proposal(GOOD, exhausted, history=progress(recovered)), Action.RECHECK_PUBLICATION)
+        self.assertEqual(proposal(FIX, Budget(1, 1), history=progress(recovered)), Action.REPAIR)
+        # Idempotent retransmission and sequential partial-then-full delivery
+        # neither recount the repair nor erase the earlier observation.
+        self.assertEqual(progress((*recovered, full, full)), Progress.ACTIVE)
+        self.assertEqual(progress((*partial, full)), Progress.ACTIVE)
+        self.assertEqual(progress((*gap, row("h2", "", "Z"))), Progress.UNKNOWN)
+        self.assertEqual(
+            progress((*recovered, row("h3", "A"), row("h4", "", "A"), row("h5", "A"))),
+            Progress.RECURRENT,
+        )
+        # A closure bound to another candidate/base, a different repair
+        # identity, an incomplete record, or a contradictory re-reading of
+        # the same candidate never cures the gap.
+        for invalid in (
+            row("h3", "", "AB"),
+            replace(full, base="new"),
+            replace(full, repair_id="other"),
+            replace(full, complete=False),
+            row("h2", "A", "B"),
+            replace(row("h2", "", "Z"), verified_closed=frozenset({"A"})),
+        ):
+            with self.subTest(invalid=invalid):
+                history = (row("h1", "AB"), row("h2", ""), invalid)
+                if invalid == row("h3", "", "AB"):
+                    history = gap + (invalid,)
+                self.assertEqual(progress(history), Progress.UNKNOWN)
+                self.assertEqual(proposal(GOOD, exhausted, history=progress(history)), Action.VERIFY)
+        self.assertEqual(
+            progress((row("h1", "AB"), row("h2", "", "Z"), row("h2", "", "AB"))), Progress.UNKNOWN
+        )
+        # Recovery also works when the candidate carrying the gap is a
+        # base-refresh of the same head and repair.
+        refreshed_gap = (row("h1", "A"), replace(row("h1", "", base="base"), base="new"))
+        refreshed_full = (*refreshed_gap, replace(row("h1", "", "A", base="new"), base="new"))
+        self.assertEqual(progress(refreshed_full), Progress.ACTIVE)
+
+    def test_stall_counts_empty_front_interval_but_not_empty_empty(self):
+        empty_front = (row("1", ""), row("2", "A"), row("3", "A"))
+        self.assertEqual(progress(empty_front), Progress.STALLED)
+        budget = Budget(1, 1)
+        self.assertEqual(proposal(FIX, budget, history=progress(empty_front)), Action.REPLAN)
+        for history, expected in [
+            ((row("1", "", "x"), row("2", "", "x"), row("3", "x")), Progress.ACTIVE),
+            ((row("1", ""), row("2", "A"), row("3", "", "A")), Progress.ACTIVE),
+            ((row("1", "A"), row("2", "", "A"), row("3", "A")), Progress.ACTIVE),
+            ((row("1", ""), row("2", "A"), row("3", "A", base="new")), Progress.ACTIVE),
+            ((row("1", ""), row("2", "A"), replace(row("3", "A"), repair_id=None)), Progress.ACTIVE),
+            ((row("1", "A"), row("2", "A"), row("3", "A")), Progress.STALLED),
+        ]:
+            with self.subTest(history=history):
+                self.assertEqual(progress(history), expected)
+        resolved = (row("1", ""), row("2", "A"), row("3", "", "A"))
+        self.assertEqual(proposal(GOOD, Budget(0, 0), history=progress(resolved)), Action.RECHECK_PUBLICATION)
+        # A failed required test starts the first repair even with no findings.
+        self.assertEqual(
+            proposal(replace(GOOD, tests_passed=False), budget, history=Progress.ACTIVE), Action.REPAIR
+        )
+
     def test_initial_and_unseen_verified_closures_count_for_recurrence(self):
         initial_recur = (row("1", "", "x"), row("2", "x"), row("3", "", "x"), row("4", "x"))
         self.assertEqual(progress(initial_recur), Progress.RECURRENT)

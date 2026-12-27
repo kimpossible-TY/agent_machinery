@@ -63,6 +63,11 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
     previous = None
     flat = 0
     recurrent = False
+    # IDs whose disappearance from `previous` lacked closure evidence, tied to
+    # the candidate that first dropped them. Only a complete, otherwise
+    # identical retransmission of that same candidate can cure them.
+    pending: set[str] = set()
+    pending_key = None
     for row in rounds:
         key = (row.base, row.head)
         if (
@@ -74,9 +79,27 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
         ):
             return Progress.UNKNOWN
         if key in seen:
-            if row != previous:
-                return Progress.UNKNOWN
-            continue
+            if row == previous:
+                continue
+            if (
+                pending
+                and key == pending_key
+                and previous is not None
+                and key == (previous.base, previous.head)
+                and row.repair_id == previous.repair_id
+                and row.open_ids == previous.open_ids
+                and previous.verified_closed <= row.verified_closed
+            ):
+                # Supplementary closure for the same final candidate: reflect
+                # it without recounting this repair interval, stall or
+                # recurrence. Partial evidence stays pending.
+                pending -= row.verified_closed
+                if not pending:
+                    pending_key = None
+                closed.update(row.verified_closed - previous.verified_closed)
+                previous = row
+                continue
+            return Progress.UNKNOWN
         seen.add(key)
         repair_id = row.repair_id
         if repair_id is not None:
@@ -90,12 +113,14 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
                     return Progress.UNKNOWN
             repair_heads[repair_id] = row.head
         if previous is not None:
-            if previous.open_ids - row.open_ids - row.verified_closed:
-                return Progress.UNKNOWN
+            missing = previous.open_ids - row.open_ids - row.verified_closed
+            if missing:
+                pending |= missing
+                pending_key = key
             if row.base != previous.base:
                 flat = 0
             elif repair_id is not None and row.head != previous.head:
-                if previous.open_ids and len(row.open_ids) >= len(previous.open_ids):
+                if (previous.open_ids or row.open_ids) and len(row.open_ids) >= len(previous.open_ids):
                     flat += 1
                 else:
                     flat = 0
@@ -110,6 +135,8 @@ def progress(rounds: tuple[Round, ...]) -> Progress:
         if not row.open_ids:
             recurrent = False
         previous = row
+    if pending:
+        return Progress.UNKNOWN
     if recurrent:
         return Progress.RECURRENT
     if flat >= 2:
