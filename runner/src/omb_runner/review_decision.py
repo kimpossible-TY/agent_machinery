@@ -76,14 +76,21 @@ def _candidate_rounds(rounds: tuple[Round, ...]) -> tuple[Round, ...]:
             missing = previous_open - row.open_ids - row.verified_closed
             previous_open = row.open_ids
         else:
+            # One normalization rule for supplementary evidence: an exact
+            # replay (handled above) or strict monotonic growth of
+            # verified_closed for the same base/head/repair/open set.
+            # This applies whether the candidate's hold is still pending,
+            # was released by an earlier partial delivery, or never had a
+            # hold, so delivery order cannot change the candidate that
+            # progress() later judges.  Any regression, conflict, or
+            # unaccepted subset is not strict growth and is rejected.
             if (
-                key not in pending
-                or row.repair_id != candidate.repair_id
+                row.repair_id != candidate.repair_id
                 or row.open_ids != candidate.open_ids
                 or not candidate.verified_closed < row.verified_closed
             ):
                 return ()
-            missing = pending[key] - row.verified_closed
+            missing = pending[key] - row.verified_closed if key in pending else frozenset()
 
         if missing:
             pending[key] = missing
