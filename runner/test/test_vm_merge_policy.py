@@ -236,6 +236,8 @@ class CodingDispatch(unittest.TestCase):
                 results.update(run_id=argv[argv.index("--run-id")+1], state="PAUSED_APPROVAL",
                                repo_root=argv[argv.index("--repo")+1], task_id="t", base_sha="a"*40)
                 raise TimeoutError
+            if argv[0] == "resume":
+                return 10, results
             return 0, results
         self.gate.run_runner.side_effect = run
         with patch.dict(VM["start_remote"].__globals__, trusted_runtime=runtime):
@@ -244,7 +246,14 @@ class CodingDispatch(unittest.TestCase):
             self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
             with patch.dict(self.req, base="e"*40), self.assertRaises(ValueError):
                 VM["start_remote"](self.root, self.req)
-            results.update(state="PAUSED_QUOTA", resume_after=1)
+            results.update(state="PAUSED_QUOTA", resume_after=1, current_sha="a"*40)
+            self.gate.git.side_effect = ["a"*40, ""]
             VM["start_remote"](self.root, self.req)
             self.assertEqual([m.args[2][0] for m in self.gate.run_runner.call_args_list],
                              ["start", "status", "status", "resume"])
+
+    def test_coding_receipt_rejects_changed_checkout(self):
+        for head, dirty in [("b"*40, ""), ("a"*40, " M file")]:
+            self.gate.git.side_effect = [head, dirty]
+            with self.assertRaises(ValueError):
+                VM["check_saved_checkout"](self.gate, self.root, {"current_sha": "a"*40})

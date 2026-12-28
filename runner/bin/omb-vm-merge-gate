@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Route coding or exact merge review to a pinned Linux host. Only the Mac publishes and merges."""
 import argparse
+from contextlib import redirect_stdout
 import fcntl
 import hashlib
 import json
@@ -189,7 +190,13 @@ def publish_once(gate, root, number, candidate, state, run_id, *, merge=False):
                     and previous[1] != run_id and state == "success"):
                 raise FileExistsError(f"check existing publication before retrying: {marker}")
         marker.write_text(f"pending {run_id}\n")
-        gate.publish(number, candidate, state, run_id, root)
+        if merge and state == "success":
+            # Keep stdout a single machine-readable receipt. Preserve the
+            # publication receipt on stderr if the later merge is uncertain.
+            with redirect_stdout(sys.stderr):
+                gate.publish(number, candidate, state, run_id, root)
+        else:
+            gate.publish(number, candidate, state, run_id, root)
         marker.write_text(f"{state} {run_id}\n")
         if merge and state == "success":
             merge_verified(gate, root, number, candidate, run_id)
@@ -214,6 +221,14 @@ def coding_id(plan, task):
     return "coding-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+def check_saved_checkout(gate, checkout, result):
+    sha = result.get("current_sha")
+    if (not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha)
+            or checkout.is_symlink() or gate.git(checkout, "rev-parse", "HEAD") != sha
+            or gate.git(checkout, "status", "--porcelain", "-uall")):
+        raise ValueError("VM coding checkout changed; inspect it before proceeding")
+
+
 def start_remote(root, request):
     if (request.get("authorize") is not True or (platform.system(), platform.machine()) != ("Linux", "x86_64")
             or target_for(request["plan"], request["task"]) != "vm"):
@@ -226,24 +241,28 @@ def start_remote(root, request):
         runtime = trusted_runtime(job, request["base"])
         gate = publisher(runtime)
         checkout, plan = job / "checkout", job / "plan.json"
+        expected_plan = dict(request["plan"], project_root=str(checkout))
         issued = job / "issued"
         if issued.exists():
-            if issued.read_text() != digest:
+            if (issued.read_text() != digest or plan.is_symlink()
+                    or json.loads(plan.read_text()) != expected_plan):
                 raise ValueError("existing coding task has a different plan or base")
             # Never reissue a write after a lost response or guess approval.
             code, result = gate.run_runner(runtime, root, ["status", "--run-id", run_id])
-            if (code or result["run_id"] != run_id or result["base_sha"] != request["base"]
+            if (code or result["run_id"] != run_id or result["task_id"] != request["task"]
+                    or result["base_sha"] != request["base"]
                     or Path(result["repo_root"]) != checkout):
                 raise ValueError("unresolved previous coding dispatch")
             state = result["state"]
             if state == "PAUSED_QUOTA" and (result.get("resume_after") or 0) <= time.time():
+                check_saved_checkout(gate, checkout, result)
                 code, result = gate.run_runner(runtime, root, ["resume", "--run-id", run_id])
             else:
                 code = {"DONE": 0, "PAUSED_APPROVAL": 11, "PAUSED_QUOTA": 10}.get(state, 1)
         else:
             gate.git(job, "clone", "--quiet", "--no-local", str(runtime), str(checkout))
             gate.git(checkout, "remote", "set-url", "origin", ORIGIN)
-            plan.write_text(json.dumps(dict(request["plan"], project_root=str(checkout))))
+            plan.write_text(json.dumps(expected_plan))
             with issued.open("x") as marker:
                 marker.write(digest)
             code, result = gate.run_runner(runtime, root, [
@@ -254,6 +273,10 @@ def start_remote(root, request):
         if (result.get("run_id") != run_id or result.get("base_sha") != request["base"]
                 or result.get("task_id") != request["task"] or result.get("repo_root") != str(checkout)):
             raise ValueError(f"verify coding receipt on VM for {run_id}")
+        if code == 0:
+            if result["state"] != "DONE" or (result.get("gate_summary") or {}).get("passed") is not True:
+                raise ValueError("missing successful coding gate")
+            check_saved_checkout(gate, checkout, result)
         return {"exit_code": code, "result": result}
 
 
