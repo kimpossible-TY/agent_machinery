@@ -237,5 +237,64 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
         self.assertEqual(str(caught.exception), "changed_vm_merge_policy")
 
 
+    def test_home_relative_merge_profile_is_accepted_across_home_environments(self):
+        profile = copy.deepcopy(self.base_profile)
+        profile["gui_test"]["artifact_path"] = "~/host-prefix/app.bin"
+        profile["gui_test"]["isolated_env"] = {
+            "CACHE": "$HOME/host-prefix/cache",
+        }
+        (self.repo / ".omb-runner.json").write_text(
+            json.dumps(profile), encoding="utf-8",
+        )
+        self.git("add", ".omb-runner.json")
+        self.git("commit", "-qm", "home relative policy")
+        sha = self.git("rev-parse", "HEAD")
+        self.base_profile = profile
+        self.base_sha = sha
+        self.candidate = sha
+
+        remapped = path_remap.remap_profile_paths(profile, self.path_map())
+        self.assertEqual(
+            remapped["gui_test"]["artifact_path"], f"{self.workspaces}/app.bin",
+        )
+        self.assertEqual(
+            remapped["gui_test"]["isolated_env"]["CACHE"],
+            f"{self.workspaces}/cache",
+        )
+        handoff = self.handoff(remapped)
+        vm_home = self.root / "vm-home"
+        with patch.dict(os.environ, {"HOME": str(vm_home)}):
+            self.assertEqual(
+                vm_context.validate(handoff, self.repo, self.candidate)["profile"],
+                remapped,
+            )
+            code, result = self.review(handoff)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            run = store.load_run(conn, result["run_id"])
+            self.assertEqual(
+                run["context"]["verification_repo_profile"]["gui_test"]["artifact_path"],
+                f"{self.workspaces}/app.bin",
+            )
+            self.assertEqual(
+                run["context"]["verification_repo_profile"]["gui_test"]["isolated_env"]["CACHE"],
+                f"{self.workspaces}/cache",
+            )
+
+        for name, changed in (
+            ("unrelated", "/outside/checkout/app.bin"),
+            ("other_checkout", f"{self.root}/other/app.bin"),
+        ):
+            with self.subTest(tamper=name):
+                tampered = copy.deepcopy(remapped)
+                tampered["gui_test"]["artifact_path"] = changed
+                handoff = self.handoff(tampered)
+                with patch.dict(os.environ, {"HOME": str(vm_home)}):
+                    with self.assertRaises(ValueError) as caught:
+                        vm_context.validate(handoff, self.repo, self.candidate)
+                self.assertIn("changed_vm_merge_policy", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

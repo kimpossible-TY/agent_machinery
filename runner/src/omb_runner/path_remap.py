@@ -50,22 +50,146 @@ def _map_literal_prefix(value: str, path_map: dict[str, str]) -> str | None:
     return None
 
 
+_MAC_PATH_ALIASES = (("/private/tmp", "/tmp"), ("/private/var", "/var"))
+
+
+def _path_components(value: str) -> tuple[str, ...] | None:
+    if not isinstance(value, str) or not value.startswith("/"):
+        return None
+    parts: list[str] = []
+    for part in value.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    return tuple(parts)
+
+
+def _absolute_path(components: tuple[str, ...]) -> str:
+    return "/" + "/".join(components)
+
+
+def _home_relative_tail(value: str) -> str | None:
+    text = str(value).strip()
+    for prefix in ("${HOME}", "$HOME", "~"):
+        if text == prefix:
+            return ""
+        if text.startswith(prefix + "/"):
+            return text[len(prefix):]
+    return None
+
+
+def _normalized_tail(tail: str) -> str | None:
+    parts: list[str] = []
+    for part in tail.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    return "" if not parts else "/" + "/".join(parts)
+
+
+def _map_home_path(value: str, path_map: dict[str, str]) -> str | None:
+    """Resolve ~/$HOME against the fixed path_map authority, not the process HOME."""
+    tail = _home_relative_tail(value)
+    if tail is None:
+        return None
+    normalized_tail = _normalized_tail(tail)
+    if normalized_tail is None:
+        return None
+    tail_parts = tuple(normalized_tail.strip("/").split("/")) if normalized_tail else ()
+
+    # The workspace handoff always includes the host home's Developer root;
+    # recover that fixed home from path_map itself so host and VM agree.
+    home_roots: dict[tuple[str, ...], int] = {}
+    for key in path_map:
+        parts = _path_components(key)
+        if parts and len(parts) >= 2 and parts[-1] == "Developer":
+            home = parts[:-1]
+            prefix = home
+            count = sum(
+                1 for other in path_map
+                if (other_parts := _path_components(other)) is not None
+                and len(other_parts) >= len(prefix)
+                and other_parts[:len(prefix)] == prefix
+            )
+            home_roots[home] = max(home_roots.get(home, 0), count)
+
+    candidates: list[tuple[int, str]] = []
+    if home_roots:
+        best_count = max(home_roots.values())
+        selected = [home for home, count in home_roots.items() if count == best_count]
+        for home in selected:
+            expanded = _absolute_path(home + tail_parts)
+            mapped = _map_literal_prefix(expanded, path_map)
+            if mapped is not None:
+                candidates.append((len(tail_parts), mapped))
+
+    if not home_roots and not candidates and tail_parts:
+        for key in path_map:
+            key_parts = _path_components(key)
+            if not key_parts or len(key_parts) <= 1:
+                continue
+            max_len = min(len(key_parts) - 1, len(tail_parts))
+            for matched in range(max_len, 0, -1):
+                if key_parts[-matched:] != tail_parts[:matched]:
+                    continue
+                home = key_parts[:-matched]
+                expanded = _absolute_path(home + tail_parts)
+                mapped = _map_literal_prefix(expanded, path_map)
+                if mapped is not None:
+                    candidates.append((matched, mapped))
+                break
+
+    if not candidates:
+        return None
+    best_score = max(score for score, _mapped in candidates)
+    mapped_values = {
+        mapped for score, mapped in candidates if score == best_score
+    }
+    if len(mapped_values) == 1:
+        return mapped_values.pop()
+    return None
+
+
+def _mac_alias_variants(value: str) -> tuple[str, ...]:
+    variants = []
+    for real_prefix, alias_prefix in _MAC_PATH_ALIASES:
+        try:
+            aliased = Path(alias_prefix).resolve() == Path(real_prefix)
+        except OSError:
+            aliased = False
+        if not aliased:
+            continue
+        for source, target in ((real_prefix, alias_prefix), (alias_prefix, real_prefix)):
+            if value == source or value.startswith(source + "/"):
+                variants.append(target + value[len(source):])
+    return tuple(variants)
+
+
 def remap_path(value: str, path_map: dict[str, str]) -> str:
     if not path_map or not isinstance(value, str):
         return value
     mapped = _map_literal_prefix(value, path_map)
     if mapped is not None:
         return mapped
-    expanded = expand_local_path(value)
-    expanded_str = str(expanded)
-    mapped = _map_literal_prefix(expanded_str, path_map)
-    if mapped is not None:
-        return mapped
-    if expanded.is_absolute():
-        resolved_str = str(expanded.resolve())
-        mapped = _map_literal_prefix(resolved_str, path_map)
-        if mapped is not None:
-            return mapped
+    home_mapped = _map_home_path(value, path_map)
+    if home_mapped is not None:
+        return home_mapped
+    if value.startswith("/"):
+        components = _path_components(value)
+        if components is not None:
+            normalized = _absolute_path(components)
+            if normalized != value:
+                mapped = _map_literal_prefix(normalized, path_map)
+                if mapped is not None:
+                    return mapped
+            for variant in _mac_alias_variants(normalized):
+                mapped = _map_literal_prefix(variant, path_map)
+                if mapped is not None:
+                    return mapped
     return value
 
 

@@ -1,10 +1,15 @@
+import os
+from pathlib import Path
 import shlex
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from runner_test_case import IsolatedRunnerTestCase
 
-from omb_runner.path_remap import remap_command, remap_profile_paths, remap_verifier_spec
+from omb_runner.path_remap import (
+    remap_command, remap_path, remap_profile_paths, remap_verifier_spec,
+)
 
 
 class PathRemapTests(IsolatedRunnerTestCase):
@@ -163,6 +168,86 @@ class PathRemapTests(IsolatedRunnerTestCase):
                 ["/bin/sh", "-n", "-c", candidate], capture_output=True, check=False,
             ).returncode, 0, candidate)
             self.assertEqual(shlex.split(candidate), ["printf", "%s", expected], candidate)
+
+
+    def test_path_remap_home_and_aliases_use_fixed_path_map_authority(self):
+        path_map = {
+            "/host/home/project": "/vm/project",
+            "/host/home/workspaces": "/vm/workspaces",
+        }
+        expected = {
+            "~/project/src/app.py": "/vm/project/src/app.py",
+            "$HOME/project/src/app.py": "/vm/project/src/app.py",
+            "${HOME}/workspaces/run.sh": "/vm/workspaces/run.sh",
+            "/unrelated/project/src/app.py": "/unrelated/project/src/app.py",
+        }
+        for home in ("/host/home", "/different/vm-home"):
+            with patch.dict(os.environ, {"HOME": home}):
+                for value, mapped in expected.items():
+                    with self.subTest(home=home, value=value):
+                        self.assertEqual(remap_path(value, path_map), mapped)
+
+        # macOS /tmp and /private/tmp aliases normalize only where the
+        # platform actually aliases them; ordinary paths keep exact roots.
+        if Path("/tmp").resolve() == Path("/private/tmp"):
+            self.assertEqual(
+                remap_path("/tmp/demo/run.py", {"/private/tmp/demo": "/vm/demo"}),
+                "/vm/demo/run.py",
+            )
+            self.assertEqual(
+                remap_path("/private/tmp/demo/run.py", {"/tmp/demo": "/vm/demo"}),
+                "/vm/demo/run.py",
+            )
+        self.assertEqual(
+            remap_path("/tmp/demo/run.py", {"/tmp/demo": "/vm/demo"}),
+            "/vm/demo/run.py",
+        )
+        self.assertEqual(
+            remap_path("/host/plain/tests.toml", {"/host/plain": "/vm/plain"}),
+            "/vm/plain/tests.toml",
+        )
+
+    def test_path_remap_preserves_quotes_and_repeated_name_boundaries(self):
+        self.assertEqual(
+            remap_path("/host/o'brien/run.py", {"/host/o'brien": "/vm/o'brien dir"}),
+            "/vm/o'brien dir/run.py",
+        )
+        self.assertEqual(
+            remap_path("~/o'brien/run.py", {"/host/home/o'brien": "/vm/o'brien dir"}),
+            "/vm/o'brien dir/run.py",
+        )
+        project_map = {"/host/home/project": "/vm/project"}
+        self.assertEqual(
+            remap_path("/host/home/project/project/project/x", project_map),
+            "/vm/project/project/project/x",
+        )
+        self.assertEqual(
+            remap_path("~/project/project/x", project_map),
+            "/vm/project/project/x",
+        )
+        self.assertEqual(
+            remap_path("~/project/x", {"/host/home/myproject": "/vm/wrong"}),
+            "~/project/x",
+        )
+
+    def test_profile_paths_normalize_identically_under_different_home(self):
+        profile = {
+            "gui_test": {
+                "artifact_path": "~/workspaces/app.bin",
+                "isolated_env": {"CACHE": "$HOME/project/cache"},
+            },
+        }
+        path_map = {"/host/home/workspaces": "/vm/workspaces",
+                    "/host/home/project": "/vm/project"}
+        results = []
+        for home in ("/host/home", "/different/vm-home"):
+            with patch.dict(os.environ, {"HOME": home}):
+                results.append(remap_profile_paths(profile, path_map))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0]["gui_test"]["artifact_path"],
+                         "/vm/workspaces/app.bin")
+        self.assertEqual(results[0]["gui_test"]["isolated_env"]["CACHE"],
+                         "/vm/project/cache")
 
 
 if __name__ == "__main__":
