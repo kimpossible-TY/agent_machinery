@@ -476,6 +476,41 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         self.assertTrue(any(f.get("gate") == "repo_invariants" for f in preflight["failures"]))
         self.assertEqual(len(preflight["invariant_rules"]), 1)
 
+    def test_merge_checkout_integrity_checks_actual_tree_and_sparse_omission(self):
+        (self.repo / "extra.py").write_text("value = 1\n", encoding="utf-8")
+        (self.repo / "script.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(self.repo / "script.sh", 0o755)
+        self.git("add", "extra.py", "script.sh")
+        self.git("commit", "-qm", "add integrity fixtures")
+        head = self.git("rev-parse", "HEAD")
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
+        # A hidden worktree edit must be rejected even though git status is empty.
+        (self.repo / "extra.py").write_text("tampered\n", encoding="utf-8")
+        self.git("update-index", "--assume-unchanged", "extra.py")
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), head))
+        self.git("update-index", "--no-assume-unchanged", "extra.py")
+        self.git("checkout", "--", "extra.py")
+        # Actual executable bits must match the commit even if Git's worktree
+        # mode tracking is disabled.
+        self.git("config", "core.fileMode", "false")
+        os.chmod(self.repo / "script.sh", 0o644)
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), head))
+        self.git("config", "core.fileMode", "true")
+        os.chmod(self.repo / "script.sh", 0o755)
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
+        # Sparse omission is rejected; the same tree with the file restored is
+        # a complete checkout and remains valid.
+        self.git("config", "core.sparseCheckout", "true")
+        (self.repo / ".git" / "info" / "sparse-checkout").write_text("/code.py\n", encoding="utf-8")
+        self.git("update-index", "--skip-worktree", "extra.py")
+        (self.repo / "extra.py").unlink()
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), head))
+        (self.repo / "extra.py").write_text("value = 1\n", encoding="utf-8")
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
+
     def test_resuming_gating_validates_required_stage_evidence(self):
         class InterruptedBeforeGate(Exception):
             pass

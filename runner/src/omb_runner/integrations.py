@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import selectors
 import time
@@ -84,18 +85,43 @@ def review_git_command(repo):
     ]
 
 
+def _hidden_and_skipped_index_paths(repo, env):
+    flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
+    hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
+    skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
+    return hidden, skipped
+
+
+def _sparse_checkout_omitted(repo, env, skipped):
+    if not skipped:
+        return []
+    sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
+                            env=env, capture_output=True, timeout=30)
+    if sparse.returncode != 0 or sparse.stdout.strip() != b"true":
+        return []
+    return [path for path in skipped
+            if not os.path.lexists(Path(repo) / os.fsdecode(path))]
+
+
+def sparse_checkout_omitted_paths(repo: str) -> list[str]:
+    """Tracked paths intentionally absent from a sparse checkout worktree.
+
+    The single sparse-omission predicate shared by policy snapshots and VM
+    transfer screening; inspecting flags never changes the user's index or
+    sparse configuration.
+    """
+    env = repo_profile.clean_git_env()
+    _, skipped = _hidden_and_skipped_index_paths(repo, env)
+    return [os.fsdecode(path) for path in _sparse_checkout_omitted(repo, env, skipped)]
+
+
 @contextmanager
 def review_git_env(repo):
     """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
     env = repo_profile.clean_git_env()
-    flags = subprocess.check_output(["git", "ls-files", "-v", "-z"], cwd=repo, env=env, timeout=30)
-    hidden = [row[2:] for row in flags.split(b"\0") if row[:1].islower()]
-    skipped = [row[2:] for row in flags.split(b"\0") if row[:1].upper() == b"S"]
-    if skipped:
-        sparse = subprocess.run(["git", "config", "--bool", "core.sparseCheckout"], cwd=repo,
-                                env=env, capture_output=True, timeout=30)
-        if sparse.stdout.strip() == b"true":
-            skipped = [path for path in skipped if os.path.lexists(Path(repo) / os.fsdecode(path))]
+    hidden, skipped = _hidden_and_skipped_index_paths(repo, env)
+    omitted = set(_sparse_checkout_omitted(repo, env, skipped))
+    skipped = [path for path in skipped if path not in omitted]
     if not hidden and not skipped:
         yield env
         return
@@ -111,6 +137,138 @@ def review_git_env(repo):
                                 option, "-z", "--stdin"], input=b"\0".join(paths) + b"\0",
                                cwd=repo, env=env, check=True, timeout=30)
         yield env
+
+
+def _hash_matches_blob(digest_name: str, size: int, chunks, expected_oid: bytes) -> bool:
+    digest = hashlib.new(digest_name)
+    digest.update(b"blob " + str(size).encode("ascii") + b"\0")
+    total = 0
+    for chunk in chunks:
+        digest.update(chunk)
+        total += len(chunk)
+    return total == size and digest.hexdigest().encode("ascii") == expected_oid
+
+
+def checkout_matches_revision(repo: str, revision: str) -> bool:
+    """True iff index and worktree exactly reproduce ``revision``'s tree.
+
+    Verifies every tracked entry's content, type (regular/symlink/gitlink),
+    and executable bit directly from the filesystem instead of relying only
+    on ``git status``. This exposes assume-unchanged/skip-worktree edits and
+    rejects sparse checkouts that omit tracked files, without modifying the
+    user's index, sparse configuration, or working paths.
+    """
+    try:
+        env = repo_profile.clean_git_env()
+
+        def git_bytes(*args):
+            return subprocess.check_output(
+                ["git", "--no-optional-locks", "-C", repo, *args],
+                env=env, timeout=30, stderr=subprocess.DEVNULL,
+            )
+
+        head = git_bytes("rev-parse", "--verify", "HEAD^{commit}").strip()
+        target = git_bytes("rev-parse", "--verify", f"{revision}^{{commit}}").strip()
+        if head != target:
+            return False
+
+        tree: dict[bytes, tuple[bytes, bytes]] = {}
+        for entry in git_bytes("ls-tree", "-r", "-z", "--full-tree", target).split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, path = entry.partition(b"\t")
+            if not sep or not path:
+                return False
+            mode, kind, oid = meta.split()
+            if kind not in (b"blob", b"commit") or path in tree:
+                return False
+            tree[path] = (mode, oid)
+
+        index: dict[bytes, tuple[bytes, bytes]] = {}
+        for entry in git_bytes("ls-files", "--stage", "-z").split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, path = entry.partition(b"\t")
+            if not sep or not path:
+                return False
+            mode, oid, stage = meta.split()
+            if stage != b"0" or path in index:
+                return False
+            index[path] = (mode, oid)
+        if index != tree:
+            return False
+
+        root = os.fsencode(repo)
+        verified_dirs: set[bytes] = set()
+
+        def parents_are_directories(path: bytes) -> bool:
+            parts = path.split(b"/")[:-1]
+            prefix = b""
+            for part in parts:
+                prefix = prefix + b"/" + part if prefix else part
+                if prefix in verified_dirs:
+                    continue
+                try:
+                    parent = os.lstat(os.path.join(root, prefix))
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(parent.st_mode):
+                    return False
+                verified_dirs.add(prefix)
+            return True
+
+        for path, (mode, oid) in tree.items():
+            if not parents_are_directories(path):
+                return False
+            full = os.path.join(root, path)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                return False
+            expected_len = len(oid)
+            if expected_len not in (40, 64):
+                return False
+            digest_name = "sha256" if expected_len == 64 else "sha1"
+            if mode == b"160000":
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                continue
+            if mode == b"120000":
+                if not stat.S_ISLNK(info.st_mode):
+                    return False
+                try:
+                    target_bytes = os.readlink(full)
+                except OSError:
+                    return False
+                if not _hash_matches_blob(digest_name, len(target_bytes), (target_bytes,), oid):
+                    return False
+                continue
+            if mode not in (b"100644", b"100755") or not stat.S_ISREG(info.st_mode):
+                return False
+            if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
+                return False
+            try:
+                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                return False
+            try:
+                current = os.fstat(fd)
+                if not stat.S_ISREG(current.st_mode):
+                    return False
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    def chunks():
+                        while True:
+                            data = stream.read(65536)
+                            if not data:
+                                break
+                            yield data
+                    if not _hash_matches_blob(digest_name, current.st_size, chunks(), oid):
+                        return False
+            finally:
+                os.close(fd)
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0, read_size=65536):

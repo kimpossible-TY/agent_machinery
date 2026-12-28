@@ -1348,6 +1348,13 @@ def _dispatch_blocker_reason(
     repo = Path(repo_raw).expanduser().resolve() if repo_raw else None
     if repo is not None and repo.is_dir() and _repo_has_submodules(repo):
         return "repository has Git submodules"
+    if repo is not None and (repo / ".git").exists():
+        try:
+            sparse_omitted = integrations.sparse_checkout_omitted_paths(str(repo))
+        except (OSError, subprocess.SubprocessError):
+            return "cannot inspect sparse checkout for VM transfer"
+        if sparse_omitted:
+            return "sparse checkout omits tracked files that cannot be reproduced on the VM"
     head = _resolve_ref_sha(repo, "HEAD") if repo is not None and (repo / ".git").exists() else None
     if head and prepared is not None:
         prepared["git_snapshot"] = integrations.policy_snapshot(str(repo), head)
@@ -1711,6 +1718,12 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     # application on the VM. Fail closed before billing, like other inputs.
     if _repo_has_submodules(local_dir, strict=True):
         raise ValueError("repository has Git submodules; use --local")
+    try:
+        sparse_omitted = integrations.sparse_checkout_omitted_paths(str(local_dir))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot inspect sparse checkout for VM transfer; use --local") from exc
+    if sparse_omitted:
+        raise ValueError("sparse checkout omits tracked files that cannot be reproduced on the VM; use --local")
     others = _local_git(local_dir, "ls-files", "--others", "--exclude-standard", "-z")
     if others:
         _validate_untracked_paths(local_dir, others)

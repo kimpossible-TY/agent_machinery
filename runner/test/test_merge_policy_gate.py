@@ -106,6 +106,19 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
             code, out = self.merge_review(candidate, "--preview-policy", base=advanced_base)
             self.assertEqual(code, 2, out)
 
+    def test_hidden_modified_candidate_rejected_despite_clean_status(self):
+        candidate = self.commit("src/app.py", "value = 1\n")
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                (self.repo / "src" / "app.py").write_text("value = 2\n", encoding="utf-8")
+                self.git("update-index", flag, "src/app.py")
+                self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+                code, out = self.merge_review(candidate, "--preview-policy")
+                self.assertEqual(code, 2, out)
+                self.assertFalse(self.test_marker.exists())
+                self.git("update-index", flag.replace("--", "--no-", 1), "src/app.py")
+                self.git("checkout", "--", "src/app.py")
+
     def test_exact_merge_evidence_is_reused_without_running_tests_again(self):
         candidate = self.commit("docs/README.md", "# Candidate")
         with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model for prose-only diff")):

@@ -2920,6 +2920,36 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             with self.assertRaisesRegex(ValueError, "submodules"):
                 vm._validate_local_repo(str(repo))
 
+    def test_sparse_checkout_omissions_block_vm_transfer_before_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            (repo / "omitted.txt").write_text("tracked\n")
+            git("add", "omitted.txt")
+            git("commit", "-qm", "add tracked file")
+            git("config", "core.sparseCheckout", "true")
+            (repo / ".git" / "info" / "sparse-checkout").write_text("/a.txt\n")
+            git("update-index", "--skip-worktree", "omitted.txt")
+            (repo / "omitted.txt").unlink()
+            reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertIsNotNone(reason)
+            self.assertIn("sparse", reason)
+            with patch.object(vm, "ensure_vm_running",
+                              side_effect=AssertionError("VM must not start")):
+                with self.assertRaisesRegex(ValueError, "sparse"):
+                    vm.run_remote_omb(self.cfg, ["review", "--repo", str(repo)])
+            cfg = RemoteVmConfig(enabled=True, project="test",
+                                 remote_worktrees_root=str(root / "remote"),
+                                 remote_machinery_root=str(root / "tools"))
+            with patch.object(vm, "_ssh_exec",
+                              side_effect=AssertionError("no VM transfer")):
+                with self.assertRaisesRegex(ValueError, "sparse"):
+                    vm.sync_repo_to_vm(cfg, "192.0.2.1", str(repo))
+            # Restoring the omitted file completes the tree, so the sparse
+            # flag alone no longer blocks transfer.
+            (repo / "omitted.txt").write_text("tracked\n")
+            self.assertIsNone(vm._dispatch_blocker_reason(["review", "--repo", str(repo)]))
+
     def test_macos_host_executable_paths_are_screened(self):
         for cmd in (
             "/opt/homebrew/bin/python3 -m unittest",
