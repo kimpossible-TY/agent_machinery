@@ -15,14 +15,13 @@ from ..opencode_stream import (
     OpenCodeStreamReducer,
     as_object,
     consume_oversized_line_is_child,
-    decode_event_line,
     extract_single_json_object,
     is_child_line,
     message_id_string,
     normalize_session_id,
     parse_envelope_output,
     parse_single_envelope,
-    read_tail,
+    seek_tail_records,
 )
 from ..utf8_safe import sanitize_utf8_value
 from ..envelope import (
@@ -125,18 +124,52 @@ def _verifier_candidate(value):
     return extract_last_expected_result(value, "verifier")
 
 
-def _iter_bytes_lines(data: bytes):
-    """Yield raw lines using strict ``b"\\n"`` framing."""
-    offset = 0
-    total = len(data)
-    while offset < total:
-        nl = data.find(b"\n", offset)
-        if nl < 0:
-            yield data[offset:]
-            break
-        end = nl + 1
-        yield data[offset:end]
-        offset = end
+def _update_review_progress(progress, reducer, event, outcome, job_size):
+    """Project reducer transitions onto report and subagent evidence."""
+    if outcome.ignored:
+        return job_size
+    if outcome.response_invalidated:
+        progress.report_is_current = False
+    if outcome.kind == "background_wait" and not (outcome.response_reset or outcome.response_invalidated):
+        jobs = event.get("jobs")
+        waiting = {
+            job["id"]: job["title"] for job in jobs
+            if isinstance(job, dict) and job.get("kind") == "subagent"
+            and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
+        } if isinstance(jobs, list) else {}
+        job_size += sum(len(child) + 1 for child in waiting.keys() - progress.pending_at_report)
+        if job_size <= EGM_EVENT_LIMIT:
+            progress.waiting_jobs = waiting
+            progress.pending_at_report.update(waiting)
+            return job_size
+
+    progress.waiting_jobs.clear()
+    if (outcome.kind == "tool_use" and not outcome.diagnostic
+            and reducer.parent is not None and extract_session_id_from_obj(event) == reducer.parent):
+        part = as_object(event.get("part"))
+        if part.get("tool") == "subagent":
+            state = as_object(part.get("state"))
+            metadata = as_object(as_object(state.get("metadata")).get("metadata"))
+            child = metadata.get("sessionID")
+            title = as_object(state.get("input")).get("description")
+            if (state.get("status") == "completed" and not is_error_envelope(state)
+                    and isinstance(child, str) and isinstance(title, str)
+                    and child not in progress.launched_jobs):
+                job_size += len(child) + len(title) + 1
+                if job_size <= EGM_EVENT_LIMIT:
+                    progress.launched_jobs[child] = title
+    if outcome.completed:
+        report = outcome.completed_structured or _extract_progress_report(outcome.completed_text)
+        if isinstance(report, dict):
+            progress.pending_at_report.clear()
+            progress.report_message_id = message_id_string(outcome.completed_key)
+            progress.report = report
+            progress.report_timestamp = event.get("timestamp")
+            progress.report_is_current = True
+    if job_size > EGM_EVENT_LIMIT:
+        progress.launched_jobs.clear()
+        progress.pending_at_report.clear()
+    return job_size
 
 
 def _overflow_progress(
@@ -147,136 +180,61 @@ def _overflow_progress(
     processed_until: int = 0,
     final: bool = False,
     may_be_single_envelope: bool = False,
+    progress: OpenCodeReviewProgress | None = None,
+    job_size: int = 0,
 ) -> OpenCodeReviewProgress:
-    """Recover diagnostics from bounded complete records via the shared reducer."""
-    if not final:
-        result = OpenCodeReviewProgress(session_id=reducer.parent, provider_error=reducer.provider_error)
-        result._may_be_single_envelope = may_be_single_envelope
-        return _sanitize_progress(result)
+    """Continue a bounded snapshot without rescanning its proven prefix."""
+    progress = progress if progress is not None else OpenCodeReviewProgress()
 
-    window = 256 * 1024
-    parent_known = reducer.parent is not None
-    parent_end_offset = 0
-    opening_end_offset = 0
+    def feed(raw):
+        nonlocal job_size
+        if len(raw) <= EGM_EVENT_LIMIT:
+            event, outcome = reducer.feed_record(raw)
+        elif is_child_line(raw, reducer.parent):
+            return
+        else:
+            event, outcome = None, reducer.feed_corrupt_line()
+        job_size = _update_review_progress(progress, reducer, event, outcome, job_size)
 
-    if not parent_known:
-        # Continue from ``processed_until`` with the same reducer instead of
-        # re-scanning from byte 0: records before that offset were already
-        # proven parentless and their pre-parent diagnostics already sit in
-        # ``reducer.pre_parent_errors``, so feeding them again would only
-        # duplicate work. The continuation is bounded by the same 256 KiB
-        # byte window as the tail, ``EGM_RECORD_LIMIT`` records, and a
-        # wall-clock deadline; oversized lines are consumed in bounded
-        # chunks and skipped without decoding. Pre-parent attribution is
-        # the reducer's single-owner rule (parent-matching or unattributed
-        # process-level diagnostics), shared with every other entry point.
-        stream.seek(min(max(processed_until, 0), size))
-        bytes_used = 0
-        records = 0
-        deadline = time.monotonic() + 5.0
-        while (stream.tell() < size and bytes_used < window
-               and records < EGM_RECORD_LIMIT and time.monotonic() < deadline):
-            parts: list[bytes] = []
-            line_len = 0
-            line_complete = False
-            while stream.tell() < size and bytes_used < window:
-                chunk = stream.readline(min(65536, window - bytes_used,
-                                            size - stream.tell()))
-                if not chunk:
+    if final:
+        window = 256 * 1024
+        stream.seek(processed_until)
+        if reducer.parent is None or processed_until == 0:
+            # Look for parent evidence only in a contiguous prefix. A line cut
+            # by the opening window is left unread for the tail handoff.
+            opening_end = min(size, processed_until + window)
+            deadline = time.monotonic() + 5.0
+            for _ in range(EGM_RECORD_LIMIT):
+                line_start = stream.tell()
+                if line_start >= opening_end or time.monotonic() >= deadline:
                     break
-                bytes_used += len(chunk)
-                if line_len <= EGM_EVENT_LIMIT:
-                    parts.append(chunk)
-                    line_len += len(chunk)
-                if chunk.endswith(b"\n") or stream.tell() >= size:
-                    line_complete = True
+                raw = stream.readline(opening_end - line_start)
+                if not raw or (not raw.endswith(b"\n") and stream.tell() < size):
+                    stream.seek(line_start)
                     break
-            records += 1
-            if not line_complete or line_len > EGM_EVENT_LIMIT:
-                continue
-            raw = b"".join(parts)
-            if not raw.strip():
-                continue
-            try:
-                event = decode_event_line(raw)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if event is None:
-                continue
-            reducer.feed_event(event, raw=raw)
-            if reducer.parent is not None:
-                parent_end_offset = stream.tell()
+                feed(raw)
+        if seek_tail_records(stream, size, stream.tell(), window, reducer):
+            may_be_single_envelope = False
+            progress.waiting_jobs.clear()
+        while stream.tell() < size:
+            raw = stream.readline(size - stream.tell())
+            if not raw:
                 break
-        opening_end_offset = stream.tell()
-        if reducer.parent is None and opening_end_offset >= size:
-            # The bounded opening continuation already reached the snapshot
-            # end; a tail re-scan would only duplicate buffered diagnostics.
-            result = OpenCodeReviewProgress(
-                session_id=None,
-                provider_error=reducer.finalize_provider_error(),
-            )
-            result._may_be_single_envelope = may_be_single_envelope
-            return _sanitize_progress(result)
-        # Otherwise the bounded tail scan below may still establish the
-        # parent (its step_start can lie inside the final window even when
-        # it lies beyond the bounded opening continuation).
-
-    tail_start = max(0, size - window)
-    if parent_known:
-        scan_start = max(tail_start, processed_until)
-        scanned_until = processed_until
-    elif reducer.parent is not None:
-        scan_start = max(tail_start, parent_end_offset)
-        scanned_until = parent_end_offset
+            feed(raw)
     else:
-        scan_start = max(tail_start, opening_end_offset)
-        scanned_until = opening_end_offset
-    if reducer.parent is not None and scan_start > scanned_until:
-        # Skipping an unread gap invalidates any pre-gap active response so
-        # a later finish cannot certify text across unobserved events, while
-        # retaining superseded keys so pre-gap trailing fragments cannot
-        # reactivate a response or clear a provider diagnostic.
-        reducer.reset_response(preserve_seen=True)
-    if reducer.parent is None and scan_start > scanned_until:
-        # The tail starts after an unobserved gap and no parent was found
-        # before it. Tail events alone cannot prove the parent session, so
-        # never adopt a child step_start or attribute its result/429.
-        reducer.close_parent_discovery()
-    stream.seek(scan_start)
-    if 0 < scan_start < size:
-        stream.seek(scan_start - 1)
-        if stream.read(1) != b"\n":
-            # Discard the partial line in bounded chunks: never buffer a
-            # size-proportional line or read into a growing log.
-            while stream.tell() < size:
-                chunk = stream.readline(min(65536, size - stream.tell()))
-                if not chunk or chunk.endswith(b"\n"):
-                    break
-            scan_start = stream.tell()
-    data = stream.read(max(0, size - scan_start))
-    for raw in _iter_bytes_lines(data):
-        if not raw.strip():
-            continue
-        if len(raw) > EGM_EVENT_LIMIT:
-            if not is_child_line(raw, reducer.parent):
-                reducer.feed_corrupt_line()
-            continue
-        try:
-            event = decode_event_line(raw)
-        except (ValueError, UnicodeError, RecursionError):
-            reducer.feed_corrupt_line()
-            continue
-        if event is None:
-            reducer.feed_non_json_line()
-            continue
-        reducer.feed_event(event, raw=raw)
+        progress.waiting_jobs.clear()
 
-    result = OpenCodeReviewProgress(
-        session_id=reducer.parent,
-        provider_error=reducer.finalize_provider_error(),
-    )
-    result._may_be_single_envelope = may_be_single_envelope
-    return _sanitize_progress(result)
+    progress.session_id = reducer.parent
+    progress.provider_error = reducer.finalize_provider_error() if final else reducer.provider_error
+    # Only validated verdicts qualify as evidence in an overflow snapshot.
+    # Partial reports remain available in the ordinary live snapshot.
+    if not progress.report_is_current or not looks_like_expected_result(progress.report, "verifier"):
+        progress.report = None
+        progress.report_message_id = None
+        progress.report_timestamp = None
+        progress.report_is_current = False
+    progress._may_be_single_envelope = may_be_single_envelope
+    return _sanitize_progress(progress)
 
 
 def read_review_progress(path: Path, *, final=False, failed=False, resume_session_id=None) -> OpenCodeReviewProgress:
@@ -304,6 +262,8 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 processed_until=stream.tell() if processed_until is None else processed_until,
                 final=final,
                 may_be_single_envelope=may_be_single_envelope,
+                progress=progress,
+                job_size=job_size,
             )
 
         if remaining > EGM_LOG_LIMIT:
@@ -315,6 +275,10 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 return _overflow()
             line_start = stream.tell()
             line = stream.readline(min(remaining, EGM_EVENT_LIMIT + 1))
+            if not line:
+                reducer.feed_gap()
+                may_be_single_envelope = False
+                break
             is_first_non_blank_line = False
             if line.strip():
                 if not saw_non_blank_line:
@@ -337,84 +301,24 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                     # already-completed parent report.
                     remaining -= len(line) + extra_consumed
                     continue
-                reducer.feed_corrupt_line()
+                outcome = reducer.feed_corrupt_line()
+                job_size = _update_review_progress(progress, reducer, None, outcome, job_size)
                 return _overflow(line_start)
             if not final and not line.endswith(b"\n"):
                 break
             remaining -= len(line)
-            try:
-                event = decode_event_line(line)
-            except (ValueError, UnicodeError, RecursionError):
-                reducer.feed_corrupt_line()
-                progress.waiting_jobs.clear()
-                continue
-            if event is None:
-                if line.strip():
-                    outcome = reducer.feed_non_json_line()
-                    if outcome.response_invalidated:
-                        progress.report_is_current = False
-                        progress.waiting_jobs.clear()
-                continue
-            if is_first_non_blank_line:
-                # Only a complete JSON object on the very first non-blank
-                # line proves JSONL framing; inner lines of a pretty-printed
-                # single envelope (e.g. ``{}`` inside an array) must not
-                # flip the single-envelope heuristic.
+            event, outcome = reducer.feed_record(line)
+            if event is not None and is_first_non_blank_line:
+                # A complete object on the first non-blank line proves JSONL
+                # framing if another non-blank line follows it.
                 saw_complete_json_line = True
-            outcome = reducer.feed_event(event, raw=line)
-            progress.session_id = reducer.parent
-            if outcome.ignored:
-                continue
-            if outcome.response_invalidated:
-                progress.report_is_current = False
-            if outcome.kind == "background_wait":
-                if outcome.response_reset or outcome.response_invalidated:
-                    progress.waiting_jobs.clear()
-                    continue
-                jobs = event.get("jobs")
-                progress.waiting_jobs = {
-                    job["id"]: job["title"] for job in jobs
-                    if isinstance(job, dict) and job.get("kind") == "subagent"
-                    and isinstance(job.get("id"), str) and isinstance(job.get("title"), str)
-                } if isinstance(jobs, list) else {}
-                for child in progress.waiting_jobs.keys() - progress.pending_at_report:
-                    job_size += len(child) + 1
-                if job_size > EGM_EVENT_LIMIT:
-                    return _overflow()
-                progress.pending_at_report.update(progress.waiting_jobs)
-                continue
-            progress.waiting_jobs.clear()
-            if (outcome.kind == "tool_use" and not outcome.diagnostic
-                    and reducer.parent is not None and extract_session_id_from_obj(event) == reducer.parent):
-                part = event.get("part")
-                if isinstance(part, dict) and part.get("tool") == "subagent":
-                    state = as_object(part.get("state"))
-                    metadata = as_object(as_object(state.get("metadata")).get("metadata"))
-                    child = metadata.get("sessionID")
-                    title = as_object(state.get("input")).get("description")
-                    if (state.get("status") == "completed" and not is_error_envelope(state)
-                            and isinstance(child, str) and isinstance(title, str)):
-                        if child not in progress.launched_jobs:
-                            job_size += len(child) + len(title) + 1
-                            if job_size > EGM_EVENT_LIMIT:
-                                return _overflow()
-                            progress.launched_jobs[child] = title
-            if outcome.completed:
-                report = (
-                    outcome.completed_structured
-                    if outcome.completed_structured is not None
-                    else _extract_progress_report(outcome.completed_text)
-                )
-                if isinstance(report, dict):
-                    progress.pending_at_report.clear()
-                    progress.report_message_id = message_id_string(outcome.completed_key)
-                    progress.report = report
-                    progress.report_timestamp = event.get("timestamp")
-                    progress.report_is_current = True
+            job_size = _update_review_progress(progress, reducer, event, outcome, job_size)
+            if job_size > EGM_EVENT_LIMIT:
+                return _overflow()
 
     progress.session_id = reducer.parent
-    progress.provider_error = reducer.finalize_provider_error()
-    if reducer.invalid_stream:
+    progress.provider_error = reducer.finalize_provider_error() if final else reducer.provider_error
+    if reducer.invalid_stream and not reducer.finished:
         failed_progress = OpenCodeReviewProgress(
             session_id=progress.session_id,
             provider_error=progress.provider_error,
@@ -457,8 +361,11 @@ def read_verifier_output(
         and stdout_path.is_file()
         and stdout_path.stat().st_size <= MAX_PARSE_STDOUT_BYTES
     ):
-        stdout_tail = read_tail(stdout_path, MAX_PARSE_STDOUT_BYTES)
-        kind, envelope = parse_single_envelope(stdout_tail, failed=exit_code != 0)
+        with stdout_path.open("rb") as stream:
+            raw = stream.read(MAX_PARSE_STDOUT_BYTES + 1)
+        if len(raw) > MAX_PARSE_STDOUT_BYTES:
+            return progress, session_id, structured
+        kind, envelope = parse_single_envelope(raw, failed=exit_code != 0)
         parent_raw = normalize_session_id(req.resume_session_id)
         envelope_sid = extract_session_id_from_obj(envelope) if isinstance(envelope, dict) else None
         foreign = bool(parent_raw and envelope_sid and envelope_sid != parent_raw)
@@ -472,7 +379,7 @@ def read_verifier_output(
                 merged = ((progress.provider_error or "") + "\n" + INCOMPLETE_LOG)[-TAIL_BYTES:]
                 progress.provider_error = sanitize_utf8_value(merged)
         elif kind == "legacy" and exit_code == 0 and not req.egm_required_jobs and not foreign:
-            session_id, structured = adapter.parse_output(req, stdout_tail, last_message_path)
+            session_id, structured = adapter.parse_output(req, raw.decode("utf-8"), last_message_path)
     return progress, session_id, structured
 
 

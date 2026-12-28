@@ -609,7 +609,7 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             output, failure = "", None
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = sanitize_utf8_value(parent or session_id)
-        plain = _diagnostic_tail(stdout_path, parent_session_id=parent)
+        plain = _diagnostic_tail(stdout_path, parent_session_id=parent, from_reduced_log=True)
         # An incomplete-log marker must not mask plain-text provider
         # diagnostics (e.g. a bare HTTP 429 line) on stdout.
         combined_tail = "\n".join(part for part in (failure, plain, stderr_tail) if part)
@@ -664,7 +664,9 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
         stdout_diagnostics = progress.provider_error or ""
         combined_tail = stdout_diagnostics
         if exit_code != 0 or structured is None or not req.egm_required_jobs:
-            stdout_diagnostics += "\n" + _diagnostic_tail(stdout_path, parent_session_id=progress.raw_session_id)
+            stdout_diagnostics += "\n" + _diagnostic_tail(
+                stdout_path, parent_session_id=progress.raw_session_id, from_reduced_log=True,
+            )
             combined_tail = stdout_diagnostics + "\n" + stderr_tail
 
     # Ignore unrelated background MCP stderr noise when CLI exited 0 with valid structured output.
