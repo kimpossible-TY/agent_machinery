@@ -2823,9 +2823,11 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                 "--verify-spec", str(spec_file),
             ])
             vm._validate_local_inputs(inputs, prepared=prepared, cfg=self.cfg)
+            # Policy comparison stays anchored at the start-time merge-base,
+            # while verification refs preserve the base ref's target commit.
             self.assertEqual(prepared["data"]["protected_base"], merge_base)
             self.assertEqual(prepared["refs"]["base-branch"], base_tip)
-            self.assertEqual(prepared["spec_base_map"]["base-branch"], merge_base)
+            self.assertEqual(prepared["spec_base_map"]["base-branch"], base_tip)
 
             captured = {}
             def fake_run(argv, **_kwargs):
@@ -2843,18 +2845,18 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                                         if len(call.args) > 3][0])
             self.assertIn(merge_base, sync.call_args.kwargs["preserve_refs"])
             self.assertIn(base_tip, sync.call_args.kwargs["preserve_refs"])
-            self.assertIn(f"--base {merge_base}", captured["cmd"])
-            self.assertNotIn(f"--base {base_tip}", captured["cmd"])
-            self.assertEqual(uploaded_spec[0]["review_base"], merge_base)
+            self.assertIn(f"--base {base_tip}", captured["cmd"])
+            self.assertNotIn(f"--base {merge_base}", captured["cmd"])
+            self.assertEqual(uploaded_spec[0]["review_base"], base_tip)
 
-            # Implicit branch_base_ref injection also uses the merge-base SHA.
+            # Implicit branch_base_ref injection pins the ref target as well.
             data, refs, injected, spec_bases = vm._prepare_run_inputs(
                 vm._upload_arguments(["review", "--repo", str(repo)]),
                 repo, {"branch_base_ref": "base-branch"}, None, [],
             )
             self.assertEqual(data["protected_base"], merge_base)
             self.assertEqual(refs["base-branch"], base_tip)
-            self.assertEqual(injected, merge_base)
+            self.assertEqual(injected, base_tip)
             self.assertEqual(spec_bases, {})
 
     def test_effective_changed_paths_sees_assume_unchanged_and_skip_worktree(self):

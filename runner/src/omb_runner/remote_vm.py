@@ -727,8 +727,12 @@ def _read_staged_bytes(path: Path) -> bytes:
         return stream.read()
 
 
-def _load_verify_spec_snapshot(spec_path: str | None, **gui_options) -> tuple[list[dict], list[dict]]:
-    """Read once and keep both the source fields and the effective verifier specs."""
+def _load_verify_spec_snapshot(spec_path: str | None, **normalize_options) -> tuple[list[dict], list[dict]]:
+    """Read once and keep both the source fields and the effective verifier specs.
+
+    All CLI verifier/GUI options must be passed through so host screening uses
+    the same normalizer and effective option set as Runner.
+    """
     payload = _read_staged_bytes(Path(spec_path).expanduser()) if spec_path else b"[]"
     try:
         data = json.loads(payload.decode("utf-8"))
@@ -738,7 +742,7 @@ def _load_verify_spec_snapshot(spec_path: str | None, **gui_options) -> tuple[li
         raise ValueError("verify-spec must be a JSON list of objects")
     from .verifiers.specs import normalize_verification_specs
     try:
-        normalized = normalize_verification_specs(raw_specs=data, **gui_options)
+        normalized = normalize_verification_specs(raw_specs=data, **normalize_options)
     except ValueError as exc:
         raise ValueError(f"invalid verify-spec: {exc}") from exc
     return data, normalized
@@ -1220,9 +1224,10 @@ def _prepare_run_inputs(entries, repo: Path, profile, merge_policy_commit,
     if not used_ref and (subcmd == "review" or (subcmd == "start" and stage == "pr")):
         used_ref = (profile or {}).get("branch_base_ref")
     base = head
+    used_ref_pinned = None
     if used_ref:
-        pinned = pin(used_ref)
-        base = pinned if merge_policy_commit else repo_profile.resolve_merge_base(repo, pinned, head)
+        used_ref_pinned = pin(used_ref)
+        base = used_ref_pinned if merge_policy_commit else repo_profile.resolve_merge_base(repo, used_ref_pinned, head)
         if not base:
             raise ValueError(f"cannot resolve comparison base locally for VM sync: {used_ref}")
     if merge_policy_commit:
@@ -1251,16 +1256,19 @@ def _prepare_run_inputs(entries, repo: Path, profile, merge_policy_commit,
         if spec.get("review_base"):
             spec_ref = spec["review_base"].strip()
             spec_pinned = pin(spec_ref)
-            spec_base = repo_profile.resolve_merge_base(repo, spec_pinned, head)
-            if not spec_base:
+            if not repo_profile.resolve_merge_base(repo, spec_pinned, head):
                 raise ValueError(f"cannot resolve review_base locally for VM sync: {spec_ref}")
-            spec_bases[spec_ref] = spec_base
+            # Verification resolves merge-base(candidate, ref) at verification
+            # time; preserve the ref's target commit rather than collapsing it
+            # to the start-time merge-base.  The latter remains protected_base
+            # for policy comparison and cannot move when the base is merged.
+            spec_bases[spec_ref] = spec_pinned
 
     aliases = list(dict.fromkeys([*_repo_path_aliases(repo), *_repo_path_aliases(canonical)]))
     data = dict(head=head, profile=profile, protected_base=base, operator_profile=operator,
                 base_refs=protected_refs, repo_aliases=aliases, merge_policy_commit=merge_policy_commit,
                 merge_profile_digest=vm_context.digest(profile) if merge_policy_commit else None)
-    return data, refs, base if used_ref and not explicit_base else None, spec_bases
+    return data, refs, used_ref_pinned if used_ref and not explicit_base else None, spec_bases
 
 
 def _workspace_path_map(cfg):
@@ -1343,6 +1351,7 @@ def _dispatch_blocker_reason(
     head = _resolve_ref_sha(repo, "HEAD") if repo is not None and (repo / ".git").exists() else None
     if head and prepared is not None:
         prepared["git_snapshot"] = integrations.policy_snapshot(str(repo), head)
+    subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
     verify_gui_background = "--verify-gui-background" in flags
     verify_gui_design = "--verify-gui-design" in flags
     if artifact and not (verify_gui_background or verify_gui_design):
@@ -1356,15 +1365,34 @@ def _dispatch_blocker_reason(
             return reason
     specs = []
     normalized_specs = []
-    if vals.get("--verify-spec") or verify_gui_background or verify_gui_design:
+    has_verifier_inputs = bool(
+        vals.get("--verify-spec") or vals.get("--verify-role")
+        or vals.get("--test-cmd") or vals.get("--verify-egm-docs")
+        or any(f in flags for f in (
+            "--verify-deep-code", "--verify-code-test", "--verify-gui-background",
+            "--verify-gui-design", "--verify-gui-external", "--verify-gui-live",
+        ))
+    )
+    if has_verifier_inputs:
         try:
             specs, normalized_specs = _load_verify_spec_snapshot(
                 vals.get("--verify-spec", [None])[-1],
-                verify_gui_background=verify_gui_background, verify_gui_design=verify_gui_design,
-                gui_backend=vals.get("--gui-backend", ["auto"])[-1],
+                verify_roles=vals.get("--verify-role"),
+                verify_deep_code="--verify-deep-code" in flags,
+                verify_code_test="--verify-code-test" in flags,
+                test_commands=vals.get("--test-cmd"),
+                copy_ignored_paths=vals.get("--copy-ignored-path"),
+                verify_egm_docs=vals.get("--verify-egm-docs"),
+                egm_preset=vals.get("--egm-preset", ["light"])[-1],
+                verify_gui_external="--verify-gui-external" in flags,
+                verify_gui_background=verify_gui_background,
+                verify_gui_live="--verify-gui-live" in flags,
+                verify_gui_design=verify_gui_design,
                 gui_design_skills=vals.get("--gui-design-skill"),
+                gui_backend=vals.get("--gui-backend", ["auto"])[-1],
                 gui_artifact_path=artifact, gui_build_cmd=vals.get("--gui-build-cmd", [None])[-1],
                 gui_launch_cmd=vals.get("--gui-launch-cmd", [None])[-1],
+                review_base=explicit_base,
             )
         except (ValueError, OSError) as exc:
             return f"invalid --verify-spec: {exc}"
@@ -1374,7 +1402,6 @@ def _dispatch_blocker_reason(
     profile = None
     changed_paths = None
     write_scopes = []
-    subcmd, effective_stage, candidate_sha, explicit_base = _subcmd_and_stage(entries)
     if repo_raw:
         try:
             profile, policy_commit = _load_vm_profile(entries, repo)
@@ -2084,7 +2111,11 @@ def _run_prepared_remote_omb(cfg: RemoteVmConfig, prepared: dict) -> int:
                 rewritten.extend(_entry_with_value(matched_flag, _remap_path(val, path_map), original))
                 continue
             if matched_flag == inject_base_flag and prepared.get("data") and val.strip() in base_sha_map:
-                rewritten.extend(_entry_with_value(matched_flag, prepared["data"]["protected_base"], original))
+                # Preserve the verification ref's pinned target commit. Runner
+                # re-derives the start-time merge-base for policy comparison;
+                # handing it the merge-base would pull already-merged base
+                # branch changes into later verification diffs.
+                rewritten.extend(_entry_with_value(matched_flag, base_sha_map[val.strip()], original))
                 continue
             rewritten.extend(original)
 
