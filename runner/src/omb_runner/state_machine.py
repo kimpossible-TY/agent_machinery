@@ -847,6 +847,9 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "init")
     checks = ctx.get("merge_gui", {})
@@ -1012,6 +1015,9 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     if ctx.pop("selector_diagnostic", None) is not None:
         ctx.pop("question", None)
     rdir = _run_dir(config, run_id)
@@ -1219,11 +1225,11 @@ def _malformed_checkpoint_reason(ctx) -> str | None:
 def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
     """Structured BLOCKED rejection for a malformed checkpoint, or None.
 
-    Uses only transitions already allowed by ``store.ALLOWED_TRANSITIONS``:
-    paused states (which may not go directly to BLOCKED) route through the
-    allowed ``VERIFYING`` state, whose handler applies this same block,
-    without broadening the transition table.  Pause/approval fields are
-    cleared on the way so no stale resume state survives.
+    Every active/paused state may transition directly to ``BLOCKED`` (see
+    ``store.ALLOWED_TRANSITIONS``; only the paused states gained that edge,
+    for this block), so the rejection is a single atomic transition that
+    never fabricates an intermediate VERIFYING visit.  Pause/approval
+    fields are cleared in the same commit so no stale resume state survives.
     """
     reason = _malformed_checkpoint_reason(ctx)
     if reason is None:
@@ -1234,17 +1240,9 @@ def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict
         config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
     )
     ctx["pending_approval_step"] = None
+    ctx["pending_spec_approval"] = None
     ctx["question"] = None
     ctx["paused_from_state"] = None
-    if "BLOCKED" in store.ALLOWED_TRANSITIONS.get(run["state"], set()):
-        return store.commit_step(
-            conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
-            pause_reason=None, resume_after=None, now=now,
-        )
-    store.commit_step(
-        conn, run_id, next_state="VERIFYING", reason=reason, context=ctx,
-        pause_reason=None, resume_after=None, now=now,
-    )
     return store.commit_step(
         conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
         pause_reason=None, resume_after=None, now=now,
@@ -1552,6 +1550,9 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx["task_snapshot"]
     rdir = _run_dir(config, run_id)
 
@@ -3323,6 +3324,9 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     ctx["active_candidate_idx"] = 0
     ctx["verification_results"] = {}
     ctx.pop("work_item_role_checkouts", None)
@@ -3491,6 +3495,13 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                 if run["state"] in store.TERMINAL_OR_PAUSED:
                     return build_summary(conn, run_id)
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                # Common dispatch entry: no handler (and no work it could
+                # launch) is reachable with a malformed checkpoint, even if
+                # a handler lacks its own guard or routes into another state.
+                if _block_malformed_checkpoint(
+                    conn, config, run, dict(run["context"]), int(now_fn()),
+                ) is not None:
+                    return build_summary(conn, run_id)
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
@@ -3576,6 +3587,11 @@ def approve_run(
     if run["state"] != "PAUSED_APPROVAL":
         raise RunnerError(f"run_not_paused_for_approval:{run['state']}")
     ctx = dict(run["context"])
+    # Guard before any approval mutation, spec-successor grant, or resume:
+    # a malformed checkpoint is blocked atomically without recording an
+    # approval the checkpoint cannot support.
+    if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
+        return build_summary(conn, run_id)
     if note:
         ctx["human_note"] = note
     if acceptance_plan_path:
@@ -3609,8 +3625,6 @@ def approve_run(
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
     else:
-        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
-            return build_summary(conn, run_id)
         task = ctx.get("task_snapshot")
         keys = store.build_resource_keys(
             run["repo_root"],

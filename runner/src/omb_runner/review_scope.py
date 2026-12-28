@@ -99,25 +99,26 @@ _PR_ID_RE = re.compile(r"(?:^|[-_])pr-([0-9]+)(?=$|[-_])", re.I)
 _PR_KEYS = ("deliver_pr", "pr_number", "pull_request_number", "pull_request")
 
 
-def _ascii_int(text):
-    # Fold manually so absurdly long digit strings do not trip int()'s
-    # conversion digit limit; the value is still compared exactly.
-    number = 0
-    for char in text:
-        number = number * 10 + (ord(char) - ord("0"))
-    return number
+# Single PR-number policy shared by structured fields, structured IDs,
+# free-text classification, and display/aggregate formatting: an overlong
+# digit string is invalid (never converted), so formatting a valid number
+# back to text can never trip Python's int<->str digit limit.
+MAX_PR_DIGITS = 18
+_MAX_PR_NUMBER = 10 ** MAX_PR_DIGITS - 1
 
 
 def _normalize_pr_number(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value > 0 else None
+        return value if 0 < value <= _MAX_PR_NUMBER else None
     if isinstance(value, str):
         text = value.strip()
         if text and all("0" <= char <= "9" for char in text):
-            number = _ascii_int(text)
-            return number if number > 0 else None
+            text = text.lstrip("0")
+            if not text or len(text) > MAX_PR_DIGITS:
+                return None
+            return int(text)
     return None
 
 
@@ -171,7 +172,12 @@ def current_pr_number(ctx):
 def pr_numbers_in_text(text) -> list[int]:
     if not isinstance(text, str):
         return []
-    return [_ascii_int(match.group(1)) for match in _PR_TEXT_RE.finditer(text)]
+    numbers = []
+    for match in _PR_TEXT_RE.finditer(text):
+        number = _normalize_pr_number(match.group(1))
+        if number is not None:
+            numbers.append(number)
+    return numbers
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +392,10 @@ def is_stale_delivery_outcome_text(item, *, pr_number=None, instruction: bool = 
         return False
     numbers = pr_numbers_in_text(item)
     expected = _normalize_pr_number(pr_number)
+    # A numbered item whose digits are invalid under the shared policy
+    # (overlong or zero) is uncertain, not unnumbered: preserve it.
+    if len(_PR_TEXT_RE.findall(item)) != len(numbers):
+        return False
     if numbers:
         return expected is not None and all(number == expected for number in numbers)
     if expected is not None:

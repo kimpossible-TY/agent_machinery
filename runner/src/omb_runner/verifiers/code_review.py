@@ -52,6 +52,11 @@ def _pkg():
     return sys.modules[__package__]
 
 
+def _as_dict(value) -> dict:
+    """Copy *value* when it is a dict; a non-dict checkpoint field is absent."""
+    return dict(value) if isinstance(value, dict) else {}
+
+
 def _format_inline_finder_output(
     label: str,
     payload: dict,
@@ -107,7 +112,7 @@ def _record_incomplete_deep_review(
         if item not in unverified_items:
             unverified_items.append(item)
     if merge:
-        changed_paths = (ctx.get("verification_plan") or {}).get("changed_paths")
+        changed_paths = _as_dict(ctx.get("verification_plan")).get("changed_paths")
         defect_findings, defect_unverified = collect_merge_finder_defects(
             finders_done,
             expected_sha=expected_sha,
@@ -131,7 +136,7 @@ def _record_incomplete_deep_review(
         report_path,
         f"{header}\n\n## Findings\n{findings_md}\n\n## Unverified Items\n{unverified_md}\n",
     )
-    results = dict(ctx.get("verification_results") or {})
+    results = _as_dict(ctx.get("verification_results"))
     entry = {
         "role": role,
         "verdict": "unverified",
@@ -271,9 +276,9 @@ def _run_code_review_deep(
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
 
-    substeps = dict(ctx.get("verifier_substeps") or {})
-    sub = dict(substeps.get(role) or {"finders": {}})
-    finders_done = dict(sub.get("finders") or {})
+    substeps = _as_dict(ctx.get("verifier_substeps"))
+    sub = _as_dict(substeps.get(role)) or {"finders": {}}
+    finders_done = _as_dict(sub.get("finders"))
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -616,7 +621,7 @@ def _run_code_review_deep(
             f"verdict=pass\n\n"
             f"## Findings\n- (none)\n",
         )
-        results = dict(ctx.get("verification_results") or {})
+        results = _as_dict(ctx.get("verification_results"))
         results[role] = sanitize_utf8_value({
             "role": role,
             "verdict": "pass",
@@ -724,7 +729,7 @@ def _run_code_review_deep(
         )
         return attempt_records, "done", None
 
-    results = dict(ctx.get("verification_results") or {})
+    results = _as_dict(ctx.get("verification_results"))
 
     synth_out = dict(sanitize_utf8_value(res.structured_output))
     synth_out.pop("incomplete_reason", None)
