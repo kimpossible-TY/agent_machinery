@@ -1,6 +1,6 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import fcntl
 import hashlib
@@ -3403,7 +3403,28 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with capacity.admit(config, run_id), _acquire_run_slot_lock(config):
+    with capacity.admit(config, run_id) as slot, (
+        nullcontext() if slot.expired else _acquire_run_slot_lock(config)
+    ):
+        if slot.expired:
+            current = store.load_run(conn, run_id)
+            if current["state"] in store.TERMINAL_OR_PAUSED or current["owner_pid"]:
+                return build_summary(conn, run_id)
+            ctx = dict(current["context"])
+            now = int(now_fn())
+            state = current["state"]
+            candidate = (ctx.get("merge_candidate") or {}).get("candidate_sha")
+            resumable = state in ("INIT", "EXECUTING", "VERIFYING")
+            if candidate and not _check_merge_checkout(current["repo_root"], candidate):
+                resumable = False
+            if resumable:
+                ctx["paused_from_state"] = state
+            store.commit_step(conn, run_id, context=ctx,
+                              next_state="PAUSED_QUOTA" if resumable else "BLOCKED",
+                              reason="vm_capacity_timeout", pause_reason="vm_capacity_timeout",
+                              resume_after=now + 60 if resumable else None,
+                              current_sha=candidate or current["current_sha"], now=now)
+            return build_summary(conn, run_id)
         store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
@@ -3428,6 +3449,11 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
+        if run["pause_reason"] == "vm_capacity_timeout" and ctx.get("paused_from_state") == "INIT":
+            ctx["paused_from_state"] = None
+            store.commit_step(conn, run_id, next_state="INIT", reason="vm_capacity_retry",
+                              context=ctx, pause_reason=None, resume_after=None, now=now)
+            return drive(conn, config, run_id, now_fn=now_fn)
         task = ctx["task_snapshot"]
         ctx["blocked_quota_groups"] = list(task.get("blocked_quota_groups", []))
         ctx["quota_resets"] = []

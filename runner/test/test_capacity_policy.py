@@ -131,3 +131,81 @@ with capacity.admit(RunnerConfig(), "child", "worker", "g"):
             with capacity.transaction(db):
                 capacity.select_ticket(db, RunnerConfig(), 20000, 1, False)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+
+
+class CapacityRecovery(IsolatedRunnerTestCase):
+    def test_environment_isolated_and_restored(self):
+        from runner_test_case import _isolated_host_tuning
+        with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+            with _isolated_host_tuning():
+                self.assertNotIn("OMB_VM_CAPACITY", os.environ)
+            self.assertEqual(os.environ["OMB_VM_CAPACITY"], "1")
+
+    def test_admission_timeout_is_structured_and_persistent(self):
+        from omb_runner import store, state_machine
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, OMB_VM_CAPACITY="1"), \
+                patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(capacity, "owner", return_value="boot"), \
+                patch.object(capacity, "available_mb", return_value=1):
+            config = RunnerConfig(state_dir=Path(home))
+            req = SimpleNamespace(run_id="r", result_kind="verifier", quota_group="g")
+            with patch.object(capacity.time, "monotonic", side_effect=[0, 1801]):
+                result = cli_runner.run_cli(req, config)
+            self.assertEqual(result.status, "transient_error")
+            self.assertEqual(result.error_detail, "vm_capacity_timeout")
+            with closing(store.connect(Path(home) / "run.db")) as conn:
+                store.create_run(conn, run_id="r", plan_id="p", task_id="t", repo_root=home,
+                                 base_sha="a"*40, context={"task_snapshot": {}})
+                with patch.object(capacity.time, "monotonic", side_effect=[0, 1801]), \
+                        patch.object(state_machine, "_acquire_run_slot_lock") as lock:
+                    paused = state_machine.drive(conn, config, "r", now_fn=lambda: 100)
+                lock.assert_not_called()
+                self.assertEqual(paused["state"], "PAUSED_QUOTA")
+                self.assertEqual(paused["resume_after"], 160)
+                with patch.object(state_machine, "drive") as drive:
+                    state_machine.resume_run(conn, config, "r", now_fn=lambda: 159)
+                    drive.assert_not_called()
+                    state_machine.resume_run(conn, config, "r", now_fn=lambda: 160)
+                    drive.assert_called_once()
+                self.assertEqual(store.load_run(conn, "r")["state"], "INIT")
+
+    def test_surviving_process_group_retains_reservation(self):
+        from contextlib import closing
+        import subprocess
+        import sys
+        if not Path("/proc/self/stat").exists():
+            self.skipTest("requires Linux procfs")
+        # An isolated supervisor disappears without executing its finally.
+        script = """
+from omb_runner import capacity
+from omb_runner.config import RunnerConfig
+import os, subprocess, sys
+capacity.available_mb = lambda: 20000
+with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
+    child = subprocess.Popen(slot.command([sys.executable, '-c',
+        "import time;print('ready',flush=True);time.sleep(20)"]),
+        start_new_session=True, stdout=subprocess.PIPE)
+    assert child.stdout.readline().strip() == b'ready'
+    print(child.pid,flush=True)
+    os._exit(0)
+"""
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ, HOME=home, OMB_VM_CAPACITY="1", PYTHONPATH=str(Path(capacity.__file__).parents[1])
+        ):
+            pid = int(subprocess.check_output([sys.executable, "-B", "-c", script], timeout=15))
+            with closing(capacity.connect(Path(home) / ".local/state/omb-capacity")) as db:
+                try:
+                    with capacity.transaction(db):
+                        capacity.select_ticket(db, RunnerConfig(), 20000, 1, False)
+                    self.assertEqual(db.execute("SELECT count(*) FROM tickets WHERE active=1").fetchone()[0], 1)
+                finally:
+                    os.killpg(pid, 9)
+                for _ in range(100):
+                    with capacity.transaction(db):
+                        capacity.select_ticket(db, RunnerConfig(), 20000, 2, False)
+                    if not db.execute("SELECT count(*) FROM tickets").fetchone()[0]:
+                        break
+                    capacity.time.sleep(0.02)
+                self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM cli_groups").fetchone()[0], 0)
