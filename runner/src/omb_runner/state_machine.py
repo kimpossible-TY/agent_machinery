@@ -23,6 +23,12 @@ from .cli_runner import run_cli
 from .config import RunnerConfig
 from . import integrations
 from .preflight import review_evidence_lines
+from .review_scope import (
+    BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
+    MALFORMED_ACCEPTANCE_PREFIX,
+    checkpoint_acceptance_errors,
+)
 from .prompts import (
     FIX_RETRY_GUIDANCE,
     _build_verifier_prompt,
@@ -704,14 +710,14 @@ def start_review_run(
         else f"Headless branch-wide code verification for {effective_base_ref}..{head_sha[:8]} ({len(branch_changed)} changed file(s): {changed_summary})"
     )
     synthetic_task = {
-        "task_id": "BRANCH-REVIEW",
+        "task_id": BRANCH_REVIEW_TASK_ID,
         "title": "Branch-wide verification",
         "goal": review_goal,
         "depends_on": [],
         "acceptance": [
             f"Audit the full branch diff ({effective_base_ref}..{head_sha[:8]}, {len(branch_changed)} changed file(s): {changed_summary}) and confirm zero BLOCKER or SHOULD_FIX findings.",
             "Headless CLI-only code review and automated test verification (no GUI or browser interaction required).",
-            "All configured verifiers and repository invariants pass cleanly.",
+            BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
         ],
         "verification": list(test_commands or []),
         "write_paths": [],
@@ -2141,7 +2147,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     run_id = run["run_id"]
     number = store.next_attempt_number(conn, run_id, "verify:preflight")
     policy = ctx.get("verification_policy")
-    commands = list(ctx["task_snapshot"].get("verification", []))
+    _task_snapshot = ctx.get("task_snapshot")
+    _task_snapshot = _task_snapshot if isinstance(_task_snapshot, dict) else {}
+    _verification = _task_snapshot.get("verification", [])
+    commands = list(_verification) if isinstance(_verification, list) else []
     try:
         profile = repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
     except (ValueError, OSError) as exc:
@@ -2219,7 +2228,10 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
         commands = list(dict.fromkeys([*commands, *plan["test_commands"]]))
     invariant_paths = paths
     if invariant_paths is not None:
-        invariant_paths = list(set(invariant_paths) | set(ctx["task_snapshot"].get("write_paths", [])))
+        _write_paths = _task_snapshot.get("write_paths", [])
+        invariant_paths = list(
+            set(invariant_paths) | (set(_write_paths) if isinstance(_write_paths, list) else set())
+        )
         if base_sha != run["base_sha"]:
             slice_paths = (
                 _policy_paths(run["repo_root"], run["base_sha"], merge["candidate_sha"], merge=True)
@@ -2839,7 +2851,33 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
-    task = ctx["task_snapshot"]
+    task = ctx.get("task_snapshot")
+    if not isinstance(task, dict):
+        # A malformed checkpoint (missing/None/non-dict task_snapshot) that
+        # reached gating -- e.g. after a deep review recorded an incomplete
+        # result and verifying completed -- must terminate BLOCKED here
+        # instead of crashing on task[...] dereferences.
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []),
+            reason="malformed_task_snapshot",
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
+            context=ctx, now=now,
+        )
+    if ctx.get("merge_candidate"):
+        _acceptance_errors = checkpoint_acceptance_errors(ctx)
+        if _acceptance_errors:
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []),
+                reason=MALFORMED_ACCEPTANCE_PREFIX,
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason=MALFORMED_ACCEPTANCE_PREFIX,
+                context=ctx, now=now,
+            )
+    _write_paths = task.get("write_paths")
+    _write_paths = _write_paths if isinstance(_write_paths, list) else []
     rdir = _run_dir(config, run_id)
     attempt = store.next_attempt_number(conn, run_id, "gate")
 
@@ -2907,10 +2945,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not review_only:
             for entry in status_changes:
                 p = entry.get("path")
-                if p and not _path_in_allowed_writes(p, task["write_paths"]):
+                if p and not _path_in_allowed_writes(p, _write_paths):
                     unexpected.append(p)
                 orig = entry.get("original_path")
-                if orig and not _path_in_allowed_writes(orig, task["write_paths"]):
+                if orig and not _path_in_allowed_writes(orig, _write_paths):
                     unexpected.append(orig)
         gate_checks["repo_status"] = {"head": cur_sha, "dirty": res_st.get("dirty"), "unexpected_paths": unexpected}
         if unexpected:
@@ -2963,8 +3001,8 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     elif require_clean_commit and ("repo_status" in gate_checks) and not dirty and cur_sha != run["base_sha"]:
         verify_rev = cur_sha
 
-    if verify_rev and task["write_paths"]:
-        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, task["write_paths"])
+    if verify_rev and _write_paths:
+        rc_vf, vf_out, err_vf = integrations.verify_files(config, run["repo_root"], verify_rev, _write_paths)
         gate_checks["verify_files"] = vf_out or {"error": err_vf[:300]}
         if rc_vf != 0:
             failures.append({"gate": "verify_files", "reason": "committed_bytes_mismatch_or_untracked", "revision": verify_rev})
@@ -2990,7 +3028,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
         verify_results, command_failures = _run_plan_commands(
-            config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
+            config, run, ctx, task.get("verification", []) if isinstance(task.get("verification", []), list) else [], f"gate-attempt-{attempt}-verify",
         )
         failures.extend(command_failures)
     gate_checks["verification"] = verify_results
@@ -3428,14 +3466,29 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
-        task = ctx["task_snapshot"]
-        ctx["blocked_quota_groups"] = list(task.get("blocked_quota_groups", []))
+        task = ctx.get("task_snapshot")
+        if not isinstance(task, dict):
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []),
+                reason="malformed_task_snapshot",
+            )
+            store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
+                context=ctx, now=now,
+            )
+            return build_summary(conn, run_id)
+        _quota_groups = task.get("blocked_quota_groups", [])
+        ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
         ctx["quota_resets"] = []
         ctx["active_candidate_idx"] = 0
         target_state = ctx.get("paused_from_state") or "EXECUTING"
         ctx["paused_from_state"] = None
 
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        keys = store.build_resource_keys(
+            run["repo_root"],
+            task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
+            task.get("resources") if isinstance(task.get("resources"), list) else [],
+        )
         ok, conflicts = store.acquire_leases(
             conn,
             run_id=run_id,
@@ -3522,8 +3575,22 @@ def approve_run(
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
     else:
-        task = ctx["task_snapshot"]
-        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        task = ctx.get("task_snapshot")
+        if not isinstance(task, dict):
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []),
+                reason="malformed_task_snapshot",
+            )
+            store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
+                context=ctx, now=now,
+            )
+            return build_summary(conn, run_id)
+        keys = store.build_resource_keys(
+            run["repo_root"],
+            task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
+            task.get("resources") if isinstance(task.get("resources"), list) else [],
+        )
         target_step = "VERIFYING" if pending == "VERIFYING" else "EXECUTING"
         ok, conflicts = store.acquire_leases(
             conn,

@@ -578,7 +578,8 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
     def test_truncated_merge_handles_null_results(self):
         candidate = self.commit("src/changed.py", "value = 1")
         ctx = {"merge_candidate": {"base_sha": self.base_sha, "candidate_sha": candidate},
-               "task_snapshot": {"write_paths": []}, "verification_results": None,
+               "task_snapshot": {"write_paths": [], "goal": "review", "acceptance": ["check the diff"]},
+               "verification_results": None,
                "verification_plan": {"changed_paths": ["src/changed.py"]}}
         run = {"repo_root": str(self.repo), "run_id": "test", "task_id": "review",
                "current_sha": candidate, "base_sha": self.base_sha, "context": ctx}
@@ -586,7 +587,9 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         with patch.object(verifiers, "MAX_FULL_DIFF_BYTES", 10):
             verifiers._run_code_review_deep(None, config, run, ctx, {"role": "code-reviewer"},
                                             pick_candidate_fn=None, next_attempt_fn=None, now_fn=None)
-        self.assertEqual(ctx["verification_results"]["code-reviewer"]["verdict"], "unverified")
+        entry = ctx["verification_results"]["code-reviewer"]
+        self.assertEqual(entry["verdict"], "unverified")
+        self.assertEqual(entry.get("incomplete_reason"), "merge_review_full_diff_truncated")
 
     def test_merge_diff_handles_type_change_and_rename(self):
         (self.repo / "link").symlink_to("original")

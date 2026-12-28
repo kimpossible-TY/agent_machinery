@@ -37,14 +37,21 @@ VERIFIER_SCOPE_ACCEPTANCE = (
 MALFORMED_ACCEPTANCE_PREFIX = "malformed_merge_checkpoint_acceptance"
 
 
+def _prefixed_error(error):
+    text = str(error)
+    if text == MALFORMED_ACCEPTANCE_PREFIX or text.startswith(
+        f"{MALFORMED_ACCEPTANCE_PREFIX}:"
+    ):
+        return text
+    return f"{MALFORMED_ACCEPTANCE_PREFIX}:{text}"
+
+
 class MalformedCheckpointError(ValueError):
     """Structured rejection for a stored merge checkpoint with bad acceptance."""
 
     def __init__(self, errors):
-        self.errors = list(errors)
-        super().__init__(
-            f"{MALFORMED_ACCEPTANCE_PREFIX}: {', '.join(self.errors)}"
-        )
+        self.errors = [_prefixed_error(error) for error in errors]
+        super().__init__(", ".join(self.errors))
 
 
 # ---------------------------------------------------------------------------
@@ -60,12 +67,10 @@ def acceptance_errors(task_snapshot) -> list[str]:
     empty lists, and non-string/blank items are all malformed.
     """
     if not isinstance(task_snapshot, dict):
-        return ["task_snapshot_not_object"]
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:task_snapshot_not_object"]
     if "acceptance" not in task_snapshot:
         return [f"{MALFORMED_ACCEPTANCE_PREFIX}:missing"]
     value = task_snapshot["acceptance"]
-    if isinstance(value, str):
-        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list"]
     if not isinstance(value, list):
         return [f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list"]
     if not value:
@@ -81,21 +86,16 @@ def acceptance_errors(task_snapshot) -> list[str]:
 def checkpoint_acceptance_errors(ctx) -> list[str]:
     """Validate the acceptance stored in a (merge) run context checkpoint."""
     if not isinstance(ctx, dict):
-        return ["task_snapshot_not_object"]
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:task_snapshot_not_object"]
     return acceptance_errors(ctx.get("task_snapshot"))
-
-
-# Backwards-compatible / descriptive aliases for the validation entry point.
-validate_checkpoint_acceptance = checkpoint_acceptance_errors
-malformed_checkpoint_errors = checkpoint_acceptance_errors
 
 
 # ---------------------------------------------------------------------------
 # Current-PR identification from structured fields only
 # ---------------------------------------------------------------------------
 
-_PR_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*(\d+)(?!\d)", re.I)
-_PR_ID_RE = re.compile(r"(?:^|[-_])pr-(\d+)(?:$|[-_])", re.I)
+_PR_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*([0-9]+)(?![0-9])", re.I)
+_PR_ID_RE = re.compile(r"(?:^|[-_])pr-([0-9]+)(?=$|[-_])", re.I)
 
 
 def _normalize_pr_number(value):
@@ -103,17 +103,23 @@ def _normalize_pr_number(value):
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
-        return number if number > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text and all("0" <= char <= "9" for char in text):
+            number = int(text)
+            return number if number > 0 else None
     return None
 
 
 def _pr_from_structured_id(value):
     if not isinstance(value, str):
         return None
-    match = _PR_ID_RE.search(value)
-    return int(match.group(1)) if match else None
+    found = set()
+    for match in _PR_ID_RE.finditer(value):
+        number = _normalize_pr_number(match.group(1))
+        if number is not None:
+            found.add(number)
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def current_pr_number(ctx):
@@ -181,54 +187,113 @@ _EN_STEP = (
     r"|final\s+gate\s+(?:verdict|decision))"
 )
 _EN_PR = r"(?:PR|pull request)(?:\s*#?\s*\d+)?"
+_EN_SELF_SCOPE_SUFFIX = r"(?:\s+in\s+(?:this|the\s+current)\s+(?:run|review))?"
 _EN_EXPLICIT_CLAUSE_RE = re.compile(
     rf"(?:{_EN_STEP})\s+"
     r"(?:(?:is|was|are|were|has|have)\s+not\s+(?:yet\s+)?(?:been\s+)?"
     r"(?:published|posted|completed|verified|confirmed)(?:\s+yet)?"
-    r"|(?:is|was|are|were)\s+(?:still\s+)?(?:pending|incomplete|unverified|missing))$",
+    r"|(?:is|was|are|were)\s+(?:still\s+)?(?:pending|incomplete|unverified|missing))"
+    rf"{_EN_SELF_SCOPE_SUFFIX}$",
     re.I,
 )
 _EN_PR_MERGE_CLAUSE_RE = re.compile(
     rf"(?:{_EN_PR})(?:'s|\s+merge)?\s+"
     r"(?:(?:is|was|are|were|has|have)\s+not\s+(?:yet\s+)?(?:been\s+)?merged(?:\s+yet)?"
     r"|(?:is|was)\s+unmerged"
-    r"|merge\s+(?:is|was)\s+not\s+(?:yet\s+)?(?:been\s+)?(?:verified|completed)(?:\s+yet)?)$",
+    rf"|merge\s+(?:is|was|has|have)\s+not\s+(?:yet\s+)?(?:been\s+)?(?:verified|completed)(?:\s+yet)?)"
+    rf"{_EN_SELF_SCOPE_SUFFIX}$",
+    re.I,
+)
+_EN_EXPLICIT_AFFIRMATIVE_RE = re.compile(
+    rf"(?:{_EN_STEP})\s+"
+    r"(?:(?:is|was|are|were|has|have)\s+(?:been\s+)?"
+    r"(?:published|posted|completed|verified|confirmed))"
+    rf"{_EN_SELF_SCOPE_SUFFIX}$",
+    re.I,
+)
+_EN_PR_MERGED_AFFIRMATIVE_RE = re.compile(
+    rf"(?:{_EN_PR})(?:'s|\s+merge)?\s+"
+    r"(?:(?:is|was|are|were|has|have)\s+(?:been\s+)?merged)"
+    rf"{_EN_SELF_SCOPE_SUFFIX}$",
     re.I,
 )
 _EN_VERIFY_PREFIX_RE = re.compile(
-    r"^(?:(?:could not|unable to|failed to)\s+(?:verify|confirm)"
-    r"|(?:confirm|verify|check|ensure|validate|report))"
+    r"^(?:confirm|verify|check|ensure|validate|report)"
+    r"\s+(?:whether\s+|that\s+)?",
+    re.I,
+)
+_EN_NEG_VERIFY_PREFIX_RE = re.compile(
+    r"^(?:could not|unable to|failed to)\s+(?:verify|confirm)"
     r"\s+(?:whether\s+|that\s+)?",
     re.I,
 )
 _EN_JOIN_RE = re.compile(r"\s*;\s*|\s*,\s+and\s+|\s+and\s+", re.I)
 
-_KO_STEP = (
-    r"(?:omb-runner/merge\s*상태(?:\s*게시)?"
-    r"|상태\s*게시|상태"
-    r"|PR(?:\s*#\d+)?\s*병합|PR(?:\s*#\d+)?"
-    r"|병합"
+# Korean subjects are paired explicitly with predicates.  A bare ``PR`` may
+# be a downstream outcome only with a merge predicate, a bare ``상태`` only
+# with a publication predicate, and bare ``병합`` never stands alone: merge
+# subjects must be qualified as ``PR ... 병합``.  Qualified subjects
+# (``PR 병합``, ``상태 게시``, ``omb-runner/merge 상태``, final-gate verdict)
+# may pair with the generic completion/confirmation predicates.
+_KO_QUALIFIED = (
+    r"(?:PR(?:\s*#\d+)?\s*병합"
+    r"|omb-runner/merge\s*상태(?:\s*게시)?"
+    r"|상태\s*게시"
     r"|최종\s*게이트\s*판정)"
 )
-_KO_SUBJECTS = rf"{_KO_STEP}(?:\s*(?:와|과|및|,)\s*{_KO_STEP})*"
+_KO_QUALIFIED_SUBJECTS = rf"{_KO_QUALIFIED}(?:\s*(?:와|과|및|,)\s*{_KO_QUALIFIED})*"
+_KO_BARE_PR = r"PR(?:\s*#\d+)?(?!\s*병합)"
 _KO_RUN_PREFIX = r"(?:(?:이번|현재|해당)\s*(?:실행|검수)(?:에서|의|에서(?:는)?)?\s*)?"
 _KO_PRED = (
     r"(?:(?:완료|게시|병합|확인|검증)?(?:이|가)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
     r"|미완료|미확인|미검증)"
 )
-# Object shared by Korean statements and instructions:
-# [run prefix] subjects [(완료) 여부] [particle]
-_KO_OBJECT = (
-    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_SUBJECTS}"
+_KO_CONFIRM_FAIL = (
+    r"(?:확인하지\s*(?:못합니다|못했습니다|못함)"
+    r"|확인할\s*수\s*(?:없습니다|없었습니다|없음))"
+)
+_KO_CONFIRM = r"확인(?:해\s*주세요|하라|하세요|할\s*것)?"
+# [run prefix] qualified subjects [(완료) 여부] [particle]
+_KO_QUALIFIED_OBJECT = (
+    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_QUALIFIED_SUBJECTS}"
     r"(?:\s*(?:완료\s*)?여부)?(?:를|을|이|가|은|는)?\s*"
 )
-_KO_CLAUSE_RE = re.compile(
-    rf"{_KO_OBJECT}(?:{_KO_PRED}"
-    r"|확인하지\s*(?:못합니다|못했습니다|못함)"
-    r"|확인할\s*수\s*(?:없습니다|없었습니다|없음))$"
+_KO_CLAUSE_RE = re.compile(rf"{_KO_QUALIFIED_OBJECT}(?:{_KO_PRED}|{_KO_CONFIRM_FAIL})$")
+_KO_INSTRUCTION_RE = re.compile(rf"{_KO_QUALIFIED_OBJECT}(?:{_KO_CONFIRM})$")
+# Bare PR + merge predicate: e.g. ``PR #38이 병합되지 않았습니다``,
+# ``PR #38 병합 완료 여부를 확인하지 못합니다`` (parsed as bare PR followed by
+# the merge predicate), ``PR #38이 병합되었는지 확인하세요``.
+_KO_BARE_PR_OBJECT = (
+    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_BARE_PR}(?:를|을|이|가|은|는)?\s*"
 )
-_KO_INSTRUCTION_RE = re.compile(
-    rf"{_KO_OBJECT}(?:확인(?:해\s*주세요|하라|하세요|할\s*것)?)$"
+_KO_MERGE_FAIL = (
+    r"(?:병합(?:이|가)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
+    r"|병합\s*미완료|미병합"
+    rf"|(?:병합(?:\s*완료)?\s*여부(?:를|을)?\s*(?:{_KO_CONFIRM_FAIL})"
+    r"|병합(?:이|가)?\s*(?:완료)?되었는지(?:를|을)?\s*"
+    rf"(?:{_KO_CONFIRM_FAIL})))"
+)
+_KO_BARE_PR_CLAUSE_RE = re.compile(rf"{_KO_BARE_PR_OBJECT}(?:{_KO_MERGE_FAIL})$")
+_KO_BARE_PR_INSTRUCTION_RE = re.compile(
+    rf"{_KO_BARE_PR_OBJECT}"
+    rf"(?:병합(?:\s*완료)?\s*여부(?:를|을)?\s*{_KO_CONFIRM}"
+    rf"|병합(?:이|가)?\s*(?:완료)?되었는지(?:를|을)?\s*{_KO_CONFIRM})$"
+)
+# Bare 상태 + publication predicate: e.g. ``상태가 게시되지 않았습니다``,
+# ``상태 게시 완료 여부를 확인하라`` is qualified, but ``상태가 게시 완료
+# 여부를 확인하라`` pairs the bare subject with 게시 here.
+_KO_BARE_STATUS_OBJECT = rf"^(?:아직\s+)?{_KO_RUN_PREFIX}상태(?:를|을|이|가|은|는)?\s*"
+_KO_BARE_STATUS_CLAUSE_RE = re.compile(
+    rf"{_KO_BARE_STATUS_OBJECT}"
+    r"(?:게시(?:가|이)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
+    r"|게시\s*미완료|미게시"
+    rf"|게시(?:\s*완료)?\s*여부(?:를|을)?\s*{_KO_CONFIRM_FAIL}"
+    rf"|게시(?:이|가)?\s*(?:완료)?되었는지(?:를|을)?\s*{_KO_CONFIRM_FAIL})$"
+)
+_KO_BARE_STATUS_INSTRUCTION_RE = re.compile(
+    rf"{_KO_BARE_STATUS_OBJECT}"
+    rf"(?:게시(?:\s*완료)?\s*여부(?:를|을)?\s*{_KO_CONFIRM}"
+    rf"|게시(?:이|가)?\s*(?:완료)?되었는지(?:를|을)?\s*{_KO_CONFIRM})$"
 )
 
 
@@ -240,6 +305,17 @@ def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
     def _clause_ok(part: str) -> bool:
         if _EN_EXPLICIT_CLAUSE_RE.match(part) or _EN_PR_MERGE_CLAUSE_RE.match(part):
             return True
+        # Negated verification ("could not verify whether ... was merged")
+        # is a pure outcome statement even outside instruction contexts.
+        neg_verify = _EN_NEG_VERIFY_PREFIX_RE.match(part)
+        if neg_verify:
+            rest = part[neg_verify.end():].strip()
+            return bool(
+                _EN_EXPLICIT_CLAUSE_RE.match(rest)
+                or _EN_PR_MERGE_CLAUSE_RE.match(rest)
+                or _EN_EXPLICIT_AFFIRMATIVE_RE.match(rest)
+                or _EN_PR_MERGED_AFFIRMATIVE_RE.match(rest)
+            )
         if instruction:
             verify = _EN_VERIFY_PREFIX_RE.match(part)
             if verify:
@@ -247,6 +323,8 @@ def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
                 return bool(
                     _EN_EXPLICIT_CLAUSE_RE.match(rest)
                     or _EN_PR_MERGE_CLAUSE_RE.match(rest)
+                    or _EN_EXPLICIT_AFFIRMATIVE_RE.match(rest)
+                    or _EN_PR_MERGED_AFFIRMATIVE_RE.match(rest)
                 )
         return False
 
@@ -254,9 +332,15 @@ def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
 
 
 def _is_ko_pure_outcome(text: str, *, instruction: bool) -> bool:
-    if _KO_CLAUSE_RE.match(text):
+    if _KO_CLAUSE_RE.match(text) or _KO_BARE_PR_CLAUSE_RE.match(text) or _KO_BARE_STATUS_CLAUSE_RE.match(text):
         return True
-    return bool(instruction and _KO_INSTRUCTION_RE.match(text))
+    if not instruction:
+        return False
+    return bool(
+        _KO_INSTRUCTION_RE.match(text)
+        or _KO_BARE_PR_INSTRUCTION_RE.match(text)
+        or _KO_BARE_STATUS_INSTRUCTION_RE.match(text)
+    )
 
 
 def is_pure_downstream_outcome(text, *, instruction: bool = False) -> bool:
@@ -315,17 +399,13 @@ def _is_scoped(ctx) -> bool:
     if not isinstance(ctx, dict) or not ctx.get("merge_candidate"):
         return False
     task = ctx.get("task_snapshot")
-    task_id = task.get("task_id") if isinstance(task, dict) else None
-    return bool(ctx.get("deliver_mode")) or task_id == BRANCH_REVIEW_TASK_ID
+    if not isinstance(task, dict):
+        return False
+    return bool(ctx.get("deliver_mode")) or task.get("task_id") == BRANCH_REVIEW_TASK_ID
 
 
 def verifier_scope_required(ctx) -> bool:
     """Whether merge task projection actually changes the prompt shown to verifiers."""
-    if not isinstance(ctx, dict) or not ctx.get("merge_candidate"):
-        return False
-    task = ctx.get("task_snapshot")
-    if not isinstance(task, dict):
-        return False
     return _is_scoped(ctx)
 
 

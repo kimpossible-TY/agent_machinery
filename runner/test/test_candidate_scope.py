@@ -8,19 +8,26 @@ and structured blocking of malformed checkpoint acceptance.
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from runner_test_case import IsolatedRunnerTestCase
+
+from omb_runner import state_machine, store
 from omb_runner.config import RunnerConfig
 from omb_runner.review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+    BRANCH_REVIEW_TASK_ID,
     VERIFIER_SCOPE_ACCEPTANCE,
     MalformedCheckpointError,
     acceptance_errors,
+    candidate_task,
     checkpoint_acceptance_errors,
     current_pr_number,
     is_pure_downstream_outcome,
     verifier_task,
 )
 from omb_runner.verifiers.code_review import _run_code_review_deep
+from omb_runner.verifiers.merge_findings import MERGE_FINDINGS_VERSION
 
 
 def branch_ctx(acceptance, goal="verify the diff", **extra):
@@ -46,7 +53,7 @@ def deliver_ctx(acceptance, goal="ship it", **extra):
     return ctx
 
 
-class AcceptanceValidationTests(unittest.TestCase):
+class AcceptanceValidationTests(IsolatedRunnerTestCase):
     def test_valid_acceptance_is_unchanged(self):
         self.assertEqual(acceptance_errors({"acceptance": ["a", "b"]}), [])
 
@@ -73,7 +80,7 @@ class AcceptanceValidationTests(unittest.TestCase):
         self.assertTrue(checkpoint_acceptance_errors(ctx))
 
 
-class CurrentPrIdentityTests(unittest.TestCase):
+class CurrentPrIdentityTests(IsolatedRunnerTestCase):
     def test_structured_sources_only(self):
         self.assertEqual(current_pr_number(deliver_ctx([])), 38)
 
@@ -86,8 +93,27 @@ class CurrentPrIdentityTests(unittest.TestCase):
         ambiguous["task_snapshot"]["task_id"] = "pr-99-work"
         self.assertIsNone(current_pr_number(ambiguous))
 
+    def test_multi_pr_zero_and_unicode_ids_are_ambiguous_or_ignored(self):
+        for task_id in ("pr-38-vs-pr-99", "pr-38-pr-99"):
+            ctx = branch_ctx([])
+            ctx["task_snapshot"]["task_id"] = task_id
+            with self.subTest(task_id=task_id):
+                self.assertIsNone(current_pr_number(ctx))
+        ctx = branch_ctx([])
+        ctx["task_snapshot"]["task_id"] = "pr-0-work"
+        self.assertIsNone(current_pr_number(ctx))
+        ctx = deliver_ctx([])
+        ctx["run_id"] = "run-pr-0"
+        self.assertEqual(current_pr_number(ctx), 38)
+        ctx = deliver_ctx([])
+        ctx["deliver_pr"] = "²"
+        self.assertEqual(current_pr_number(ctx), 38)
+        ctx = branch_ctx([])
+        ctx["deliver_pr"] = "²"
+        self.assertIsNone(current_pr_number(ctx))
 
-class ProjectionTests(unittest.TestCase):
+
+class ProjectionTests(IsolatedRunnerTestCase):
     def test_current_pr_downstream_removed_other_pr_preserved(self):
         ctx = deliver_ctx([
             "All --stage merge tests and verifiers pass for PR #38 against main",
@@ -118,6 +144,7 @@ class ProjectionTests(unittest.TestCase):
         # Numbered predecessor requirement survives; the runner-synthetic
         # aggregate is separated and the verification obligation remains.
         self.assertIn("PR #99 has not been merged yet", projected["acceptance"])
+        self.assertIn("PR 병합이 완료되지 않았습니다", projected["acceptance"])
         self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, projected["acceptance"])
         self.assertIn("check the diff", projected["acceptance"])
         self.assertIn(VERIFIER_SCOPE_ACCEPTANCE, projected["acceptance"])
@@ -213,9 +240,94 @@ class ProjectionTests(unittest.TestCase):
                 self.assertFalse(is_pure_downstream_outcome(text, instruction=True))
                 projected = verifier_task(deliver_ctx([text, "check the diff"]))
                 self.assertIn(text, projected["acceptance"])
+    def test_ko_genuine_verification_obligations_preserved(self):
+        # Bare PR/상태/병합 without their paired merge/publication predicate
+        # are real verification obligations, not downstream outcomes.
+        instructions = [
+            "PR #38을 확인하라", "PR을 확인하라", "PR #38 확인",
+            "PR #38 완료 여부를 확인하라", "상태를 확인하라", "병합을 확인하라",
+        ]
+        for text in instructions:
+            with self.subTest(text=text, case="instruction_preserved"):
+                self.assertFalse(is_pure_downstream_outcome(text, instruction=True))
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+        failures = [
+            "PR #38이 검증되지 않았습니다", "PR #38을 확인하지 못했습니다",
+            "PR #38 미검증", "상태가 확인되지 않았습니다",
+        ]
+        for text in failures:
+            with self.subTest(text=text, case="failure_preserved"):
+                self.assertFalse(is_pure_downstream_outcome(text))
+                self.assertFalse(is_pure_downstream_outcome(text, instruction=True))
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+        for text in ("이번 검수에서 PR을 확인하지 못했습니다", "이번 검수에서 PR 미검증"):
+            with self.subTest(text=text, case="self_scoped_failure_preserved"):
+                self.assertFalse(is_pure_downstream_outcome(text))
+                projected = verifier_task(branch_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+        # Paired forms remain pure: bare PR + merge predicate, bare 상태 +
+        # publication predicate.
+        for text in ("PR #38이 병합되지 않았습니다", "상태가 게시되지 않았습니다"):
+            with self.subTest(text=text, case="paired_pure"):
+                self.assertTrue(is_pure_downstream_outcome(text))
+
+    def test_en_self_scoped_affirmative_and_has_forms(self):
+        for text in (
+            "PR has not been merged in this run",
+            "merge status was not published in the current review",
+            "PR #38 merge has not been verified",
+            "PR #38 merge has not been completed",
+        ):
+            with self.subTest(text=text, case="pure_statement"):
+                self.assertTrue(is_pure_downstream_outcome(text))
+        # Self-scoped unnumbered English outcomes separate when PR unknown.
+        projected = verifier_task(branch_ctx(
+            ["PR has not been merged in this run", "check the diff"]))
+        self.assertEqual(projected["acceptance"], ["check the diff", VERIFIER_SCOPE_ACCEPTANCE])
+        for text in (
+            "Verify that PR #38 has been merged",
+            "Confirm whether merge status was published",
+            "Ensure omb-runner/merge status is posted",
+        ):
+            with self.subTest(text=text, case="pure_instruction"):
+                self.assertTrue(is_pure_downstream_outcome(text, instruction=True))
+                self.assertFalse(is_pure_downstream_outcome(text))
+        self.assertTrue(is_pure_downstream_outcome(
+            "Could not verify whether PR #38 was merged"))
+
+    def test_scope_filters_only_the_current_delivery_outcome(self):
+        # #38 obligation 58, reproduced within this PR's reachable scope.
+        for text, downstream in (
+            ("Verify omb-runner/merge status payload serialization.", False),
+            ("Confirm that PR #38 has been merged.", True),
+            ("Confirm that PR #39 has been merged.", False),
+            ("Confirm that PR #38 was merged and verify payload serialization.", False),
+            ("Confirm that PR #38 was verified.", False),
+            ("이번 실행에서 PR #38 병합 완료 여부를 확인하지 못합니다.", True),
+            ("이번 실행에서 PR #38이 병합되었는지 확인하세요.", True),
+        ):
+            with self.subTest(text=text):
+                ctx = deliver_ctx([text], goal=text)
+                scoped = verifier_task(ctx)
+                self.assertEqual(scoped["goal"] == text, not downstream)
+                self.assertEqual(text in scoped["acceptance"], not downstream)
+
+    def test_branch_review_literals_have_single_owner(self):
+        # #38 obligation 61: one definition shared by state_machine.
+        self.assertIs(state_machine.BRANCH_REVIEW_TASK_ID, BRANCH_REVIEW_TASK_ID)
+        self.assertIs(
+            state_machine.BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+            BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
+        )
+        ctx = branch_ctx([BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the diff"])
+        scoped = verifier_task(ctx)
+        self.assertNotIn(BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, scoped["acceptance"])
+        self.assertIn("check the diff", scoped["acceptance"])
 
 
-class MalformedCheckpointIntegrationTests(unittest.TestCase):
+class MalformedCheckpointIntegrationTests(IsolatedRunnerTestCase):
     def _run_deep(self, ctx):
         with tempfile.TemporaryDirectory() as tmp:
             config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
@@ -276,6 +388,82 @@ class MalformedCheckpointIntegrationTests(unittest.TestCase):
                     "malformed_merge_checkpoint_acceptance" in item and expected in item
                     for item in entry["unverified_items"]
                 ), entry)
+
+    def test_malformed_early_exit_preserves_completed_finder_findings(self):
+        ctx = branch_ctx(["check the diff"])
+        ctx["task_snapshot"] = {"task_id": "BRANCH-REVIEW"}  # missing acceptance
+        ctx["verifier_substeps"] = {
+            "code-reviewer": {"finders": {
+                "finder1": {
+                    "verdict": "fail", "checked_sha": "c" * 40,
+                    "findings": ["BLOCKER: resumed finder defect"],
+                    "evidence": ["ev"], "unverified_items": ["resumed unverified"],
+                },
+            }},
+        }
+        records, status, entry = self._run_deep(ctx)
+        self.assertEqual((records, status), ([], "done"))
+        self.assertIn("BLOCKER: resumed finder defect", entry["findings"])
+        self.assertIn("resumed unverified", entry["unverified_items"])
+        # Non-dict substep shapes must not crash the defensive extraction.
+        for bad in (None, "nope", {"finders": "nope"}):
+            ctx2 = branch_ctx(["check the diff"])
+            ctx2["task_snapshot"] = {"task_id": "BRANCH-REVIEW"}
+            ctx2["verifier_substeps"] = {"code-reviewer": bad}
+            with self.subTest(bad=bad):
+                _records, _status, entry2 = self._run_deep(ctx2)
+                self.assertEqual(entry2["verdict"], "unverified")
+
+    def test_drive_blocks_malformed_merge_checkpoint_at_gating(self):
+        # End-to-end: VERIFYING records the malformed incomplete review,
+        # then GATING terminates BLOCKED instead of crashing on
+        # task_snapshot dereferences. No model/candidate call is reached.
+        for label, mutate in (
+            ("missing_task", lambda c: c.pop("task_snapshot")),
+            ("string_task", lambda c: c.update(task_snapshot="nope")),
+            ("missing_acceptance", lambda c: c.update(
+                task_snapshot={"task_id": "BRANCH-REVIEW", "write_paths": []})),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
+                spec = {
+                    "role": "code-reviewer", "strategy": "code-review-deep",
+                    "read_only": True, "resources": [], "profile": None, "required": True,
+                }
+                ctx0 = branch_ctx(["check the diff"])
+                ctx0["merge_candidate"] = {
+                    "base_sha": "b" * 40, "candidate_sha": "c" * 40,
+                    "merge_findings_version": MERGE_FINDINGS_VERSION,
+                }
+                ctx0["verification_specs"] = [spec]
+                ctx0["verification_roles"] = ["code-reviewer"]
+                ctx0["verification_results"] = {}
+                ctx0["verification_preflight_invalidated"] = True
+                mutate(ctx0)
+                conn = store.connect(config.db_path)
+                try:
+                    store.create_run(
+                        conn, run_id="run-malformed", plan_id="p1",
+                        task_id="BRANCH-REVIEW", repo_root=tmp,
+                        base_sha="b" * 40, authorized=True, context=ctx0, now=100,
+                    )
+                    for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                        store.commit_step(conn, "run-malformed", next_state=st,
+                                          reason="test_setup", context=ctx0, now=101)
+                    store.commit_step(
+                        conn, "run-malformed", next_state="VERIFYING",
+                        reason="test_setup", context=ctx0,
+                        current_sha="c" * 40, now=102,
+                    )
+                    with mock.patch.object(
+                        state_machine, "_pick_verifier_candidate",
+                        side_effect=AssertionError("model candidate must not run"),
+                    ):
+                        summary = state_machine.drive(
+                            conn, config, "run-malformed", now_fn=lambda: 200)
+                finally:
+                    conn.close()
+                self.assertEqual(summary["state"], "BLOCKED")
 
     def test_valid_merge_checkpoint_passes_malformed_gate(self):
         # Contrast: a well-formed merge checkpoint is not blocked as

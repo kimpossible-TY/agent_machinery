@@ -8,9 +8,8 @@ import sys
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
 from ..review_scope import (
-    MalformedCheckpointError,
-    checkpoint_acceptance_errors,
-    verifier_task,
+    MALFORMED_ACCEPTANCE_PREFIX,
+    candidate_task,
 )
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
@@ -235,21 +234,27 @@ def _run_code_review_deep(
     task = ctx.get("task_snapshot")
     malformed_errors: list[str] = []
     if ctx.get("merge_candidate"):
-        malformed_errors = checkpoint_acceptance_errors(ctx)
-        if not malformed_errors:
-            try:
-                task = verifier_task(ctx)
-            except MalformedCheckpointError as exc:
-                malformed_errors = list(exc.errors)
+        task, malformed_errors = candidate_task(ctx)
     if malformed_errors:
-        reason = "malformed_merge_checkpoint_acceptance"
-        detail = f"{reason}: {', '.join(malformed_errors)}"
+        reason = MALFORMED_ACCEPTANCE_PREFIX
+        detail = ", ".join(malformed_errors)
+        # Preserve any Finder findings already recorded on a resumed
+        # checkpoint before this structural early exit, like every other
+        # incomplete-review path below.
+        resumed_substeps = ctx.get("verifier_substeps")
+        resumed_role = (
+            resumed_substeps.get(role) if isinstance(resumed_substeps, dict) else None
+        )
+        resumed_finders = (
+            resumed_role.get("finders") if isinstance(resumed_role, dict) else None
+        )
+        finders_done = dict(resumed_finders) if isinstance(resumed_finders, dict) else {}
         _record_incomplete_deep_review(
             config,
             run,
             ctx,
             role,
-            {},
+            finders_done,
             failure_reasons=[f"BLOCKER: {detail}"],
             failed_unverified=[detail],
             status_lines=[detail, reason],
