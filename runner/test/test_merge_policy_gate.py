@@ -119,6 +119,71 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 self.git("update-index", flag.replace("--", "--no-", 1), "src/app.py")
                 self.git("checkout", "--", "src/app.py")
 
+    def test_replaced_candidate_ref_cannot_tamper_merge_checkout(self):
+        candidate = self.commit("src/app.py", "value = 1\n")
+        self.git("checkout", "-q", "-B", "tampered", self.base_sha)
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src" / "app.py").write_text("# Tampered\n", encoding="utf-8")
+        self.git("add", "src/app.py")
+        self.git("commit", "-qm", "tampered")
+        tampered = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "candidate")
+        self.git("replace", candidate, tampered)
+        self.git("read-tree", "--reset", "-u", tampered)
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), candidate))
+        code, out = self.merge_review(candidate, "--preview-policy")
+        self.assertEqual(code, 2, out)
+        self.assertFalse(self.test_marker.exists())
+
+    def test_ignored_submodule_dirty_or_wrong_commit_rejected(self):
+        sub_origin = self.state.parent / "sub-integrity-origin"
+        sub_origin.mkdir()
+        def sub_git(*args):
+            return subprocess.run(
+                ["git", *args], cwd=sub_origin, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        sub_git("init", "-q", "-b", "main")
+        sub_git("config", "user.name", "Runner Test")
+        sub_git("config", "user.email", "runner@example.test")
+        (sub_origin / "s.txt").write_text("v = 1\n", encoding="utf-8")
+        sub_git("add", "s.txt")
+        sub_git("commit", "-q", "-m", "v1")
+        v1 = sub_git("rev-parse", "HEAD")
+
+        self.git("switch", "-q", "main")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "vendor/sub")
+        self.git("config", "-f", ".gitmodules", "submodule.vendor/sub.ignore", "all")
+        self.git("add", ".gitmodules", "vendor/sub")
+        self.git("commit", "-q", "-m", "add ignored submodule")
+        self.base_sha = self.git("rev-parse", "HEAD")
+
+        self.git("switch", "-q", "-C", "candidate")
+        (sub_origin / "s.txt").write_text("v = 2\n", encoding="utf-8")
+        sub_git("add", "s.txt")
+        sub_git("commit", "-q", "-m", "v2")
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "pull", "-q", "--ff-only"],
+            cwd=self.repo / "vendor" / "sub", capture_output=True, text=True, check=True,
+        )
+        self.git("add", "-f", "vendor/sub")
+        self.git("commit", "-q", "-m", "bump submodule")
+        candidate = self.git("rev-parse", "HEAD")
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), candidate))
+
+        (self.repo / "vendor" / "sub" / "s.txt").write_text("dirty\n", encoding="utf-8")
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), candidate))
+
+        (self.repo / "vendor" / "sub" / "s.txt").write_text("v = 2\n", encoding="utf-8")
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), candidate))
+        subprocess.run(
+            ["git", "checkout", "-q", v1], cwd=self.repo / "vendor" / "sub",
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertFalse(state_machine._check_merge_checkout(str(self.repo), candidate))
+
     def test_exact_merge_evidence_is_reused_without_running_tests_again(self):
         candidate = self.commit("docs/README.md", "# Candidate")
         with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model for prose-only diff")):

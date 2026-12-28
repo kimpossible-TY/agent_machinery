@@ -511,6 +511,18 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
         (self.repo / "extra.py").write_text("value = 1\n", encoding="utf-8")
         self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
 
+    def test_merge_checkout_accepts_clean_eol_filtered_checkout(self):
+        (self.repo / ".gitattributes").write_text("*.txt text=auto eol=crlf\n", encoding="utf-8")
+        (self.repo / "note.txt").write_text("line1\nline2\n", encoding="utf-8")
+        self.git("add", ".gitattributes", "note.txt")
+        self.git("commit", "-qm", "crlf attributes")
+        head = self.git("rev-parse", "HEAD")
+        (self.repo / "note.txt").unlink()
+        self.git("checkout", "--", "note.txt")
+        self.assertEqual((self.repo / "note.txt").read_bytes(), b"line1\r\nline2\r\n")
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), "")
+        self.assertTrue(state_machine._check_merge_checkout(str(self.repo), head))
+
     def test_resuming_gating_validates_required_stage_evidence(self):
         class InterruptedBeforeGate(Exception):
             pass

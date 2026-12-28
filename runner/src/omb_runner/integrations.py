@@ -116,12 +116,13 @@ def sparse_checkout_omitted_paths(repo: str) -> list[str]:
 
 
 @contextmanager
-def review_git_env(repo):
+def review_git_env(repo, *, include_sparse_omitted: bool = False):
     """Expose assume-unchanged and skip-worktree edits to Git without changing the user index."""
     env = repo_profile.clean_git_env()
     hidden, skipped = _hidden_and_skipped_index_paths(repo, env)
-    omitted = set(_sparse_checkout_omitted(repo, env, skipped))
-    skipped = [path for path in skipped if path not in omitted]
+    if not include_sparse_omitted:
+        omitted = set(_sparse_checkout_omitted(repo, env, skipped))
+        skipped = [path for path in skipped if path not in omitted]
     if not hidden and not skipped:
         yield env
         return
@@ -139,31 +140,27 @@ def review_git_env(repo):
         yield env
 
 
-def _hash_matches_blob(digest_name: str, size: int, chunks, expected_oid: bytes) -> bool:
-    digest = hashlib.new(digest_name)
-    digest.update(b"blob " + str(size).encode("ascii") + b"\0")
-    total = 0
-    for chunk in chunks:
-        digest.update(chunk)
-        total += len(chunk)
-    return total == size and digest.hexdigest().encode("ascii") == expected_oid
-
-
-def checkout_matches_revision(repo: str, revision: str) -> bool:
+def checkout_matches_revision(
+    repo: str, revision: str, *, verify_gitlink_head: bool = True,
+) -> bool:
     """True iff index and worktree exactly reproduce ``revision``'s tree.
 
-    Verifies every tracked entry's content, type (regular/symlink/gitlink),
-    and executable bit directly from the filesystem instead of relying only
-    on ``git status``. This exposes assume-unchanged/skip-worktree edits and
-    rejects sparse checkouts that omit tracked files, without modifying the
-    user's index, sparse configuration, or working paths.
+    Verifies every tracked entry's content through Git's clean/EOL filters,
+    plus its type (regular/symlink/gitlink) and executable bit directly from
+    the filesystem instead of relying only on ``git status``. Hidden
+    assume-unchanged/skip-worktree edits and sparse checkout omissions are
+    rejected, and nested gitlinks must be clean checkouts at the pinned
+    commit. With ``verify_gitlink_head=False`` an inherited gitlink whose
+    checkout is clean at its own HEAD is tolerated at admission time; the
+    final gate always re-checks the pinned commit. The user's index, sparse
+    configuration, and working paths are never modified.
     """
     try:
         env = repo_profile.clean_git_env()
 
         def git_bytes(*args):
             return subprocess.check_output(
-                ["git", "--no-optional-locks", "-C", repo, *args],
+                ["git", "--no-optional-locks", "--no-replace-objects", "-C", repo, *args],
                 env=env, timeout=30, stderr=subprocess.DEVNULL,
             )
 
@@ -197,6 +194,21 @@ def checkout_matches_revision(repo: str, revision: str) -> bool:
             index[path] = (mode, oid)
         if index != tree:
             return False
+        if git_bytes("ls-files", "--others", "--exclude-standard", "-z"):
+            return False
+
+        with review_git_env(repo, include_sparse_omitted=True) as raw_env:
+            diff_env = review_patch_env(raw_env)
+            diff_args = ["--raw", "-z", "--no-abbrev"]
+            if not verify_gitlink_head:
+                diff_args.append("--ignore-submodules=all")
+            diff_args.extend([target.decode("ascii"), "--"])
+            command = canonical_git_diff_cmd(repo, *diff_args)
+            proc = subprocess.run(
+                command, env=diff_env, capture_output=True, timeout=30, check=False,
+            )
+            if proc.returncode != 0 or proc.stdout:
+                return False
 
         root = os.fsencode(repo)
         verified_dirs: set[bytes] = set()
@@ -225,50 +237,27 @@ def checkout_matches_revision(repo: str, revision: str) -> bool:
                 info = os.lstat(full)
             except OSError:
                 return False
-            expected_len = len(oid)
-            if expected_len not in (40, 64):
-                return False
-            digest_name = "sha256" if expected_len == 64 else "sha1"
             if mode == b"160000":
                 if not stat.S_ISDIR(info.st_mode):
+                    return False
+                sub_revision = oid.decode("ascii") if verify_gitlink_head else "HEAD"
+                if not checkout_matches_revision(
+                    os.fsdecode(full), sub_revision, verify_gitlink_head=True,
+                ):
                     return False
                 continue
             if mode == b"120000":
                 if not stat.S_ISLNK(info.st_mode):
-                    return False
-                try:
-                    target_bytes = os.readlink(full)
-                except OSError:
-                    return False
-                if not _hash_matches_blob(digest_name, len(target_bytes), (target_bytes,), oid):
                     return False
                 continue
             if mode not in (b"100644", b"100755") or not stat.S_ISREG(info.st_mode):
                 return False
             if bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755"):
                 return False
-            try:
-                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except OSError:
-                return False
-            try:
-                current = os.fstat(fd)
-                if not stat.S_ISREG(current.st_mode):
-                    return False
-                with os.fdopen(fd, "rb", closefd=False) as stream:
-                    def chunks():
-                        while True:
-                            data = stream.read(65536)
-                            if not data:
-                                break
-                            yield data
-                    if not _hash_matches_blob(digest_name, current.st_size, chunks(), oid):
-                        return False
-            finally:
-                os.close(fd)
         return True
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
         return False
+
 
 
 def stream_command_stdout(command, consume, timeout=30, *, env=None, stderr_limit=0, read_size=65536):
