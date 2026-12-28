@@ -814,6 +814,23 @@ def acquire_leases(
     return True, []
 
 
+def renew_worker_leases(conn, run_id, keys, *, now, ttl_sec):
+    """Extend only existing unexpired grants. Never reclaim a resource lost while queued."""
+    with transaction(conn):
+        run = conn.execute("SELECT state,authorized FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not run or run["state"] != "EXECUTING" or not run["authorized"]:
+            return False
+        held = {row[0] for row in conn.execute(
+            "SELECT resource_key FROM resource_leases WHERE run_id=? AND expires_at>?", (run_id, now)
+        )}
+        if not held.issuperset(keys):
+            return False
+        conn.executemany("""UPDATE resource_leases SET expires_at=max(expires_at,?)
+                            WHERE run_id=? AND resource_key=?""",
+                         [(now + ttl_sec, run_id, key) for key in keys])
+        return True
+
+
 def release_run_leases(conn: sqlite3.Connection, run_id: str) -> int:
     with transaction(conn):
         cur = conn.execute("DELETE FROM resource_leases WHERE run_id = ?", (sanitize_utf8_text(run_id),))

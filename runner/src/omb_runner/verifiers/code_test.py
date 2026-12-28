@@ -373,6 +373,7 @@ def _run_code_test_isolated(
         det_failures: list[str] = []
         det_unverified: list[str] = []
         cmd_env = dict(os.environ)
+        cmd_env.pop("OMB_VM_CAPACITY", None)
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         for idx, cmd in enumerate(commands_to_run):
