@@ -1093,14 +1093,17 @@ def start_review_run(
                 if saved_settings is None:
                     saved_settings = _review_settings_id(existing_ctx, existing_ctx.get("verification_repo_profile"))
                 preflight = existing_ctx.get("verification_preflight") or {}
-                saved_worktree = existing_ctx.get("review_worktree", preflight.get("fingerprint")
-                                                  if preflight.get("dirty") else None)
+                checked_worktree = preflight.get("fingerprint") if preflight.get("dirty") else None
+                saved_worktree = existing_ctx.get("review_worktree", checked_worktree)
                 if (existing["repo_root"] != target_repo
                         or existing["base_sha"] != review_base_sha
                         or existing_ctx.get("review_head_sha", existing["current_sha"]) != head_sha
-                        or (existing["state"] == "DONE" and existing["current_sha"] != head_sha)
                         or saved_settings != context["review_settings_id"]
                         or saved_worktree != worktree
+                        or (existing["state"] == "DONE" and (
+                            existing["current_sha"] != head_sha
+                            or (preflight and checked_worktree != worktree)
+                        ))
                         or (worktree is None and _is_dirty_review_only_run(existing))):
                     raise RunnerError(f"review_run_identity_mismatch:{existing_run_id}")
             # Existing runs and concurrent inserts follow the same retry
@@ -3403,8 +3406,11 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     # 4. Run acceptance-check if acceptance plan is attached
     if ctx.get("acceptance_plan_path"):
         ap, ar = ctx["acceptance_plan_path"], ctx.get("acceptance_results_path")
-        if not merge and ar and any(spec.get("strategy") == "gui-external" for spec in specs):
-            ac_out, error = check_external_gui_results(config, ap, ar)
+        if ar and any(
+            spec.get("strategy") == "gui-external" and (not merge or not spec.get("required", True))
+            for spec in specs
+        ):
+            ac_out, error = check_external_gui_results(config, ap, ar, revision=cur_sha)
             gate_checks["acceptance_check"] = ac_out or {"error": error}
             failed = error is not None
         else:

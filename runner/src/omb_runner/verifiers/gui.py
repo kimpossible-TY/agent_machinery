@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import shutil
 import stat
 import sys
@@ -35,17 +35,16 @@ def check_gui_results_snapshot(config, plan_path, data, *, directory=None):
         return _pkg().integrations.acceptance_check(config, str(plan_path), str(snapshot))
 
 
-def check_external_gui_results(config, plan_path, results_path, *, revision=None):
+def check_external_gui_results(config, plan_path, results_path, *, revision):
     data = _read_regular_file_bounded(Path(results_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
     if data is None:
         return None, "acceptance_results_unreadable"
-    if revision is not None:
-        try:
-            report = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return None, "acceptance_results_invalid_json"
-        if not isinstance(report, dict) or report.get("revision") != revision:
-            return None, "acceptance_results_revision_mismatch"
+    try:
+        report = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "acceptance_results_invalid_json"
+    if not isinstance(report, dict) or report.get("revision") != revision:
+        return None, "acceptance_results_revision_mismatch"
     rc, checked, _ = check_gui_results_snapshot(config, plan_path, data)
     return checked, "acceptance_check_failed" if rc else None
 
@@ -129,18 +128,25 @@ def load_gui_config(config, repo_root, ctx):
 
 
 def _resolve_gui_plan_source(repo_root: Path | None, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
-    raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path") or gui_cfg.get("acceptance_plan_path")
+    """Resolve the configured plan, reserving None for an unspecified plan."""
+    raw = next((value for value in (
+        ctx.get("acceptance_plan_path"), spec.get("acceptance_plan_path"), gui_cfg.get("acceptance_plan_path"),
+    ) if value is not None), None)
+    if raw is None:
+        return None
     if not isinstance(raw, str) or not raw.strip():
-        return None
+        raise ValueError("acceptance_plan_invalid_path")
     p = Path(raw.strip())
-    if p.is_absolute():
+    if not p.is_absolute():
+        if ".." in p.parts:
+            raise ValueError(f"acceptance_plan_invalid_path:{raw}")
+        repo_root = repo_root or ctx.get("canonical_repo_root") or ctx.get("repo_root")
+        if repo_root is not None:
+            p = Path(repo_root) / p
+    try:
         return p.resolve()
-    if ".." in PurePosixPath(raw.strip()).parts:
-        return None
-    repo_root = repo_root or ctx.get("canonical_repo_root") or ctx.get("repo_root")
-    if repo_root is not None:
-        p = Path(repo_root) / p
-    return p.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"acceptance_plan_invalid_path:{raw}") from exc
 
 
 def _gui_bound_plan_entry(ctx: dict, role: str | None) -> dict | None:
@@ -156,7 +162,10 @@ def _background_plan_matches_live(
 ) -> bool:
     entry = _gui_bound_plan_entry(ctx, gui_background_owner(ctx)) or {}
     bg_source = ctx.get("gui_background_plan_source", entry.get("source"))
-    live_source = plan_src or _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg or {})
+    try:
+        live_source = plan_src or _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg or {})
+    except ValueError:
+        return False
     if live_source is None:
         if bg_source is None:
             return True
@@ -955,8 +964,25 @@ def _run_gui_verify(
         else None
     )
 
+    def block_for_plan_error(reason, bound_path=None):
+        results = dict(ctx.get("verification_results") or {})
+        results[role] = {
+            "role": role,
+            "verdict": "blocked",
+            "findings": [reason],
+            "checked_sha": run["current_sha"],
+            "evidence": [str(bound_path)] if bound_path else [],
+            "unverified_items": [f"{role}:acceptance_plan"],
+            "next_action": "fix acceptance-plan.json schema/binding and re-run",
+        }
+        ctx["verification_results"] = results
+        return [], "done", None
+
     gui_cfg = load_gui_config(config, repo_root, ctx)
-    resolved_plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    try:
+        resolved_plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    except ValueError as exc:
+        return block_for_plan_error(str(exc))
     plan_source_key = str(resolved_plan_src) if resolved_plan_src is not None else None
     plan_source_digest = None
 
@@ -1171,18 +1197,7 @@ def _run_gui_verify(
                 source_bytes=source_bytes,
             )
         if plan_err:
-            results = dict(ctx.get("verification_results") or {})
-            results[role] = {
-                "role": role,
-                "verdict": "blocked",
-                "findings": [plan_err],
-                "checked_sha": run["current_sha"],
-                "evidence": [str(bound_plan_path)] if bound_plan_path else [],
-                "unverified_items": [f"{role}:acceptance_plan"],
-                "next_action": "fix acceptance-plan.json schema/binding and re-run",
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
+            return block_for_plan_error(plan_err, bound_plan_path)
         if bound_plan_path:
             ctx["gui_bound_acceptance_plan_path"] = str(bound_plan_path)
             ctx["gui_bound_plan_sha"] = run["current_sha"]

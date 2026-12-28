@@ -1699,6 +1699,68 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                         checker.assert_called_once()
                         self.assertFalse(Path(checker.call_args.args[2]).exists())
 
+    def test_gating_rechecks_external_gui_results_against_candidate(self):
+        from unittest.mock import patch
+        from omb_runner import integrations
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            sha = _init_git_repo(repo)
+            config = cfg_mod.RunnerConfig(state_dir=root / "state")
+            plan = root / "plan.json"
+            plan.touch()
+            valid = root / "valid.json"
+            valid.write_text(json.dumps({"revision": sha}), encoding="utf-8")
+            wrong_revision = root / "wrong-revision.json"
+            wrong_revision.write_text(json.dumps({"revision": "0" * 40}), encoding="utf-8")
+            symlink = root / "symlink.json"
+            symlink.symlink_to(valid)
+
+            with contextlib.closing(store.connect(config.state_dir / "runner.sqlite3")) as conn:
+                for merge in (False, True):
+                    for submission, error in (
+                        (valid, None),
+                        (wrong_revision, "acceptance_results_revision_mismatch"),
+                        (symlink, "acceptance_results_unreadable"),
+                    ):
+                        with self.subTest(merge=merge, submission=submission.name):
+                            role = "gui-external"
+                            run_id = f"external-{merge}-{submission.stem}"
+                            ctx = {
+                                "task_snapshot": {"task_id": "review", "write_paths": []},
+                                "acceptance_plan_path": str(plan),
+                                "acceptance_results_path": str(submission),
+                                "verification_specs": [
+                                    {"role": role, "strategy": role, "required": not merge},
+                                ],
+                                "verification_results": {role: {"verdict": "pass", "checked_sha": sha}},
+                            }
+                            if merge:
+                                ctx["merge_candidate"] = {
+                                    "base_sha": sha, "candidate_sha": sha,
+                                    "merge_findings_version": sm.MERGE_FINDINGS_VERSION,
+                                }
+                                ctx["verification_repo_profile"] = {}
+                            store.create_run(conn, run_id=run_id, task_id="review", plan_id="plan",
+                                             repo_root=str(repo), base_sha=sha, context=ctx, max_retries=0)
+                            with store.transaction(conn):
+                                conn.execute("UPDATE runs SET state='GATING' WHERE run_id=?", (run_id,))
+                            row = store.load_run(conn, run_id)
+
+                            with patch.object(integrations, "acceptance_check",
+                                              return_value=(0, {"status": "ok"}, "")) as checker:
+                                result = sm._handle_gating(conn, config, row, lambda: 100)
+                            checks = result["context"]["gate_summary"]["checks"]
+                            if error:
+                                self.assertEqual(result["state"], "BLOCKED")
+                                self.assertEqual(checks["acceptance_check"], {"error": error})
+                                checker.assert_not_called()
+                            else:
+                                self.assertEqual(result["state"], "DONE")
+                                checker.assert_called_once()
+                                self.assertNotEqual(checker.call_args.args[2], str(submission))
+
     def test_live_plan_mismatch_is_not_skipped_or_reused_from_background_plan(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1791,18 +1853,48 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                 self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "pass")
                 self.assertFalse(skip_live_after_background(ctx, live, current_sha=sha, gui_cfg=gui_cfg))
                 self.assertFalse(reuse_background_cases(ctx, live, current_sha=sha, gui_cfg=gui_cfg))
+                self.assertTrue(skip_live_after_background(ctx, live, current_sha=sha, gui_cfg={}))
+                explicit_live = {**live, "acceptance_plan_path": str(plan_b)}
+                background_default = {"acceptance_plan_path": str(plan_a)}
+                self.assertFalse(skip_live_after_background(
+                    ctx, explicit_live, current_sha=sha, gui_cfg=background_default,
+                ))
+                self.assertFalse(reuse_background_cases(
+                    ctx, explicit_live, current_sha=sha, gui_cfg=background_default,
+                ))
+                for invalid in ("../outside.json", "subdir/../plan-a.json"):
+                    with self.subTest(invalid_plan=invalid):
+                        invalid_live = {**live, "acceptance_plan_path": invalid}
+                        self.assertFalse(skip_live_after_background(
+                            ctx, invalid_live, current_sha=sha, repo_root=root, gui_cfg=gui_cfg,
+                        ))
+                        self.assertFalse(reuse_background_cases(
+                            ctx, invalid_live, current_sha=sha, repo_root=root, gui_cfg=gui_cfg,
+                        ))
+                        live_ctx = {**ctx, "live_gui_authorized": True}
+                        before = len(calls)
+                        _, outcome, _ = _run_gui_verify(
+                            None, cfg, run, live_ctx, invalid_live, pick_candidate_fn=lambda *_: cand,
+                            next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                        )
+                        self.assertEqual(outcome, "done")
+                        result = live_ctx["verification_results"]["gui-live"]
+                        self.assertEqual(result["verdict"], "blocked")
+                        self.assertEqual(result["findings"], [f"acceptance_plan_invalid_path:{invalid}"])
+                        self.assertEqual(len(calls), before)
                 ctx.update(live_gui_authorized=True, verification_specs=[background, live],
                            verification_preflight_invalidated=True)
                 ctx["merge_candidate"]["merge_findings_version"] = sm.MERGE_FINDINGS_VERSION
                 for race in (False, True):
                     # During the race, every dispatcher check sees the old
                     # default and every verifier check sees the new default.
-                    load_dispatch_config = sm.load_gui_config
-                    if race:
-                        load_dispatch_config = lambda *_: {"acceptance_plan_path": str(plan_a)}
+                    dispatch_config = (
+                        patch.object(sm, "load_gui_config", return_value={"acceptance_plan_path": str(plan_a)})
+                        if race else contextlib.nullcontext()
+                    )
                     with self.subTest(plan_changed_between_reads=race), \
                             contextlib.closing(store.connect(root / f"runner-{race}.sqlite3")) as conn, \
-                            patch.object(sm, "load_gui_config", side_effect=load_dispatch_config), \
+                            dispatch_config, \
                             patch.object(sm, "_pick_verifier_candidate", return_value=cand), \
                             patch.object(store, "acquire_leases", wraps=store.acquire_leases) as acquire:
                         store.create_run(conn, run_id=run["run_id"], task_id=run["task_id"], plan_id="plan",
@@ -1823,9 +1915,11 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                       acquire.call_args.kwargs["resource_keys"])
                         self.assertEqual(len(calls), before + 1)
                         self.assertIn("plan_id='acc-close'", calls[-1].prompt)
+                        self.assertIn("Cases YOU MUST verify in this `live` pass: close", calls[-1].prompt)
+                        self.assertNotIn("Cases YOU MUST verify in this `live` pass: open", calls[-1].prompt)
                         live_result = result["context"]["verification_results"]["gui-live"]
                         self.assertEqual(live_result["verdict"], "pass", live_result)
-                        self.assertIn("close", json.dumps(live_result))
+                        self.assertIn("close", " ".join(live_result["evidence"]) + " " + json.dumps(live_result))
 
                 with self.subTest(regression="same source path edited before retry"):
                     plan_a.write_bytes(plan_b.read_bytes())

@@ -165,6 +165,29 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         self.assertEqual(code, 0, legacy)
         self.assertEqual(legacy["run_id"], first["run_id"])
 
+    def test_pr_review_cache_matches_worktree_checked_after_init(self):
+        self.commit("docs/review.md", "# Committed candidate")
+        path = self.repo / "docs/review.md"
+        requested = "# Requested draft"
+        for i, checked in enumerate(("# Different draft", "# Committed candidate")):
+            with self.subTest(checked=checked):
+                path.write_text(requested, encoding="utf-8")
+                args = ("review", "--repo", str(self.repo), "--stage", "pr", "--run-id", f"draft-{i}")
+
+                def change_worktree(conn, config, run, now_fn):
+                    path.write_text(checked, encoding="utf-8")
+                    return state_machine._handle_plan_validated(conn, config, run, now_fn)
+
+                with patch.dict(state_machine.HANDLERS, PLAN_VALIDATED=change_worktree):
+                    code, first = self.runner(*args)
+                self.assertEqual(code, 0, first)
+                self.assertEqual(first["state"], "DONE")
+
+                path.write_text(requested, encoding="utf-8")
+                code, collision = self.runner(*args)
+                self.assertEqual(code, 2, collision)
+                self.assertEqual(collision["error"], f"review_run_identity_mismatch:draft-{i}")
+
     def test_shared_merge_review_links_registered_items_on_reuse(self):
         candidate = self.commit("docs/README.md", "# Candidate")
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
