@@ -117,6 +117,7 @@ class EscalationTests(IsolatedRunnerTestCase):
             conn, run_id=f"esc-{retry_count}", plan_id="p", task_id="t", repo_root=str(self.root),
             base_sha="a" * 40, max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "catalog_path": str(self.catalog),
                 "last_exec_profile_id": "terra",
                 "candidates": [_cand("terra"), _cand("sol"), _cand("sol-deep")],
@@ -229,6 +230,7 @@ class EscalationTests(IsolatedRunnerTestCase):
             base_sha="a" * 40,
             max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "resolved_catalog_path": str(review_cat),
                 "last_exec_profile_id": "opencode-ergo",
                 "candidates": cands,
@@ -356,6 +358,7 @@ class TieredFixLoopRoutingTests(IsolatedRunnerTestCase):
             base_sha="a" * 40,
             max_retries=3,
             context={
+                "task_snapshot": {**TASK, "task_id": "t"},
                 "catalog_path": str(self.catalog_path),
                 "resolved_catalog_path": str(self.catalog_path),
                 "last_exec_profile_id": last_exec,
