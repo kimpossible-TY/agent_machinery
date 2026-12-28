@@ -104,7 +104,7 @@ def require_identical_head_tree(objects, candidate):
 
 
 @contextmanager
-def candidate_checkout(state_dir, number, candidate):
+def candidate_checkout(state_dir, number, candidate, *, persistent=None):
     # A stable, separate object store gives retries the same runner repository identity.
     objects = state_dir / "candidates.git"
     objects.mkdir(mode=0o700, exist_ok=True)
@@ -118,6 +118,17 @@ def candidate_checkout(state_dir, number, candidate):
     if lineage != [candidate.merge, candidate.base, candidate.head]:
         raise GateError("merge candidate has unexpected base or PR head")
     require_identical_head_tree(objects, candidate)
+    if persistent is not None:
+        # Quota resumption must use the original checkout and catalog paths.
+        if not persistent.exists():
+            git(objects, "worktree", "add", "--quiet", "--detach", str(persistent), candidate.merge)
+        common = git(persistent, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (Path(common).resolve() != objects.resolve() or persistent.is_symlink()
+                or git(persistent, "rev-parse", "HEAD") != candidate.merge
+                or git(persistent, "status", "--porcelain=v1", "--untracked-files=all")):
+            raise GateError("saved checkout does not match merge candidate")
+        yield persistent
+        return
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=state_dir) as workspace:
         checkout = Path(workspace) / "checkout"
         git(objects, "worktree", "add", "--quiet", "--detach", str(checkout), candidate.merge)
@@ -128,6 +139,13 @@ def candidate_checkout(state_dir, number, candidate):
 
 
 def run_review(runtime, state_dir, checkout, candidate, *, preview=False):
+    return run_runner(runtime, state_dir, [
+        "review", "--repo", str(checkout), "--stage", "merge", "--base", candidate.base,
+        "--candidate-sha", candidate.merge, *(["--preview-policy"] if preview else []),
+    ])
+
+
+def run_runner(runtime, state_dir, args):
     # Keep the publisher's GitHub token environment variables out of the runner.
     env = {
         key: value for key, value in os.environ.items()
@@ -135,9 +153,7 @@ def run_review(runtime, state_dir, checkout, candidate, *, preview=False):
     }
     env["AGENT_MACHINERY_ROOT"] = str(runtime)
     proc = command(
-        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir),
-         "review", "--repo", str(checkout), "--stage", "merge", "--base", candidate.base,
-         "--candidate-sha", candidate.merge, *(["--preview-policy"] if preview else [])],
+        [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir), *args],
         cwd=runtime, env=env, check=False, timeout=3600,
     )
     try:

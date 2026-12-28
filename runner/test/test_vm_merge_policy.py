@@ -52,6 +52,11 @@ class VMMergeTests(unittest.TestCase):
             with patch.dict(self.packet, {key: value}), self.assertRaises(GATE.GateError):
                 self.accept()
 
+    def test_pause_is_not_a_publishable_verdict(self):
+        for state, code in (("PAUSED_QUOTA", 10), ("PAUSED_APPROVAL", 11)):
+            with patch.dict(self.packet, exit_code=code), patch.dict(self.result, state=state):
+                self.assertEqual(self.accept(), (state, "merge-1"))
+
     def test_overlapping_dispatch_cannot_start_same_candidate(self):
         with tempfile.TemporaryDirectory() as d, patch("platform.system", return_value="Linux"), \
              patch("platform.machine", return_value="x86_64"):
@@ -84,3 +89,32 @@ class VMMergeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VM["publish_once"](*args)
             gate.publish.assert_called_once()
+
+    def test_confirmed_failure_can_be_superseded_by_new_success(self):
+        gate = Mock()
+        gate.resolve_candidate.return_value = self.c
+        with tempfile.TemporaryDirectory() as d:
+            args = (gate, Path(d), 1, self.c)
+            VM["publish_once"](*args, "failure", "old")
+            with self.assertRaises(FileExistsError):
+                VM["publish_once"](*args, "success", "old")
+            VM["publish_once"](*args, "success", "retry")
+            with self.assertRaises(FileExistsError):
+                VM["publish_once"](*args, "success", "retry")
+            self.assertEqual(gate.publish.call_count, 2)
+
+    def test_resume_only_same_due_quota_run(self):
+        gate = Mock()
+        paused = dict(state="PAUSED_QUOTA", run_id="r", current_sha=self.c.merge,
+                      base_sha=self.c.base, repo_root="/checkout", resume_after=200)
+        args = (gate, ROOT, ROOT, Path("/checkout"), self.c)
+        gate.run_review.return_value = (10, paused)
+        gate.run_runner.return_value = (0, self.result)
+        with patch("time.time", return_value=199):
+            self.assertEqual(VM["review_or_resume"](*args), (10, paused))
+        gate.run_runner.assert_not_called()
+        with patch("time.time", return_value=200):
+            with patch.dict(paused, repo_root="/other"), self.assertRaises(ValueError):
+                VM["review_or_resume"](*args)
+            self.assertEqual(VM["review_or_resume"](*args), (0, self.result))
+        gate.run_runner.assert_called_once_with(ROOT, ROOT, ["resume", "--run-id", "r"])

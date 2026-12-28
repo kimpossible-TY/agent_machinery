@@ -11,6 +11,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
@@ -25,23 +26,41 @@ def request_for(number, candidate, digest):
                 policy=digest, system="Linux", machine="x86_64")
 
 
+def review_or_resume(gate, runtime, root, checkout, candidate):
+    code, result = gate.run_review(runtime, root, checkout, candidate)
+    if code == 10 and result.get("state") == "PAUSED_QUOTA":
+        # Re-entry into review resolves the runner's own cached identity first.
+        if (result["current_sha"] != candidate.merge or result["base_sha"] != candidate.base
+                or Path(result["repo_root"]).resolve() != checkout.resolve()):
+            raise ValueError("paused run does not match this checkout")
+        if result.get("resume_after") is None or result["resume_after"] <= time.time():
+            return gate.run_runner(runtime, root, ["resume", "--run-id", result["run_id"]])
+    return code, result
+
+
 def execute(request, root):
     """Only the trusted base supplies the runner. No GitHub API calls on this path."""
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        runtime = Path(tmp) / "trusted"
-        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--quiet",
-                        "--depth=1", "--branch=main", ORIGIN, str(runtime)], check=True, timeout=120)
-        revision = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"],
-                                           text=True, timeout=15).strip()
-        if revision != request["base"]:
-            raise ValueError("main moved before VM review")
-        gate = publisher(runtime)
-        candidate = gate.Candidate(revision, request["head"], request["merge"])
-        if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
-            raise ValueError("different policy on VM")
-        with gate.candidate_checkout(root, request["pr"], candidate) as checkout:
-            code, result = gate.run_review(runtime, root, checkout, candidate)
-        return {"request": request, "exit_code": code, "result": result}
+    job = root / request["merge"]
+    job.mkdir(mode=0o700, exist_ok=True)
+    runtime = job / "trusted"
+    if not runtime.exists():
+        with tempfile.TemporaryDirectory(dir=job) as tmp:
+            fresh = Path(tmp) / "main"
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--quiet",
+                            "--depth=1", "--branch=main", ORIGIN, str(fresh)], check=True, timeout=120)
+            fresh.rename(runtime)
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(runtime)]
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    if (runtime.is_symlink() or revision != request["base"] or
+            subprocess.check_output([*git, "status", "--porcelain", "-uall"], timeout=15)):
+        raise ValueError("VM runtime must be clean at trusted main")
+    gate = publisher(runtime)
+    candidate = gate.Candidate(revision, request["head"], request["merge"])
+    if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
+        raise ValueError("different policy on VM")
+    with gate.candidate_checkout(root, request["pr"], candidate, persistent=job / "checkout") as checkout:
+        code, result = review_or_resume(gate, runtime, root, checkout, candidate)
+    return {"request": request, "exit_code": code, "result": result}
 
 
 def once(root, request):
@@ -99,6 +118,9 @@ def accept(gate, request, candidate, preview, packet):
             or result["merge_candidate"] != preview["merge_candidate"]
             or result["verification_plan"] != preview["verification_plan"]):
         raise ValueError("VM candidate or verification plan changed")
+    if ((packet["exit_code"], result["state"]) in
+            ((10, "PAUSED_QUOTA"), (11, "PAUSED_APPROVAL"))):
+        return result["state"], result["run_id"]
     state, _ = gate.validate_evidence(packet["exit_code"], result, candidate, request["policy"])
     if state == "success":
         for spec in preview["verification_plan"]["verification_specs"]:
@@ -123,8 +145,13 @@ def publish_once(gate, root, number, candidate, state, run_id):
         if gate.resolve_candidate(number) != candidate:
             raise ValueError("candidate changed before publication")
         marker = root / (candidate.merge + ".publication")
-        with marker.open("x") as f:
-            f.write(f"pending {run_id}\n")
+        if marker.exists():
+            previous = marker.read_text().split()
+            # Only a distinct, validated retry may supersede a confirmed failure.
+            if not (len(previous) == 2 and previous[0] == "failure"
+                    and previous[1] != run_id and state == "success"):
+                raise FileExistsError(f"check existing publication before retrying: {marker}")
+        marker.write_text(f"pending {run_id}\n")
         gate.publish(number, candidate, state, run_id, root)
         marker.write_text(f"{state} {run_id}\n")
 
@@ -155,6 +182,10 @@ def main():
     state, run_id = accept(gate, request, candidate, preview, packet)
     if gate.resolve_candidate(args.pr) != candidate or gate.trusted_policy_digest(runtime, candidate) != digest:
         raise ValueError("candidate or policy changed during review")
+    if state in ("PAUSED_QUOTA", "PAUSED_APPROVAL"):
+        print(json.dumps(dict(run_id=run_id, state=state, published=False,
+                              resume_after=packet["result"].get("resume_after"))))
+        return packet["exit_code"]
     if args.publish:
         publish_once(gate, root, args.pr, candidate, state, run_id)
     else:
