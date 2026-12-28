@@ -7,6 +7,11 @@ import sys
 
 from ..config import RunnerConfig
 from ..preflight import review_evidence_lines
+from ..review_scope import (
+    MalformedCheckpointError,
+    checkpoint_acceptance_errors,
+    verifier_task,
+)
 from .. import store
 from ..utf8_safe import sanitize_utf8_value
 from .common import (
@@ -222,7 +227,36 @@ def _run_code_review_deep(
 ) -> tuple[list[store.AttemptRecord], str, str | None]:
     run_id = run["run_id"]
     role = spec["role"]
+    # Merge reviews run on a candidate-only task copy: this run's downstream
+    # outcomes are separated in the prompt/snapshot, while the persisted task
+    # and non-merge reviews are untouched.  A malformed stored checkpoint
+    # (missing/string/non-list acceptance) is a structured block, never a
+    # KeyError and never a character-by-character acceptance scope.
     task = ctx["task_snapshot"]
+    malformed_errors: list[str] = []
+    if ctx.get("merge_candidate"):
+        malformed_errors = checkpoint_acceptance_errors(ctx)
+        if not malformed_errors:
+            try:
+                task = verifier_task(ctx)
+            except MalformedCheckpointError as exc:
+                malformed_errors = list(exc.errors)
+    if malformed_errors:
+        reason = "malformed_merge_checkpoint_acceptance"
+        detail = f"{reason}: {', '.join(malformed_errors)}"
+        _record_incomplete_deep_review(
+            config,
+            run,
+            ctx,
+            role,
+            {},
+            failure_reasons=[f"BLOCKER: {detail}"],
+            failed_unverified=[detail],
+            status_lines=[detail, reason],
+            next_action="repair the stored merge checkpoint acceptance and re-run review",
+            incomplete_reason=reason,
+        )
+        return [], "done", None
     run_dir = config.state_dir / "runs" / run_id
     reports_dir = run_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -1,0 +1,389 @@
+"""Candidate-only verifier scope for merge reviews.
+
+This module is the single owner for separating *this run's downstream*
+conditions (final gate, merge-status posting, PR merge) from the obligations a
+merge code reviewer must verify.  It operates only on a copy of the task used
+for the verifier prompt/snapshot: the original task, persisted run context and
+non-merge reviews are never mutated here.
+
+Separation is deliberately conservative.  A downstream-outcome item is
+removed only when
+
+* the whole item is a pure downstream outcome (never a defect in the status
+  posting / merge code itself, and never a mixed defect-plus-outcome item), and
+* its source is certain: either it carries a PR number that uniquely matches
+  the PR identified by structured context fields, it carries no PR number but a
+  structured current PR exists, or it is explicitly scoped to this run/review.
+
+When the current PR cannot be identified unambiguously (no structured source,
+or structured sources disagree), numbered items are preserved.  Free text in
+the goal/acceptance/title is never used to identify the current PR, because
+such text may itself mention another PR.
+"""
+
+import re
+
+BRANCH_REVIEW_TASK_ID = "BRANCH-REVIEW"
+BRANCH_REVIEW_AGGREGATE_ACCEPTANCE = (
+    "All configured verifiers and repository invariants pass cleanly."
+)
+VERIFIER_SCOPE_ACCEPTANCE = (
+    "담당 검증 범위에서 후보 변경과 필수 근거를 확인하라. 실제 필수 검증 누락은 unverified_items에 남긴다. "
+    "이번 실행의 최종 게이트 판정, omb-runner/merge 상태 게시와 PR 병합은 검수 이후 러너가 수행한다. "
+    "이 후속 단계의 완료 여부를 검수하거나 unverified_items에 넣지 말라. "
+    "단, 변경된 코드가 이 단계를 구현한다면 그 동작과 테스트는 검토한다."
+)
+
+MALFORMED_ACCEPTANCE_PREFIX = "malformed_merge_checkpoint_acceptance"
+
+
+class MalformedCheckpointError(ValueError):
+    """Structured rejection for a stored merge checkpoint with bad acceptance."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        super().__init__(
+            f"{MALFORMED_ACCEPTANCE_PREFIX}: {', '.join(self.errors)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint acceptance validation
+# ---------------------------------------------------------------------------
+
+def acceptance_errors(task_snapshot) -> list[str]:
+    """Return structured error codes for a task snapshot's acceptance.
+
+    A valid acceptance is exactly what the existing constructors accept: a
+    non-empty list of non-empty strings.  Missing keys, a bare string (which
+    must never be iterated character-by-character), non-list containers,
+    empty lists, and non-string/blank items are all malformed.
+    """
+    if not isinstance(task_snapshot, dict):
+        return ["task_snapshot_not_object"]
+    if "acceptance" not in task_snapshot:
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:missing"]
+    value = task_snapshot["acceptance"]
+    if isinstance(value, str):
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list"]
+    if not isinstance(value, list):
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:not_a_list"]
+    if not value:
+        return [f"{MALFORMED_ACCEPTANCE_PREFIX}:empty"]
+    errors = [
+        f"{MALFORMED_ACCEPTANCE_PREFIX}:item[{index}]"
+        for index, item in enumerate(value)
+        if not isinstance(item, str) or not item.strip()
+    ]
+    return errors
+
+
+def checkpoint_acceptance_errors(ctx) -> list[str]:
+    """Validate the acceptance stored in a (merge) run context checkpoint."""
+    if not isinstance(ctx, dict):
+        return ["task_snapshot_not_object"]
+    return acceptance_errors(ctx.get("task_snapshot"))
+
+
+# Backwards-compatible / descriptive aliases for the validation entry point.
+validate_checkpoint_acceptance = checkpoint_acceptance_errors
+malformed_checkpoint_errors = checkpoint_acceptance_errors
+
+
+# ---------------------------------------------------------------------------
+# Current-PR identification from structured fields only
+# ---------------------------------------------------------------------------
+
+_PR_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*(\d+)(?!\d)", re.I)
+_PR_ID_RE = re.compile(r"(?:^|[-_])pr-(\d+)(?:$|[-_])", re.I)
+
+
+def _normalize_pr_number(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number > 0 else None
+    return None
+
+
+def _pr_from_structured_id(value):
+    if not isinstance(value, str):
+        return None
+    match = _PR_ID_RE.search(value)
+    return int(match.group(1)) if match else None
+
+
+def current_pr_number(ctx):
+    """Return the current PR number only when structured fields agree on one.
+
+    Returns ``None`` when no structured identity exists or when structured
+    sources disagree (ambiguous).  Free-text goal/acceptance/title mentions
+    are intentionally not consulted.
+    """
+    if not isinstance(ctx, dict):
+        return None
+    found: set[int] = set()
+
+    def _add(value):
+        number = _normalize_pr_number(value)
+        if number is not None:
+            found.add(number)
+
+    for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+        _add(ctx.get(key))
+    merge = ctx.get("merge_candidate")
+    if isinstance(merge, dict):
+        for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+            _add(merge.get(key))
+    task = ctx.get("task_snapshot")
+    task = task if isinstance(task, dict) else {}
+    for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+        _add(task.get(key))
+    for value in (
+        task.get("task_id"), ctx.get("task_id"), ctx.get("work_item_id"),
+        task.get("work_item_id"), ctx.get("run_id"),
+    ):
+        number = _pr_from_structured_id(value)
+        if number is not None:
+            found.add(number)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def pr_numbers_in_text(text) -> list[int]:
+    if not isinstance(text, str):
+        return []
+    return [int(match.group(1)) for match in _PR_TEXT_RE.finditer(text)]
+
+
+# ---------------------------------------------------------------------------
+# Pure downstream-outcome recognition (conservative)
+# ---------------------------------------------------------------------------
+
+_SELF_SCOPE_RE = re.compile(
+    r"\b(?:this|the current)\s+(?:run|review)\b|이번\s*실행|현재\s*실행|이번\s*검수|현재\s*검수",
+    re.I,
+)
+_DEFECT_MARKER_RE = re.compile(
+    r":\d+\b|\bimplementation\b|\bcode\b|구현|게시\s*코드|병합\s*코드|게이트\s*코드",
+    re.I,
+)
+_LOCATION_RE = re.compile(r"[\w./-]+\.(?:py|js|ts|tsx|jsx|md|json|sh)\b", re.I)
+
+_EN_STEP = (
+    r"(?:omb-runner/merge\s+status(?:\s+publication)?"
+    r"|merge\s+status(?:\s+publication)?"
+    r"|status\s+publication"
+    r"|final\s+gate\s+(?:verdict|decision))"
+)
+_EN_PR = r"(?:PR|pull request)(?:\s*#?\s*\d+)?"
+_EN_EXPLICIT_CLAUSE_RE = re.compile(
+    rf"(?:{_EN_STEP})\s+"
+    r"(?:(?:is|was|are|were|has|have)\s+not\s+(?:yet\s+)?(?:been\s+)?"
+    r"(?:published|posted|completed|verified|confirmed)(?:\s+yet)?"
+    r"|(?:is|was|are|were)\s+(?:still\s+)?(?:pending|incomplete|unverified|missing))$",
+    re.I,
+)
+_EN_PR_MERGE_CLAUSE_RE = re.compile(
+    rf"(?:{_EN_PR})(?:'s|\s+merge)?\s+"
+    r"(?:(?:is|was|are|were|has|have)\s+not\s+(?:yet\s+)?(?:been\s+)?merged(?:\s+yet)?"
+    r"|(?:is|was)\s+unmerged"
+    r"|merge\s+(?:is|was)\s+not\s+(?:yet\s+)?(?:been\s+)?(?:verified|completed)(?:\s+yet)?)$",
+    re.I,
+)
+_EN_VERIFY_PREFIX_RE = re.compile(
+    r"^(?:(?:could not|unable to|failed to)\s+(?:verify|confirm)"
+    r"|(?:confirm|verify|check|ensure|validate|report))"
+    r"\s+(?:whether\s+|that\s+)?",
+    re.I,
+)
+_EN_JOIN_RE = re.compile(r"\s*;\s*|\s*,\s+and\s+|\s+and\s+", re.I)
+
+_KO_STEP = (
+    r"(?:omb-runner/merge\s*상태(?:\s*게시)?"
+    r"|상태\s*게시|상태"
+    r"|PR(?:\s*#\d+)?\s*병합|PR(?:\s*#\d+)?"
+    r"|병합"
+    r"|최종\s*게이트\s*판정)"
+)
+_KO_SUBJECTS = rf"{_KO_STEP}(?:\s*(?:와|과|및|,)\s*{_KO_STEP})*"
+_KO_RUN_PREFIX = r"(?:(?:이번|현재|해당)\s*(?:실행|검수)(?:에서|의|에서(?:는)?)?\s*)?"
+_KO_PRED = (
+    r"(?:(?:완료|게시|병합|확인|검증)?(?:이|가)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
+    r"|미완료|미확인|미검증)"
+)
+_KO_CLAUSE_RE = re.compile(
+    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_SUBJECTS}\s*(?:이|가|을|를|은|는)?\s*{_KO_PRED}$"
+)
+_KO_CONFIRM_RE = re.compile(
+    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_SUBJECTS}"
+    r"(?:\s*(?:완료\s*)?여부)?(?:를|을|이|가)?\s*"
+    r"(?:확인하지\s*(?:못합니다|못했습니다|못함)|확인할\s*수\s*(?:없습니다|없었습니다|없음))$"
+)
+_KO_INSTRUCTION_SUFFIX_RE = re.compile(r"(?:확인(?:해\s*주세요|하라|하세요|할\s*것)?)$")
+
+
+def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
+    clauses = [part.strip() for part in _EN_JOIN_RE.split(text) if part.strip()]
+    if not clauses:
+        return False
+
+    def _clause_ok(part: str) -> bool:
+        if _EN_EXPLICIT_CLAUSE_RE.match(part) or _EN_PR_MERGE_CLAUSE_RE.match(part):
+            return True
+        if instruction:
+            verify = _EN_VERIFY_PREFIX_RE.match(part)
+            if verify:
+                rest = part[verify.end():].strip()
+                return bool(
+                    _EN_EXPLICIT_CLAUSE_RE.match(rest)
+                    or _EN_PR_MERGE_CLAUSE_RE.match(rest)
+                )
+        return False
+
+    return all(_clause_ok(part) for part in clauses)
+
+
+def _is_ko_pure_outcome(text: str, *, instruction: bool) -> bool:
+    if _KO_CLAUSE_RE.match(text) or _KO_CONFIRM_RE.match(text):
+        return True
+    if instruction and _KO_INSTRUCTION_SUFFIX_RE.search(text):
+        # e.g. "PR 병합 완료 여부를 확인하라" -- subject part must be pure.
+        head = _KO_INSTRUCTION_SUFFIX_RE.sub("", text).strip()
+        return bool(_KO_CONFIRM_RE.match(head + " 여부를 확인하지 못합니다"))
+    return False
+
+
+def is_pure_downstream_outcome(text, *, instruction: bool = False) -> bool:
+    """Whether *text* is solely a downstream outcome statement.
+
+    Mixed statements, code-defect descriptions and anything referencing a
+    candidate file/location are not pure outcomes and are preserved.
+    """
+    if not isinstance(text, str) or not text or text.splitlines() != [text]:
+        return False
+    stripped = text.strip()
+    if stripped.endswith("."):
+        stripped = stripped[:-1].rstrip()
+    if not stripped or _DEFECT_MARKER_RE.search(stripped) or _LOCATION_RE.search(stripped):
+        return False
+    lowered = stripped.lower()
+    # A bare "confirm/verify whether ..." instruction is only pure in an
+    # instruction context (acceptance/goal), not as an evidence finding text.
+    return _is_en_pure_outcome(lowered, instruction=instruction) or _is_ko_pure_outcome(
+        stripped, instruction=instruction
+    )
+
+
+def is_stale_delivery_outcome_text(item, *, pr_number=None, instruction: bool = False) -> bool:
+    """Pure downstream outcome whose source is certain.
+
+    ``pr_number`` is the caller's structured current-PR identification.
+    Numbered text is stale only when every number in it matches
+    ``pr_number``.  Unnumbered text is stale only when ``pr_number`` is known
+    or the text is explicitly scoped to this run/review.  With an unknown PR,
+    numbered and unscoped unnumbered outcomes are preserved.
+    """
+    if not is_pure_downstream_outcome(item, instruction=instruction):
+        return False
+    numbers = pr_numbers_in_text(item)
+    expected = _normalize_pr_number(pr_number)
+    if numbers:
+        return expected is not None and all(number == expected for number in numbers)
+    if expected is not None:
+        return True
+    return bool(_SELF_SCOPE_RE.search(item))
+
+
+def is_current_execution_outcome(text, ctx, *, instruction: bool = False) -> bool:
+    """``is_stale_delivery_outcome_text`` bound to a run context's PR identity."""
+    return is_stale_delivery_outcome_text(
+        text, pr_number=current_pr_number(ctx), instruction=instruction
+    )
+
+
+# ---------------------------------------------------------------------------
+# Candidate task projection
+# ---------------------------------------------------------------------------
+
+def _is_scoped(ctx) -> bool:
+    if not isinstance(ctx, dict) or not ctx.get("merge_candidate"):
+        return False
+    task = ctx.get("task_snapshot")
+    task_id = task.get("task_id") if isinstance(task, dict) else None
+    return bool(ctx.get("deliver_mode")) or task_id == BRANCH_REVIEW_TASK_ID
+
+
+def verifier_scope_required(ctx) -> bool:
+    """Whether merge task projection actually changes the prompt shown to verifiers."""
+    if not isinstance(ctx, dict) or not ctx.get("merge_candidate"):
+        return False
+    task = ctx.get("task_snapshot")
+    if not isinstance(task, dict):
+        return False
+    return _is_scoped(ctx)
+
+
+def verifier_task(ctx):
+    """Return a candidate-only copy of the task for merge code review prompts.
+
+    Only runner-synthetic scoped tasks (deliver/branch review) are projected:
+    their aggregate acceptance and certain current-execution downstream
+    outcomes are separated, while every other acceptance item -- including
+    real obligations and uncertain/other-PR outcomes -- is preserved verbatim,
+    followed by the verifier-scope acceptance.  The original task dict (and
+    its acceptance list) is never mutated.
+
+    Raises :class:`MalformedCheckpointError` for a merge checkpoint whose
+    acceptance is missing/not a list of non-empty strings.
+    """
+    if not isinstance(ctx, dict):
+        return ctx
+    task = ctx.get("task_snapshot")
+    if not ctx.get("merge_candidate"):
+        return task
+    errors = acceptance_errors(task)
+    if errors:
+        raise MalformedCheckpointError(errors)
+    # Copy even when unscoped so prompt code can never alias/mutate the
+    # persisted task's acceptance list.
+    projected = {**task, "acceptance": list(task["acceptance"])}
+    if not verifier_scope_required(ctx):
+        return projected
+
+    if ctx.get("deliver_mode"):
+        pr = ctx.get("deliver_pr")
+        base = ctx.get("deliver_base_ref") or "base"
+        aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
+    else:
+        aggregate = BRANCH_REVIEW_AGGREGATE_ACCEPTANCE
+
+    acceptance = [
+        item for item in task["acceptance"]
+        if item != aggregate
+        and not is_current_execution_outcome(item, ctx, instruction=True)
+    ]
+    acceptance.append(VERIFIER_SCOPE_ACCEPTANCE)
+
+    goal = task.get("goal")
+    goal_text = goal.strip() if isinstance(goal, str) else ""
+    if not goal_text or is_current_execution_outcome(goal_text, ctx, instruction=True):
+        merge = ctx.get("merge_candidate") if isinstance(ctx.get("merge_candidate"), dict) else {}
+        base = (
+            ctx.get("deliver_base_ref") or ctx.get("review_base_ref")
+            or ctx.get("review_base_sha") or merge.get("base_sha") or "base"
+        )
+        goal = f"Verify the candidate diff against {base} for {task.get('title') or task.get('task_id') or BRANCH_REVIEW_TASK_ID}"
+    return {**projected, "goal": goal, "acceptance": acceptance}
+
+
+def candidate_task(ctx):
+    """Return ``(projected_task, errors)`` without raising."""
+    try:
+        return verifier_task(ctx), []
+    except MalformedCheckpointError as exc:
+        return None, list(exc.errors)
