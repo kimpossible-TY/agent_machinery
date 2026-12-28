@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 
 from .utf8_safe import utf8_bytes
 
@@ -15,6 +16,34 @@ VERIFIER_SCOPE_ACCEPTANCE = (
 )
 
 
+def _explicit_candidate_goal(task):
+    """Return the candidate-focused --goal text, excluding runner-outcome-only goals."""
+    goal = task.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        return None
+    text = goal.strip()
+    if (re.match(r"^Deliver the PR\b", text, re.I)
+            or re.match(r"^Deliver\s+PR\s*#?\d*\s+cleanly\s+into\b", text, re.I)
+            or re.match(r"^(?:Ship|Merge)\s+PR\s*#?\d+\b", text, re.I)):
+        return None
+    candidate_code_terms = r"\b(?:code|implementation|timeout|timeouts|lease|leases|function|module|logic|handler|test|tests)\b"
+    if re.match(r"^(?:Confirm|Verify|Check|Ensure|Validate|Report)\b", text, re.I):
+        if (not re.search(candidate_code_terms, text, re.I)
+                and re.search(r"\b(?:this|current)\s+(?:run|review)\b", text, re.I)
+                and re.search(r"\b(?:published|posted|merged|completed|gate|status|publication)\b", text, re.I)):
+            return None
+        if (not re.search(candidate_code_terms, text, re.I)
+                and re.search(r"\bomb-runner/merge\b", text, re.I)
+                and re.search(r"\b(?:status|published|posted|merged|completion)\b", text, re.I)):
+            return None
+    if (re.search(r"(?:이번|현재|이|해당)\s*(?:실행|검수)", text)
+            and re.search(r"(?:상태\s*게시|병합|최종\s*게이트|omb-runner/merge)", text)
+            and re.search(r"(?:완료|여부|게시|병합|판정)", text)
+            and not re.search(r"(?:코드|구현|테스트|타임아웃|리스|함수|모듈|로직|핸들러)", text)):
+        return None
+    return text
+
+
 def verifier_task(ctx):
     """Keep runner-owned outcomes out of the verifier's own prerequisites."""
     task = ctx["task_snapshot"]
@@ -23,10 +52,11 @@ def verifier_task(ctx):
 
     # Project only the runner's synthetic tasks. Keep the original for workers,
     # reporting and final gating, including when resuming an existing run.
+    explicit_goal = _explicit_candidate_goal(task) if isinstance(task, dict) else None
     if ctx.get("deliver_mode"):
         pr, base = ctx["deliver_pr"], ctx["deliver_base_ref"]
         aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
-        goal = f"Verify the candidate diff against {base} for {task['title']}"
+        goal = explicit_goal or f"Verify the candidate diff against {base} for {task['title']}"
     elif task.get("task_id") == BRANCH_REVIEW_TASK_ID:
         aggregate = BRANCH_REVIEW_AGGREGATE_ACCEPTANCE
         base = (
@@ -35,7 +65,7 @@ def verifier_task(ctx):
             or (ctx["merge_candidate"].get("base_sha") if isinstance(ctx.get("merge_candidate"), dict) else None)
             or "base"
         )
-        goal = f"Verify the candidate diff against {base} for {task.get('title') or BRANCH_REVIEW_TASK_ID}"
+        goal = explicit_goal or f"Verify the candidate diff against {base} for {task.get('title') or BRANCH_REVIEW_TASK_ID}"
     else:
         return task
 

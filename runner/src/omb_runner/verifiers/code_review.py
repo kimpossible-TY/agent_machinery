@@ -44,6 +44,7 @@ from .merge_findings import (
     collect_stale_merge_finder_defects,
     collect_synth_blocking_findings,
     collect_unverified_items,
+    current_pr_number,
     enforce_merge_findings,
     is_stale_delivery_outcome_finding,
 )
@@ -91,6 +92,7 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
     sub = dict(substeps.get(role) or {})
     finders = sub.get("finders") or {}
     merge = ctx.get("merge_candidate") or {}
+    pr_number = current_pr_number(ctx)
     # current_sha lives on the run, not in ctx; callers pass run["current_sha"].
     expected_sha = merge.get("candidate_sha") or current_sha
     # A stale synthesizer result is discarded by callers filtering
@@ -100,14 +102,20 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
     synth_blocking: list[str] = []
     synth_unverified: list[str] = []
     if isinstance(synth_result, dict) and not verification_result_current(ctx, synth_result):
-        synth_blocking = collect_synth_blocking_findings(synth_result, expected_sha=expected_sha)
-        synth_unverified = collect_preserved_unverified_items((("synth", synth_result),))
+        synth_blocking = collect_synth_blocking_findings(
+            synth_result, expected_sha=expected_sha, pr_number=pr_number,
+        )
+        synth_unverified = collect_preserved_unverified_items(
+            (("synth", synth_result),), pr_number=pr_number,
+        )
     if finder_results_current(ctx, sub):
         if not synth_blocking and not synth_unverified:
             return sub
         # Finders are current; keep them and only retain the stale synth defects.
         audit = sub.get("stale_finder_defects") or {}
-        audit_unverified = collect_preserved_unverified_items((("audit", audit),))
+        audit_unverified = collect_preserved_unverified_items(
+            (("audit", audit),), pr_number=pr_number,
+        )
         sub = {**sub, "stale_finder_defects": {
             "findings": list(dict.fromkeys([*(audit.get("findings") or []), *synth_blocking])),
             "unverified_items": list(dict.fromkeys([*audit_unverified, *synth_unverified])),
@@ -127,12 +135,15 @@ def _discard_stale_finder_evidence(ctx: dict, role: str, current_sha: str | None
         finders,
         expected_sha=expected_sha,
         changed_files=changed_paths if isinstance(changed_paths, list) else [],
+        pr_number=pr_number,
     )
     # The previous verdict and stale downstream-outcome notes depend on the
     # old prompt. Retain explicit findings, concrete unverified omissions, and
     # independently checked SHA/path defects.
     audit = sub.get("stale_finder_defects") or {}
-    audit_unverified = collect_preserved_unverified_items((("audit", audit),))
+    audit_unverified = collect_preserved_unverified_items(
+        (("audit", audit),), pr_number=pr_number,
+    )
     sub = {"finders": {}, "stale_finder_defects": {
         "findings": list(dict.fromkeys([*(audit.get("findings") or []), *findings, *synth_blocking])),
         "unverified_items": list(dict.fromkeys([
@@ -162,6 +173,7 @@ def _record_incomplete_deep_review(
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
     merge = ctx.get("merge_candidate")
+    pr_number = current_pr_number(ctx)
     expected_sha = (merge.get("candidate_sha") if isinstance(merge, dict) else None) or run["current_sha"]
     preserved = collect_blocking_findings(finders_done, expected_sha=expected_sha)
     combined_findings = list(failure_reasons)
@@ -188,9 +200,9 @@ def _record_incomplete_deep_review(
     role_sub = (ctx.get("verifier_substeps") or {}).get(role) or {}
     audit = role_sub.get("stale_finder_defects") or {}
     for item in audit.get("findings", []):
-        if not is_stale_delivery_outcome_finding(item) and item not in combined_findings:
+        if not is_stale_delivery_outcome_finding(item, pr_number=pr_number) and item not in combined_findings:
             combined_findings.append(item)
-    for item in collect_preserved_unverified_items((("audit", audit),)):
+    for item in collect_preserved_unverified_items((("audit", audit),), pr_number=pr_number):
         if item not in unverified_items:
             unverified_items.append(item)
     findings_md = "\n".join(f"- {item}" for item in combined_findings)

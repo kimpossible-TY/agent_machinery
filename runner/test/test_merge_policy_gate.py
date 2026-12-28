@@ -762,6 +762,161 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 self.assertEqual(code, 0, second)
                 self.assertNotEqual(second["run_id"], first["run_id"])
 
+    def test_legacy_merge_cache_key_still_blocks_for_real_finder_defects(self):
+        import hashlib
+
+        candidate = self.commit("src/legacy_key.py", "value = 1\n")
+        finding = "SHOULD_FIX: src/legacy_key.py:1 drops a validation guard"
+
+        def response(step):
+            if step == "finder1":
+                return {"verdict": "fail", "findings": [finding]}
+            return {}
+
+        code, first = self.run_deep_review(candidate, response, check_reuse=False)
+        self.assertEqual(code, 1, first)
+        self.assertEqual(first["state"], "BLOCKED")
+        self.assertIn(finding, str(first["verification_results"]["code-reviewer"]["findings"]))
+
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            run = store.load_run(conn, first["run_id"])
+            ctx = run["context"]
+            legacy_key = json.dumps(
+                [ctx["canonical_repo_root"], ctx["merge_candidate"]], sort_keys=True,
+            ).encode()
+            legacy_id = "merge-" + hashlib.sha256(legacy_key).hexdigest()
+            self.assertNotEqual(legacy_id, first["run_id"])
+            for table in ("transition_events", "step_attempts", "resource_leases"):
+                conn.execute(f"DELETE FROM {table} WHERE run_id=?", (first["run_id"],))
+            store.create_run(
+                conn, run_id=legacy_id, plan_id=run["plan_id"], task_id=run["task_id"],
+                repo_root=run["repo_root"], base_sha=run["base_sha"], context=ctx,
+                authorized=True, max_retries=0, now=1,
+            )
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET state=?, current_sha=?, context_json=? WHERE run_id=?",
+                    (run["state"], run["current_sha"], json.dumps(ctx, ensure_ascii=False), legacy_id),
+                )
+                conn.execute("DELETE FROM runs WHERE run_id=?", (first["run_id"],))
+
+        catalog = self.state.parent / "catalog.json"
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("legacy blocked run must be reused")):
+            code, again = self.merge_review(candidate, "--catalog", str(catalog))
+        self.assertEqual(code, 1, again)
+        self.assertEqual(again["state"], "BLOCKED")
+        self.assertEqual(again["run_id"], legacy_id)
+        self.assertIn(finding, str(again["verification_results"]["code-reviewer"]["findings"]))
+
+    def test_stale_completed_merge_with_blocked_evidence_is_rejected_not_returned_as_success(self):
+        candidate = self.commit("src/stale_done.py", "value = 1\n")
+        code, done = self.run_deep_review(candidate, check_reuse=False)
+        self.assertEqual(code, 0, done)
+        self.assertEqual(done["state"], "DONE")
+        finding = "SHOULD_FIX: src/stale_done.py:1 drops an error path"
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            run = store.load_run(conn, done["run_id"])
+            ctx = dict(run["context"])
+            ctx["verification_results"]["code-reviewer"]["verifier_scope"] = "old-scope"
+            ctx["verifier_substeps"]["code-reviewer"]["finders"]["finder1"] = {
+                **ctx["verifier_substeps"]["code-reviewer"]["finders"]["finder1"],
+                "findings": [finding],
+            }
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET context_json=? WHERE run_id=?",
+                    (json.dumps(ctx, ensure_ascii=False), done["run_id"]),
+                )
+            stored = store.load_run(conn, done["run_id"])
+            self.assertTrue(state_machine._merge_finder_evidence_blocks_retry(stored))
+            config = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+            with self.assertRaises(state_machine.RunnerError) as resumed:
+                state_machine.drive(conn, config, done["run_id"])
+            self.assertEqual(str(resumed.exception), "stale_merge_review")
+
+        catalog = self.state.parent / "catalog.json"
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("must not drop blocked evidence")):
+            code, again = self.merge_review(candidate, "--catalog", str(catalog))
+        self.assertEqual(code, 2, again)
+        self.assertEqual(again.get("error"), "stale_merge_review")
+        self.assertNotEqual(again.get("state"), "DONE")
+
+    def test_pr_bound_delivery_outcome_is_not_dropped_for_other_pr(self):
+        from omb_runner.verifiers.merge_findings import (
+            collect_preserved_unverified_items,
+            collect_stale_merge_finder_defects,
+        )
+        finding = "SHOULD_FIX: PR #37 merge was not verified"
+        omission = "PR #37 merge was not verified"
+        candidate = "a" * 40
+        reviewer = {
+            "verdict": "pass", "checked_sha": candidate, "findings": [finding],
+            "unverified_items": [omission],
+            "evidence": ["src/other.py: checked callers directly"],
+        }
+        defect_findings, defect_unverified = collect_stale_merge_finder_defects(
+            {"finder1": reviewer}, expected_sha=candidate,
+            changed_files=["src/other.py"], pr_number=38,
+        )
+        self.assertIn(finding, defect_findings)
+        self.assertIn(omission, defect_unverified)
+        self.assertEqual(collect_preserved_unverified_items(
+            (("finder1", reviewer),), pr_number=38,
+        ), [omission])
+        self.assertEqual(collect_stale_merge_finder_defects(
+            {"finder1": {**reviewer, "findings": ["SHOULD_FIX: PR #38 merge was not verified"],
+                          "unverified_items": ["PR #38 merge was not verified"]}},
+            expected_sha=candidate, changed_files=["src/other.py"], pr_number=38,
+        ), ([], []))
+
+        cand = self.commit("src/pr_bound_outcome.py", "value = 1\n")
+
+        def seed(ctx):
+            ctx["deliver_pr"] = 38
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {
+                    "finder1": self.legacy_review(cand, findings=[finding], unverified_items=[omission]),
+                }},
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+        ):
+            code, result = self.merge_review(cand)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        entry = result["verification_results"]["code-reviewer"]
+        self.assertIn(finding, entry["findings"])
+        self.assertIn(omission, entry["unverified_items"])
+
+    def test_korean_completion_status_unverified_note_is_stale_outcome(self):
+        outcome = "이번 실행의 PR 병합 완료 여부 미확인"
+        self.assertTrue(is_stale_delivery_outcome_text(outcome))
+        self.assertTrue(is_stale_delivery_outcome_text(outcome + "."))
+        self.assertTrue(is_stale_delivery_outcome_finding(f"SHOULD_FIX: {outcome}"))
+        cand = self.commit("src/korean_completion_outcome.py", "value = 1\n")
+
+        def seed(ctx):
+            ctx["verifier_substeps"] = {
+                "code-reviewer": {"finders": {
+                    "finder1": self.legacy_review(cand, unverified_items=[outcome]),
+                }},
+            }
+
+        with self.resume_merge_checkpoint(seed), patch.object(
+            verifiers, "_capture_diff_bundle", side_effect=subprocess.TimeoutExpired(["git", "diff"], 30),
+        ):
+            code, first = self.merge_review(cand)
+        self.assertEqual(code, 1, first)
+        self.assertEqual(first["state"], "BLOCKED")
+        self.assertEqual(
+            first["verification_results"]["code-reviewer"]["unverified_items"],
+            ["merge_review_diff_incomplete"],
+        )
+        code, retry = self.run_deep_review(cand)
+        self.assertEqual(code, 0, retry)
+        self.assertNotEqual(first["run_id"], retry["run_id"])
+
     def test_malformed_audit_collections_block_both_retry_paths_without_exception(self):
         def previous_with_audit(audit):
             return {

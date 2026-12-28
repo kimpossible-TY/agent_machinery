@@ -42,6 +42,39 @@ class VerifierTaskTests(unittest.TestCase):
         ctx["deliver_mode"] = False
         self.assertIs(verifier_task(ctx), task)
 
+    def test_branch_review_preserves_candidate_goal_and_scopes_cache_identity(self):
+        goals = ("상태 게시 코드의 타임아웃 처리", "GUI 리스 정리")
+        scopes = []
+        for goal in goals:
+            task = {
+                "task_id": BRANCH_REVIEW_TASK_ID,
+                "title": "Branch-wide verification",
+                "goal": goal,
+                "acceptance": [BRANCH_REVIEW_AGGREGATE_ACCEPTANCE, "check the candidate diff"],
+            }
+            ctx = {
+                "task_snapshot": task,
+                "merge_candidate": {"candidate_sha": "a" * 40},
+                "review_base_ref": "main",
+            }
+            scoped = verifier_task(ctx)
+            self.assertEqual(scoped["goal"], goal)
+            self.assertEqual(task["goal"], goal)
+            scopes.append(verifier_scope_id(ctx))
+        self.assertEqual(len(set(scopes)), 2)
+
+        deliver_task = {
+            "title": "PR #37",
+            "goal": "Review timeout handling in status publishing code",
+            "acceptance": ["All --stage merge tests and verifiers pass for PR #37 against main"],
+        }
+        deliver_ctx = {
+            "task_snapshot": deliver_task, "deliver_mode": True,
+            "deliver_pr": 37, "deliver_base_ref": "main",
+            "merge_candidate": {"candidate_sha": "a" * 40},
+        }
+        self.assertEqual(verifier_task(deliver_ctx)["goal"], deliver_task["goal"])
+
     def test_branch_review_literals_have_single_owner(self):
         # Task creation (state_machine) and scope projection (preflight) must
         # share the one definition, so renaming the aggregate/task id in the

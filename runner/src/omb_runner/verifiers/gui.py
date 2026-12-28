@@ -41,11 +41,13 @@ def _run_gui_external(
 
     if ap and ar and Path(ap).is_file() and Path(ar).is_file():
         rev_ok = False
-        try:
-            ar_data = json.loads(Path(ar).read_text(encoding="utf-8"))
-            rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
-        except ValueError:
-            rev_ok = False
+        raw_ar = _read_regular_file_bounded(Path(ar), max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if raw_ar is not None:
+            try:
+                ar_data = json.loads(raw_ar.decode("utf-8"))
+                rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
+            except (UnicodeDecodeError, ValueError):
+                rev_ok = False
         rc_ac, ac_out, _ = _pkg().integrations.acceptance_check(config, ap, ar)
         if rc_ac == 0 and rev_ok:
             results = dict(ctx.get("verification_results") or {})
@@ -111,6 +113,86 @@ def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: di
     return (repo_root / rp).resolve()
 
 
+def _gui_plan_source_key(raw, *, repo_root: Path | None = None) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    p = Path(text)
+    if p.is_absolute():
+        return str(p.resolve())
+    if repo_root is not None:
+        rp = PurePosixPath(text)
+        if ".." in rp.parts:
+            return None
+        return str((Path(repo_root) / rp).resolve())
+    return PurePosixPath(text).as_posix()
+
+
+def _live_gui_plan_source_key(ctx: dict, spec: dict, *, plan_src=None, repo_root=None, gui_cfg=None) -> str | None:
+    if plan_src is not None:
+        return str(Path(plan_src).resolve())
+    raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path")
+    if raw is None and isinstance(gui_cfg, dict):
+        raw = gui_cfg.get("acceptance_plan_path")
+    if repo_root is None:
+        repo_root = ctx.get("canonical_repo_root") or ctx.get("repo_root")
+    return _gui_plan_source_key(raw, repo_root=repo_root)
+
+
+def _gui_bound_plan_entry(ctx: dict, role: str | None) -> dict | None:
+    plans = ctx.get("gui_bound_acceptance_plans")
+    if not isinstance(plans, dict) or role is None:
+        return None
+    entry = plans.get(role)
+    return entry if isinstance(entry, dict) else None
+
+
+def _role_bound_plan(ctx: dict, role: str, revision: str) -> tuple[Path | None, str | None]:
+    plans = ctx.get("gui_bound_acceptance_plans")
+    if isinstance(plans, dict):
+        entry = plans.get(role)
+        if isinstance(entry, dict) and entry.get("sha") == revision:
+            raw_path = entry.get("path")
+            if isinstance(raw_path, str) and raw_path:
+                return Path(raw_path), entry.get("source")
+        return None, None
+    raw_path = ctx.get("gui_bound_acceptance_plan_path")
+    if isinstance(raw_path, str) and raw_path and ctx.get("gui_bound_plan_sha") == revision:
+        return Path(raw_path), None
+    return None, None
+
+
+def _background_plan_matches_live(
+    ctx: dict, spec: dict, *, plan_src=None, repo_root=None, gui_cfg=None,
+) -> bool:
+    recorded = "gui_background_plan_source" in ctx
+    has_bg = recorded
+    bg_source = ctx.get("gui_background_plan_source")
+    if not has_bg:
+        owner = gui_background_owner(ctx)
+        entry = _gui_bound_plan_entry(ctx, owner)
+        if entry is not None:
+            has_bg = True
+            bg_source = entry.get("source")
+    live_source = _live_gui_plan_source_key(
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+    )
+    if not has_bg:
+        return live_source is None
+    if live_source is None:
+        return True
+    if not isinstance(bg_source, str) or not bg_source:
+        return False
+    if str(Path(bg_source).resolve()) != str(Path(live_source).resolve()):
+        return False
+    bg_digest = ctx.get("gui_background_plan_digest")
+    if isinstance(bg_digest, str) and bg_digest and Path(live_source).is_file():
+        hashed = _hash_regular_file_bounded(Path(live_source), max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if hashed is None or hashed[0] != bg_digest:
+            return False
+    return True
+
+
 DEFAULT_GUI_OWNER = "omb-runner-gui"
 
 
@@ -122,13 +204,17 @@ def _prepare_bound_acceptance_plan(
     default_owner: str,
     artifact_id: str | None,
     reports_dir: Path,
+    role: str | None = None,
 ) -> tuple[Path | None, dict | None, dict[str, str], str | None]:
     """Load and bind an acceptance plan to `current_sha` + `artifact_id`, returning contract hashes."""
     if not plan_src.is_file():
         return None, None, {}, f"acceptance_plan_not_found:{plan_src}"
+    raw_plan_bytes = _read_regular_file_bounded(plan_src, max_bytes=_MAX_GUI_RESULTS_BYTES)
+    if raw_plan_bytes is None:
+        return None, None, {}, f"acceptance_plan_unreadable:{plan_src}"
     try:
-        raw_plan = json.loads(plan_src.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw_plan = json.loads(raw_plan_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
         return None, None, {}, f"acceptance_plan_invalid_json:{exc}"
     if not isinstance(raw_plan, dict):
         return None, None, {}, "acceptance_plan_not_object"
@@ -160,8 +246,17 @@ def _prepare_bound_acceptance_plan(
             needs_rewrite = True
 
     if needs_rewrite:
-        effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-        effective_path.write_text(json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload = json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n"
+        if role:
+            role_token = gui_backends.gui_role_token(role)
+            effective_path = reports_dir / f"gui-{role_token}-bound-acceptance-plan.json"
+            effective_path.write_text(payload, encoding="utf-8")
+            shared_path = reports_dir / "gui-bound-acceptance-plan.json"
+            if shared_path != effective_path:
+                shared_path.write_text(payload, encoding="utf-8")
+        else:
+            effective_path = reports_dir / "gui-bound-acceptance-plan.json"
+            effective_path.write_text(payload, encoding="utf-8")
     else:
         effective_path = plan_src
 
@@ -647,6 +742,7 @@ def clear_gui_background_state(ctx) -> None:
     ctx.update(gui_background_completed=False, gui_background_scope=None,
                gui_background_role=None,
                gui_background_failed=False, gui_background_results_path=None,
+               gui_background_plan_source=None, gui_background_plan_digest=None,
                gui_passed_cases={}, gui_deferred_cases=[])
 
 
@@ -655,9 +751,12 @@ def discard_stale_gui_background_state(ctx) -> None:
         clear_gui_background_state(ctx)
 
 
-def background_failure_blocks_live(ctx) -> bool:
+def background_failure_blocks_live(ctx, spec=None, *, plan_src=None, repo_root=None, gui_cfg=None) -> bool:
     if ctx.get("gui_background_failed") and _background_scope_current(ctx):
-        return True
+        if spec is None or _background_plan_matches_live(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        ):
+            return True
     results = ctx.get("verification_results") or {}
     for spec in ctx.get("verification_specs") or []:
         if spec.get("strategy") != "gui-background" or not spec.get("required", True):
@@ -725,8 +824,16 @@ def _load_validated_background_results(ctx: dict, *, current_sha: str | None = N
         return None
 
     bound_plan: dict | None = None
-    bound_path = ctx.get("gui_bound_acceptance_plan_path")
-    if isinstance(bound_path, str) and bound_path and ctx.get("gui_bound_plan_sha") == revision:
+    plans = ctx.get("gui_bound_acceptance_plans")
+    if isinstance(plans, dict):
+        entry = plans.get(owner) if owner is not None else None
+        bound_path = entry.get("path") if isinstance(entry, dict) and entry.get("sha") == revision else None
+    else:
+        bound_path = (
+            ctx.get("gui_bound_acceptance_plan_path")
+            if ctx.get("gui_bound_plan_sha") == revision else None
+        )
+    if isinstance(bound_path, str) and bound_path:
         plan_raw = _read_regular_file_bounded(Path(bound_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
         if plan_raw is None:
             return None
@@ -782,23 +889,33 @@ def _load_validated_background_results(ctx: dict, *, current_sha: str | None = N
     return data, bound_plan
 
 
-def reuse_background_cases(ctx, spec, *, current_sha: str | None = None):
+def reuse_background_cases(
+    ctx, spec, *, current_sha: str | None = None, plan_src=None, repo_root=None, gui_cfg=None,
+):
     if not (
         spec.get("strategy") == "gui-live"
         and spec.get("only_unresolved", True)
         and not (ctx.get("merge_candidate") and spec.get("required", True))
         and _background_scope_current(ctx)
+        and _background_plan_matches_live(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        )
     ):
         return False
     return _load_validated_background_results(ctx, current_sha=current_sha) is not None
 
 
-def skip_live_after_background(ctx, spec, *, current_sha: str | None = None):
+def skip_live_after_background(
+    ctx, spec, *, current_sha: str | None = None, plan_src=None, repo_root=None, gui_cfg=None,
+):
     if not (
         spec.get("strategy") == "gui-live"
         and spec.get("only_unresolved", True)
         and not (ctx.get("merge_candidate") and spec.get("required", True))
         and _background_scope_current(ctx)
+        and _background_plan_matches_live(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        )
         and ctx.get("gui_background_completed") is True
         and not ctx.get("gui_deferred_cases")
     ):
@@ -861,9 +978,18 @@ def _run_gui_verify(
     except (ValueError, OSError):
         profile = None
     gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
+    resolved_plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    plan_source_key = str(resolved_plan_src.resolve()) if resolved_plan_src is not None else None
+    plan_source_digest = None
+    if resolved_plan_src is not None:
+        hashed_plan = _hash_regular_file_bounded(resolved_plan_src, max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if hashed_plan is not None:
+            plan_source_digest = hashed_plan[0]
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
-    if mode == "live" and background_failure_blocks_live(ctx):
+    if mode == "live" and background_failure_blocks_live(
+        ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+    ):
         report_path.write_text(
             "\n".join([
                 "# GUI Live Verification Report",
@@ -893,7 +1019,10 @@ def _run_gui_verify(
     # Capture the decision once: background evidence checked again later
     # (e.g. when merging passed cases) may have vanished in between, and a
     # live dispatch decided here must not fall through without lease held.
-    live_skip = mode == "live" and skip_live_after_background(ctx, spec, current_sha=run["current_sha"])
+    live_skip = mode == "live" and skip_live_after_background(
+        ctx, spec, current_sha=run["current_sha"],
+        plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+    )
     if live_skip:
         bg_res = ctx.get("gui_background_results_path")
         report_path.write_text(
@@ -932,11 +1061,14 @@ def _run_gui_verify(
         clear_gui_background_state(ctx)
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
-    plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    plan_src = resolved_plan_src
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
-        reusable = reuse_background_cases(ctx, spec, current_sha=run["current_sha"])
+        reusable = reuse_background_cases(
+            ctx, spec, current_sha=run["current_sha"],
+            plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        )
         handoff_file = reports_dir / "gui-live-handoff.json"
         handoff_file.write_text(
             json.dumps(
@@ -1050,14 +1182,13 @@ def _run_gui_verify(
     bound_plan_path: Path | None = None
     bound_plan: dict | None = None
     contracts: dict[str, str] = {}
-    cached_bound = ctx.get("gui_bound_acceptance_plan_path")
+    cached_bound, cached_source = _role_bound_plan(ctx, role, run["current_sha"])
     if (
-        isinstance(cached_bound, str)
-        and cached_bound
-        and ctx.get("gui_bound_plan_sha") == run["current_sha"]
-        and Path(cached_bound).is_file()
+        cached_bound is not None
+        and cached_bound.is_file()
+        and cached_source == plan_source_key
     ):
-        plan_src = Path(cached_bound)
+        plan_src = cached_bound
     if plan_src is not None:
         bound_plan_path, bound_plan, contracts, plan_err = _pkg()._prepare_bound_acceptance_plan(
             config,
@@ -1066,6 +1197,7 @@ def _run_gui_verify(
             default_owner=DEFAULT_GUI_OWNER,
             artifact_id=artifact_id,
             reports_dir=reports_dir,
+            role=role,
         )
         if plan_err:
             results = dict(ctx.get("verification_results") or {})
@@ -1083,6 +1215,14 @@ def _run_gui_verify(
         if bound_plan_path:
             ctx["gui_bound_acceptance_plan_path"] = str(bound_plan_path)
             ctx["gui_bound_plan_sha"] = run["current_sha"]
+            plans = ctx.get("gui_bound_acceptance_plans")
+            plans = dict(plans) if isinstance(plans, dict) else {}
+            plans[role] = {
+                "path": str(bound_plan_path),
+                "sha": run["current_sha"],
+                "source": plan_source_key,
+            }
+            ctx["gui_bound_acceptance_plans"] = plans
         if bound_plan and not artifact_id:
             artifact_id = bound_plan.get("artifact_id")
 
@@ -1142,7 +1282,10 @@ def _run_gui_verify(
 
     already_passed_map: dict[str, dict] = (
         dict(ctx.get("gui_passed_cases") or {})
-        if reuse_background_cases(ctx, spec, current_sha=run["current_sha"])
+        if reuse_background_cases(
+            ctx, spec, current_sha=run["current_sha"],
+            plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
+        )
         else {}
     )
     target_case_ids: list[str] | None = None
@@ -1289,12 +1432,17 @@ def _run_gui_verify(
     if bound_plan_path and bound_plan:
         if tier_results_path.is_file():
             try:
-                loaded_tier = json.loads(tier_results_path.read_text(encoding="utf-8"))
+                tier_raw = _read_regular_file_bounded(
+                    tier_results_path, max_bytes=_MAX_GUI_RESULTS_BYTES,
+                )
+                if tier_raw is None:
+                    raise ValueError("acceptance results missing, unreadable, or too large")
+                loaded_tier = json.loads(tier_raw.decode("utf-8"))
                 if not isinstance(loaded_tier, dict) or not isinstance(loaded_tier.get("cases"), list):
                     raise ValueError("expected an object with a cases array")
                 if not all(isinstance(row, dict) for row in loaded_tier["cases"]):
                     raise ValueError("expected case objects")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
                 findings.append(f"gui_acceptance_results_invalid_json:{exc}")
                 hard_unverified = True
             else:
@@ -1424,6 +1572,8 @@ def _run_gui_verify(
             ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
             ctx["gui_background_failed"] = bool(failed_case_ids)
             ctx["gui_background_results_path"] = str(tier_results_path)
+            ctx["gui_background_plan_source"] = plan_source_key
+            ctx["gui_background_plan_digest"] = plan_source_digest
             ctx["gui_passed_cases"] = passed_map
             ctx["gui_deferred_cases"] = deferred_case_ids
         elif failed_case_ids:
@@ -1432,6 +1582,8 @@ def _run_gui_verify(
             ctx["gui_background_scope"] = verifier_scope_id(ctx) if verifier_scope_required(ctx) else None
             ctx["gui_background_failed"] = True
             ctx["gui_background_results_path"] = str(tier_results_path)
+            ctx["gui_background_plan_source"] = plan_source_key
+            ctx["gui_background_plan_digest"] = plan_source_digest
             ctx["gui_passed_cases"] = passed_map
             ctx["gui_deferred_cases"] = deferred_case_ids
 
@@ -1493,13 +1645,16 @@ def _run_gui_verify(
                 trace_audit.raw_events, backend.name, bound_plan["cases"])
             and out.get("checked_sha") == run["current_sha"] and not unverified_items):
         # Stored by the verifier, never taken from model-supplied proof fields.
-        results[role]["gui_receipt"] = {
-            "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
-            "results_sha256": hashlib.sha256(tier_results_path.read_bytes()).hexdigest(),
-            "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
-            "trace_sha256": hashlib.sha256(session.audit_log_path.read_bytes()).hexdigest(),
-            "attempt": attempt,
-        }
+        result_bytes = _read_regular_file_bounded(tier_results_path, max_bytes=_MAX_GUI_RESULTS_BYTES)
+        trace_hash = _hash_regular_file_bounded(session.audit_log_path, max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if result_bytes is not None and trace_hash is not None:
+            results[role]["gui_receipt"] = {
+                "artifact_id": artifact_id, "target_surface": bound_plan.get("target_surface"),
+                "results_sha256": hashlib.sha256(result_bytes).hexdigest(),
+                "captures_sha256": capture_digest(tier_data["cases"], artifacts_dir),
+                "trace_sha256": trace_hash[0],
+                "attempt": attempt,
+            }
     results[role] = stamp_verifier_result(ctx, results[role])
     ctx["verification_results"] = results
     return attempt_records, "done", None

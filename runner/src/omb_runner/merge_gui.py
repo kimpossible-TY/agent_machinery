@@ -7,7 +7,12 @@ import subprocess
 import tempfile
 
 from . import gui_backends, integrations, repo_profile, store, verifiers
-from .verifiers.gui import DEFAULT_GUI_OWNER, capture_digest
+from .verifiers.gui import (
+    DEFAULT_GUI_OWNER,
+    _MAX_GUI_RESULTS_BYTES,
+    _read_regular_file_bounded,
+    capture_digest,
+)
 
 
 def policy_commit(config, repo, base):
@@ -64,8 +69,18 @@ def _runner_report(conn, config, repo, identity, spec, folder, plan):
     role_token = gui_backends.gui_role_token(role)
     trace = root / "logs" / f"gui-{role_token}-attempt-{a['attempt']}.audit.jsonl"
     report = root / "reports" / f"gui-{role_token}-acceptance-results.json"
-    data = report.read_bytes()
-    trace_bytes = trace.read_bytes() if trace.resolve() == trace else b""
+    data = _read_regular_file_bounded(report, max_bytes=_MAX_GUI_RESULTS_BYTES)
+    if data is None:
+        if not report.exists():
+            raise FileNotFoundError(report)
+        raise ValueError("gui_results_unreadable")
+    trace_bytes = None
+    if trace.resolve() == trace:
+        trace_bytes = _read_regular_file_bounded(trace, max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if trace_bytes is None:
+            if not trace.exists():
+                raise FileNotFoundError(trace)
+            raise ValueError("gui_trace_unreadable")
     if (report.resolve() != report or trace.resolve() != trace or not trace_bytes
             or hashlib.sha256(trace_bytes).hexdigest() != receipt.get("trace_sha256")
             or not gui_backends.trace_supports_receipt(
@@ -104,11 +119,14 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
             or not re.fullmatch(r"[a-zA-Z0-9_-]+", role)):
         return {"reason": "missing_or_invalid_base_gui_contract"}
     source = tmp / "plan.json"
-    source.write_bytes(subprocess.run(
+    plan_bytes = subprocess.run(
         ["git", "-C", repo, "cat-file", "blob", f"{identity.get('policy_commit', identity['base_sha'])}:{path}"],
         check=True, capture_output=True, timeout=30, env=repo_profile.clean_git_env(),
-    ).stdout)
-    raw = json.loads(source.read_bytes())
+    ).stdout
+    if len(plan_bytes) > _MAX_GUI_RESULTS_BYTES:
+        return {"reason": "invalid_base_gui_contract"}
+    source.write_bytes(plan_bytes)
+    raw = json.loads(plan_bytes)
     if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
         return {"reason": "invalid_base_gui_contract"}
     root = config.state_dir.resolve() / "merge-gui"
@@ -142,7 +160,11 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
         report_path = folder / "results.json"
         # Authenticate exactly the bytes passed to acceptance-check. Never consult a
         # plan, key or report from the candidate checkout or operator approval.
-        data = (folder / "results.json").read_bytes()
+        data = _read_regular_file_bounded(folder / "results.json", max_bytes=_MAX_GUI_RESULTS_BYTES)
+        if data is None:
+            if not (folder / "results.json").exists():
+                raise FileNotFoundError(folder / "results.json")
+            raise ValueError("gui_results_unreadable")
         signature = folder / "results.json.sig"
         verified = subprocess.run(
             ["ssh-keygen", "-Y", "verify", "-f", str(root / "allowed_signers"),

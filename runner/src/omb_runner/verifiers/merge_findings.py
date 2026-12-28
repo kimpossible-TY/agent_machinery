@@ -131,16 +131,17 @@ _KO_CANNOT_CONN = r"없(?:고|으며|어서|어|었(?:고|으며|어서|어))"
 
 
 def _ko_pred_re(verb: str, *, terminal: bool) -> re.Pattern[str]:
+    prefix = r"(?:(?:완료(?:\s+여부)?|여부)(?:[를을이가은는])?\s*)?"
     if terminal:
         return re.compile(
-            rf"(?:미완료|미확인|미검증"
-            rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_TERM}|할\s*수\s*{_KO_CANNOT_TERM})"
-            rf"|(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_TERM_END}|{_KO_COULD_NOT_TERM}))"
+            rf"(?:{prefix}(?:미완료|미확인|미검증)"
+            rf"|{prefix}(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_TERM}|할\s*수\s*{_KO_CANNOT_TERM})"
+            rf"|(?:아직\s+|실제로\s+)?{prefix}(?:{verb})\s*되지\s*(?:않{_KO_TERM_END}|{_KO_COULD_NOT_TERM}))"
         )
     return re.compile(
-        rf"(?:(?:미완료|미확인|미검증)(?:이며|이고|,|\s*;)"
-        rf"|(?:(?:완료(?:\s+여부)?|여부)[를을]?\s*)?(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_CONN}|할\s*수\s*{_KO_CANNOT_CONN})"
-        rf"|(?:아직\s+|실제로\s+)?(?:{verb})\s*되지\s*(?:않{_KO_CONN_END}|{_KO_COULD_NOT_CONN}))"
+        rf"(?:{prefix}(?:미완료|미확인|미검증)(?:이며|이고|,|\s*;)"
+        rf"|{prefix}(?:확인|검증)(?:하지\s*{_KO_COULD_NOT_CONN}|할\s*수\s*{_KO_CANNOT_CONN})"
+        rf"|(?:아직\s+|실제로\s+)?{prefix}(?:{verb})\s*되지\s*(?:않{_KO_CONN_END}|{_KO_COULD_NOT_CONN}))"
     )
 
 
@@ -235,7 +236,62 @@ def _is_ko_stale_outcome(text: str) -> bool:
     return clauses > 0
 
 
-def is_stale_delivery_outcome_finding(item) -> bool:
+_PR_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])PR\s*#?\s*(\d+)(?!\d)", re.I)
+
+
+def _normalize_pr_number(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number > 0 else None
+    return None
+
+
+def current_pr_number(ctx) -> int | None:
+    """Return the PR number this run belongs to when the context identifies one."""
+    if not isinstance(ctx, dict):
+        return None
+    for key in ("deliver_pr", "pr_number", "pull_request"):
+        direct = _normalize_pr_number(ctx.get(key))
+        if direct is not None:
+            return direct
+    task = ctx.get("task_snapshot")
+    if isinstance(task, dict):
+        acceptance = task.get("acceptance")
+        if not isinstance(acceptance, list):
+            acceptance = []
+        values = [task.get("title"), task.get("task_ref"), *acceptance, task.get("goal")]
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            match = _PR_NUMBER_RE.search(value)
+            if match:
+                return int(match.group(1))
+        task_id = task.get("task_id")
+        if isinstance(task_id, str):
+            match = re.search(r"(?:^|-)pr-(\d+)(?:$|-)", task_id, re.I)
+            if match:
+                return int(match.group(1))
+    for key in ("task_id", "work_item_id"):
+        value = ctx.get(key)
+        if isinstance(value, str):
+            match = re.search(r"(?:^|-)pr-(\d+)(?:$|-)", value, re.I)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _pr_numbers_match(text: str, pr_number: int | None) -> bool:
+    expected = _normalize_pr_number(pr_number)
+    if expected is None:
+        return True
+    return all(int(found) == expected for found in _PR_NUMBER_RE.findall(text))
+
+
+def is_stale_delivery_outcome_finding(item, *, pr_number: int | None = None) -> bool:
     """Recognize an old finding limited to the execution's own gate, status, or merge."""
     if not isinstance(item, str) or item.splitlines() != [item]:
         return False
@@ -243,15 +299,17 @@ def is_stale_delivery_outcome_finding(item) -> bool:
     m = _BLOCKING_LABEL_RE.match(stripped)
     if not m:
         return False
-    return is_stale_delivery_outcome_text(stripped[m.end():])
+    return is_stale_delivery_outcome_text(stripped[m.end():], pr_number=pr_number)
 
 
-def is_stale_delivery_outcome_text(item) -> bool:
+def is_stale_delivery_outcome_text(item, *, pr_number: int | None = None) -> bool:
     """Recognize a plain stale downstream-outcome note (e.g. an old unverified item)."""
     if not isinstance(item, str) or item.splitlines() != [item]:
         return False
     text = _TRAILING_DOT_RE.sub("", item.strip())
     if not text:
+        return False
+    if not _pr_numbers_match(text, pr_number):
         return False
     return _is_en_stale_outcome(text) or _is_ko_stale_outcome(text)
 
@@ -509,6 +567,7 @@ def _format_stale_finding(role: str, index: int, item, sha_label: str) -> str | 
 
 def collect_blocking_findings(
     finders: dict, *, expected_sha: str | None = None, discard_stale_delivery_outcomes: bool = False,
+    pr_number: int | None = None,
 ) -> list[str]:
     """Return deduplicated non-advisory findings from completed Finders in original severity."""
     preserved: list[str] = []
@@ -524,7 +583,7 @@ def collect_blocking_findings(
             if stale else None
         )
         for index, item in enumerate(result.get("findings") or [], 1):
-            if discard_stale_delivery_outcomes and is_stale_delivery_outcome_finding(item):
+            if discard_stale_delivery_outcomes and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
                 continue
             entry = _format_finder_blocking_entry(role, index, item, sha_label=sha_label)
             if not entry or entry in seen:
@@ -538,7 +597,9 @@ def _incomplete_review_message(role: str) -> str:
     return f"{role}: incomplete or unsuccessful review"
 
 
-def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) -> list[str]:
+def collect_synth_blocking_findings(
+    result, *, expected_sha: str | None = None, pr_number: int | None = None,
+) -> list[str]:
     """Return a synthesizer result's blocking findings in original severity.
 
     Used when an old-scope synthesizer result is discarded: defects only the
@@ -561,7 +622,7 @@ def collect_synth_blocking_findings(result, *, expected_sha: str | None = None) 
     for index, item in enumerate(result.get("findings") or [], 1):
         if item == "merge_review_diff_incomplete" or item in verdict_markers:
             continue
-        if not stale and is_stale_delivery_outcome_finding(item):
+        if not stale and is_stale_delivery_outcome_finding(item, pr_number=pr_number):
             continue
         if isinstance(item, str) and item.startswith("review_status=incomplete: "):
             continue
@@ -602,11 +663,12 @@ def _is_runner_unverified_marker(text: str) -> bool:
                 and re.fullmatch(r"[A-Za-z0-9_.-]+", prefix))
 
 
-def collect_preserved_unverified_items(results_by_role) -> list[str]:
+def collect_preserved_unverified_items(results_by_role, *, pr_number: int | None = None) -> list[str]:
     """Collect concrete old-review unverified omissions, dropping stale runner/outcome markers."""
     return [
         item for item in collect_unverified_items(results_by_role)
-        if not _is_runner_unverified_marker(item) and not is_stale_delivery_outcome_text(item)
+        if not _is_runner_unverified_marker(item)
+        and not is_stale_delivery_outcome_text(item, pr_number=pr_number)
     ]
 
 
@@ -659,6 +721,7 @@ def collect_merge_finder_defects(
 
 def collect_stale_merge_finder_defects(
     finders: dict, *, expected_sha: str | None, changed_files: list[str],
+    pr_number: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """Keep old-scope defects that are independent of the former review prompt."""
     if not isinstance(finders, dict):
@@ -668,9 +731,10 @@ def collect_stale_merge_finder_defects(
     )
     blocking = collect_blocking_findings(
         finders, expected_sha=expected_sha, discard_stale_delivery_outcomes=True,
+        pr_number=pr_number,
     )
     unverified = collect_preserved_unverified_items(
-        (key, finders.get(key)) for key in ("finder1", "finder2")
+        ((key, finders.get(key)) for key in ("finder1", "finder2")), pr_number=pr_number,
     )
     return [*blocking, *defects], [*unverified, *omissions]
 

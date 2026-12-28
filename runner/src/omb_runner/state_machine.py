@@ -66,6 +66,7 @@ from .verifiers.merge_findings import (
     collect_preserved_unverified_items,
     collect_stale_merge_finder_defects,
     collect_synth_blocking_findings,
+    current_pr_number,
     is_stale_delivery_outcome_finding,
     is_stale_delivery_outcome_text,
 )
@@ -93,6 +94,7 @@ def _merge_finder_evidence_blocks_retry(previous: dict) -> bool:
         substeps = {}
     if not isinstance(substeps, dict):
         return True
+    pr_number = current_pr_number(ctx)
     for sub in substeps.values():
         if not isinstance(sub, dict):
             return True
@@ -113,7 +115,7 @@ def _merge_finder_evidence_blocks_retry(previous: dict) -> bool:
                 continue
             if not isinstance(values, list):
                 return True
-            if any(not checker(item) for item in values):
+            if any(not checker(item, pr_number=pr_number) for item in values):
                 return True
         finders = sub.get("finders")
         if finders is None:
@@ -136,6 +138,7 @@ def _merge_finder_evidence_blocks_retry(previous: dict) -> bool:
         else:
             defects, omissions = collect_stale_merge_finder_defects(
                 finders, expected_sha=expected_sha, changed_files=changed_paths,
+                pr_number=pr_number,
             )
         if defects or omissions:
             return True
@@ -174,6 +177,7 @@ def _carry_forward_stale_synth_defects(previous: dict, new_ctx: dict) -> None:
     prev_ctx = previous.get("context")
     if not isinstance(prev_ctx, dict):
         return
+    pr_number = current_pr_number(prev_ctx)
     merge_candidate = prev_ctx.get("merge_candidate")
     expected_sha = (
         merge_candidate.get("candidate_sha") if isinstance(merge_candidate, dict) else None
@@ -196,8 +200,12 @@ def _carry_forward_stale_synth_defects(previous: dict, new_ctx: dict) -> None:
         spec = specs_by_role.get(role)
         if spec is not None and spec.get("strategy") != "code-review-deep":
             continue
-        synth_blocking = collect_synth_blocking_findings(vr, expected_sha=expected_sha)
-        synth_unverified = collect_preserved_unverified_items(((role, vr),))
+        synth_blocking = collect_synth_blocking_findings(
+            vr, expected_sha=expected_sha, pr_number=pr_number,
+        )
+        synth_unverified = collect_preserved_unverified_items(
+            ((role, vr),), pr_number=pr_number,
+        )
         prev_sub = prev_substeps.get(role)
         prev_audit = prev_sub.get("stale_finder_defects") if isinstance(prev_sub, dict) else None
         prev_findings = (
@@ -206,7 +214,7 @@ def _carry_forward_stale_synth_defects(previous: dict, new_ctx: dict) -> None:
             else []
         )
         prev_unverified = (
-            collect_preserved_unverified_items((("audit", prev_audit),))
+            collect_preserved_unverified_items((("audit", prev_audit),), pr_number=pr_number)
             if isinstance(prev_audit, dict)
             else []
         )
@@ -363,6 +371,21 @@ def _cached_merge_is_stale(previous: dict, new_ctx: dict) -> bool:
     return False
 
 
+def _completed_merge_result_is_stale(previous: dict, new_ctx: dict) -> bool:
+    """Whether a cached DONE merge result answers a different/stale review scope."""
+    if previous.get("state") != "DONE":
+        return False
+    previous_ctx = previous.get("context")
+    if not isinstance(previous_ctx, dict):
+        return True
+    try:
+        if verifier_scope_required(new_ctx) and verifier_scope_id(previous_ctx) != verifier_scope_id(new_ctx):
+            return True
+    except (KeyError, TypeError, AttributeError):
+        return True
+    return _is_stale_merge_run(previous_ctx, completed=True)
+
+
 def _run_dir(config: RunnerConfig, run_id: str) -> Path:
     d = config.state_dir / "runs" / run_id
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -498,6 +521,9 @@ def _build_initial_context(
         "gui_background_scope": None,
         "gui_background_role": None,
         "gui_background_results_path": None,
+        "gui_background_plan_source": None,
+        "gui_background_plan_digest": None,
+        "gui_bound_acceptance_plans": {},
         "gui_passed_cases": {},
         "gui_deferred_cases": [],
         "gui_built_sha": None,
@@ -1012,27 +1038,31 @@ def start_review_run(
         context["verifier_scope_id"] = scope_id
         key = json.dumps([context["canonical_repo_root"], merge_candidate, scope_id], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
+        legacy_key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
+        legacy_run_id = f"merge-{hashlib.sha256(legacy_key).hexdigest()}"
+        primary_run_id = run_id
+    else:
+        legacy_run_id = None
+        primary_run_id = None
     while True:
+        existing = None
         try:
-            store.create_run(
-                conn,
-                run_id=run_id,
-                work_item_id=work_item_id,
-                plan_id=synthetic_plan["plan_id"],
-                task_id=synthetic_task["task_id"],
-                repo_root=target_repo,
-                base_sha=review_base_sha,
-                context=context,
-                authorized=True,
-                max_retries=0,
-                now=int(now_fn()),
-            )
-            break
-        except sqlite3.IntegrityError as exc:
-            if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-                raise
             existing = store.load_run(conn, run_id)
+        except store.RunNotFoundError:
+            existing = None
+        if (existing is None and merge_candidate and run_id == primary_run_id
+                and legacy_run_id and legacy_run_id != run_id):
+            try:
+                legacy = store.load_run(conn, legacy_run_id)
+            except store.RunNotFoundError:
+                legacy = None
+            if legacy is not None:
+                legacy_ctx = legacy.get("context")
+                if isinstance(legacy_ctx, dict) and legacy_ctx.get("merge_candidate") == merge_candidate:
+                    existing = legacy
+        if existing is not None:
             existing_ctx = existing["context"]
+            existing_run_id = existing["run_id"]
             if existing_ctx.get("merge_candidate") != merge_candidate:
                 raise
             # Existing runs and concurrent inserts follow the same retry
@@ -1055,17 +1085,42 @@ def start_review_run(
             if retry_key:
                 if retry_key == "retry_of_stale_scope_run":
                     _carry_forward_stale_synth_defects(existing, context)
-                context[retry_key] = run_id
-                run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+                context[retry_key] = existing_run_id
+                run_id = "merge-" + hashlib.sha256(key + existing_run_id.encode()).hexdigest()
+                primary_run_id = None
                 continue
+            if existing["state"] == "DONE" and _completed_merge_result_is_stale(existing, context):
+                # The stored review cannot be reused and its evidence defects
+                # prohibit replacing it; expose the same stale-review error as
+                # resuming that run instead of returning stale success.
+                raise RunnerError("stale_merge_review")
             if work_item_id is not None:
                 with store.transaction(conn):
                     work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
-                    store.link_work_item(conn, work_item_id, run_id)
+                    store.link_work_item(conn, work_item_id, existing_run_id)
                     goal = work_items.status(conn, work_item_id, int(now_fn()))
                     if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
-                        work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
-            return build_summary(conn, run_id)
+                        work_items.attach_existing(conn, work_item_id, existing_run_id, int(now_fn()))
+            return build_summary(conn, existing_run_id)
+        try:
+            store.create_run(
+                conn,
+                run_id=run_id,
+                work_item_id=work_item_id,
+                plan_id=synthetic_plan["plan_id"],
+                task_id=synthetic_task["task_id"],
+                repo_root=target_repo,
+                base_sha=review_base_sha,
+                context=context,
+                authorized=True,
+                max_retries=0,
+                now=int(now_fn()),
+            )
+            break
+        except sqlite3.IntegrityError as exc:
+            if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                raise
+            primary_run_id = None
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
@@ -2867,8 +2922,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             spec.get("strategy") == "gui-live"
             and (
                 not ctx.get("live_gui_authorized")
-                or verifiers.background_failure_blocks_live(ctx)
-                or verifiers.skip_live_after_background(ctx, spec, current_sha=run["current_sha"])
+                or verifiers.background_failure_blocks_live(
+                    ctx, spec, repo_root=Path(run["repo_root"]),
+                )
+                or verifiers.skip_live_after_background(
+                    ctx, spec, current_sha=run["current_sha"], repo_root=Path(run["repo_root"]),
+                )
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
@@ -3535,6 +3594,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_built_sha"] = None
     ctx["gui_bound_acceptance_plan_path"] = None
     ctx["gui_bound_plan_sha"] = None
+    ctx["gui_bound_acceptance_plans"] = {}
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     ctx["fix_minimum_tier_override"] = None

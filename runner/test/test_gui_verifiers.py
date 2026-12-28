@@ -1647,6 +1647,261 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                     self.assertEqual(handoff["passed_background_cases"], expected_passed)
                     self.assertEqual(handoff["deferred_cases"], expected_deferred)
 
+    def test_live_plan_mismatch_is_not_skipped_or_reused_from_background_plan(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.verifiers.gui import _run_gui_verify, reuse_background_cases, skip_live_after_background
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, ctx = self._deliver_ctx()
+            sha = ctx["merge_candidate"]["candidate_sha"]
+            run = dict(run_id="plan-mismatch", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+            reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+
+            def write_plan(name, case_id, feature_id, plan_id):
+                path = root / name
+                path.write_text(json.dumps({
+                    "schema_version": 1, "project_id": "gui-proj", "plan_id": plan_id,
+                    "task_id": f"task-{case_id}", "stage": "design", "target_surface": "native",
+                    "features": [{"id": feature_id, "required_modes": ["native_interaction"]}],
+                    "cases": [{
+                        "id": case_id, "feature_id": feature_id, "task_ref": "deliver-pr-38",
+                        "role": "tester", "mode": "native_interaction",
+                        "preconditions": ["App installed"], "steps": [f"Open {case_id}"],
+                        "expected": [f"Show {case_id}"],
+                    }],
+                }), encoding="utf-8")
+                return path
+
+            plan_a = write_plan("plan-a.json", "open", "app-a", "acc-open")
+            plan_b = write_plan("plan-b.json", "close", "app-b", "acc-close")
+            background = dict(role="gui-background", strategy="gui-background", required=False,
+                              acceptance_plan_path=str(plan_a))
+            live = dict(role="gui-live", strategy="gui-live", required=False, only_unresolved=True,
+                        acceptance_plan_path=str(plan_b))
+            calls = []
+            backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(
+                    policy_violations=(), total_calls=1, observation_calls=1, action_calls=0, raw_events=(),
+                ),
+            )
+            cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
+
+            def fake_cli(request, config):
+                calls.append(request)
+                role = request.step_name.rsplit(":", 1)[-1]
+                bound_path = Path(re.search(r"Bound plan JSON path: `([^`]+)`", request.prompt)[1])
+                bound = json.loads(bound_path.read_text(encoding="utf-8"))
+                contract = re.search(r"contract_sha256='([a-f0-9]{64})'", request.prompt)[1]
+                case = bound["cases"][0]
+                shot = reports / "gui-artifacts" / role / f"{case['id']}.png"
+                shot.parent.mkdir(parents=True, exist_ok=True)
+                shot.write_bytes(b"png")
+                results_path = Path(re.search(r"Write your acceptance results JSON to: `([^`]+)`", request.prompt)[1])
+                payload = {k: bound[k] for k in (
+                    "schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id",
+                )}
+                payload["cases"] = [dict(
+                    id=case["id"], owner=case["owner"], mode=case["mode"], revision=sha,
+                    artifact_id=bound["artifact_id"], status="passed",
+                    assignment_ref="assignment", result_ref=role,
+                    observed_at="2026-12-06T20:47:00+09:00", observed="shown",
+                    evidence=[shot.name], contract_sha256=contract,
+                )]
+                results_path.write_text(json.dumps(payload), encoding="utf-8")
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                    error_detail=None, retry_after_sec=None,
+                    structured_output={"verdict": "pass", "checked_sha": sha,
+                                       "findings": [], "evidence": [str(shot)],
+                                       "unverified_items": [], "next_action": None},
+                )
+
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                    patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli):
+                _, outcome, _ = _run_gui_verify(
+                    None, cfg, run, ctx, background, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+                self.assertEqual(outcome, "done")
+                self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "pass")
+                self.assertFalse(skip_live_after_background(ctx, live, current_sha=sha))
+                self.assertFalse(reuse_background_cases(ctx, live, current_sha=sha))
+                ctx["live_gui_authorized"] = True
+                _, live_outcome, _ = _run_gui_verify(
+                    None, cfg, run, ctx, live, pick_candidate_fn=lambda *_: cand,
+                    next_attempt_fn=lambda *_: 2, now_fn=lambda: 100,
+                )
+                self.assertEqual(live_outcome, "done")
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("plan_id='acc-close'", calls[1].prompt)
+            self.assertIn("close", calls[1].prompt)
+            self.assertNotIn("Cases YOU MUST verify in this `live` pass: open", calls[1].prompt)
+            live_result = ctx["verification_results"]["gui-live"]
+            self.assertEqual(live_result["verdict"], "pass", live_result)
+            self.assertIn("close", " ".join(live_result["evidence"]) + " " + json.dumps(live_result))
+
+    def test_gui_acceptance_results_reader_enforces_shared_size_limit(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.adapters import CliResult
+        from omb_runner.verifiers import gui as gui_mod
+        from omb_runner.verifiers.gui import _run_gui_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sha = "a" * 40
+            plan = _make_design_acceptance_plan(root, [{
+                "id": "open", "feature_id": "app", "task_ref": "deliver-pr-38",
+                "role": "tester", "mode": "native_interaction",
+                "preconditions": ["App installed"], "steps": ["Open"], "expected": ["Shown"],
+            }], [{"id": "app", "required_modes": ["native_interaction"]}])
+            run = dict(run_id="oversized-results", task_id="deliver-pr-38", current_sha=sha, repo_root=tmp)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state")
+            reports = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            ctx = {"task_snapshot": {"task_id": "deliver-pr-38", "title": "PR #38", "goal": "g",
+                                     "acceptance": []},
+                   "acceptance_plan_path": str(plan)}
+            backend = SimpleNamespace(
+                name="fake",
+                prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
+                build_tool_instructions=lambda *a, **k: "tools",
+                audit_trace=lambda session: SimpleNamespace(
+                    policy_violations=(), total_calls=1, observation_calls=1, action_calls=0, raw_events=(),
+                ),
+            )
+
+            def fake_cli(request, config):
+                bound = json.loads(Path(re.search(
+                    r"Bound plan JSON path: `([^`]+)`", request.prompt,
+                )[1]).read_text(encoding="utf-8"))
+                contract = re.search(r"contract_sha256='([a-f0-9]{64})'", request.prompt)[1]
+                shot = reports / "gui-artifacts" / "gui-background" / "open.png"
+                shot.parent.mkdir(parents=True, exist_ok=True)
+                shot.write_bytes(b"png")
+                results_path = Path(re.search(
+                    r"Write your acceptance results JSON to: `([^`]+)`", request.prompt,
+                )[1])
+                payload = {k: bound[k] for k in (
+                    "schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id",
+                )}
+                payload["cases"] = [dict(
+                    id="open", owner=bound["cases"][0]["owner"], mode=bound["cases"][0]["mode"],
+                    revision=sha, artifact_id=bound["artifact_id"], status="passed",
+                    assignment_ref="assignment", result_ref="background",
+                    observed_at="2026-12-06T20:47:00+09:00", observed="shown",
+                    evidence=[shot.name], contract_sha256=contract,
+                )]
+                # Valid JSON with trailing whitespace must still be rejected when over the shared limit.
+                with results_path.open("w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(payload))
+                    fh.write(" " * (gui_mod._MAX_GUI_RESULTS_BYTES + 1 - len(json.dumps(payload))))
+                return CliResult(
+                    status="ok", exit_code=0, session_id=None, stdout_log_path=None, stderr_log_path=None,
+                    error_detail=None, retry_after_sec=None,
+                    structured_output={"verdict": "pass", "checked_sha": sha,
+                                       "findings": [], "evidence": [str(shot)],
+                                       "unverified_items": [], "next_action": None},
+                )
+
+            cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
+            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+                    patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
+                    patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
+                    patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
+                    patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}), \
+                    patch.object(verifiers, "run_cli", side_effect=fake_cli):
+                _, outcome, _ = _run_gui_verify(
+                    None, cfg, run, ctx, dict(role="gui-background", strategy="gui-background", required=False),
+                    pick_candidate_fn=lambda *_: cand, next_attempt_fn=lambda *_: 1, now_fn=lambda: 100,
+                )
+            self.assertEqual(outcome, "done")
+            result = ctx["verification_results"]["gui-background"]
+            self.assertEqual(result["verdict"], "unverified", result)
+            self.assertTrue(any("gui_acceptance_results_invalid_json" in f for f in result["findings"]))
+
+    def test_merge_gui_runner_report_reader_enforces_shared_size_limit(self):
+        import hashlib
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import merge_gui
+        from omb_runner.verifiers.gui import capture_digest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            repo = root / "repo"
+            repo.mkdir()
+            cfg = cfg_mod.RunnerConfig(state_dir=state)
+            sha = "a" * 40
+            base = "b" * 40
+            role = "gui-background"
+            source = "source-run"
+            run_root = state.resolve() / "runs" / source
+            (run_root / "logs").mkdir(parents=True)
+            artifacts = run_root / "reports" / "gui-artifacts" / role
+            artifacts.mkdir(parents=True)
+            report = run_root / "reports" / f"gui-{role}-acceptance-results.json"
+            report_text = json.dumps({"revision": sha, "cases": []}) + " " * (
+                merge_gui._MAX_GUI_RESULTS_BYTES + 1
+            )
+            report.write_text(report_text, encoding="utf-8")
+            trace = run_root / "logs" / f"gui-{role}-attempt-1.audit.jsonl"
+            trace.write_bytes(b"{}\n")
+            artifact = "sha256:" + "1" * 64
+            folder = state.resolve() / "merge-gui" / sha / role
+            folder.mkdir(parents=True)
+            (folder / "source-run-id").write_text(source, encoding="utf-8")
+            plan = {"target_surface": "native", "artifact_id": artifact, "cases": []}
+            receipt = {
+                "target_surface": "native", "artifact_id": artifact, "attempt": 1,
+                "results_sha256": hashlib.sha256(report_text.encode("utf-8")).hexdigest(),
+                "trace_sha256": hashlib.sha256(b"{}\n").hexdigest(),
+                "captures_sha256": capture_digest([], artifacts),
+            }
+            run = {
+                "state": "DONE", "current_sha": sha,
+                "context": {
+                    "review_only": True, "merge_candidate": None, "dry_run": False,
+                    "review_base_sha": base, "canonical_repo_root": str(repo.resolve()),
+                    "gate_summary": {"passed": True, "checks": {"repo_status": {"dirty": False, "head": sha}}},
+                    "verification_results": {role: {
+                        "verdict": "pass", "checked_sha": sha, "unverified_items": [],
+                        "gui_receipt": receipt,
+                    }},
+                    "verification_specs": [{"role": role, "strategy": role, "required": True}],
+                },
+            }
+            attempt = {
+                "step_name": "verify:gui-background", "attempt": 1, "status": "ok", "exit_code": 0,
+                "profile_id": "prof", "finished_at": 100,
+            }
+            with patch.object(merge_gui.store, "load_run", return_value=run), \
+                    patch.object(merge_gui.store, "list_step_attempts", return_value=[attempt]), \
+                    patch.object(merge_gui.repo_profile, "resolve_canonical_repo_root",
+                                 return_value=str(repo.resolve())), \
+                    patch.object(merge_gui.gui_backends, "trace_supports_receipt", return_value=True):
+                with self.assertRaises(ValueError) as cm:
+                    merge_gui._runner_report(
+                        None, cfg, str(repo),
+                        {"candidate_sha": sha, "base_sha": base},
+                        {"runner_gui_profile": "prof"}, folder, plan,
+                    )
+            self.assertIn("gui_results_unreadable", str(cm.exception))
+
     def test_unbounded_capture_reads_are_rejected_and_skipped_on_policy_failure(self):
         from types import SimpleNamespace
         from unittest.mock import patch
