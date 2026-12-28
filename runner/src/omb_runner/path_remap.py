@@ -138,6 +138,27 @@ def _decoded_equals_prefix_len(literal: str) -> int:
     return 0
 
 
+def _render_mapped(mapped: str, start_quote: str, end_quote: str) -> str:
+    """Encode ``mapped`` to begin in ``start_quote`` and end in ``end_quote`` context."""
+    if start_quote == end_quote:
+        if start_quote == "'":
+            return mapped.replace("'", "'\\''")
+        if start_quote == '"':
+            return _escape_double_quoted(mapped)
+        return shlex.quote(mapped)
+    if not start_quote:
+        if end_quote == "'":
+            return "'" + mapped.replace("'", "'\\''")
+        return '"' + _escape_double_quoted(mapped)
+    if start_quote == "'":
+        rendered = mapped.replace("'", "'\\''") + "'"
+    else:
+        rendered = _escape_double_quoted(mapped) + '"'
+    if end_quote:
+        rendered += end_quote
+    return rendered
+
+
 def _remap_shell_body(body: str, path_map: dict[str, str]) -> str:
     decoded = _shell_word_literal(body)
     if decoded is None:
@@ -150,15 +171,9 @@ def _remap_shell_body(body: str, path_map: dict[str, str]) -> str:
             continue
         if value != prefix and not value.startswith(prefix + "/"):
             continue
-        span_start, _span_end, quote = spans[start]
-        _end_start, span_end, _end_quote = spans[start + len(prefix) - 1]
-        mapped = path_map[prefix]
-        if quote == "'":
-            replacement = mapped.replace("'", "'\\''")
-        elif quote == '"':
-            replacement = _escape_double_quoted(mapped)
-        else:
-            replacement = shlex.quote(mapped)
+        span_start, _span_end, start_quote = spans[start]
+        _end_start, span_end, end_quote = spans[start + len(prefix) - 1]
+        replacement = _render_mapped(path_map[prefix], start_quote, end_quote)
         return body[:span_start] + replacement + body[span_end:]
     return body
 
