@@ -28,7 +28,10 @@ def available_mb():
 def owner(pid):
     # Include start time and boot ID to distinguish PID reuse and VM restarts.
     try:
-        stamp = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()[19]
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        if fields[0] in (b"Z", b"X"):
+            return None
+        stamp = fields[19]
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + stamp.decode()
     except (FileNotFoundError, ProcessLookupError):
         return None
@@ -83,13 +86,20 @@ def select_ticket(db, config, free, now, runs):
     budget = free - config.linux_critical_mem_available_mb
     budget -= db.execute("SELECT coalesce(sum(reserved),0) FROM tickets WHERE active=1").fetchone()[0]
     limit = config.max_parallel_verifiers
+    peaks = dict(db.execute("SELECT kind,mb FROM peaks"))
+
+    def reservation(peak):
+        amount = max(1536, math.ceil(peak * 1.2))
+        return min(amount, config.max_subprocess_rss_mb) if config.max_subprocess_rss_mb else amount
+
     if runs:
-        if len(active) >= config.max_concurrent_runs or not pending or budget < 512:
+        # New runners must leave room for at least one model process.
+        minimum = 512 + reservation(max(peaks.values(), default=0))
+        if len(active) >= config.max_concurrent_runs or not pending or budget < minimum:
             return None
         return pending[0]["id"], 512, 0
     if len(active) >= limit:
         return None
-    peaks = dict(db.execute("SELECT kind,mb FROM peaks"))
     groups = {r["bucket"]: r for r in db.execute("SELECT * FROM quota")}
     pending.sort(key=lambda r: -1 if now - r["requested"] >= 60 else
                  sum(a["job"] == r["job"] for a in active))
@@ -99,9 +109,7 @@ def select_ticket(db, config, free, now, runs):
         cap = 1 if group in config.serialized_quota_groups else min(limit, q["ceiling"])
         if now < q["until_ts"] or sum(a["bucket"] == group for a in active) >= cap:
             continue
-        reserve = max(1536, math.ceil(peaks.get(row["kind"], 0) * 1.2))
-        if config.max_subprocess_rss_mb:
-            reserve = min(reserve, config.max_subprocess_rss_mb)
+        reserve = reservation(peaks.get(row["kind"], 0))
         if budget >= reserve:
             return row["id"], reserve, q["generation"]
     return None
