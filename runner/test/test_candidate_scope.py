@@ -216,12 +216,9 @@ class ProjectionTests(unittest.TestCase):
 
 
 class MalformedCheckpointIntegrationTests(unittest.TestCase):
-    def test_deep_review_blocks_structurally_without_running_finders(self):
+    def _run_deep(self, ctx):
         with tempfile.TemporaryDirectory() as tmp:
             config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
-            ctx = branch_ctx("check the diff")  # string acceptance checkpoint
-            ctx.pop("task_snapshot")
-            ctx["task_snapshot"] = {"task_id": "BRANCH-REVIEW", "acceptance": "check the diff"}
             run = {
                 "run_id": "r1", "task_id": "BRANCH-REVIEW",
                 "repo_root": tmp, "base_sha": "b" * 40, "current_sha": "c" * 40,
@@ -232,20 +229,68 @@ class MalformedCheckpointIntegrationTests(unittest.TestCase):
 
             records, status, _ = _run_code_review_deep(
                 None, config, run, ctx, {"role": "code-reviewer"},
-                pick_candidate_fn=forbidden, next_attempt_fn=lambda *a: 1,
+                pick_candidate_fn=forbidden, next_attempt_fn=forbidden,
                 now_fn=lambda: 0,
             )
-            self.assertEqual((records, status), ([], "done"))
-            entry = ctx["verification_results"]["code-reviewer"]
-            self.assertEqual(entry["verdict"], "unverified")
-            self.assertTrue(any(
-                "malformed_merge_checkpoint_acceptance" in item
-                for item in entry["findings"]
-            ), entry)
-            self.assertTrue(any(
-                "malformed_merge_checkpoint_acceptance" in item
-                for item in entry["unverified_items"]
-            ), entry)
+            return records, status, ctx["verification_results"]["code-reviewer"]
+
+    def test_deep_review_blocks_structurally_without_running_finders(self):
+        # Missing/None/wrong-type task_snapshot and missing/bad acceptance in a
+        # restored merge checkpoint must all be blocked by the common
+        # checkpoint_acceptance_errors validation before any Finder/model call
+        # (pick_candidate_fn/next_attempt_fn raise if reached), never KeyError.
+        cases = [
+            ("missing_task_snapshot", lambda c: c.pop("task_snapshot"),
+             "task_snapshot_not_object"),
+            ("none_task_snapshot", lambda c: c.update(task_snapshot=None),
+             "task_snapshot_not_object"),
+            ("string_task_snapshot", lambda c: c.update(task_snapshot="nope"),
+             "task_snapshot_not_object"),
+            ("list_task_snapshot", lambda c: c.update(task_snapshot=["nope"]),
+             "task_snapshot_not_object"),
+            ("int_task_snapshot", lambda c: c.update(task_snapshot=3),
+             "task_snapshot_not_object"),
+            ("missing_acceptance", lambda c: c.update(task_snapshot={"task_id": "BRANCH-REVIEW"}),
+             "malformed_merge_checkpoint_acceptance:missing"),
+            ("string_acceptance", lambda c: c.update(task_snapshot={
+                "task_id": "BRANCH-REVIEW", "acceptance": "check the diff"}),
+             "malformed_merge_checkpoint_acceptance:not_a_list"),
+            ("none_acceptance", lambda c: c.update(task_snapshot={
+                "task_id": "BRANCH-REVIEW", "acceptance": None}),
+             "malformed_merge_checkpoint_acceptance:not_a_list"),
+        ]
+        for label, mutate, expected in cases:
+            with self.subTest(case=label):
+                ctx = branch_ctx(["check the diff"])
+                mutate(ctx)
+                records, status, entry = self._run_deep(ctx)
+                self.assertEqual((records, status), ([], "done"))
+                self.assertEqual(entry["verdict"], "unverified")
+                self.assertEqual(entry["incomplete_reason"],
+                                 "malformed_merge_checkpoint_acceptance")
+                self.assertTrue(any(
+                    "malformed_merge_checkpoint_acceptance" in item and expected in item
+                    for item in entry["findings"]
+                ), entry)
+                self.assertTrue(any(
+                    "malformed_merge_checkpoint_acceptance" in item and expected in item
+                    for item in entry["unverified_items"]
+                ), entry)
+
+    def test_valid_merge_checkpoint_passes_malformed_gate(self):
+        # Contrast: a well-formed merge checkpoint is not blocked as
+        # malformed; it proceeds past validation (here to the diff stage of
+        # this non-git fixture) instead of the malformed-checkpoint block.
+        ctx = branch_ctx(["check the diff"])
+        self.assertEqual(checkpoint_acceptance_errors(ctx), [])
+        records, status, entry = self._run_deep(ctx)
+        self.assertEqual((records, status), ([], "done"))
+        self.assertNotIn("malformed_merge_checkpoint_acceptance",
+                         entry.get("incomplete_reason") or "")
+        self.assertFalse(any(
+            "malformed_merge_checkpoint_acceptance" in item
+            for item in entry["findings"]
+        ), entry)
 
 
 if __name__ == "__main__":

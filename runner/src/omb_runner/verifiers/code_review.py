@@ -232,7 +232,7 @@ def _run_code_review_deep(
     # and non-merge reviews are untouched.  A malformed stored checkpoint
     # (missing/string/non-list acceptance) is a structured block, never a
     # KeyError and never a character-by-character acceptance scope.
-    task = ctx["task_snapshot"]
+    task = ctx.get("task_snapshot")
     malformed_errors: list[str] = []
     if ctx.get("merge_candidate"):
         malformed_errors = checkpoint_acceptance_errors(ctx)
