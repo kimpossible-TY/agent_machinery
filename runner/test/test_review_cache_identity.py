@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -33,6 +34,9 @@ def _ctx(goal="goal", **overrides):
         "live_gui_authorized": False,
         "acceptance_plan_path": None,
         "acceptance_plan_sha256": None,
+        "review_verified_acceptance_plan_sha256": None,
+        "catalog_sha256": "missing",
+        "review_verified_catalog_sha256": "missing",
         "review_repo_profile_sha256": None,
         "review_ignored_inputs_sha256": None,
         "task_snapshot": {"goal": goal, "acceptance": ["ok"], "verification": []},
@@ -57,6 +61,66 @@ def _ctx(goal="goal", **overrides):
     }
     ctx.update(overrides)
     return ctx
+
+
+def _bound_acceptance_plan(revision, expected="ok"):
+    return {
+        "schema_version": 1,
+        "project_id": "proj",
+        "plan_id": "plan-1",
+        "task_id": "task-1",
+        "revision": revision,
+        "artifact_id": "sha256:" + "a" * 64,
+        "target_surface": "files",
+        "features": [{"id": "f1", "required_modes": ["automated_test"]}],
+        "cases": [{
+            "id": "c1",
+            "task_ref": "logical:test:c1",
+            "feature_id": "f1",
+            "role": "tester",
+            "owner": "Tester",
+            "mode": "automated_test",
+            "steps": ["Run tests"],
+            "expected": [expected],
+            "preconditions": ["Isolated repository"],
+            "required": True,
+        }],
+    }
+
+
+def _contract_sha256(plan, case):
+    contract = {key: plan.get(key) for key in (
+        "project_id", "plan_id", "task_id", "revision", "artifact_id", "target_surface",
+    )}
+    contract["case"] = {key: case.get(key) for key in (
+        "id", "task_ref", "feature_id", "role", "owner", "mode", "steps", "expected", "preconditions",
+    )}
+    contract["case"]["required"] = case.get("required", True)
+    payload = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _acceptance_results(plan):
+    results = {key: plan[key] for key in (
+        "schema_version", "project_id", "plan_id", "task_id", "revision", "artifact_id",
+    )}
+    results["cases"] = []
+    for case in plan["cases"]:
+        results["cases"].append({
+            "id": case["id"],
+            "owner": case["owner"],
+            "status": "passed",
+            "mode": case["mode"],
+            "revision": plan["revision"],
+            "artifact_id": plan["artifact_id"],
+            "contract_sha256": _contract_sha256(plan, case),
+            "assignment_ref": "assignment-1",
+            "result_ref": "report-1",
+            "observed": case["expected"][0],
+            "observed_at": "2026-11-18T01:00:00+09:00",
+            "evidence": ["fixture://evidence/1"],
+        })
+    return results
 
 
 def _run(ctx, **overrides):
@@ -196,14 +260,120 @@ class ReviewCacheIdentityUnitTest(unittest.TestCase):
             cat_b.write_text(payload, encoding="utf-8")
             cat_c.write_text(json.dumps({"profiles": [{"id": "codex-sol", "model": "m2"}]}), encoding="utf-8")
 
-            c1 = _ctx(catalog_path=str(cat_a), merge_candidate={"base_sha": "base", "candidate_sha": "head"})
-            c2 = _ctx(catalog_path=str(cat_b), merge_candidate={"base_sha": "base", "candidate_sha": "head"})
-            c3 = _ctx(catalog_path=str(cat_c), merge_candidate={"base_sha": "base", "candidate_sha": "head"})
-            c4 = _ctx(catalog_path=str(cat_a), strict_unittest_log=True,
+            c1 = _ctx(catalog_path=str(cat_a), catalog_sha256=review_cache.file_sha256(cat_a),
+                      merge_candidate={"base_sha": "base", "candidate_sha": "head"})
+            c2 = _ctx(catalog_path=str(cat_b), catalog_sha256=review_cache.file_sha256(cat_b),
+                      merge_candidate={"base_sha": "base", "candidate_sha": "head"})
+            c3 = _ctx(catalog_path=str(cat_c), catalog_sha256=review_cache.file_sha256(cat_c),
+                      merge_candidate={"base_sha": "base", "candidate_sha": "head"})
+            c4 = _ctx(catalog_path=str(cat_a), catalog_sha256=review_cache.file_sha256(cat_a),
+                      strict_unittest_log=True,
                       merge_candidate={"base_sha": "base", "candidate_sha": "head"})
             self.assertFalse(review_cache.merge_settings_mismatch(c1, c2))
             self.assertTrue(review_cache.merge_settings_mismatch(c1, c3))
             self.assertTrue(review_cache.merge_settings_mismatch(c1, c4))
+
+    def test_merge_missing_saved_settings_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp) / "catalog.json"
+            cat.write_text(json.dumps({"profiles": [{"id": "codex-sol", "model": "m1"}]}), encoding="utf-8")
+            new_ctx = _ctx(
+                catalog_path=str(cat), catalog_sha256=review_cache.file_sha256(cat),
+                merge_candidate={"base_sha": "base", "candidate_sha": "head"},
+            )
+            existing_ctx = _ctx(
+                catalog_path=str(cat),
+                merge_candidate={"base_sha": "base", "candidate_sha": "head"},
+            )
+            existing_ctx.pop("catalog_sha256", None)
+            existing_ctx.pop("merge_settings_id", None)
+            self.assertTrue(review_cache.merge_settings_mismatch(existing_ctx, new_ctx))
+
+    def test_symlink_acceptance_plan_hashes_target_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "plan-target.json"
+            link = root / "plan-link.json"
+            target.write_text('{"version": 1}', encoding="utf-8")
+            link.symlink_to(target)
+            ctx = {"verification_specs": [{"role": "gui", "acceptance_plan_path": str(link)}]}
+            first = review_cache.acceptance_plan_sha256(ctx, root, None)
+            target.write_text('{"version": 2}', encoding="utf-8")
+            second = review_cache.acceptance_plan_sha256(ctx, root, None)
+            self.assertNotEqual(first, second)
+
+    def test_ignored_snapshot_binds_nested_symlinks_and_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            ignored = repo / "ignored-dir"
+            ignored.mkdir(parents=True)
+            target = repo / ".target.bin"
+            target.write_text("alpha\n", encoding="utf-8")
+            link = ignored / "link.bin"
+            link.symlink_to("../.target.bin")
+            script = ignored / "run.sh"
+            script.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(script, 0o755)
+            first = state_machine.snapshot_ignored_paths(repo, ["ignored-dir"])
+            self.assertIsNotNone(first)
+            target.write_text("beta\n", encoding="utf-8")
+            second = state_machine.snapshot_ignored_paths(repo, ["ignored-dir"])
+            self.assertNotEqual(first, second)
+            os.chmod(script, 0o644)
+            third = state_machine.snapshot_ignored_paths(repo, ["ignored-dir"])
+            self.assertNotEqual(second, third)
+            self.assertIsNotNone(third)
+
+    def test_spec_review_base_override_is_compared_per_role(self):
+        specs = [
+            {"role": "code-reviewer", "strategy": "code-review-deep", "required": True},
+            {"role": "code-tester", "strategy": "code-test-isolated", "required": True},
+        ]
+        results = {
+            "code-reviewer": {"verdict": "pass", "review_base_sha": "base", "checked_sha": "head"},
+            "code-tester": {"verdict": "pass", "review_base_sha": "other", "checked_sha": "head"},
+        }
+        existing_ctx = _ctx(verification_specs=specs, verification_results=results)
+        existing_ctx["review_settings_id"] = review_cache.review_settings_id(existing_ctx)
+        new_ctx = _ctx(verification_specs=specs)
+        new_ctx["review_settings_id"] = review_cache.review_settings_id(new_ctx)
+        self.assertTrue(self._mismatch(_run(existing_ctx), new_ctx))
+        self.assertTrue(self._mismatch(
+            _run(existing_ctx), new_ctx,
+            expected_review_bases={"code-reviewer": "base", "code-tester": "base"},
+        ))
+        self.assertFalse(self._mismatch(
+            _run(existing_ctx), new_ctx,
+            expected_review_bases={"code-reviewer": "base", "code-tester": "other"},
+        ))
+
+    def test_actual_plan_and_catalog_hashes_must_match_request(self):
+        new_ctx = _ctx(
+            acceptance_plan_path="/plan.json",
+            acceptance_plan_sha256="plan-a",
+            catalog_path="/catalog.json",
+            catalog_sha256="cat-a",
+        )
+        new_ctx["review_settings_id"] = review_cache.review_settings_id(new_ctx)
+        for overrides in (
+            {"review_verified_acceptance_plan_sha256": "plan-b"},
+            {"review_verified_acceptance_plan_sha256": None},
+            {"review_verified_catalog_sha256": "cat-b"},
+            {"review_verified_catalog_sha256": None},
+        ):
+            with self.subTest(overrides=overrides):
+                values = dict(
+                    acceptance_plan_path="/plan.json",
+                    acceptance_plan_sha256="plan-a",
+                    review_verified_acceptance_plan_sha256="plan-a",
+                    catalog_path="/catalog.json",
+                    catalog_sha256="cat-a",
+                    review_verified_catalog_sha256="cat-a",
+                )
+                values.update(overrides)
+                existing_ctx = _ctx(**values)
+                existing_ctx["review_settings_id"] = review_cache.review_settings_id(existing_ctx)
+                self.assertTrue(self._mismatch(_run(existing_ctx), new_ctx))
 
     def test_exit_codes_for_incomplete_and_terminal_states(self):
         self.assertEqual(cli._exit_code_for_state("DONE"), 0)
@@ -602,6 +772,358 @@ class ReviewCacheIdentityIntegrationTest(IsolatedRunnerTestCase):
         self.assertEqual(code, 2, collision)
         self.assertTrue(str(collision.get("error", "")).startswith("review_run_identity_mismatch:merge-"), collision)
 
+    def test_writable_verifier_invalidation_keeps_reusable_snapshot(self):
+        self.git("rm", "-q", ".omb-runner.json")
+        self.git("commit", "-q", "-m", "drop policy")
+        base_no_policy = self.git("rev-parse", "HEAD")
+        head = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        spec_file = self.state.parent / "writer-spec.json"
+        spec_file.write_text(json.dumps([{
+            "role": "writer", "strategy": "standard", "read_only": False,
+            "profile": "codex-sol", "required": True,
+        }]), encoding="utf-8")
+
+        def fake_cli(request, config):
+            return CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "writer", "verdict": "pass", "findings": [],
+                    "checked_sha": head, "evidence": ["docs/review.md"],
+                    "unverified_items": [], "next_action": None,
+                },
+            )
+
+        args = (
+            "review", "--repo", str(self.repo), "--base", base_no_policy,
+            "--catalog", str(catalog),
+            "--verify-spec", str(spec_file), "--test-cmd", "true",
+            "--run-id", "run-writable",
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(state_machine, "run_cli", side_effect=fake_cli):
+            code, first = self.runner(*args)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, "run-writable")["context"]
+        self.assertIsNone(ctx.get("verification_preflight"))
+        self.assertIsInstance(ctx.get("review_checked_snapshot"), dict)
+
+        with patch.object(state_machine, "run_cli", side_effect=AssertionError("reuse must not run verifier")):
+            code, second = self.runner(*args)
+        self.assertEqual(code, 0, second)
+        self.assertEqual(second["state"], "DONE")
+        self.assertEqual(second["run_id"], "run-writable")
+
+    def test_approve_acceptance_plan_replacement_is_mismatch_for_original_plan(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        root = self.state.parent
+        plan_a = root / "approve-plan-a.json"
+        plan_b = root / "approve-plan-b.json"
+        plan_a.write_text(json.dumps(_bound_acceptance_plan(head, "original")), encoding="utf-8")
+        plan_b_payload = _bound_acceptance_plan(head, "replacement")
+        plan_b.write_text(json.dumps(plan_b_payload), encoding="utf-8")
+        results_b = root / "approve-results-b.json"
+        results_b.write_text(json.dumps(_acceptance_results(plan_b_payload)), encoding="utf-8")
+        spec_file = root / "external-gui-spec.json"
+        spec_file.write_text(json.dumps([{
+            "role": "gui-checker", "strategy": "gui-external", "required": True,
+        }]), encoding="utf-8")
+
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, paused = self.pr_review(
+                "run-approve", "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            )
+        self.assertEqual(code, 11, paused)
+        self.assertEqual(paused["state"], "PAUSED_APPROVAL")
+
+        approve_code, approved = self.runner(
+            "approve", "--run-id", "run-approve", "--acceptance-plan", str(plan_b),
+            "--acceptance-results", str(results_b), "--run-now",
+        )
+        self.assertEqual(approve_code, 0, approved)
+        self.assertEqual(approved["state"], "DONE")
+
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("reuse must not run verifier")):
+            original_code, collision = self.pr_review(
+                "run-approve", "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_a),
+            )
+            replaced_code, replaced = self.pr_review(
+                "run-approve", "--verify-spec", str(spec_file), "--acceptance-plan", str(plan_b),
+            )
+        self.assertEqual(original_code, 2, collision)
+        self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-approve")
+        self.assertEqual(replaced_code, 0, replaced)
+        self.assertEqual(replaced["run_id"], "run-approve")
+
+    def test_acceptance_plan_changed_during_run_then_restored_is_mismatch(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        plan = self.state.parent / "midrun-plan.json"
+        original = json.dumps(_bound_acceptance_plan(head, "original"))
+        plan.write_text(original, encoding="utf-8")
+
+        def rewrite_plan(conn, config, run, now_fn):
+            plan.write_text(json.dumps(_bound_acceptance_plan(head, "changed")), encoding="utf-8")
+            return state_machine._handle_plan_validated(conn, config, run, now_fn)
+
+        with patch.dict(state_machine.HANDLERS, PLAN_VALIDATED=rewrite_plan):
+            code, first = self.pr_review("run-plan-mid", "--acceptance-plan", str(plan))
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        plan.write_text(original, encoding="utf-8")
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, collision = self.pr_review("run-plan-mid", "--acceptance-plan", str(plan))
+        self.assertEqual(code, 2, collision)
+        self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-plan-mid")
+
+    def test_symlinked_profile_acceptance_plan_target_change_is_mismatch(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        root = self.state.parent
+        target = root / "profile-plan-target.json"
+        link = root / "profile-plan-link.json"
+        target.write_text('{"version": 1}', encoding="utf-8")
+        link.symlink_to(target)
+        profile = json.loads((self.repo / ".omb-runner.json").read_text(encoding="utf-8"))
+        profile["gui_test"] = {"acceptance_plan_path": str(link)}
+        self.commit(".omb-runner.json", json.dumps(profile))
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, first = self.pr_review("run-profile-plan")
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        target.write_text('{"version": 2}', encoding="utf-8")
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, collision = self.pr_review("run-profile-plan")
+        self.assertEqual(code, 2, collision)
+        self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-profile-plan")
+
+    def test_ignored_copy_symlink_and_mode_changes_are_mismatch(self):
+        head = self.commit("docs/review.md", "# Candidate")
+        (self.repo / ".git" / "info" / "exclude").write_text(
+            "ignored-dir/\n.target.bin\n", encoding="utf-8",
+        )
+        target = self.repo / ".target.bin"
+        target.write_text("payload-v1\n", encoding="utf-8")
+        ign_dir = self.repo / "ignored-dir"
+        ign_dir.mkdir()
+        (ign_dir / "link.bin").symlink_to("../.target.bin")
+        script = ign_dir / "run.sh"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(script, 0o755)
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        spec_file = self.state.parent / "ignored-link-spec.json"
+        spec_file.write_text(json.dumps([{
+            "role": "code-tester", "strategy": "code-test-isolated",
+            "profile": "codex-sol", "copy_ignored_paths": ["ignored-dir"],
+            "test_commands": ["true"],
+        }]), encoding="utf-8")
+
+        def fake_code_test(conn, config, run, ctx, spec, *a, **k):
+            ctx["verification_results"]["code-tester"] = {
+                "role": "code-tester", "verdict": "pass", "findings": [],
+                "checked_sha": head, "evidence": ["ok"], "unverified_items": [],
+                "review_base_sha": self.base_sha,
+            }
+            return [], "done", None
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "pr",
+            "--base", self.base_sha, "--run-id", "run-ign-link",
+            "--verify-spec", str(spec_file), "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "_run_code_test_isolated", side_effect=fake_code_test):
+            code, first = self.runner(*args)
+            self.assertEqual(code, 0, first)
+            target.write_text("payload-v2\n", encoding="utf-8")
+            code, target_collision = self.runner(*args)
+        self.assertEqual(code, 2, target_collision)
+        self.assertEqual(target_collision.get("error"), "review_run_identity_mismatch:run-ign-link")
+
+        target.write_text("payload-v1\n", encoding="utf-8")
+        os.chmod(script, 0o644)
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}):
+            code, mode_collision = self.runner(*args)
+        self.assertEqual(code, 2, mode_collision)
+        self.assertEqual(mode_collision.get("error"), "review_run_identity_mismatch:run-ign-link")
+
+    def test_spec_review_base_override_is_reused(self):
+        commit_a = self.commit("docs/a.md", "# A")
+        head = self.commit("docs/b.md", "# B")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+        spec_file = self.state.parent / "base-override-spec.json"
+        spec_file.write_text(json.dumps([{
+            "role": "code-tester", "strategy": "code-test-isolated",
+            "profile": "codex-sol", "review_base": commit_a, "test_commands": ["true"],
+        }]), encoding="utf-8")
+        calls = []
+
+        def fake_code_test(conn, config, run, ctx, spec, *a, **k):
+            base, _ref, _err = verifiers._resolve_effective_review_base(run, ctx, spec, None)
+            calls.append(base)
+            ctx["verification_results"]["code-tester"] = {
+                "role": "code-tester", "verdict": "pass", "findings": [],
+                "checked_sha": head, "evidence": ["ok"], "unverified_items": [],
+                "review_base_sha": base,
+            }
+            return [], "done", None
+
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "_run_code_test_isolated", side_effect=fake_code_test):
+            code, first = self.runner(
+                "review", "--repo", str(self.repo), "--stage", "pr",
+                "--base", self.base_sha, "--run-id", "run-base-override",
+                "--verify-spec", str(spec_file), "--catalog", str(catalog),
+            )
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["state"], "DONE")
+            self.assertEqual(first["verification_results"]["code-tester"]["review_base_sha"], commit_a)
+            code, second = self.runner(
+                "review", "--repo", str(self.repo), "--stage", "pr",
+                "--base", self.base_sha, "--run-id", "run-base-override",
+                "--verify-spec", str(spec_file), "--catalog", str(catalog),
+            )
+        self.assertEqual(code, 0, second)
+        self.assertEqual(second["state"], "DONE")
+        self.assertEqual(len(calls), 1)
+
+    def test_merge_ignored_inputs_verified_with_different_bytes_is_mismatch(self):
+        self.git("switch", "-q", "main")
+        policy = {
+            "branch_base_ref": "main",
+            "verification_policy": {
+                "version": 1,
+                "merge_review_profile": "codex-sol",
+                "documentation_paths": ["docs/**"],
+                "stages": {
+                    "slice": {},
+                    "pr": {},
+                    "merge": {
+                        "test_commands": ["true"],
+                        "verifiers": [{
+                            "role": "code-tester", "strategy": "code-test-isolated",
+                            "profile": "codex-sol", "test_commands": ["true"],
+                            "copy_ignored_paths": [".env"],
+                        }],
+                    },
+                },
+            },
+        }
+        self.base_sha = self.commit(".omb-runner.json", json.dumps(policy))
+        self.git("switch", "-q", "candidate")
+        self.git("reset", "--hard", "-q", self.base_sha)
+        (self.repo / ".git" / "info" / "exclude").write_text(".env\n", encoding="utf-8")
+        env_file = self.repo / ".env"
+        env_file.write_text("TOKEN=A\n", encoding="utf-8")
+        candidate = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        readiness = self.state / "no-readiness.json"
+
+        def fake_code_test(conn, config, run, ctx, spec, *a, **k):
+            ctx["verification_results"]["code-tester"] = {
+                "role": "code-tester", "verdict": "pass", "findings": [],
+                "checked_sha": candidate, "evidence": ["ok"], "unverified_items": [],
+                "review_base_sha": self.base_sha,
+            }
+            return [], "done", None
+
+        def swap_input(conn, config, run, now_fn):
+            env_file.write_text("TOKEN=B\n", encoding="utf-8")
+            return state_machine._handle_plan_validated(conn, config, run, now_fn)
+
+        args = (
+            "review", "--repo", str(self.repo), "--stage", "merge",
+            "--base", self.base_sha, "--candidate-sha", candidate, "--catalog", str(catalog),
+        )
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}), \
+                patch.object(verifiers, "_run_code_test_isolated", side_effect=fake_code_test), \
+                patch.dict(state_machine.HANDLERS, PLAN_VALIDATED=swap_input):
+            code, first = self.runner(*args)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        env_file.write_text("TOKEN=A\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OMB_DEFAULT_READINESS": str(readiness)}):
+            code, collision = self.runner(*args)
+        self.assertEqual(code, 2, collision)
+        self.assertEqual(collision.get("error"), f"review_run_identity_mismatch:{first['run_id']}")
+
+    def test_catalog_content_change_is_mismatch_for_non_merge_review(self):
+        self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, first = self.pr_review("run-catalog", "--catalog", str(catalog))
+        self.assertEqual(code, 0, first)
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "different-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+            "availability": "available", "capability_tier": 2, "tools": ["repository", "shell"],
+        }]}), encoding="utf-8")
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model needed")):
+            code, collision = self.pr_review("run-catalog", "--catalog", str(catalog))
+        self.assertEqual(code, 2, collision)
+        self.assertEqual(collision.get("error"), "review_run_identity_mismatch:run-catalog")
+
+    def test_reused_run_summary_uses_validated_snapshot(self):
+        self.commit("docs/review.md", "# Candidate")
+        with patch.object(
+            state_machine, "drive",
+            side_effect=lambda conn, config, run_id, **kwargs: state_machine.build_summary(conn, run_id),
+        ):
+            first_code, first = self.pr_review("run-race")
+        self.assertEqual(first_code, 1, first)
+        self.assertEqual(first["state"], "INIT")
+
+        original_identity = review_cache.identity_mismatch
+
+        def racing_identity(existing, **kwargs):
+            result = original_identity(existing, **kwargs)
+            with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+                conn.execute("UPDATE runs SET state='DONE' WHERE run_id='run-race'")
+                conn.commit()
+            return result
+
+        with patch.object(review_cache, "identity_mismatch", side_effect=racing_identity):
+            code, second = self.pr_review("run-race")
+        self.assertEqual(code, 1, second)
+        self.assertEqual(second["state"], "INIT")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            self.assertEqual(store.load_run(conn, "run-race")["state"], "DONE")
+    def test_merge_legacy_run_without_saved_catalog_identity_is_not_reused(self):
+        candidate = self.commit("docs/review.md", "# Candidate")
+        catalog = self._write_catalog()
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model for prose-only diff")):
+            code, first = self.runner(
+                "review", "--repo", str(self.repo), "--stage", "merge",
+                "--base", self.base_sha, "--candidate-sha", candidate, "--catalog", str(catalog),
+            )
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        catalog.write_text(json.dumps({"profiles": [{
+            "id": "codex-sol", "executor": "codex", "model": "different-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+            "availability": "available", "capability_tier": 2, "tools": ["repository", "shell"],
+        }]}), encoding="utf-8")
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            ctx = store.load_run(conn, first["run_id"])["context"]
+            ctx.pop("merge_settings_id", None)
+            ctx.pop("catalog_sha256", None)
+            ctx.pop("review_verified_catalog_sha256", None)
+            with store.transaction(conn):
+                conn.execute(
+                    "UPDATE runs SET context_json=? WHERE run_id=?",
+                    (json.dumps(ctx, ensure_ascii=False), first["run_id"]),
+                )
+        with patch.object(verifiers, "run_cli", side_effect=AssertionError("no model for prose-only diff")):
+            code, collision = self.runner(
+                "review", "--repo", str(self.repo), "--stage", "merge",
+                "--base", self.base_sha, "--candidate-sha", candidate, "--catalog", str(catalog),
+            )
+        self.assertEqual(code, 2, collision)
+        self.assertEqual(collision.get("error"), f"review_run_identity_mismatch:{first['run_id']}")
 
 if __name__ == "__main__":
     unittest.main()

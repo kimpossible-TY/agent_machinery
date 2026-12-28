@@ -10,7 +10,6 @@ introduced; the stored context fields already present in a run row are enough.
 """
 import hashlib
 import json
-import os
 from pathlib import Path
 
 from . import integrations
@@ -27,14 +26,13 @@ def profile_sha256(profile: dict | None) -> str | None:
 
 
 def file_sha256(path: str | Path | None) -> str | None:
+    """Hash the bytes a reader sees, following symbolic links."""
     if not path:
         return None
     p = Path(path)
     try:
-        if p.is_symlink():
-            return f"symlink:{os.readlink(p)}"
         if not p.exists():
-            return "missing"
+            return "dangling_symlink" if p.is_symlink() else "missing"
         if not p.is_file():
             return "not_file"
         return integrations.sha256_file(p)
@@ -67,6 +65,13 @@ def acceptance_plan_sha256(context: dict, target_repo: str | Path, profile: dict
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _catalog_sha256(context: dict | None) -> str | None:
+    ctx = context or {}
+    if "catalog_sha256" in ctx:
+        return ctx.get("catalog_sha256")
+    return file_sha256(ctx.get("catalog_path"))
+
+
 def _stable_settings(context: dict, *, merge: bool = False) -> dict:
     ctx = context or {}
     task = ctx.get("task_snapshot") or {}
@@ -96,12 +101,11 @@ def _stable_settings(context: dict, *, merge: bool = False) -> dict:
         "acceptance_plan_sha256": ctx.get("acceptance_plan_sha256"),
         "review_repo_profile_sha256": prof_hash,
         "review_ignored_inputs_sha256": ctx.get("review_ignored_inputs_sha256"),
+        "catalog_sha256": _catalog_sha256(ctx),
         "test_commands": task.get("verification"),
         "requested_profile": task.get("requested_profile"),
     }
-    if merge:
-        settings["catalog_sha256"] = file_sha256(ctx.get("catalog_path"))
-    else:
+    if not merge:
         settings["catalog_path"] = ctx.get("catalog_path")
     return settings
 
@@ -120,12 +124,17 @@ def merge_settings_id(context: dict) -> str:
 
 
 def merge_settings_mismatch(existing_ctx: dict, new_ctx: dict) -> bool:
-    saved = (existing_ctx or {}).get("merge_settings_id")
+    existing = existing_ctx or {}
+    saved = existing.get("merge_settings_id")
     if saved is None:
-        saved = merge_settings_id(existing_ctx)
+        # Recomputing a missing historical settings id from the current catalog
+        # file would compare the present bytes, not the bytes used by the run.
+        if "catalog_sha256" not in existing:
+            return True
+        saved = merge_settings_id(existing)
     expected = (new_ctx or {}).get("merge_settings_id")
     if expected is None:
-        expected = merge_settings_id(new_ctx)
+        expected = merge_settings_id(new_ctx or {})
     return saved != expected
 
 
@@ -154,24 +163,93 @@ def is_complete_success(run: dict) -> bool:
     return True
 
 
-def effective_review_base_mismatch(ctx: dict, review_base_sha: str, head_sha: str, *, require_result_base: bool) -> bool:
-    if ctx.get("review_base_sha") not in (None, review_base_sha):
+def effective_review_base_mismatch(
+    ctx: dict,
+    review_base_sha: str,
+    head_sha: str,
+    *,
+    require_result_base: bool,
+    expected_bases: dict[str, str | None] | None = None,
+) -> bool:
+    base_map = expected_bases or {}
+    allowed_ctx_bases = {review_base_sha, *(v for v in base_map.values() if v)}
+    ctx_base = ctx.get("review_base_sha")
+    if ctx_base is not None and ctx_base not in allowed_ctx_bases:
         return True
     results = ctx.get("verification_results") or {}
     for spec in ctx.get("verification_specs") or []:
         if not spec.get("required", True):
             continue
-        vr = results.get(spec.get("role"))
+        role = spec.get("role")
+        expected_base = base_map.get(role, review_base_sha) if expected_bases is not None else review_base_sha
+        vr = results.get(role)
         if not isinstance(vr, dict):
             continue
         vr_base = vr.get("review_base_sha")
-        if vr_base is not None and vr_base != review_base_sha:
+        if vr_base is not None and vr_base != expected_base:
             return True
-        if require_result_base and spec.get("strategy") in _REVIEW_BASE_REQUIRED_STRATEGIES and vr_base != review_base_sha:
+        if expected_base is None and vr_base is not None:
             return True
+        if require_result_base and spec.get("strategy") in _REVIEW_BASE_REQUIRED_STRATEGIES:
+            if expected_base is None or vr_base != expected_base:
+                return True
         vr_checked = vr.get("checked_sha")
         if vr_checked is not None and vr_checked != head_sha:
             return True
+    return False
+
+
+def _verified_acceptance_plan_sha256(ctx: dict) -> str | None:
+    if "review_verified_acceptance_plan_sha256" in ctx:
+        return ctx.get("review_verified_acceptance_plan_sha256")
+    preflight = ctx.get("verification_preflight") or {}
+    if "acceptance_plan_sha256" in preflight:
+        return preflight.get("acceptance_plan_sha256")
+    checked_snap = ctx.get("review_checked_snapshot") or {}
+    if "acceptance_plan_sha256" in checked_snap:
+        return checked_snap.get("acceptance_plan_sha256")
+    return None
+
+
+def _verified_catalog_sha256(ctx: dict) -> str | None:
+    if "review_verified_catalog_sha256" in ctx:
+        return ctx.get("review_verified_catalog_sha256")
+    preflight = ctx.get("verification_preflight") or {}
+    if "catalog_sha256" in preflight:
+        return preflight.get("catalog_sha256")
+    checked_snap = ctx.get("review_checked_snapshot") or {}
+    if "catalog_sha256" in checked_snap:
+        return checked_snap.get("catalog_sha256")
+    return None
+
+
+def verification_provenance_mismatch(existing_ctx: dict, new_context: dict, *, require_evidence: bool) -> bool:
+    """Compare the inputs actually consumed by verification with the new request."""
+    ctx = existing_ctx or {}
+    new_ctx = new_context or {}
+    preflight = ctx.get("verification_preflight") or {}
+    checked_snap = ctx.get("review_checked_snapshot") or {}
+    checked_source = preflight or checked_snap
+    expected_ignored = new_ctx.get("review_ignored_inputs_sha256")
+    if checked_source:
+        if checked_source.get("ignored_inputs_sha256") != expected_ignored:
+            return True
+    elif require_evidence and expected_ignored is not None:
+        return True
+    expected_plan = new_ctx.get("acceptance_plan_sha256")
+    verified_plan = _verified_acceptance_plan_sha256(ctx)
+    if verified_plan is not None:
+        if verified_plan != expected_plan:
+            return True
+    elif require_evidence and expected_plan is not None:
+        return True
+    expected_catalog = _catalog_sha256(new_ctx)
+    verified_catalog = _verified_catalog_sha256(ctx)
+    if verified_catalog is not None:
+        if verified_catalog != expected_catalog:
+            return True
+    elif require_evidence and expected_catalog is not None:
+        return True
     return False
 
 
@@ -184,6 +262,7 @@ def identity_mismatch(
     head_sha: str,
     worktree: str | None,
     existing_dirty: bool,
+    expected_review_bases: dict[str, str | None] | None = None,
 ) -> bool:
     """Return True when ``existing`` must not be reused for the new request."""
     ctx = existing.get("context") or {}
@@ -200,7 +279,11 @@ def identity_mismatch(
     if ctx.get("review_head_sha", existing.get("current_sha")) != head_sha:
         return True
     is_done = existing.get("state") == "DONE"
-    if effective_review_base_mismatch(ctx, review_base_sha, head_sha, require_result_base=is_done):
+    if effective_review_base_mismatch(
+        ctx, review_base_sha, head_sha,
+        require_result_base=is_done,
+        expected_bases=expected_review_bases,
+    ):
         return True
     # A changed review goal is a different request: never reuse (and thereby
     # hide) the earlier run's outcome, whether it passed or recorded defects.
@@ -208,10 +291,14 @@ def identity_mismatch(
         return True
     saved_settings = ctx.get("review_settings_id")
     if saved_settings is None:
+        if "catalog_sha256" not in ctx:
+            return True
         saved_settings = review_settings_id(ctx)
     if saved_settings != new_context.get("review_settings_id", review_settings_id(new_context)):
         return True
     if ctx.get("review_ignored_inputs_sha256") != new_context.get("review_ignored_inputs_sha256"):
+        return True
+    if verification_provenance_mismatch(ctx, new_context, require_evidence=is_done):
         return True
     preflight = ctx.get("verification_preflight") or {}
     checked_snap = ctx.get("review_checked_snapshot") or {}
@@ -241,8 +328,6 @@ def identity_mismatch(
         if checked_snap and not preflight and checked_snap.get("head") != head_sha:
             return True
         if checked_worktree != worktree:
-            return True
-        if checked_source.get("ignored_inputs_sha256") != new_context.get("review_ignored_inputs_sha256"):
             return True
     if worktree is None and existing_dirty:
         return True

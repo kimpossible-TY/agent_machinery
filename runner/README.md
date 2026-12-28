@@ -627,11 +627,11 @@ PYTHONPATH=src python3 -B -m model_selector.cli update-readiness \
 
 ## 종료 코드
 
-- `0`: `DONE` 도달, `verify-push` 통과, 또는 조회·관리(`init`/`doctor`/`status`/`list`/`recover`/`gc-runs`/`gc-leases`/`cancel`/`resume --due`/`install-hook`) 성공
+- `0`: `DONE` 도달(`review` 포함), `verify-push` 통과, 또는 조회·관리(`init`/`doctor`/`status`/`list`/`recover`/`gc-runs`/`gc-leases`/`cancel`/`resume --due`/`install-hook`) 성공
 - `10`: `PAUSED_QUOTA` (모든 후보 쿼터 소진 — `resume_after` 이후 재개 필요)
 - `11`: `PAUSED_APPROVAL` (승인 미부여, 리스 경합, 또는 워커 질문 대기)
-- `1`: `BLOCKED` / `FAILED` 또는 `verify-push` 차단 (게이트 실패, 미검증 SHA, 불변식 위반 등)
-- `2`: 입력·환경·내부 오류
+- `1`: `BLOCKED` / `FAILED` / `CANCELLED`, `verify-push` 차단(게이트 실패, 미검증 SHA, 불변식 위반 등), 또는 `review`가 `DONE`에 도달하지 못한 경우(진행 중 실행 재조회 포함)
+- `2`: 입력·환경·내부 오류, 또는 같은 `--run-id`의 요청 불일치(`review_run_identity_mismatch`)
 
 ## 테스트
 

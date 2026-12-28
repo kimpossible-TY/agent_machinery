@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import selectors
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -832,12 +833,66 @@ def spec_copy_ignored_paths(specs: list[dict] | None) -> list[str]:
     })
 
 
+def _digest_ignored_dir(digest, dir_path: Path, rel_prefix: bytes, *, active: set[tuple[int, int]]) -> None:
+    """Hash a directory exactly as `shutil.copytree(symlinks=False)` mirrors it."""
+    with os.scandir(dir_path) as itr:
+        entries = sorted(itr, key=lambda entry: entry.name)
+    for entry in entries:
+        name = entry.name
+        if _is_ignored_by_copy_patterns(name):
+            continue
+        entry_rel = rel_prefix + b"/" + name.encode("utf-8", "surrogateescape")
+        entry_path = Path(entry.path)
+        if entry.is_symlink():
+            try:
+                target_stat = entry.stat(follow_symlinks=True)
+            except OSError:
+                try:
+                    link_target = os.readlink(entry_path)
+                except OSError:
+                    raise
+                digest.update(
+                    b"dangling\0" + entry_rel + b"\0"
+                    + link_target.encode("utf-8", "surrogateescape") + b"\0"
+                )
+                continue
+            mode = f"{stat.S_IMODE(target_stat.st_mode):o}".encode("ascii")
+            if stat.S_ISDIR(target_stat.st_mode):
+                key = (target_stat.st_dev, target_stat.st_ino)
+                if key in active:
+                    raise OSError("symlink cycle in ignored directory")
+                digest.update(b"dir\0" + entry_rel + b"\0" + mode + b"\0")
+                _digest_ignored_dir(digest, entry_path, entry_rel, active=active | {key})
+            elif stat.S_ISREG(target_stat.st_mode):
+                file_hash = _pkg().integrations.sha256_file(entry_path).encode("ascii")
+                digest.update(b"file\0" + entry_rel + b"\0" + mode + b"\0" + file_hash + b"\0")
+            else:
+                digest.update(b"other\0" + entry_rel + b"\0")
+        elif entry.is_dir(follow_symlinks=False):
+            st = entry.stat(follow_symlinks=False)
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            key = (st.st_dev, st.st_ino)
+            if key in active:
+                raise OSError("directory cycle in ignored directory")
+            digest.update(b"dir\0" + entry_rel + b"\0" + mode + b"\0")
+            _digest_ignored_dir(digest, entry_path, entry_rel, active=active | {key})
+        elif entry.is_file(follow_symlinks=False):
+            st = entry.stat(follow_symlinks=False)
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            file_hash = _pkg().integrations.sha256_file(entry_path).encode("ascii")
+            digest.update(b"file\0" + entry_rel + b"\0" + mode + b"\0" + file_hash + b"\0")
+        else:
+            digest.update(b"other\0" + entry_rel + b"\0")
+
+
 def snapshot_ignored_paths(repo_root: Path, ignored_paths: list[str]) -> str | None:
     """Hash ignored files/directories mirrored by `_mirror_ignored_paths`.
 
     Returns None when no paths are requested or when a requested file cannot be read.
     When paths are requested, absent/symlink/non-regular entries are still tagged
-    so creating, deleting, or replacing them changes the digest.
+    so creating, deleting, or replacing them changes the digest. File contents,
+    nested symlink targets as copied by `copytree(symlinks=False)`, and preserved
+    permission bits are all bound into the digest.
     """
     normalized = sorted({
         rel.strip() for rel in (ignored_paths or [])
@@ -847,7 +902,6 @@ def snapshot_ignored_paths(repo_root: Path, ignored_paths: list[str]) -> str | N
         return None
     repo_resolved = Path(repo_root).resolve()
     digest = hashlib.sha256()
-    sha256_file = _pkg().integrations.sha256_file
     try:
         for rel in normalized:
             rel_posix = PurePosixPath(rel)
@@ -864,37 +918,22 @@ def snapshot_ignored_paths(repo_root: Path, ignored_paths: list[str]) -> str | N
             except ValueError:
                 digest.update(b"outside\0" + rel_bytes + b"\0")
                 continue
-            if src.is_file():
-                file_hash = sha256_file(src).encode("ascii")
-                digest.update(b"file\0" + rel_bytes + b"\0" + file_hash + b"\0")
-            elif src.is_dir():
-                digest.update(b"dir\0" + rel_bytes + b"\0")
-                for dirpath, dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
-                    dir_p = Path(dirpath)
-                    dirnames[:] = sorted(
-                        d for d in dirnames
-                        if not _is_ignored_by_copy_patterns(d) and not (dir_p / d).is_symlink()
-                    )
-                    for fname in sorted(filenames):
-                        if _is_ignored_by_copy_patterns(fname):
-                            continue
-                        fpath = dir_p / fname
-                        if fpath.is_symlink() or not fpath.is_file():
-                            continue
-                        try:
-                            entry_rel = fpath.resolve().relative_to(repo_resolved).as_posix()
-                        except ValueError:
-                            continue
-                        file_hash = sha256_file(fpath).encode("ascii")
-                        digest.update(
-                            b"entry\0" + entry_rel.encode("utf-8", "surrogateescape") + b"\0" + file_hash + b"\0"
-                        )
+            st = src.stat()
+            mode = f"{stat.S_IMODE(st.st_mode):o}".encode("ascii")
+            if stat.S_ISREG(st.st_mode):
+                file_hash = _pkg().integrations.sha256_file(src).encode("ascii")
+                digest.update(b"file\0" + rel_bytes + b"\0" + mode + b"\0" + file_hash + b"\0")
+            elif stat.S_ISDIR(st.st_mode):
+                digest.update(b"dir\0" + rel_bytes + b"\0" + mode + b"\0")
+                _digest_ignored_dir(
+                    digest, src, rel_bytes,
+                    active={(st.st_dev, st.st_ino)},
+                )
             else:
                 digest.update(b"other\0" + rel_bytes + b"\0")
         return digest.hexdigest()
     except OSError:
         return None
-
 
 def _mirror_ignored_paths(repo_root: Path, worktree_dir: Path, ignored_paths: list[str]) -> None:
     if not ignored_paths:
