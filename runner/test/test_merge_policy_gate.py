@@ -3234,7 +3234,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 base_sha=self.base_sha,
                 authorized=True,
                 context={
-                    "task_snapshot": {"task_id": "T-SEL", "verification": []},
+                    "task_snapshot": {"task_id": "T-SEL", "verification": [], "goal": "review", "acceptance": ["check the diff"], "write_paths": [], "resources": []},
                     "verification_plan": {"stage": "merge", "changed_paths": ["src/audit_preserve.py"], "verification_specs": [deep_spec], "test_commands": []},
                     "verification_specs": [deep_spec],
                     "verification_roles": ["code-reviewer"],
@@ -3285,7 +3285,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 base_sha=self.base_sha,
                 authorized=True,
                 context={
-                    "task_snapshot": {"task_id": "T-PAR", "verification": []},
+                    "task_snapshot": {"task_id": "T-PAR", "verification": [], "goal": "review", "acceptance": ["check the diff"], "write_paths": [], "resources": []},
                     "verification_plan": {"stage": "merge", "changed_paths": ["src/audit_preserve.py"], "verification_specs": [std_spec, deep_spec], "test_commands": []},
                     "verification_specs": [std_spec, deep_spec],
                     "verification_roles": ["docs-auditor", "code-reviewer"],
@@ -3371,7 +3371,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 conn, run_id=run_1, plan_id="plan-s1", task_id="T-S1",
                 repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
                 context={
-                    "task_snapshot": {"task_id": "T-S1", "verification": []},
+                    "task_snapshot": {"task_id": "T-S1", "verification": [], "goal": "review", "acceptance": ["check the diff"], "write_paths": [], "resources": []},
                     "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [gui_spec, deep_spec], "test_commands": []},
                     "verification_specs": [gui_spec, deep_spec],
                     "verification_roles": ["gui-tester", "code-reviewer"],
@@ -3409,7 +3409,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 conn, run_id=run_2, plan_id="plan-s2", task_id="T-S2",
                 repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
                 context={
-                    "task_snapshot": {"task_id": "T-S2", "verification": []},
+                    "task_snapshot": {"task_id": "T-S2", "verification": [], "goal": "review", "acceptance": ["check the diff"], "write_paths": [], "resources": []},
                     "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [deep_spec], "test_commands": []},
                     "verification_specs": [deep_spec],
                     "verification_roles": ["code-reviewer"],
@@ -3457,7 +3457,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 conn, run_id=run_3, plan_id="plan-s3", task_id="T-S3",
                 repo_root=str(self.repo), base_sha=self.base_sha, authorized=True,
                 context={
-                    "task_snapshot": {"task_id": "T-S3", "verification": []},
+                    "task_snapshot": {"task_id": "T-S3", "verification": [], "goal": "review", "acceptance": ["check the diff"], "write_paths": [], "resources": []},
                     "verification_plan": {"stage": "merge", "changed_paths": ["src/spec_sibling_preserve.py"], "verification_specs": [test_spec, docs_spec, res_deep_spec], "test_commands": []},
                     "verification_specs": [test_spec, docs_spec, res_deep_spec],
                     "verification_roles": ["code-tester", "egm-docs-auditor", "code-reviewer"],

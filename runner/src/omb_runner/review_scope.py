@@ -94,8 +94,18 @@ def checkpoint_acceptance_errors(ctx) -> list[str]:
 # Current-PR identification from structured fields only
 # ---------------------------------------------------------------------------
 
-_PR_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*([0-9]+)(?![0-9])", re.I)
+_PR_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*([0-9]+)(?!\d)", re.I)
 _PR_ID_RE = re.compile(r"(?:^|[-_])pr-([0-9]+)(?=$|[-_])", re.I)
+_PR_KEYS = ("deliver_pr", "pr_number", "pull_request_number", "pull_request")
+
+
+def _ascii_int(text):
+    # Fold manually so absurdly long digit strings do not trip int()'s
+    # conversion digit limit; the value is still compared exactly.
+    number = 0
+    for char in text:
+        number = number * 10 + (ord(char) - ord("0"))
+    return number
 
 
 def _normalize_pr_number(value):
@@ -106,20 +116,20 @@ def _normalize_pr_number(value):
     if isinstance(value, str):
         text = value.strip()
         if text and all("0" <= char <= "9" for char in text):
-            number = int(text)
+            number = _ascii_int(text)
             return number if number > 0 else None
     return None
 
 
 def _pr_from_structured_id(value):
     if not isinstance(value, str):
-        return None
+        return set()
     found = set()
     for match in _PR_ID_RE.finditer(value):
         number = _normalize_pr_number(match.group(1))
         if number is not None:
             found.add(number)
-    return next(iter(found)) if len(found) == 1 else None
+    return found
 
 
 def current_pr_number(ctx):
@@ -138,23 +148,21 @@ def current_pr_number(ctx):
         if number is not None:
             found.add(number)
 
-    for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+    for key in _PR_KEYS:
         _add(ctx.get(key))
     merge = ctx.get("merge_candidate")
     if isinstance(merge, dict):
-        for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+        for key in _PR_KEYS:
             _add(merge.get(key))
     task = ctx.get("task_snapshot")
     task = task if isinstance(task, dict) else {}
-    for key in ("deliver_pr", "pr_number", "pull_request_number", "pull_request"):
+    for key in _PR_KEYS:
         _add(task.get(key))
     for value in (
         task.get("task_id"), ctx.get("task_id"), ctx.get("work_item_id"),
         task.get("work_item_id"), ctx.get("run_id"),
     ):
-        number = _pr_from_structured_id(value)
-        if number is not None:
-            found.add(number)
+        found.update(_pr_from_structured_id(value))
     if len(found) != 1:
         return None
     return next(iter(found))
@@ -163,7 +171,7 @@ def current_pr_number(ctx):
 def pr_numbers_in_text(text) -> list[int]:
     if not isinstance(text, str):
         return []
-    return [int(match.group(1)) for match in _PR_TEXT_RE.finditer(text)]
+    return [_ascii_int(match.group(1)) for match in _PR_TEXT_RE.finditer(text)]
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +194,7 @@ _EN_STEP = (
     r"|status\s+publication"
     r"|final\s+gate\s+(?:verdict|decision))"
 )
-_EN_PR = r"(?:PR|pull request)(?:\s*#?\s*\d+)?"
+_EN_PR = r"(?:PR|pull request)(?:\s*#?\s*[0-9]+(?!\d))?"
 _EN_SELF_SCOPE_SUFFIX = r"(?:\s+in\s+(?:this|the\s+current)\s+(?:run|review))?"
 _EN_EXPLICIT_CLAUSE_RE = re.compile(
     rf"(?:{_EN_STEP})\s+"
@@ -236,13 +244,13 @@ _EN_JOIN_RE = re.compile(r"\s*;\s*|\s*,\s+and\s+|\s+and\s+", re.I)
 # (``PR 병합``, ``상태 게시``, ``omb-runner/merge 상태``, final-gate verdict)
 # may pair with the generic completion/confirmation predicates.
 _KO_QUALIFIED = (
-    r"(?:PR(?:\s*#\d+)?\s*병합"
+    r"(?:PR(?:\s*#[0-9]+(?!\d))?\s*병합"
     r"|omb-runner/merge\s*상태(?:\s*게시)?"
     r"|상태\s*게시"
     r"|최종\s*게이트\s*판정)"
 )
 _KO_QUALIFIED_SUBJECTS = rf"{_KO_QUALIFIED}(?:\s*(?:와|과|및|,)\s*{_KO_QUALIFIED})*"
-_KO_BARE_PR = r"PR(?:\s*#\d+)?(?!\s*병합)"
+_KO_BARE_PR = r"PR(?:\s*#[0-9]+(?!\d))?(?!\s*병합)"
 _KO_RUN_PREFIX = r"(?:(?:이번|현재|해당)\s*(?:실행|검수)(?:에서|의|에서(?:는)?)?\s*)?"
 _KO_PRED = (
     r"(?:(?:완료|게시|병합|확인|검증)?(?:이|가)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
@@ -261,8 +269,9 @@ _KO_QUALIFIED_OBJECT = (
 _KO_CLAUSE_RE = re.compile(rf"{_KO_QUALIFIED_OBJECT}(?:{_KO_PRED}|{_KO_CONFIRM_FAIL})$")
 _KO_INSTRUCTION_RE = re.compile(rf"{_KO_QUALIFIED_OBJECT}(?:{_KO_CONFIRM})$")
 # Bare PR + merge predicate: e.g. ``PR #38이 병합되지 않았습니다``,
-# ``PR #38 병합 완료 여부를 확인하지 못합니다`` (parsed as bare PR followed by
-# the merge predicate), ``PR #38이 병합되었는지 확인하세요``.
+# ``PR #38이 병합되었는지 확인하세요``.  (``PR #38 병합 완료 여부를 확인하지
+# 못합니다`` is instead qualified: ``PR #38 병합`` subject via _KO_QUALIFIED
+# with _KO_CONFIRM_FAIL, since _KO_BARE_PR excludes a following 병합.)
 _KO_BARE_PR_OBJECT = (
     rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_BARE_PR}(?:를|을|이|가|은|는)?\s*"
 )
@@ -395,18 +404,14 @@ def is_current_execution_outcome(text, ctx, *, instruction: bool = False) -> boo
 # Candidate task projection
 # ---------------------------------------------------------------------------
 
-def _is_scoped(ctx) -> bool:
+def verifier_scope_required(ctx) -> bool:
+    """Whether merge task projection actually changes the prompt shown to verifiers."""
     if not isinstance(ctx, dict) or not ctx.get("merge_candidate"):
         return False
     task = ctx.get("task_snapshot")
     if not isinstance(task, dict):
         return False
     return bool(ctx.get("deliver_mode")) or task.get("task_id") == BRANCH_REVIEW_TASK_ID
-
-
-def verifier_scope_required(ctx) -> bool:
-    """Whether merge task projection actually changes the prompt shown to verifiers."""
-    return _is_scoped(ctx)
 
 
 def verifier_task(ctx):
@@ -437,9 +442,14 @@ def verifier_task(ctx):
         return projected
 
     if ctx.get("deliver_mode"):
-        pr = ctx.get("deliver_pr")
-        base = ctx.get("deliver_base_ref") or "base"
-        aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
+        pr = current_pr_number(ctx)
+        if pr is not None:
+            base = ctx.get("deliver_base_ref") or "base"
+            aggregate = f"All --stage merge tests and verifiers pass for PR #{pr} against {base}"
+        else:
+            # Ambiguous structured PR identity: preserve every numbered item,
+            # including a would-be aggregate, per the module contract.
+            aggregate = None
     else:
         aggregate = BRANCH_REVIEW_AGGREGATE_ACCEPTANCE
 

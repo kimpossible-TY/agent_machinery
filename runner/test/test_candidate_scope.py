@@ -465,6 +465,180 @@ class MalformedCheckpointIntegrationTests(IsolatedRunnerTestCase):
                     conn.close()
                 self.assertEqual(summary["state"], "BLOCKED")
 
+    def test_unicode_digit_outcomes_are_not_misclassified(self):
+        texts = [
+            "PR #９９ has not been merged yet",
+            "PR #９９이 병합되지 않았습니다",
+            "이번 실행에서 PR #９９ 병합 완료 여부를 확인하라",
+            "PR #38９ has not been merged yet",
+        ]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertFalse(is_pure_downstream_outcome(text, instruction=True))
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+
+    def test_multi_pr_structured_id_conflicts_with_deliver_pr(self):
+        for task_id in ("pr-38-vs-pr-99", "pr-7-pr-99"):
+            with self.subTest(task_id=task_id):
+                ctx = deliver_ctx([
+                    "All --stage merge tests and verifiers pass for PR #38 against main",
+                    "PR #38 has not been merged yet",
+                    "check the diff",
+                ])
+                ctx["task_snapshot"]["task_id"] = task_id
+                self.assertIsNone(current_pr_number(ctx))
+                projected = verifier_task(ctx)
+                self.assertIn(
+                    "All --stage merge tests and verifiers pass for PR #38 against main",
+                    projected["acceptance"],
+                )
+                self.assertIn("PR #38 has not been merged yet", projected["acceptance"])
+
+    def test_deliver_aggregate_uses_normalized_current_pr(self):
+        ctx = deliver_ctx([
+            "All --stage merge tests and verifiers pass for PR #38 against main",
+            "check the diff",
+        ])
+        ctx["deliver_pr"] = " 38 "
+        projected = verifier_task(ctx)
+        self.assertNotIn(
+            "All --stage merge tests and verifiers pass for PR #38 against main",
+            projected["acceptance"],
+        )
+        # Ambiguous structured identity over a raw deliver_pr: preserved.
+        ctx2 = deliver_ctx([
+            "All --stage merge tests and verifiers pass for PR #38 against main",
+            "check the diff",
+        ])
+        ctx2["task_snapshot"]["task_id"] = "pr-99-work"
+        self.assertIn(
+            "All --stage merge tests and verifiers pass for PR #38 against main",
+            verifier_task(ctx2)["acceptance"],
+        )
+
+    def test_huge_digit_pr_values_do_not_raise(self):
+        huge = "9" * 5000
+        ctx = branch_ctx([])
+        ctx["deliver_pr"] = huge
+        self.assertEqual(current_pr_number(ctx), 10 ** 5000 - 1)
+        from omb_runner.review_scope import pr_numbers_in_text
+        self.assertEqual(pr_numbers_in_text(f"PR #{huge}"), [10 ** 5000 - 1])
+
+    def test_preserve_exhausted_tolerates_non_dict_substeps(self):
+        from omb_runner.verifiers.code_review import preserve_exhausted_deep_reviews
+        with tempfile.TemporaryDirectory() as tmp:
+            config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
+            run = {"run_id": "r1", "task_id": "T", "repo_root": tmp,
+                   "base_sha": "b" * 40, "current_sha": "c" * 40}
+            spec = {"role": "code-reviewer", "strategy": "code-review-deep"}
+            for bad_substeps in (
+                "nope", 3, {"code-reviewer": "nope"}, {"code-reviewer": None},
+                {"code-reviewer": {"finders": "nope"}},
+                {"code-reviewer": {"finders": None}},
+            ):
+                ctx = {"verifier_substeps": bad_substeps, "verification_results": "nope"}
+                with self.subTest(bad=bad_substeps):
+                    preserve_exhausted_deep_reviews(config, run, ctx, [spec, "nope", None])
+                    self.assertEqual(ctx["verifier_substeps"], bad_substeps)
+
+    def _paused_run(self, tmp, *, paused, malformed_ctx):
+        config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
+        conn = store.connect(config.db_path)
+        store.create_run(
+            conn, run_id="run-paused", plan_id="p1", task_id="T",
+            repo_root=tmp, base_sha="b" * 40, authorized=True,
+            context=malformed_ctx, now=100,
+        )
+        if paused == "PAUSED_APPROVAL":
+            store.commit_step(conn, "run-paused", next_state="PLAN_VALIDATED",
+                              reason="setup", context=malformed_ctx, now=101)
+            store.commit_step(conn, "run-paused", next_state="PAUSED_APPROVAL",
+                              reason="setup", context=malformed_ctx,
+                              pause_reason="needs_approval", now=102)
+        else:
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING"):
+                store.commit_step(conn, "run-paused", next_state=st,
+                                  reason="setup", context=malformed_ctx, now=101)
+            store.commit_step(
+                conn, "run-paused", next_state="PAUSED_QUOTA", reason="setup",
+                context=malformed_ctx, pause_reason="quota_exhausted",
+                resume_after=0, now=102,
+            )
+        return config, conn
+
+    def test_resume_and_approve_malformed_pause_block_structured(self):
+        # PAUSED_* -> BLOCKED is not an allowed direct transition; the single
+        # guard must route via an allowed path and still end BLOCKED, with
+        # pause/approval fields cleared (never InvalidTransitionError).
+        for paused in ("PAUSED_QUOTA", "PAUSED_APPROVAL"):
+            with self.subTest(paused=paused), tempfile.TemporaryDirectory() as tmp:
+                ctx0 = branch_ctx(["check the diff"])
+                ctx0.pop("task_snapshot")  # missing task_snapshot in merge checkpoint
+                ctx0["merge_candidate"] = {"base_sha": "b" * 40, "candidate_sha": "c" * 40}
+                ctx0["pending_approval_step"] = "MODEL_SELECTED"
+                ctx0["question"] = "approve?"
+                ctx0["paused_from_state"] = "EXECUTING"
+                config, conn = self._paused_run(tmp, paused=paused, malformed_ctx=ctx0)
+                try:
+                    if paused == "PAUSED_QUOTA":
+                        summary = state_machine.resume_run(
+                            conn, config, "run-paused", now_fn=lambda: 200)
+                    else:
+                        summary = state_machine.approve_run(
+                            conn, config, "run-paused", now_fn=lambda: 200)
+                    loaded = store.load_run(conn, "run-paused")
+                finally:
+                    conn.close()
+                self.assertEqual(summary["state"], "BLOCKED")
+                self.assertEqual(loaded["state"], "BLOCKED")
+                self.assertIsNone(loaded["pause_reason"])
+                self.assertIsNone(loaded["resume_after"])
+                self.assertIsNone(loaded["context"].get("pending_approval_step"))
+                self.assertIsNone(loaded["context"].get("question"))
+
+    def test_model_selected_and_verifying_entry_guards_block_before_work(self):
+        for entry in ("MODEL_SELECTED", "VERIFYING"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                config = RunnerConfig(state_dir=Path(tmp), db_path=Path(tmp) / "db.sqlite3")
+                ctx0 = branch_ctx(["check the diff"])
+                ctx0["task_snapshot"] = {"task_id": "BRANCH-REVIEW"}  # missing acceptance
+                ctx0["review_only"] = True
+                ctx0["verification_specs"] = [{
+                    "role": "code-reviewer", "strategy": "code-review-deep",
+                    "read_only": True, "resources": [], "profile": None, "required": True,
+                }]
+                conn = store.connect(config.db_path)
+                try:
+                    store.create_run(
+                        conn, run_id="run-entry", plan_id="p1", task_id="BRANCH-REVIEW",
+                        repo_root=tmp, base_sha="b" * 40, authorized=True,
+                        context=ctx0, now=100,
+                    )
+                    store.commit_step(conn, "run-entry", next_state="PLAN_VALIDATED",
+                                      reason="setup", context=ctx0, now=101)
+                    store.commit_step(conn, "run-entry", next_state="MODEL_SELECTED",
+                                      reason="setup", context=ctx0, now=102)
+                    if entry == "VERIFYING":
+                        store.commit_step(
+                            conn, "run-entry", next_state="VERIFYING", reason="setup",
+                            context=ctx0, current_sha="c" * 40, now=103)
+                    run = store.load_run(conn, "run-entry")
+
+                    def forbidden(*a, **k):
+                        raise AssertionError("preflight/candidate must not run")
+
+                    with mock.patch.object(state_machine, "_verification_preflight", side_effect=forbidden), \
+                         mock.patch.object(state_machine.integrations, "verifier_candidates", side_effect=forbidden), \
+                         mock.patch.object(state_machine, "_pick_verifier_candidate", side_effect=forbidden):
+                        if entry == "MODEL_SELECTED":
+                            out = state_machine._handle_model_selected(conn, config, run, now_fn=lambda: 200)
+                        else:
+                            out = state_machine._handle_verifying(conn, config, run, now_fn=lambda: 200)
+                finally:
+                    conn.close()
+                self.assertEqual(out["state"], "BLOCKED")
+
     def test_valid_merge_checkpoint_passes_malformed_gate(self):
         # Contrast: a well-formed merge checkpoint is not blocked as
         # malformed; it proceeds past validation (here to the diff stage of

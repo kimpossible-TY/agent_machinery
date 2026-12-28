@@ -1198,10 +1198,66 @@ def _handle_plan_validated(conn, config: RunnerConfig, run: dict, now_fn) -> dic
     )
 
 
+def _malformed_checkpoint_reason(ctx) -> str | None:
+    """Single malformed-checkpoint policy shared by every entry path.
+
+    A missing/non-dict ``task_snapshot`` is always malformed; for merge
+    checkpoints the acceptance shape is additionally validated via
+    ``checkpoint_acceptance_errors``.  Non-merge dict snapshots keep their
+    existing contract (no acceptance requirement here).
+    """
+    if not isinstance(ctx, dict):
+        return "malformed_task_snapshot"
+    task = ctx.get("task_snapshot")
+    if not isinstance(task, dict):
+        return MALFORMED_ACCEPTANCE_PREFIX if ctx.get("merge_candidate") else "malformed_task_snapshot"
+    if ctx.get("merge_candidate") and checkpoint_acceptance_errors(ctx):
+        return MALFORMED_ACCEPTANCE_PREFIX
+    return None
+
+
+def _block_malformed_checkpoint(conn, config: RunnerConfig, run: dict, ctx: dict, now: int):
+    """Structured BLOCKED rejection for a malformed checkpoint, or None.
+
+    Uses only transitions already allowed by ``store.ALLOWED_TRANSITIONS``:
+    paused states (which may not go directly to BLOCKED) route through the
+    allowed ``VERIFYING`` state, whose handler applies this same block,
+    without broadening the transition table.  Pause/approval fields are
+    cleared on the way so no stale resume state survives.
+    """
+    reason = _malformed_checkpoint_reason(ctx)
+    if reason is None:
+        return None
+    run_id = run["run_id"]
+    specs = ctx.get("verification_specs")
+    preserve_exhausted_deep_reviews(
+        config, run, ctx, list(specs) if isinstance(specs, list) else [], reason=reason,
+    )
+    ctx["pending_approval_step"] = None
+    ctx["question"] = None
+    ctx["paused_from_state"] = None
+    if "BLOCKED" in store.ALLOWED_TRANSITIONS.get(run["state"], set()):
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
+            pause_reason=None, resume_after=None, now=now,
+        )
+    store.commit_step(
+        conn, run_id, next_state="VERIFYING", reason=reason, context=ctx,
+        pause_reason=None, resume_after=None, now=now,
+    )
+    return store.commit_step(
+        conn, run_id, next_state="BLOCKED", reason=reason, context=ctx,
+        pause_reason=None, resume_after=None, now=now,
+    )
+
+
 def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx["task_snapshot"]
 
     if ctx.get("review_only"):
@@ -1238,7 +1294,11 @@ def _handle_model_selected(conn, config: RunnerConfig, run: dict, now_fn) -> dic
             now=now,
         )
 
-    keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+    keys = store.build_resource_keys(
+        run["repo_root"],
+        task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],
+        task.get("resources") if isinstance(task.get("resources"), list) else [],
+    )
     ok, conflicts = store.acquire_leases(
         conn,
         run_id=run_id,
@@ -2296,6 +2356,9 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     if _is_stale_merge_run(ctx):
         preserve_exhausted_deep_reviews(
             config, run, ctx, list(ctx.get("verification_specs") or []), reason="stale_merge_review",
@@ -2851,31 +2914,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
     ctx = dict(run["context"])
+    blocked = _block_malformed_checkpoint(conn, config, run, ctx, now)
+    if blocked is not None:
+        return blocked
     task = ctx.get("task_snapshot")
-    if not isinstance(task, dict):
-        # A malformed checkpoint (missing/None/non-dict task_snapshot) that
-        # reached gating -- e.g. after a deep review recorded an incomplete
-        # result and verifying completed -- must terminate BLOCKED here
-        # instead of crashing on task[...] dereferences.
-        preserve_exhausted_deep_reviews(
-            config, run, ctx, list(ctx.get("verification_specs") or []),
-            reason="malformed_task_snapshot",
-        )
-        return store.commit_step(
-            conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
-            context=ctx, now=now,
-        )
-    if ctx.get("merge_candidate"):
-        _acceptance_errors = checkpoint_acceptance_errors(ctx)
-        if _acceptance_errors:
-            preserve_exhausted_deep_reviews(
-                config, run, ctx, list(ctx.get("verification_specs") or []),
-                reason=MALFORMED_ACCEPTANCE_PREFIX,
-            )
-            return store.commit_step(
-                conn, run_id, next_state="BLOCKED", reason=MALFORMED_ACCEPTANCE_PREFIX,
-                context=ctx, now=now,
-            )
     _write_paths = task.get("write_paths")
     _write_paths = _write_paths if isinstance(_write_paths, list) else []
     rdir = _run_dir(config, run_id)
@@ -3094,7 +3136,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             orig = entry.get("original_path")
             if isinstance(orig, str) and orig.strip():
                 touched_paths_set.add(orig.strip())
-        for wp in task.get("write_paths", []):
+        for wp in _write_paths:
             if isinstance(wp, str) and wp.strip():
                 touched_paths_set.add(wp.strip())
 
@@ -3466,17 +3508,9 @@ def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> 
         if run["resume_after"] is not None and now < run["resume_after"]:
             return build_summary(conn, run_id)
         ctx = dict(run["context"])
-        task = ctx.get("task_snapshot")
-        if not isinstance(task, dict):
-            preserve_exhausted_deep_reviews(
-                config, run, ctx, list(ctx.get("verification_specs") or []),
-                reason="malformed_task_snapshot",
-            )
-            store.commit_step(
-                conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
-                context=ctx, now=now,
-            )
+        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
             return build_summary(conn, run_id)
+        task = ctx.get("task_snapshot")
         _quota_groups = task.get("blocked_quota_groups", [])
         ctx["blocked_quota_groups"] = list(_quota_groups) if isinstance(_quota_groups, list) else []
         ctx["quota_resets"] = []
@@ -3575,17 +3609,9 @@ def approve_run(
             ctx["pending_spec_approval"] = None
         next_state = "GATING"
     else:
-        task = ctx.get("task_snapshot")
-        if not isinstance(task, dict):
-            preserve_exhausted_deep_reviews(
-                config, run, ctx, list(ctx.get("verification_specs") or []),
-                reason="malformed_task_snapshot",
-            )
-            store.commit_step(
-                conn, run_id, next_state="BLOCKED", reason="malformed_task_snapshot",
-                context=ctx, now=now,
-            )
+        if _block_malformed_checkpoint(conn, config, run, ctx, now) is not None:
             return build_summary(conn, run_id)
+        task = ctx.get("task_snapshot")
         keys = store.build_resource_keys(
             run["repo_root"],
             task.get("write_paths") if isinstance(task.get("write_paths"), list) else [],

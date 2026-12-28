@@ -156,16 +156,20 @@ def preserve_exhausted_deep_reviews(
     reason: str | None = None,
 ) -> None:
     """Persist completed Finder blocking findings before terminal BLOCKED exits."""
-    substeps = ctx.get("verifier_substeps") or {}
-    results = ctx.get("verification_results") or {}
-    for spec in specs:
-        if spec.get("strategy") != "code-review-deep":
+    substeps = ctx.get("verifier_substeps")
+    substeps = substeps if isinstance(substeps, dict) else {}
+    results = ctx.get("verification_results")
+    results = results if isinstance(results, dict) else {}
+    for spec in specs or []:
+        if not isinstance(spec, dict) or spec.get("strategy") != "code-review-deep":
             continue
-        role = spec["role"]
-        if role in results:
+        role = spec.get("role")
+        if not isinstance(role, str) or role in results:
             continue
-        sub = substeps.get(role) or {}
-        finders_done = sub.get("finders") or {}
+        sub = substeps.get(role)
+        sub = sub if isinstance(sub, dict) else {}
+        finders_done = sub.get("finders")
+        finders_done = finders_done if isinstance(finders_done, dict) else {}
         if not finders_done:
             continue
         missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
