@@ -229,6 +229,52 @@ def _structured_end(text: str, start: int, *, array: bool, prose_label: bool = F
     return None
 
 
+def _bracket_prose_span(text: str, start: int) -> tuple[int | None, bool]:
+    """Scan a non-JSON bracket span from ``start``.
+
+    Returns ``(end, has_structured_object)``. ``end`` is the index after the
+    matching ``]`` (or None when truncated); ``has_structured_object`` is True
+    when the span contains an object candidate that starts like JSON
+    (``{"`` or ``{}``). Prose braces such as ``{path}`` and numbered labels
+    are not object candidates, so ordinary descriptions remain skippable while
+    malformed array wrappers fail closed instead of promoting nested reports.
+    """
+    bracket_depth = 0
+    quoted = False
+    escaped = -1
+    has_object = False
+    n = len(text)
+    idx = start
+    while idx < n:
+        char = text[idx]
+        if quoted:
+            if idx == escaped:
+                idx += 1
+                continue
+            if char == "\\":
+                escaped = idx + 1
+            elif char == '"':
+                quoted = False
+            idx += 1
+            continue
+        if char == '"':
+            quoted = True
+        elif char == "[":
+            bracket_depth += 1
+        elif char == "]":
+            bracket_depth -= 1
+            if bracket_depth == 0:
+                return idx + 1, has_object
+        elif char == "{":
+            look = idx + 1
+            while look < n and text[look].isspace():
+                look += 1
+            if look < n and text[look] in '"}':
+                has_object = True
+        idx += 1
+    return None, has_object
+
+
 def extract_json_objects(text) -> list[dict] | None:
     """Read top-level objects in prose, rejecting broken JSON and object-bearing arrays."""
     if not isinstance(text, str):
@@ -255,6 +301,16 @@ def extract_json_objects(text) -> list[dict] | None:
                 pos = end
                 continue
             if first not in '"{[-]0123456789' and not _ARRAY_LITERAL.match(text, idx):
+                # A non-JSON bracket span is either an ordinary prose label
+                # (optionally with prose braces) or a malformed array wrapper.
+                # Never search inside the span for top-level objects; an
+                # object-bearing malformed wrapper fails closed as a whole.
+                end, has_object = _bracket_prose_span(text, start)
+                if has_object:
+                    return None
+                if end is None:
+                    return objects
+                pos = end
                 continue
         elif first in "{[":
             return None

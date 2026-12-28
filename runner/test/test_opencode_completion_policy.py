@@ -12,6 +12,13 @@ from omb_runner.cli_runner import run_cli
 from omb_runner.config import RunnerConfig
 from omb_runner.opencode_stream import worker_output
 from test_pr39_rework import VERIFIER, WORKER, _stream, _write_exec
+# Re-export the message-contract tables so the targeted verification module
+# executes them in addition to unittest discover picking up their own file.
+from test_opencode_message_contract import (  # noqa: F401
+    MessageContractTableTests,
+    OverflowAttributionTableTests,
+    RecordValidationParityTests,
+)
 
 
 def _event(kind, **fields):

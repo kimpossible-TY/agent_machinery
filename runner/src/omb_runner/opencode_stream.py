@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import time
 
 from .envelope import (
@@ -52,10 +53,22 @@ RESET_EVENT_TYPES = frozenset(
 )
 
 
+def _validate_event_record(raw: bytes) -> bool:
+    """Validate a JSON event record with the same streaming rules as
+    ``_TopLevelSessionScanner`` (shared by normal and oversized paths)."""
+    scanner = _TopLevelSessionScanner()
+    if not scanner.feed(raw):
+        return False
+    scanner._finish_utf8()
+    return scanner.state == "DONE"
+
+
 def decode_event_line(raw: bytes) -> dict | None:
     """Return an event, skip plain CLI notices, or reject a malformed event."""
     if not raw.lstrip().startswith(b"{"):
         return None
+    if not _validate_event_record(raw):
+        raise ValueError("invalid OpenCode JSONL event")
     obj = json.loads(raw)
     if not isinstance(obj, dict):
         raise ValueError("OpenCode JSONL event must be a JSON object")
@@ -108,6 +121,11 @@ class EarlyDiagnosticBuffer:
         ]
         self.clear()
         return result
+
+    def discard_sessions(self):
+        """Drop entries attributed to a concrete session, keeping unattributed."""
+        self.items = [item for item in self.items if item[0] is None]
+        self.size = sum(len(text) for _, text, _ in self.items)
 
     def texts(self):
         return [text for _, text, _ in self.items]
@@ -181,9 +199,28 @@ def response_key(event, part):
 
 
 def _terminal_text_error(text) -> dict | None:
+    """Return a complete terminal error envelope, never a streaming fragment."""
     objects = extract_json_objects(text) if isinstance(text, str) else None
     if objects and is_error_envelope(objects[-1]):
         return objects[-1]
+    return None
+
+
+def _assembled_text_error(text) -> str | None:
+    """Return diagnostic text when assembled response text must fail closed.
+
+    Valid prose and valid non-error top-level JSON are allowed. Malformed
+    structural JSON (truncated envelopes, malformed array wrappers) fails
+    closed exactly like an explicit terminal error envelope, so partial
+    fragments cannot be promoted once the response is assembled.
+    """
+    if not isinstance(text, str):
+        return None
+    objects = extract_json_objects(text)
+    if objects is None:
+        return text
+    if objects and is_error_envelope(objects[-1]):
+        return json.dumps(objects[-1], ensure_ascii=False)
     return None
 
 
@@ -243,7 +280,8 @@ def classify_single_envelope(envelope, *, failed=False) -> str:
     if not isinstance(envelope, dict):
         return "incomplete"
     part = as_object(envelope.get("part"))
-    if is_diagnostic_event(envelope, failed=failed) or is_error_envelope(part) or _terminal_text_error(part.get("text")):
+    if (is_diagnostic_event(envelope, failed=failed) or is_error_envelope(part)
+            or _assembled_text_error(part.get("text")) is not None):
         return "diagnostic"
     if envelope.get("type") is not None:
         return "incomplete"
@@ -281,8 +319,6 @@ def extract_single_json_object(text) -> dict | None:
 _WS_SCAN_RE = re.compile(rb"[^ \t\r\n]")
 _STR_SCAN_RE = re.compile(rb'[\x00-\x1f"\\]')
 _SCALAR_END_RE = re.compile(rb"[ \t\r\n,}\]]")
-_JSON_NUM_RE = re.compile(rb"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
-_JSON_LITERALS = frozenset({b"true", b"false", b"null", b"NaN", b"Infinity", b"-Infinity"})
 _ESCAPE_SIMPLE = frozenset(b'"\\/bfnrt')
 _HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 _TOP_SESSION_KEYS = frozenset(SESSION_ID_KEYS)
@@ -290,8 +326,137 @@ _NESTED_SESSION_KEYS = frozenset(SESSION_NESTED_KEYS)
 _MAX_KEY_BYTES = 128
 _MAX_SID_VALUE_BYTES = 4096
 _MAX_NESTED_BYTES = 16384
-_MAX_SCALAR_BYTES = 128
 _MAX_SKIP_DEPTH = 1024
+try:
+    _MAX_INT_DIGITS = sys.get_int_max_str_digits()
+except AttributeError:  # pragma: no cover - older Python without digit cap
+    _MAX_INT_DIGITS = 0
+
+
+class _JsonScalarValidator:
+    """Validate one JSON scalar token incrementally with O(1) memory.
+
+    Accepts the same literals and number grammar as the standard decoder,
+    including its configurable integer-string digit limit, without buffering
+    arbitrarily long numeric tokens.
+    """
+
+    __slots__ = ("state", "expected", "matched", "int_digits")
+
+    def __init__(self):
+        self.state = "START"
+        self.expected = b""
+        self.matched = 0
+        self.int_digits = 0
+
+    def _fail(self) -> bool:
+        self.state = "INVALID"
+        return False
+
+    def _literal(self, rest: bytes) -> bool:
+        self.state = "LITERAL"
+        self.expected = rest
+        self.matched = 0
+        return True
+
+    def feed(self, data: bytes) -> bool:
+        if self.state == "INVALID":
+            return False
+        for byte in data:
+            state = self.state
+            if state == "START":
+                if byte == 45:  # '-'
+                    self.state = "MINUS"
+                elif byte == 48:  # '0'
+                    self.state = "ZERO"
+                    self.int_digits = 1
+                elif 49 <= byte <= 57:  # '1'..'9'
+                    self.state = "INT"
+                    self.int_digits = 1
+                elif byte == 116:  # t
+                    self._literal(b"rue")
+                elif byte == 102:  # f
+                    self._literal(b"alse")
+                elif byte == 110:  # n
+                    self._literal(b"ull")
+                elif byte == 78:  # N
+                    self._literal(b"aN")
+                elif byte == 73:  # I
+                    self._literal(b"nfinity")
+                else:
+                    return self._fail()
+            elif state == "MINUS":
+                if byte == 73:  # I -> -Infinity
+                    self._literal(b"nfinity")
+                elif byte == 48:
+                    self.state = "ZERO"
+                    self.int_digits = 1
+                elif 49 <= byte <= 57:
+                    self.state = "INT"
+                    self.int_digits = 1
+                else:
+                    return self._fail()
+            elif state == "ZERO":
+                if byte == 46:  # '.'
+                    self.state = "FRAC_START"
+                elif byte in (101, 69):  # e/E
+                    self.state = "EXP_START"
+                else:
+                    return self._fail()
+            elif state == "INT":
+                if 48 <= byte <= 57:
+                    self.int_digits += 1
+                elif byte == 46:
+                    self.state = "FRAC_START"
+                elif byte in (101, 69):
+                    self.state = "EXP_START"
+                else:
+                    return self._fail()
+            elif state == "FRAC_START":
+                if 48 <= byte <= 57:
+                    self.state = "FRAC"
+                else:
+                    return self._fail()
+            elif state == "FRAC":
+                if 48 <= byte <= 57:
+                    continue
+                if byte in (101, 69):
+                    self.state = "EXP_START"
+                else:
+                    return self._fail()
+            elif state == "EXP_START":
+                if byte in (43, 45):  # +/- (43='+', '-')
+                    self.state = "EXP_SIGN"
+                elif 48 <= byte <= 57:
+                    self.state = "EXP"
+                else:
+                    return self._fail()
+            elif state == "EXP_SIGN":
+                if 48 <= byte <= 57:
+                    self.state = "EXP"
+                else:
+                    return self._fail()
+            elif state == "EXP":
+                if not (48 <= byte <= 57):
+                    return self._fail()
+            elif state == "LITERAL":
+                if self.matched >= len(self.expected) or byte != self.expected[self.matched]:
+                    return self._fail()
+                self.matched += 1
+                if self.matched == len(self.expected):
+                    self.state = "DONE_LITERAL"
+            else:  # DONE_LITERAL / INVALID
+                return self._fail()
+        return True
+
+    def finish(self) -> bool:
+        if self.state in ("ZERO", "INT"):
+            if _MAX_INT_DIGITS and self.int_digits > _MAX_INT_DIGITS:
+                return self._fail()
+            return True
+        if self.state in ("FRAC", "EXP", "DONE_LITERAL"):
+            return True
+        return self._fail()
 
 _OBJ_KEY_OR_END = 0
 _OBJ_KEY = 1
@@ -318,7 +483,7 @@ class _TopLevelSessionScanner:
 
     __slots__ = (
         "state", "fields", "uncertain_nested", "current_key",
-        "buf", "buf_limit", "frames", "scalar_buf", "nested_depth",
+        "buf", "buf_limit", "frames", "scalar", "nested_depth",
         "string_purpose", "str_escape", "unicode_left",
         "_decoder", "_utf8_final",
     )
@@ -331,7 +496,7 @@ class _TopLevelSessionScanner:
         self.buf: bytearray | None = None
         self.buf_limit = 0
         self.frames: list[list[int]] = []
-        self.scalar_buf: bytearray | None = None
+        self.scalar: _JsonScalarValidator | None = None
         self.nested_depth: int | None = None
         self.string_purpose: str | None = None
         self.str_escape = 0
@@ -460,7 +625,7 @@ class _TopLevelSessionScanner:
         if byte in (44, 125, 93, 58):  # ',', '}', ']', ':'
             self._fail()
             return pos
-        self.scalar_buf = bytearray()
+        self.scalar = _JsonScalarValidator()
         self.state = "SCALAR"
         return pos
 
@@ -651,18 +816,15 @@ class _TopLevelSessionScanner:
                 end = match.start() if match else n
                 if end > pos:
                     self._append_nested(chunk, pos, end)
-                    if self.scalar_buf is not None:
-                        if len(self.scalar_buf) + (end - pos) > _MAX_SCALAR_BYTES:
-                            self.scalar_buf = None
-                        else:
-                            self.scalar_buf.extend(chunk[pos:end])
-                pos = end
-                if match is not None:
-                    token = bytes(self.scalar_buf) if self.scalar_buf is not None else None
-                    self.scalar_buf = None
-                    if token is None or (token not in _JSON_LITERALS and not _JSON_NUM_RE.match(token)):
+                    if self.scalar is not None and not self.scalar.feed(chunk[pos:end]):
                         self._fail()
                         break
+                pos = end
+                if match is not None:
+                    if self.scalar is None or not self.scalar.finish():
+                        self._fail()
+                        break
+                    self.scalar = None
                     self.state = "CONTAINER"
             elif st == "DONE":
                 pos = self._skip_ws_append(chunk, pos)
@@ -812,6 +974,7 @@ class OpenCodeStreamReducer:
         self.stream_started = False
         self.foreign_session = False
         self.invalid_stream = False
+        self.parent_discovery_closed = False
 
         self.active_key: tuple | None = None
         self.active_structured: dict | None = None
@@ -848,17 +1011,28 @@ class OpenCodeStreamReducer:
         self.completed_structured = None
         self.completed_text = ""
 
+    @staticmethod
+    def _key_cost(key: tuple) -> int:
+        # Charge each entry even when its key contains no string message id.
+        message_id = message_id_string(key)
+        return 64 + (len(message_id.encode("utf-8", "surrogatepass")) if message_id else 0)
+
     def _remember_key(self, key: tuple) -> bool:
         # Bound the per-step history without evicting superseded keys: eviction
-        # would let a late fragment masquerade as a new response. Charge each
-        # entry even when its key contains no string message id.
-        message_id = message_id_string(key)
-        cost = 64 + (len(message_id.encode("utf-8", "surrogatepass")) if message_id else 0)
+        # would let a late fragment masquerade as a new response.
+        cost = self._key_cost(key)
         if self.seen_key_bytes + cost > self.max_response_bytes:
             return False
         self.seen_keys.add(key)
         self.seen_key_bytes += cost
         return True
+
+    def _forget_completed_key(self, key: tuple):
+        # A successfully completed message may be reused in the same step;
+        # rejected/superseded keys remain blocked until a parent step_start.
+        if key in self.seen_keys:
+            self.seen_keys.remove(key)
+            self.seen_key_bytes = max(0, self.seen_key_bytes - self._key_cost(key))
 
     def _reject_response_key(self, key: tuple):
         self.reset_response(preserve_seen=True)
@@ -871,10 +1045,20 @@ class OpenCodeStreamReducer:
         else:
             self.provider_error = text[-self.diagnostic_limit:]
 
+    def close_parent_discovery(self):
+        """Close parent adoption after an unread gap without a known parent.
+
+        Tail events can no longer prove which session owns the parent stream;
+        session-scoped diagnostics from before the gap are discarded so a
+        child result/429 is never attributed to the parent.
+        """
+        self.parent_discovery_closed = True
+        self.pre_parent_errors.discard_sessions()
+
     def feed_corrupt_line(self) -> StreamStepResult:
         """Mark framing invalid until a parent ``step_start`` and reset response."""
         self.invalid_stream = True
-        self.reset_response()
+        self.reset_response(preserve_seen=True)
         return StreamStepResult(response_reset=True, response_invalidated=True)
 
     def feed_non_json_line(self) -> StreamStepResult:
@@ -912,7 +1096,7 @@ class OpenCodeStreamReducer:
 
         parentless_text = self.allow_parentless_text and self.parent is None and sid is None and kind == "text"
         if self.parent is None and not (self.legacy_envelope or parentless_text):
-            if kind == "step_start" and sid:
+            if kind == "step_start" and sid and not self.parent_discovery_closed:
                 self.parent = sid
                 matching = self.pre_parent_errors.matching(sid)
                 if matching:
@@ -920,6 +1104,8 @@ class OpenCodeStreamReducer:
                     self._append_diagnostic("\n".join(text for text, _ in matching))
             else:
                 if diagnostic:
+                    if self.parent_discovery_closed and sid is not None:
+                        return StreamStepResult(ignored=True, kind=kind)
                     self.pre_parent_errors.append(sid, self.format_diagnostic(event, raw), kind)
                     if self.allow_parentless_text:
                         self.feed_corrupt_line()
@@ -930,12 +1116,13 @@ class OpenCodeStreamReducer:
             return StreamStepResult(ignored=True, kind=kind)
 
         if kind == "step_start":
-            if sid == self.parent and sid is not None:
+            explicit_parent_step = sid is not None and sid == self.parent
+            if explicit_parent_step:
                 self.invalid_stream = False
                 self.session_id = sid
             self.stream_started = True
             if not diagnostic:
-                self.reset_response()
+                self.reset_response(preserve_seen=not explicit_parent_step)
                 return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
         # Attribute provider diagnostics even when their event type is malformed.
@@ -950,14 +1137,14 @@ class OpenCodeStreamReducer:
             if response_error:
                 self._reject_response_key(response_key(event, part))
             else:
-                self.reset_response()
+                self.reset_response(preserve_seen=True)
             if kind != "retry":
                 self.failure_retry_only = False
             self._append_diagnostic(self.format_diagnostic(event, raw))
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True, diagnostic=True)
 
         if malformed_type:
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
         if sid:
@@ -969,7 +1156,7 @@ class OpenCodeStreamReducer:
             return StreamStepResult(kind=kind)
 
         if kind in RESET_EVENT_TYPES:
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
         if self.invalid_stream:
@@ -977,20 +1164,21 @@ class OpenCodeStreamReducer:
 
         if kind == "step_finish":
             if self.active_key is None or self.response_oversized or not finishes_response(event, self.active_key):
-                self.reset_response()
+                self.reset_response(preserve_seen=True)
                 return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
             text = "".join(self.active_chunks)
-            error = _terminal_text_error(text) if len(self.active_chunks) > 1 else None
-            if error is not None:
+            diagnostic_text = _assembled_text_error(text)
+            if diagnostic_text is not None:
                 self.failure_retry_only = False
-                self._append_diagnostic(json.dumps(error, ensure_ascii=False))
-                self.reset_response()
+                self._append_diagnostic(diagnostic_text)
+                self._reject_response_key(self.active_key)
                 return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True, diagnostic=True)
             if allow_retry_recovery and self.provider_error and self.failure_retry_only and self.text_since_failure:
                 self.provider_error = None
             done_key = self.active_key
             done_structured = self.active_structured
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
+            self._forget_completed_key(done_key)
             self.finished = True
             self.completed_structured = done_structured
             self.completed_text = text
@@ -1007,14 +1195,14 @@ class OpenCodeStreamReducer:
             if self.finished or self.active_key is None:
                 # Post-stop or idle thinking/reasoning reopens the step and
                 # invalidates any earlier finished response.
-                self.reset_response()
+                self.reset_response(preserve_seen=True)
                 return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
             # Interleaved thinking/reasoning mid-response preserves both
             # structured_output and plain text chunks until step_finish.
             return StreamStepResult(kind=kind)
 
         if kind not in (None, "text"):
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
         # Track all part text for the same message, even when a structured
@@ -1030,11 +1218,11 @@ class OpenCodeStreamReducer:
             self._reject_response_key(key)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
         if payload is None and not isinstance(part_text, str):
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
         if self.finished:
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
 
         switched = key != self.active_key
         if switched:
@@ -1105,7 +1293,9 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, try_decode, ma
                     reducer.feed_non_json_line()
     structured = reducer.completed_structured or candidate(reducer.completed_text)
     if not reducer.invalid_stream and not reducer.response_oversized and (legacy or reducer.parent is None):
-        structured = reducer.active_structured or candidate("".join(reducer.active_chunks))
+        active_text = "".join(reducer.active_chunks)
+        if _assembled_text_error(active_text) is None:
+            structured = reducer.active_structured or candidate(active_text)
     # Compare session ids before sanitizing at the return boundary.
     return sanitize_utf8_value(reducer.session_id), sanitize_utf8_value(structured)
 

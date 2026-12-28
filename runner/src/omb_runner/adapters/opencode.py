@@ -224,16 +224,24 @@ def _overflow_progress(
     tail_start = max(0, size - window)
     if parent_known:
         scan_start = max(tail_start, processed_until)
+        scanned_until = processed_until
     elif reducer.parent is not None:
         scan_start = max(tail_start, parent_end_offset)
+        scanned_until = parent_end_offset
     else:
         scan_start = max(tail_start, opening_end_offset)
-    if parent_known and scan_start > processed_until:
+        scanned_until = opening_end_offset
+    if reducer.parent is not None and scan_start > scanned_until:
         # Skipping an unread gap invalidates any pre-gap active response so
         # a later finish cannot certify text across unobserved events, while
         # retaining superseded keys so pre-gap trailing fragments cannot
         # reactivate a response or clear a provider diagnostic.
         reducer.reset_response(preserve_seen=True)
+    if reducer.parent is None and scan_start > scanned_until:
+        # The tail starts after an unobserved gap and no parent was found
+        # before it. Tail events alone cannot prove the parent session, so
+        # never adopt a child step_start or attribute its result/429.
+        reducer.close_parent_discovery()
     stream.seek(scan_start)
     if 0 < scan_start < size:
         stream.seek(scan_start - 1)
