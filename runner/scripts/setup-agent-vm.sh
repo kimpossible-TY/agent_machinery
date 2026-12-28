@@ -158,6 +158,7 @@ machinery_root="$(python3 -I -B "$script_dir/normalize-machinery-root.py" "$raw_
 }
 sudo install -d -o root -g root -m 755 /usr/local/lib/omb-runner
 sudo install -o root -g root -m 644 "$script_dir/../src/omb_runner/machinery_root.py" /usr/local/lib/omb-runner/machinery_root.py
+sudo install -o root -g root -m 644 "$script_dir/../src/omb_runner/state_locks.py" /usr/local/lib/omb-runner/state_locks.py
 sudo install -o root -g root -m 755 "$script_dir/vm-idle-autostop.py" /usr/local/sbin/omb-idle-autostop
 # Persist the installed root so standalone tools (custom --state-dir, e.g.
 # omb-github-merge-gate) discover the same shutdown fence without inheriting

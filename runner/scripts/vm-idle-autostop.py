@@ -48,6 +48,11 @@ if Path(__file__) == Path("/usr/local/sbin/omb-idle-autostop"):
         normalize_remote_directory,
         resolve_vm_state_dir,
     )
+    from state_locks import (
+        ADMISSION_LOCK_NAME,
+        BOOT_ID_PATH,
+        open_admission_lock,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from omb_runner.machinery_root import (
@@ -55,6 +60,11 @@ else:
         VM_MACHINERY_ROOT_FILE,
         normalize_remote_directory,
         resolve_vm_state_dir,
+    )
+    from omb_runner.state_locks import (
+        ADMISSION_LOCK_NAME,
+        BOOT_ID_PATH,
+        open_admission_lock,
     )
 
 TERMINAL_STATES = frozenset({"DONE", "BLOCKED", "FAILED", "CANCELLED"})
@@ -217,6 +227,17 @@ def _db_has_active_or_due_work(db_path: Path, now: int, idle_sec: int, uid: int 
     return False
 
 
+def _state_db_paths(state_dir: Path) -> list[Path]:
+    """DBs whose active/due rows block poweroff (default runner + persistent publisher)."""
+    paths = [state_dir / "runner.sqlite3"]
+    publisher_dir = state_dir / "github-merge-gate"
+    if publisher_dir.is_symlink() or (publisher_dir.exists() and not publisher_dir.is_dir()):
+        paths.append(publisher_dir)
+    elif publisher_dir.is_dir():
+        paths.append(publisher_dir / "runner.sqlite3")
+    return paths
+
+
 def _recent_pty_activity(now: float, idle_sec: int) -> bool:
     pts = Path("/dev/pts")
     if not pts.is_dir():
@@ -260,30 +281,17 @@ def main() -> int:
         if locks.is_symlink() or state_dir.is_symlink():
             return 0
         try:
-            fd = os.open(locks / "admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            # Fresh VM: no run has created the lock yet (and no DB).
-            # Create it so the shutdown marker has a fence to write,
-            # then fall through to the idle checks below.
+            # Fresh VM: create the lock so the shutdown marker has a fence
+            # to write; existing non-regular/FIFO lock paths fail closed.
+            fd = open_admission_lock(state_dir, create=True, require_uid=pw.pw_uid)
             try:
-                locks.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if locks.is_symlink():
-                    return 0
-                try:
-                    os.chmod(locks, 0o700)
-                except OSError:
-                    pass
-                fd = os.open(locks / "admission.lock",
-                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                os.chmod(locks, 0o700)
             except OSError:
-                return 0
+                pass
         except OSError:
             return 0
         with os.fdopen(fd, "r+b") as admission:
-            if not _is_owned_regular(locks / "admission.lock", pw.pw_uid):
-                return 0
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if not _is_owned_regular(locks / ADMISSION_LOCK_NAME, pw.pw_uid):
                 return 0
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -291,14 +299,15 @@ def main() -> int:
                 return 0
             if (_any_run_slot_locked(locks, pw.pw_uid)
                     or _transfer_activity_recent(locks, float(now), idle_sec, pw.pw_uid)
-                    or _db_has_active_or_due_work(state_dir / "runner.sqlite3", now, idle_sec, pw.pw_uid)
+                    or any(_db_has_active_or_due_work(db, now, idle_sec, pw.pw_uid)
+                           for db in _state_db_paths(state_dir))
                     or _recent_pty_activity(float(now), idle_sec)):
                 return 0
             if args.dry_run:
                 print(f"[omb-idle-autostop] DRY-RUN would poweroff at {now}")
                 return 0
             # poweroff queues shutdown; fence new runs until the next boot.
-            admission.write(Path("/proc/sys/kernel/random/boot_id").read_bytes())
+            admission.write(BOOT_ID_PATH.read_bytes())
             admission.truncate()
             admission.flush()
             os.fsync(fd)

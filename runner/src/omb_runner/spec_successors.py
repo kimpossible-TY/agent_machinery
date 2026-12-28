@@ -11,10 +11,11 @@ KIND = "protected_spec_transition_v1"
 
 def _git(repo, *args):
     try:
-        return subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(repo), *args],
-            env=repo_profile.clean_git_env(), check=True, capture_output=True, timeout=30,
-        ).stdout.decode("utf-8")
+        with integrations.review_git_env(Path(repo)) as env:
+            return subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(repo), *args],
+                env=env, check=True, capture_output=True, timeout=30,
+            ).stdout.decode("utf-8")
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError("spec_git_evidence_unavailable") from exc
 

@@ -241,6 +241,63 @@ class BranchReviewAndHardeningTests(IsolatedRunnerTestCase):
             self.assertEqual(bad_ctx["verification_results"]["code-reviewer"]["verdict"], "unverified")
             self.assertIn("invalid_review_base:refs/does/not/exist", bad_ctx["verification_results"]["code-reviewer"]["findings"][0])
 
+    def test_deep_review_spec_review_base_does_not_overwrite_run_review_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_dir = root / "state"
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "runner.sqlite3")
+            repo = root / "base-ownership-repo"
+            run_base = _init_git_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat/base-ownership")
+            spec_base = _commit_file(repo, "src/slice.py", "SLICE = 1\n", "slice base")
+            head = _commit_file(repo, "src/head.py", "HEAD = 1\n", "feature head")
+            _git(repo, "branch", "spec-base", spec_base)
+
+            conn = store.connect(config.db_path)
+            self.addCleanup(conn.close)
+            run = store.create_run(
+                conn, run_id="rev-base-owner", plan_id="p", task_id="t",
+                repo_root=str(repo), base_sha=run_base,
+                context={
+                    "review_base_ref": "main",
+                    "review_base_sha": run_base,
+                    "task_snapshot": {
+                        "goal": "Preserve run review base",
+                        "acceptance": ["per-verifier review base stays local"],
+                        "write_paths": ["src/head.py"],
+                    },
+                    "verifier_substeps": {},
+                    "verification_results": {},
+                },
+                now=1000,
+            )
+            run["current_sha"] = head
+            ctx = dict(run["context"])
+            response = CliResult(
+                status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+                stderr_log_path=None, error_detail=None, retry_after_sec=None,
+                structured_output={
+                    "role": "code-reviewer", "verdict": "pass", "findings": [],
+                    "checked_sha": head, "evidence": ["fresh"],
+                    "unverified_items": [], "next_action": None,
+                },
+            )
+            cand = {"id": "p1", "executor": "codex", "model": "m1", "effort": "low", "quota_group": "g1"}
+            spec = {
+                "role": "code-reviewer", "strategy": "code-review-deep",
+                "use_jscpd": False, "review_base": "spec-base",
+            }
+            with patch.object(verifiers, "run_cli", return_value=response):
+                _, outcome, _ = verifiers._run_code_review_deep(
+                    conn, config, run, ctx, spec,
+                    pick_candidate_fn=lambda c, s: cand,
+                    next_attempt_fn=store.next_attempt_number,
+                    now_fn=lambda: 1000,
+                )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(ctx["review_base_sha"], run_base)
+            self.assertEqual(ctx["verification_results"]["code-reviewer"]["review_base_sha"], spec_base)
+
     def test_code_test_isolated_with_review_base_infers_changed_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

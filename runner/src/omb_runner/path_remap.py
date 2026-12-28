@@ -69,10 +69,10 @@ def remap_path(value: str, path_map: dict[str, str]) -> str:
     return value
 
 
-def _shell_word_literal(raw: str) -> tuple[str, list[tuple[int, str]], int] | None:
-    """Decode a word and record the source offset and quote at each character."""
+def _shell_word_literal(raw: str) -> tuple[str, list[tuple[int, int, str]], int] | None:
+    """Decode a word and record source start/end offsets and quote context per char."""
     out: list[str] = []
-    boundaries: list[tuple[int, str]] = []
+    spans: list[tuple[int, int, str]] = []
     i = 0
     quote = ""
     literal_prefix = len(raw)
@@ -88,6 +88,7 @@ def _shell_word_literal(raw: str) -> tuple[str, list[tuple[int, str]], int] | No
             continue
         if not quote and ch in "*?[":
             literal_prefix = min(literal_prefix, len(out))
+        char_start = i
         if ch == "\\" and quote != "'":
             if i + 1 >= len(raw):
                 return None
@@ -101,10 +102,10 @@ def _shell_word_literal(raw: str) -> tuple[str, list[tuple[int, str]], int] | No
             return None
         i += 1
         out.append(ch)
-        boundaries.append((i, quote))
+        spans.append((char_start, i, quote))
     if quote:
         return None
-    return "".join(out), boundaries, literal_prefix
+    return "".join(out), spans, literal_prefix
 
 
 def _escape_double_quoted(value: str) -> str:
@@ -124,23 +125,41 @@ def _split_equals_prefix(raw: str) -> tuple[str, str]:
     return "", raw
 
 
+def _decoded_equals_prefix_len(literal: str) -> int:
+    """Length of an assignment/option prefix in a decoded word, or 0."""
+    for i, ch in enumerate(literal):
+        if ch in _SHELL_DELIMITERS:
+            break
+        if ch == "=":
+            left = literal[:i]
+            if left and re.fullmatch(r"-{0,2}[A-Za-z0-9_][A-Za-z0-9_.-]*", left):
+                return i + 1
+            break
+    return 0
+
+
 def _remap_shell_body(body: str, path_map: dict[str, str]) -> str:
     decoded = _shell_word_literal(body)
     if decoded is None:
         return body
-    literal, boundaries, literal_prefix = decoded
+    literal, spans, literal_prefix = decoded
+    start = _decoded_equals_prefix_len(literal)
+    value = literal[start:]
     for prefix in sorted(path_map, key=len, reverse=True):
-        if not prefix or len(prefix) > literal_prefix:
+        if not prefix or start + len(prefix) > literal_prefix:
             continue
-        if literal != prefix and not literal.startswith(prefix + "/"):
+        if value != prefix and not value.startswith(prefix + "/"):
             continue
-        end, quote = boundaries[len(prefix) - 1]
+        span_start, _span_end, quote = spans[start]
+        _end_start, span_end, _end_quote = spans[start + len(prefix) - 1]
         mapped = path_map[prefix]
         if quote == "'":
-            return "'" + mapped.replace("'", "'\\''") + body[end:]
-        if quote == '"':
-            return '"' + _escape_double_quoted(mapped) + body[end:]
-        return shlex.quote(mapped) + body[end:]
+            replacement = mapped.replace("'", "'\\''")
+        elif quote == '"':
+            replacement = _escape_double_quoted(mapped)
+        else:
+            replacement = shlex.quote(mapped)
+        return body[:span_start] + replacement + body[span_end:]
     return body
 
 

@@ -1,6 +1,6 @@
 """Command-line interface for omb-runner."""
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -42,6 +42,14 @@ def _default_run_id(task_id: str) -> str:
 
 def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+@contextmanager
+def _admitted_db_connection(config: RunnerConfig):
+    """Open (and prepare WAL/schema for) the DB only under the shared admission fence."""
+    with sm._run_admission(config):
+        with closing(store.connect(config.db_path)) as conn:
+            yield conn
 
 
 def main(argv=None, *, now_fn=time.time, status_snapshot=None) -> int:
@@ -277,7 +285,11 @@ def main(argv=None, *, now_fn=time.time, status_snapshot=None) -> int:
 
     try:
         if args.command == "work-item":
-            _emit(work_items.command(args, config.db_path, int(now_fn())))
+            guard = (sm._run_admission(config)
+                     if getattr(args, "work_command", None) in ("register", "reopen", "relate", "attach")
+                     else nullcontext())
+            with guard:
+                _emit(work_items.command(args, config.db_path, int(now_fn())))
             return 0
         if args.command == "watch":
             return dashboard.run_watch(
@@ -329,34 +341,35 @@ def main(argv=None, *, now_fn=time.time, status_snapshot=None) -> int:
             if not config.db_path.exists():
                 _emit({"schema_version": 1, "tool_version": __version__, "status": "no_db", "resumed_count": 0, "runs": []})
                 return 0
-            config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            lock_path = config.state_dir / "resume-due.lock"
-            if lock_path.is_symlink():
-                raise store.StoreError("refusing symlink resume-due lock")
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            try:
+            with sm._run_admission(config):
+                config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                lock_path = config.state_dir / "resume-due.lock"
+                if lock_path.is_symlink():
+                    raise store.StoreError("refusing symlink resume-due lock")
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
-                    return 0
-                with closing(store.connect(config.db_path)) as conn:
-                    due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
-                    results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
-                    _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
-                    return 0
-            finally:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(lock_fd)
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        _emit({"schema_version": 1, "tool_version": __version__, "status": "skipped_locked", "resumed_count": 0, "runs": []})
+                        return 0
+                    with closing(store.connect(config.db_path)) as conn:
+                        due_runs = store.list_due_quota_runs(conn, now=int(now_fn()))
+                        results = [sm.resume_run(conn, config, r["run_id"], now_fn=now_fn) for r in due_runs]
+                        _emit({"schema_version": 1, "tool_version": __version__, "status": "ok", "resumed_count": len(results), "runs": results})
+                        return 0
+                finally:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lock_fd)
 
         preview = getattr(args, "preview_policy", False)
         if args.command == "status" and status_snapshot is not None:
             connection = nullcontext(status_snapshot)
         else:
-            connection = nullcontext() if preview else closing(store.connect(config.db_path))
+            connection = nullcontext() if preview else _admitted_db_connection(config)
         with connection as conn:
             if args.command == "start":
                 run_id = args.run_id or _default_run_id(args.task_id)

@@ -37,7 +37,11 @@ from .prompts import (
     _build_worker_prompt,
     _review_gate_summary,
 )
-from .state_locks import ensure_locks_dir
+from .state_locks import (
+    admission_shutdown_pending,
+    ensure_locks_dir,
+    open_admission_lock,
+)
 from . import spec_successors, vm_context
 from .push_gate import (
     RunnerError,
@@ -284,8 +288,13 @@ def _build_initial_context(
 
 def _policy_paths(repo: str, base_sha: str, head_sha: str | None = None, *, merge: bool = False) -> list[str] | None:
     # Share canonical Git diff path collection with merge review evidence.
+    # Working-tree comparisons must expose assume-unchanged/skip-worktree edits
+    # through the same review_git_env owner the VM screen and fingerprint use.
     try:
-        return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+        if merge or head_sha is not None:
+            return collect_changed_paths(repo, base_sha, head_sha, merge=merge)
+        with integrations.review_git_env(Path(repo)) as env:
+            return collect_changed_paths(repo, base_sha, head_sha, merge=merge, env=env)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -2377,7 +2386,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         # and any verifier results tied to it so checks and required verifiers
         # re-run against the current working tree.
         for key in ("verification_preflight", "verification_preflight_invalidated",
-                    "verification_results", "work_item_role_checkouts"):
+                    "verification_results", "verifier_substeps", "work_item_role_checkouts"):
             ctx.pop(key, None)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
@@ -2969,7 +2978,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if not recorded or (not recorded.get("failures") and (legacy_mismatch or not complete)):
             # Rebuild the stage plan before trusting its tests or verifier results.
             for key in ("verification_preflight", "verification_preflight_invalidated",
-                        "verification_results", "work_item_role_checkouts"):
+                        "verification_results", "verifier_substeps", "work_item_role_checkouts"):
                 ctx.pop(key, None)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
@@ -3118,7 +3127,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             and cur_sha == run["current_sha"] and not preflight.get("failures")):
         if ctx.get("verification_specs") or ctx.get("verification_roles") or ctx.get("verification_results"):
             for key in ("verification_preflight", "verification_preflight_invalidated",
-                        "verification_results", "work_item_role_checkouts"):
+                        "verification_results", "verifier_substeps", "work_item_role_checkouts"):
                 ctx.pop(key, None)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
@@ -3541,14 +3550,11 @@ def _ensure_locks_dir(state_dir) -> Path:
 
 @contextmanager
 def _admission_lock(state_dir):
-    locks = _ensure_locks_dir(state_dir)
-    fd = os.open(locks / "admission.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = open_admission_lock(state_dir)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
-        if (marker := os.read(fd, 64)):
-            boot = Path("/proc/sys/kernel/random/boot_id")
-            if boot.is_file() and boot.read_bytes() == marker:
-                raise RunnerError("vm_shutdown_pending")
+        if admission_shutdown_pending(fd):
+            raise RunnerError("vm_shutdown_pending")
         yield
     finally:
         os.close(fd)

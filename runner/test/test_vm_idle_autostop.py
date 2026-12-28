@@ -385,6 +385,76 @@ class VmIdleAutostopTests(IsolatedRunnerTestCase):
                     self.assertEqual(idle_state, Path(canonical.remote_state_dir))
                     self.assertEqual(proc.stdout.strip(), canonical.remote_machinery_root)
 
+    def test_publisher_state_db_blocks_poweroff(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            (state / "locks").mkdir(parents=True)
+            (state / "locks" / "admission.lock").write_text("")
+            publisher = state / "github-merge-gate"
+            publisher.mkdir()
+            _make_db(publisher / "runner.sqlite3", [
+                ("p1", "EXECUTING", int(_time.time()), None),
+            ])
+            pw = Mock(pw_name="svc", pw_gid=os.getgid(), pw_uid=os.getuid(), pw_dir=str(root))
+            with (patch.object(autostop.pwd, "getpwnam", return_value=pw),
+                  patch.object(autostop, "_drop_privileges", return_value=True),
+                  patch.object(autostop, "_uptime_sec", return_value=999999.0),
+                  patch.object(autostop, "_recent_pty_activity", return_value=False),
+                  patch.object(autostop, "_is_owned_regular", return_value=True),
+                  patch.object(autostop.os, "geteuid", return_value=os.getuid())):
+                with patch.object(sys, "argv", ["autostop", "--user", "svc",
+                                                 "--state-dir", str(state), "--dry-run"]):
+                    self.assertEqual(self._run_main(), 0)
+            self.assertNotIn("DRY-RUN would poweroff", self._main_output)
+
+    def test_cli_opens_db_only_inside_shared_admission_fence(self):
+        from contextlib import contextmanager
+        from omb_runner import cli, state_machine as sm
+        events = []
+
+        @contextmanager
+        def fake_admission(_config):
+            events.append("admission")
+            yield
+            events.append("admission_exit")
+
+        def fake_connect(_path):
+            events.append("connect")
+            raise ValueError("stop-before-db")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            (state / "runner.sqlite3").write_text("")
+            with (patch.object(sm, "_run_admission", side_effect=fake_admission),
+                  patch.object(cli.store, "connect", side_effect=fake_connect),
+                  redirect_stdout(io.StringIO())):
+                # Direct CLI execution opens the DB only after admission.
+                events.clear()
+                rc = cli.main(["--state-dir", str(state), "status", "--run-id", "r"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[:2], ["admission", "connect"])
+                # resume --due also acquires admission before opening/migrating the DB.
+                events.clear()
+                rc = cli.main(["--state-dir", str(state), "resume", "--due"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[:2], ["admission", "connect"])
+
+    def test_admission_lock_rejects_fifo_without_blocking(self):
+        from omb_runner import state_machine as sm
+        if not hasattr(os, "mkfifo"):
+            self.fail("mkfifo required for admission lock test")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            locks = state / "locks"
+            locks.mkdir(parents=True)
+            os.mkfifo(locks / "admission.lock")
+            with self.assertRaises(OSError):
+                with sm._admission_lock(state):
+                    self.fail("entered FIFO admission lock")
+
     def test_start_run_and_review_wrap_admission(self):
         from contextlib import contextmanager
         from unittest.mock import MagicMock

@@ -359,6 +359,123 @@ class PolicyPreflightTests(IsolatedRunnerTestCase):
                 self.assertEqual(model.call_count, 1)
                 self.assertEqual(summary["verification_results"]["code-reviewer"]["evidence"], ["fresh"])
 
+    def test_preflight_refresh_invalidates_deep_review_finder_substeps(self):
+        head = self.git("rev-parse", "HEAD")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        (self.repo / "code.py").write_text("value = 999\n", encoding="utf-8")
+        legacy = {
+            "base_sha": head, "candidate_sha": head, "dirty": False,
+            "fingerprint": "legacy-format-hash", "results": [], "failures": [],
+            "invariant_results": [], "warnings": [],
+        }
+        stale_finder = {
+            "verdict": "pass", "findings": [], "checked_sha": head,
+            "evidence": ["stale-finder"], "unverified_items": [], "next_action": None,
+        }
+        stale_result = {
+            "role": "code-reviewer", "verdict": "pass", "findings": [],
+            "checked_sha": head, "evidence": ["stale-finder"], "unverified_items": [],
+            "next_action": None,
+        }
+        verifier_spec = {
+            "role": "code-reviewer", "strategy": "code-review-deep",
+            "read_only": True, "resources": [], "profile": "test-profile",
+            "required": True, "use_jscpd": False,
+        }
+        fresh_result = CliResult(
+            status="ok", exit_code=0, session_id=None, stdout_log_path=None,
+            stderr_log_path=None, error_detail=None, retry_after_sec=None,
+            structured_output={
+                "role": "code-reviewer", "verdict": "pass", "findings": [],
+                "checked_sha": head, "evidence": ["fresh-finder"],
+                "unverified_items": [], "next_action": None,
+            },
+        )
+        ctx = {
+            "task_snapshot": {
+                "goal": "verify stale finder invalidation",
+                "acceptance": ["fresh finders run after refresh"],
+                "verification": ["true"],
+                "write_paths": ["code.py"],
+            },
+            "candidates": [{
+                "id": "test-profile", "executor": "codex", "model": "test",
+                "effort": "high", "quota_group": "test", "environment": "local",
+            }],
+            "verification_roles": ["code-reviewer"],
+            "verification_specs": [verifier_spec],
+            "verification_results": {"code-reviewer": dict(stale_result)},
+            "verifier_substeps": {"code-reviewer": {
+                "finders": {"finder1": dict(stale_finder), "finder2": dict(stale_finder)},
+            }},
+            "review_only": True,
+            "verification_preflight": dict(legacy),
+        }
+        with closing(store.connect(cfg.db_path)) as conn:
+            store.create_run(
+                conn, run_id="legacy-stale-finders", plan_id="p", task_id="t",
+                repo_root=str(self.repo), base_sha=head, context=ctx,
+                max_retries=0, now=1, authorized=True,
+            )
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                store.commit_step(conn, "legacy-stale-finders", next_state=st, reason="fixture",
+                                  current_sha=head, context=ctx, now=1)
+            with patch.object(verifiers, "run_cli", return_value=fresh_result) as model:
+                summary = state_machine.drive(conn, cfg, "legacy-stale-finders", now_fn=lambda: 2)
+        self.assertEqual(summary["state"], "DONE", summary)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(summary["verification_results"]["code-reviewer"]["evidence"][0], "fresh-finder")
+
+    def test_hidden_assume_unchanged_and_skip_worktree_paths_are_visible(self):
+        from omb_runner import spec_successors
+        (self.repo / "hidden.py").write_text("v1\n", encoding="utf-8")
+        (self.repo / "skipped.py").write_text("v1\n", encoding="utf-8")
+        self.git("add", "hidden.py", "skipped.py")
+        self.git("commit", "-qm", "track hidden files")
+        head = self.git("rev-parse", "HEAD")
+        (self.repo / "hidden.py").write_text("v2\n", encoding="utf-8")
+        (self.repo / "skipped.py").write_text("v2\n", encoding="utf-8")
+        self.git("update-index", "--assume-unchanged", "hidden.py")
+        self.git("update-index", "--skip-worktree", "skipped.py")
+        policy_paths = state_machine._policy_paths(str(self.repo), head)
+        self.assertIn("hidden.py", policy_paths or [])
+        self.assertIn("skipped.py", policy_paths or [])
+        self.assertTrue({"hidden.py", "skipped.py"} <= set(spec_successors.modified_paths(self.repo, head)))
+        self.assertTrue({"hidden.py", "skipped.py"} <= set(
+            state_machine._git_modified_or_deleted_paths(str(self.repo), head)))
+        profiles = self.state / "repo-profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "repo.json").write_text(json.dumps({"invariant_rules": [{
+            "name": "hidden-check", "when_paths": ["hidden.py"],
+            "commands": ["false"], "scope": "gating", "enforcement": "block",
+        }]}), encoding="utf-8")
+        cfg = RunnerConfig(state_dir=self.state, db_path=self.state / "runner.sqlite3")
+        ctx = {
+            "task_snapshot": {
+                "goal": "hidden visibility", "acceptance": ["hidden path checked"],
+                "verification": [], "write_paths": [],
+            },
+            "verification_roles": [], "verification_specs": [],
+        }
+        with closing(store.connect(cfg.db_path)) as conn:
+            run = store.create_run(
+                conn, run_id="hidden-visibility", plan_id="p", task_id="t",
+                repo_root=str(self.repo), base_sha=head, context=ctx,
+                max_retries=0, now=1,
+            )
+            for st in ("PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "VERIFYING"):
+                run = store.commit_step(
+                    conn, "hidden-visibility", next_state=st, reason="fixture",
+                    current_sha=head, context=ctx, now=1,
+                )
+            updated = state_machine._verification_preflight(
+                conn, cfg, run, run["context"], lambda: 2,
+            )
+        self.assertIsNotNone(updated)
+        preflight = updated["context"]["verification_preflight"]
+        self.assertTrue(any(f.get("gate") == "repo_invariants" for f in preflight["failures"]))
+        self.assertEqual(len(preflight["invariant_rules"]), 1)
+
     def test_resuming_gating_validates_required_stage_evidence(self):
         class InterruptedBeforeGate(Exception):
             pass

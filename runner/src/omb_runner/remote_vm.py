@@ -26,7 +26,7 @@ import time
 import zlib
 from typing import Any
 
-from . import design_skills, integrations, path_remap, repo_profile, spec_successors, store, vm_context
+from . import design_skills, integrations, path_remap, repo_profile, spec_successors, state_locks, store, vm_context
 from .archive import extract_gzip_tar, receive_archive
 from .atomic_write import write_json_atomic
 from .machinery_root import normalize_remote_directory
@@ -120,13 +120,31 @@ _remap_path = path_remap.remap_path
 _remap_command = path_remap.remap_command
 
 
+def _is_cli_option_token(token: str) -> bool:
+    """Mirror argparse's option-looking test for a separate value token.
+
+    argparse refuses to consume an option-looking token as a missing option's
+    value (e.g. ``--goal --verify-gui-live`` is an error, not goal text).
+    Single-dash negative-looking values and tokens containing spaces stay
+    positional values, matching argparse.
+    """
+    if not isinstance(token, str) or not token or token == "-" or not token.startswith("-"):
+        return False
+    if " " in token:
+        return False
+    if len(token) > 1 and (token[1].isdigit() or token[1] == "."):
+        return False
+    return True
+
+
 def _tokenize_cli_args(args: list[str]) -> list[tuple[str | None, str | None, list[str]]]:
     """Tokenize argv into (flag, value, original_tokens) entries.
 
-    Positional tokens (including option values' neighbors and everything
-    after ``--``) get flag=None. Value-taking flags consume the next token
-    as their value (or the ``--flag=value`` form), so option values can
-    never be misclassified as real flags, subcommands, or ``watch``.
+    Positional tokens (including everything after ``--``) get flag=None.
+    Value-taking flags consume the next token as their value only when it
+    does not look like an option (or use the ``--flag=value`` form), staying
+    aligned with argparse so dispatcher screening never runs a command that
+    Runner will reject as a missing option value.
     """
     entries: list[tuple[str | None, str | None, list[str]]] = []
     idx = 0
@@ -143,12 +161,7 @@ def _tokenize_cli_args(args: list[str]) -> list[tuple[str | None, str | None, li
                 if equals:
                     entries.append((flag, attached, [tok]))
                     idx += 1
-                elif idx + 1 < len(args):
-                    # Always consume the next token as the value: a
-                    # value-taking flag's argument is never reclassified
-                    # as a flag/subcommand, even when it spells one.
-                    # (Upload flags additionally reject flag-like values
-                    # as missing in _upload_arguments, matching argparse.)
+                elif idx + 1 < len(args) and not _is_cli_option_token(args[idx + 1]):
                     entries.append((flag, args[idx + 1], [tok, args[idx + 1]]))
                     idx += 2
                 else:
@@ -1036,6 +1049,27 @@ def _repo_profile_blocker(
         if reason:
             return reason
         specs.extend(policy_specs)
+    invariant_rules = profile.get("invariant_rules") or []
+    if isinstance(invariant_rules, list):
+        invariant_commands = []
+        for rule in invariant_rules:
+            if not isinstance(rule, dict) or rule.get("scope", "both") == "push":
+                continue
+            when_paths = rule.get("when_paths") or []
+            commands = rule.get("commands") or []
+            if not when_paths or not commands:
+                continue
+            applies = changed_paths is None or any(
+                repo_profile.match_posix_glob(path, when_paths)
+                for path in changed_paths if isinstance(path, str)
+            ) or any(
+                repo_profile.might_match_write_scope(scope, when_paths)
+                for scope in write_scopes if isinstance(scope, str)
+            )
+            if applies:
+                invariant_commands.extend(cmd for cmd in commands if isinstance(cmd, str))
+        if any(_looks_macos_specific(cmd) for cmd in invariant_commands):
+            return "repository invariant_rules macOS commands require a local host"
     gui_test = profile.get("gui_test") or {}
     gui_specs = [spec for spec in specs if spec.get("strategy") in ("gui-design", "gui-background")]
     for spec in gui_specs or [{}]:
@@ -1392,22 +1426,22 @@ def decide_dispatch(
     return "local", cleaned
 
 
-_ADMISSION_GUARD_SCRIPT = (
-    "import fcntl, os, signal, stat, subprocess, sys\n"
+def _shared_state_locks_source() -> str:
+    """Embed the single lock-policy owner so remote python -I guards run standalone."""
+    return Path(state_locks.__file__).read_text(encoding="utf-8") + "\n"
+
+
+_ADMISSION_GUARD_SCRIPT = _shared_state_locks_source() + (
+    "import signal, subprocess, sys\n"
     "mode, lock, activity = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "locks_dir = os.path.dirname(lock)\n"
-    "if os.path.islink(locks_dir):\n"
-    "    sys.stderr.write('refusing symlink locks directory\\n'); sys.exit(1)\n"
-    "os.makedirs(locks_dir, mode=0o700, exist_ok=True)\n"
-    "if os.path.islink(locks_dir):\n"
-    "    sys.stderr.write('refusing symlink locks directory\\n'); sys.exit(1)\n"
-    "fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
+    "state_dir = os.path.dirname(os.path.dirname(lock))\n"
+    "try:\n"
+    "    fd = open_admission_lock(state_dir, create=True)\n"
+    "except OSError as exc:\n"
+    "    sys.stderr.write(str(exc) + '\\n'); sys.exit(1)\n"
     "fcntl.flock(fd, fcntl.LOCK_SH)\n"
-    "marker = os.read(fd, 64)\n"
-    "if marker:\n"
-    "    boot = '/proc/sys/kernel/random/boot_id'\n"
-    "    if os.path.exists(boot) and open(boot, 'rb').read() == marker:\n"
-    "        sys.stderr.write('vm_shutdown_pending\\n'); sys.exit(75)\n"
+    "if admission_shutdown_pending(fd):\n"
+    "    sys.stderr.write('vm_shutdown_pending\\n'); sys.exit(75)\n"
     "def _touch():\n"
     "    if not activity:\n"
     "        return\n"
@@ -1431,7 +1465,6 @@ _ADMISSION_GUARD_SCRIPT = (
     "    os.kill(os.getpid(), -rc)\n"
     "sys.exit(rc)\n"
 )
-
 
 def _remote_admission_command(cfg, body: str, *, touch_activity: bool = True) -> str:
     """Wrap a remote body in the VM admission fence (single owner).
@@ -1564,9 +1597,12 @@ def _validate_local_repo(local_repo_path: str) -> tuple[Path, str, str, bytes]:
     return local_dir, head, origin, others
 
 
-_LOCK_SCRIPT = (
-    "import fcntl, os, signal, subprocess, sys\n"
-    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
+_LOCK_SCRIPT = _shared_state_locks_source() + (
+    "import signal, subprocess, sys\n"
+    "try:\n"
+    "    fd = open_regular_lock(sys.argv[1], create=True)\n"
+    "except OSError as exc:\n"
+    "    sys.stderr.write(str(exc) + '\\n'); sys.exit(1)\n"
     "fcntl.flock(fd, fcntl.LOCK_EX)\n"
     "rc = subprocess.run(['/bin/sh', '-ec', sys.argv[2]]).returncode\n"
     "if rc < 0:\n"
@@ -1574,7 +1610,6 @@ _LOCK_SCRIPT = (
     "    os.kill(os.getpid(), -rc)\n"
     "sys.exit(rc)\n"
 )
-
 
 def _remote_locked_command(base: str, lock_path: str, body: str) -> str:
     """Run `body` under an exclusive fcntl.flock via portable Python.
@@ -1804,9 +1839,11 @@ def _upload_arguments(args: list[str]) -> list[tuple[str, str, list[str]]]:
     entries: list[tuple[str | None, str, list[str]]] = []
     latest: dict[str, int] = {}
     for flag_or_none, value, toks in _tokenize_cli_args(args):
+        if flag_or_none in _VALUE_TAKING_FLAGS and value is None:
+            raise ValueError(f"missing value for {flag_or_none}")
         val = value if value is not None else ""
         if flag_or_none in uploads:
-            if value is None or not val:
+            if not val:
                 raise ValueError(f"missing value for {flag_or_none}")
             if len(toks) == 2 and val.partition("=")[0] in _KNOWN_FLAGS and val.startswith("-"):
                 raise ValueError(f"missing value for {flag_or_none}")

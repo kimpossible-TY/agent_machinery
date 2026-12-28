@@ -375,10 +375,22 @@ def collect_changed_paths(
     if head_sha:
         diff_args.append(head_sha)
     diff_args.append("--")
-    proc = subprocess.run(
-        _canonical_git_diff_cmd(repo, *diff_args),
-        capture_output=True, env=env or _pkg().repo_profile.clean_git_env(), timeout=30, check=False,
-    )
+    if env is not None:
+        proc = subprocess.run(
+            _canonical_git_diff_cmd(repo, *diff_args),
+            capture_output=True, env=env, timeout=30, check=False,
+        )
+    elif merge:
+        proc = subprocess.run(
+            _canonical_git_diff_cmd(repo, *diff_args),
+            capture_output=True, env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+        )
+    else:
+        with _pkg().integrations.review_git_env(repo) as review_env:
+            proc = subprocess.run(
+                _canonical_git_diff_cmd(repo, *diff_args),
+                capture_output=True, env=review_env, timeout=30, check=False,
+            )
     proc.check_returncode()
     if merge:
         paths = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
@@ -418,20 +430,30 @@ def _capture_diff_bundle(
 
     def diff(*options: str, patch: bool = False) -> str:
         # Merge evidence must come from the two immutable revisions. Ordinary
-        # worker reviews also include local changes and untracked files.
-        proc = subprocess.run(
-            diff_cmd(*options, patch=patch),
-            capture_output=True,
-            text=not merge,
-            encoding=None if merge else "utf-8",
-            errors=None if merge else "replace",
-            env=git_env,
-            timeout=30,
-            check=False,
-        )
+        # worker reviews also include local changes (including assume-unchanged
+        # and skip-worktree edits) and untracked files.
         if merge:
+            proc = subprocess.run(
+                diff_cmd(*options, patch=patch),
+                capture_output=True,
+                text=False,
+                env=git_env,
+                timeout=30,
+                check=False,
+            )
             proc.check_returncode()
             return proc.stdout.decode("utf-8")
+        with _pkg().integrations.review_git_env(repo) as review_env:
+            proc = subprocess.run(
+                diff_cmd(*options, patch=patch),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=review_env,
+                timeout=30,
+                check=False,
+            )
         return proc.stdout or ""
 
     limit = _pkg().MAX_FULL_DIFF_BYTES

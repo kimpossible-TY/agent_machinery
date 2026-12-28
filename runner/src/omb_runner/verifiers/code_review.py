@@ -266,7 +266,6 @@ def _run_code_review_deep(
         )
         return [], "done", None
 
-    ctx["review_base_sha"] = effective_base_sha
     review_rev_str = f"{effective_base_sha}..{run['current_sha']}"
     reason = None
     try:

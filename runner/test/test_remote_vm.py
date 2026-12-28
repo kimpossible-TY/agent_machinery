@@ -1100,34 +1100,43 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
                                env={}, repo_has_remote_fn=lambda _: True)[0]
 
     def test_tokenizer_option_values_are_never_flags(self):
-        # Values spelling flags/subcommands must not be misclassified.
+        # Separate option-looking tokens are missing values, matching argparse.
         args = ["review", "--repo", "/workspace/app", "--goal", "--verify-gui-live",
                 "--task-id", "watch"]
         self.assertEqual(vm._extract_all_opt_values(args, "--repo"), ["/workspace/app"])
-        self.assertFalse(vm._has_cli_flag(args, "--verify-gui-live"))
+        self.assertTrue(vm._has_cli_flag(args, "--verify-gui-live"))
         self.assertEqual(vm._cli_positionals(args), ["review"])
         args2 = ["approve", "--run-id", "r1", "--note", "--vm"]
-        self.assertFalse(vm._has_cli_flag(args2, "--vm"))
+        self.assertTrue(vm._has_cli_flag(args2, "--vm"))
         self.assertEqual(vm._cli_positionals(args2), ["approve"])
         # Everything after `--` is passthrough data, never a dispatcher flag.
         check_args = ["check", "findings", "--", "--vm"]
         self.assertFalse(vm._has_cli_flag(check_args, "--vm"))
-        # Value-taking flags from cli.py / work_items.py consume flag-like values.
-        self.assertFalse(vm._has_cli_flag(["start", "--stage", "--vm"], "--vm"))
-        self.assertFalse(vm._has_cli_flag(["work-item", "create", "--title", "--vm"], "--vm"))
-        self.assertFalse(vm._has_cli_flag(["review", "--repo", "/workspace/app", "--decision-file", "--vm"], "--vm"))
-        self.assertFalse(vm._has_cli_flag(["start", "--max-retries", "--vm"], "--vm"))
-        # Upload flags reject flag-like separate values as missing
-        # (argparse behavior), even though the tokenizer consumed them.
-        with self.assertRaises(ValueError):
-            vm._upload_arguments(["start", "--catalog", "--readiness=x.json"])
+        # Value-taking flags never consume a following option, so missing values
+        # fail before any VM dispatch/start.
+        for missing in (
+            ["start", "--stage", "--vm"],
+            ["work-item", "create", "--title", "--vm"],
+            ["review", "--repo", "/workspace/app", "--decision-file", "--vm"],
+            ["start", "--max-retries", "--vm"],
+            ["review", "--repo", "/workspace/app", "--goal", "--verify-gui-live"],
+        ):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "missing value"):
+                vm._upload_arguments(missing)
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "d.sqlite3"
             _make_db(db, [])
             repo, _git = self._make_git_repo(Path(tmp))
-            # --goal value "--verify-gui-live" does not force local routing.
+            # Missing --goal value routes locally so Runner rejects it, while
+            # attached/real values still dispatch to the VM.
             args[2] = str(repo)
-            self.assertEqual(self._dispatch(args, db), "vm")
+            self.assertEqual(self._dispatch(args, db), "local")
+            self.assertEqual(self._dispatch(
+                ["review", "--repo", str(repo), "--goal", "plain goal"], db), "vm")
+            with patch.object(vm, "ensure_vm_running") as start:
+                with self.assertRaisesRegex(ValueError, "missing value"):
+                    vm.run_remote_omb(self.cfg, args)
+                start.assert_not_called()
             self.assertEqual(self._dispatch(
                 ["review", "--repo", str(repo), "--goal=--vm"], db), "vm")
             # `check findings -- --vm` stays local and preserves `-- --vm`.
@@ -2221,6 +2230,20 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             _make_db(db, [])
             self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "vm")
 
+    def test_remap_command_handles_whole_quoted_option_arguments(self):
+        host = "/host/my repo"
+        path_map = {host: "/vm/my repo"}
+        expected = ["tool", "--config=/vm/my repo/tests.toml"]
+        for command in (
+            f'tool "--config={host}/tests.toml"',
+            f"tool '--config={host}/tests.toml'",
+            "tool " + shlex.quote(f"--config={host}/tests.toml"),
+        ):
+            with self.subTest(command=command):
+                remapped = vm._remap_command(command, path_map)
+                self.assertEqual(shlex.split(remapped), expected)
+                self.assertNotIn(host, remapped)
+
     def test_remap_command_preserves_escaped_and_quoted_argument_boundaries(self):
         host = Path("/tmp/repo with space")
         path_map = {str(host): "/work/current"}
@@ -2853,6 +2876,65 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
         with patch.object(vm.path_remap, "remap_verifier_spec", wraps=path_remap.remap_verifier_spec) as spy:
             vm._rewrite_staged_json([spec], path_map, "--verify-spec", {})
         spy.assert_called_once()
+
+    def test_profile_invariant_rules_are_screened_before_vm_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            rule = {
+                "name": "mac-invariant", "when_paths": ["a.txt"],
+                "commands": ["xcodebuild test -scheme App"], "scope": "gating",
+            }
+            profile = {"invariant_rules": [rule]}
+            blocker = vm._repo_profile_blocker(
+                repo, profile=profile, stage="pr", changed_paths=["a.txt"],
+                write_scopes=[], explicit_specs=[], staged_acceptance=False,
+            )
+            self.assertIn("invariant_rules", blocker or "")
+            self.assertIn("macOS", blocker or "")
+            # A rule for an unrelated path does not block VM dispatch.
+            self.assertIsNone(vm._repo_profile_blocker(
+                repo, profile=profile, stage="pr", changed_paths=["other.txt"],
+                write_scopes=[], explicit_specs=[], staged_acceptance=False,
+            ))
+            # A prospective write scope matching the rule also screens it.
+            self.assertIn("invariant_rules", vm._repo_profile_blocker(
+                repo, profile=profile, stage="slice", changed_paths=[],
+                write_scopes=["a.txt"], explicit_specs=[], staged_acceptance=False,
+            ) or "")
+            push_only = {"invariant_rules": [dict(rule, scope="push")]}
+            self.assertIsNone(vm._repo_profile_blocker(
+                repo, profile=push_only, stage="pr", changed_paths=["a.txt"],
+                write_scopes=[], explicit_specs=[], staged_acceptance=False,
+            ))
+            git("checkout", "-qb", "feature")
+            (repo / "a.txt").write_text("changed\n")
+            git("add", "a.txt")
+            git("commit", "-qm", "feature change")
+            profile["branch_base_ref"] = "main"
+            (repo / ".omb-runner.json").write_text(json.dumps(profile))
+            git("add", ".omb-runner.json")
+            git("commit", "-qm", "screened invariant")
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            self.assertEqual(self._dispatch(["review", "--repo", str(repo)], db), "local")
+            reason = vm._dispatch_blocker_reason(["review", "--repo", str(repo)])
+            self.assertIn("invariant_rules", reason or "")
+
+    def test_admission_guard_rejects_fifo_lock_without_blocking(self):
+        from dataclasses import replace
+        self.assertTrue(hasattr(os, "mkfifo"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = replace(self.cfg, remote_machinery_root=str(root / "mach"))
+            locks = Path(cfg.remote_state_dir) / "locks"
+            locks.mkdir(parents=True)
+            os.mkfifo(locks / "admission.lock")
+            cmd = vm._remote_admission_command(cfg, "printf ran", touch_activity=False)
+            res = subprocess.run(["/bin/sh", "-ec", cmd], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("non-regular lock", res.stderr)
+            self.assertNotIn("ran", res.stdout)
 
     def test_unused_cli_flags_removed_from_tokenizer(self):
         self.assertNotIn("--name", vm._VALUE_TAKING_FLAGS)
