@@ -760,38 +760,125 @@ def _is_external_local_ref(value: str, repo: Path | None) -> bool:
         return True
 
 
+def _canonical_gui_alias(raw: Path, repo: Path) -> tuple[Path, Path] | None:
+    """Return (canonical source, requested-worktree candidate) for a canonical path.
+
+    Only lexical aliases of the canonical checkout root are mapped, and only
+    when neither the reference nor the canonical path traverses a symlink or
+    ``..`` component.  Different worktrees and external paths stay unmapped.
+    """
+    if not raw.is_absolute():
+        return None
+    repo_resolved = Path(repo).expanduser().resolve()
+    canonical = repo_profile.resolve_canonical_repo_root(repo_resolved)
+    if canonical == repo_resolved:
+        return None
+    raw_text = str(raw)
+    matched = None
+    for alias in sorted(_repo_path_aliases(canonical), key=len, reverse=True):
+        if raw_text == alias or raw_text.startswith(alias + "/"):
+            matched = alias
+            break
+    if matched is None:
+        return None
+    candidate = Path(str(repo_resolved) + raw_text[len(matched):])
+    try:
+        rel = candidate.relative_to(repo_resolved)
+    except ValueError:
+        return None
+    if not rel.parts or ".." in rel.parts or ".git" in rel.parts:
+        return None
+    source = canonical / rel
+    if (raw.resolve(strict=False) != source
+            or source.resolve(strict=False) != source):
+        return None
+    return source, candidate
+
+
+def _same_gui_input_contents(source: Path, target: Path) -> bool:
+    """True only for regular files/directories with identical transferable bytes."""
+    if source.is_symlink() or target.is_symlink():
+        return False
+    if target.resolve(strict=False) != target:
+        return False
+    if source.is_file() and target.is_file():
+        try:
+            return _read_staged_bytes(source) == _read_staged_bytes(target)
+        except (OSError, ValueError):
+            return False
+    if source.is_dir() and target.is_dir():
+        def snapshot(root: Path) -> dict[str, bytes]:
+            entries: dict[str, bytes] = {}
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                base = Path(dirpath)
+                for name in [*dirnames, *filenames]:
+                    path = base / name
+                    if path.is_symlink():
+                        raise ValueError("refusing symlink input")
+                for name in filenames:
+                    path = base / name
+                    entries[path.relative_to(root).as_posix()] = _read_staged_bytes(path)
+            return entries
+
+        try:
+            return snapshot(source) == snapshot(target)
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def _gui_file_blocker(value: str, repo: Path | None, label: str, *, artifact=False,
                       generated=False) -> str | None:
     if repo is None:
         return f"{label} outside the synced repo requires local execution"
+    repo_resolved = Path(repo).expanduser().resolve()
     raw_text = value.strip()
     raw = _expand_local_path(raw_text)
-    target = raw if raw.is_absolute() else repo / raw
-    if artifact and generated and raw.is_absolute() and not raw.exists() and not raw.is_symlink():
-        # A build in the requested worktree may produce an output described
-        # using its canonical root, just as with remapped build commands.
-        canonical = repo_profile.resolve_canonical_repo_root(repo)
-        target = Path(_remap_path(str(target), dict.fromkeys(_repo_path_aliases(canonical), str(repo))))
-    if _is_external_local_ref(str(target), repo):
+    if ".." in Path(raw_text).parts or ".." in raw.parts:
+        return f"{label} cannot be preserved in the synced repo"
+    target = raw if raw.is_absolute() else repo_resolved / raw
+    canonical_existing = False
+    if raw.is_absolute():
+        canonical_alias = _canonical_gui_alias(raw, repo_resolved)
+        if canonical_alias is not None:
+            source, candidate = canonical_alias
+            if artifact and generated and not raw.exists() and not raw.is_symlink():
+                # A build in the requested worktree may produce an output
+                # described using its canonical root, just as with remapped
+                # build commands.
+                target = candidate
+            elif raw.exists() or raw.is_symlink():
+                # Existing canonical inputs may only stand in for the worktree
+                # copy when that copy is the same tracked file and bytes that
+                # the sync actually transfers.
+                if _same_gui_input_contents(source, candidate):
+                    target = candidate
+                    canonical_existing = True
+    if _is_external_local_ref(str(target), repo_resolved):
         return f"{label} outside the synced repo requires local execution"
     # Map common root aliases, then require a direct path within the checkout.
-    mapped = _remap_path(str(target), dict.fromkeys(_repo_path_aliases(repo), str(repo)))
+    mapped = _remap_path(str(target), dict.fromkeys(_repo_path_aliases(repo_resolved), str(repo_resolved)))
     target = Path(mapped)
-    if (".." in Path(raw_text).parts or ".." in raw.parts or not target.is_relative_to(repo)
-            or target.resolve() != target or target == repo
-            or ".git" in target.relative_to(repo).parts):
+    if (".." in Path(raw_text).parts or ".." in raw.parts or not target.is_relative_to(repo_resolved)
+            or target.resolve() != target or target == repo_resolved
+            or ".git" in target.relative_to(repo_resolved).parts):
         return f"{label} cannot be preserved in the synced repo"
     if not target.exists() and artifact and generated:
         return None
     if not target.is_file() and not (artifact and target.is_dir()):
         return f"{label} is missing or unsupported in the synced repo"
-    relative = target.relative_to(repo).as_posix()
+    relative = target.relative_to(repo_resolved).as_posix()
     pathspec = f":(literal){relative}"
     try:
-        visible = _local_git(repo, "ls-files", "-v", "--cached", "--others", "--exclude-standard",
-                             "-z", "--", pathspec).split(b"\0")
-        ignored = _local_git(repo, "ls-files", "--others", "--ignored", "--exclude-standard",
-                             "-z", "--", pathspec)
+        visible = _local_git(repo_resolved, "ls-files", "-v", "--cached", "--others",
+                             "--exclude-standard", "-z", "--", pathspec).split(b"\0")
+        ignored = _local_git(repo_resolved, "ls-files", "--others", "--ignored",
+                             "--exclude-standard", "-z", "--", pathspec)
+        if canonical_existing:
+            canonical = repo_profile.resolve_canonical_repo_root(repo_resolved)
+            canonical_visible = _local_git(
+                canonical, "ls-files", "-v", "--cached", "-z", "--", pathspec,
+            ).split(b"\0")
     except (OSError, subprocess.SubprocessError):
         return f"{label} transfer visibility could not be determined"
     if ignored:
@@ -800,6 +887,12 @@ def _gui_file_blocker(value: str, repo: Path | None, label: str, *, artifact=Fal
         return f"{label} is not part of the synced checkout"
     if any(row and not row.startswith((b"H ", b"? ")) for row in visible):
         return f"{label} contains input that is not synced"
+    if canonical_existing and (
+        not any(row.startswith(b"H ") for row in visible)
+        or any(row and not row.startswith(b"H ") for row in visible)
+        or not any(row.startswith(b"H ") for row in canonical_visible)
+    ):
+        return f"{label} is not part of the synced checkout"
     return None
 
 

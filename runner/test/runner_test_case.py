@@ -13,13 +13,42 @@ from contextlib import contextmanager, redirect_stdout
 import io
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
 # Tests must exercise the checkout's bundled model-selector catalog rather than
-# an ambient external hub checkout with a different catalog revision.
+# an ambient external hub checkout with a different catalog revision.  Pin the
+# config module's import-time HUB_ROOT without overwriting the ambient
+# environment, which later code in the same process must get back unchanged.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
+
+
+def _pin_checkout_configuration() -> None:
+    if "omb_runner.config" in sys.modules:
+        return
+    saved_root = os.environ.get("AGENT_MACHINERY_ROOT")
+    src_dir = str(_REPO_ROOT / "runner" / "src")
+    inserted = False
+    os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
+    try:
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+            inserted = True
+        import omb_runner.config  # noqa: F401
+    finally:
+        if inserted:
+            try:
+                sys.path.remove(src_dir)
+            except ValueError:
+                pass
+        if saved_root is None:
+            os.environ.pop("AGENT_MACHINERY_ROOT", None)
+        else:
+            os.environ["AGENT_MACHINERY_ROOT"] = saved_root
+
+
+_pin_checkout_configuration()
 
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 

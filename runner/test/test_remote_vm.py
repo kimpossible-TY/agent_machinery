@@ -2682,6 +2682,94 @@ class RemoteVmDispatchTests(IsolatedRunnerTestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertNotIn("HIJACKED", proc.stdout + proc.stderr)
 
+    def test_canonical_gui_inputs_map_to_linked_worktree_only_when_transferable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, git = self._make_git_repo(root)
+            (repo / "acceptance.json").write_text('{"plan": true}\n')
+            (repo / "dist").mkdir()
+            (repo / "dist" / "app.bin").write_bytes(b"artifact-bytes")
+            (repo / "profile-artifact.bin").write_bytes(b"profile-bytes")
+            (repo / ".omb-runner.json").write_text(json.dumps({
+                "gui_test": {
+                    "acceptance_plan_path": f"{repo}/acceptance.json",
+                    "artifact_path": f"{repo}/profile-artifact.bin",
+                },
+            }))
+            git("add", ".")
+            git("commit", "-qm", "tracked gui inputs")
+            wt = root / "wt"
+            wt2 = root / "wt2"
+            git("worktree", "add", "-q", "-b", "feature", str(wt))
+            git("worktree", "add", "-q", "--detach", str(wt2))
+            db = root / "d.sqlite3"
+            _make_db(db, [])
+            argv = ["review", "--repo", str(wt)]
+
+            # Repro A: profile acceptance plan described via canonical root.
+            self.assertEqual(self._dispatch(argv, db), "vm")
+            # Repro B: CLI artifact described via canonical root.
+            self.assertEqual(self._dispatch(
+                argv + ["--gui-artifact-path", f"{repo}/dist/app.bin"], db), "vm")
+            spec = root / "gui-spec.json"
+            spec.write_text(json.dumps([{
+                "role": "gui", "strategy": "gui-background",
+                "acceptance_plan_path": f"{repo}/acceptance.json",
+            }]))
+            self.assertEqual(self._dispatch(argv + ["--verify-spec", str(spec)], db), "vm")
+            self.assertIsNone(vm._gui_file_blocker(
+                f"{repo}/acceptance.json", wt, "plan"))
+            self.assertIsNone(vm._gui_file_blocker(
+                f"{repo}/dist/app.bin", wt, "artifact", artifact=True))
+
+            # Generated nonexistent canonical artifact behavior is unchanged.
+            self.assertIsNone(vm._gui_file_blocker(
+                f"{repo}/dist/new.bin", wt, "artifact", artifact=True, generated=True))
+            self.assertIsNotNone(vm._gui_file_blocker(
+                f"{repo}/dist/new.bin", wt, "artifact", artifact=True))
+
+            # Existing content must match the worktree bytes exactly.
+            (wt / "acceptance.json").write_text('{"plan": false}\n')
+            (wt / "dist" / "app.bin").write_bytes(b"changed-bytes")
+            self.assertEqual(self._dispatch(argv, db), "local")
+            self.assertEqual(self._dispatch(
+                argv + ["--gui-artifact-path", f"{repo}/dist/app.bin"], db), "local")
+            (wt / "acceptance.json").write_text('{"plan": true}\n')
+            (wt / "dist" / "app.bin").write_bytes(b"artifact-bytes")
+
+            # Untracked, canonical-only, and missing worktree copies stay local.
+            (repo / "untracked.json").write_text("same\n")
+            (wt / "untracked.json").write_text("same\n")
+            reason = vm._gui_file_blocker(f"{repo}/untracked.json", wt, "plan")
+            self.assertIsNotNone(reason)
+            self.assertIn("not part of the synced checkout", reason)
+            spec.write_text(json.dumps([{
+                "role": "gui", "strategy": "gui-background",
+                "acceptance_plan_path": f"{repo}/untracked.json",
+            }]))
+            self.assertEqual(self._dispatch(argv + ["--verify-spec", str(spec)], db), "local")
+            (repo / "canonical-only.json").write_text("only canonical\n")
+            self.assertIsNotNone(vm._gui_file_blocker(
+                f"{repo}/canonical-only.json", wt, "plan"))
+            (wt / "acceptance.json").unlink()
+            self.assertIsNotNone(vm._gui_file_blocker(
+                f"{repo}/acceptance.json", wt, "plan"))
+            self.assertEqual(self._dispatch(argv, db), "local")
+            (wt / "acceptance.json").write_text('{"plan": true}\n')
+
+            # Another worktree, external paths, traversal, and links stay local.
+            self.assertEqual(self._dispatch(
+                argv + ["--gui-artifact-path", f"{wt2}/dist/app.bin"], db), "local")
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "plan.json").write_text("{}\n")
+            self.assertIsNotNone(vm._gui_file_blocker(str(outside / "plan.json"), wt, "plan"))
+            self.assertIsNotNone(vm._gui_file_blocker(
+                f"{repo}/../outside/plan.json", wt, "plan"))
+            (repo / "link-plan.json").symlink_to(outside / "plan.json")
+            self.assertIsNotNone(vm._gui_file_blocker(
+                f"{repo}/link-plan.json", wt, "plan"))
+
     def test_gui_file_blocker_expands_home_and_tilde_consistently(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()

@@ -171,6 +171,7 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             "OMB_MODEL_SELECTOR_ROOT": "/tmp/outside-import/model-selector",
             "OMB_DEFAULT_READINESS": "/tmp/outside-import/readiness.json",
             "OMB_DEFAULT_SELECTOR_STATE": "/tmp/outside-import/production.sqlite3",
+            "OMB_UNRELATED_TEST_SENTINEL": "keep",
         }
         env = dict(os.environ)
         for key in (*_SELECTOR_ENV_KEYS, *_ROUTING_ENV_KEYS, "PYTHONPATH"):
@@ -182,9 +183,14 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             f"sys.path.insert(0, {str(_TEST_DIR)!r})\n"
             "import runner_test_case\n"
             "root_after_import = os.environ.get('AGENT_MACHINERY_ROOT')\n"
+            "after_import_present = 'AGENT_MACHINERY_ROOT' in os.environ\n"
+            "unrelated_after_import = os.environ.get('OMB_UNRELATED_TEST_SENTINEL')\n"
             f"sys.path.insert(0, {str(_SRC_DIR)!r})\n"
             "from omb_runner.config import HUB_ROOT, RunnerConfig\n"
-            "result = {'root_after_import': root_after_import, 'hub_root': str(HUB_ROOT)}\n"
+            "result = {'root_after_import': root_after_import,\n"
+            "          'after_import_present': after_import_present,\n"
+            "          'unrelated_after_import': unrelated_after_import,\n"
+            "          'hub_root': str(HUB_ROOT)}\n"
             "with runner_test_case._isolated_host_tuning():\n"
             "    cfg = RunnerConfig.from_env(state_dir=Path(sys.argv[1]))\n"
             "    result.update({\n"
@@ -196,6 +202,11 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             f"            key: os.environ.get(key) for key in {list(_SELECTOR_ENV_KEYS)!r}\n"
             "        },\n"
             "    })\n"
+            "result.update({\n"
+            "    'root_after_context': os.environ.get('AGENT_MACHINERY_ROOT'),\n"
+            "    'after_context_present': 'AGENT_MACHINERY_ROOT' in os.environ,\n"
+            "    'unrelated_after_context': os.environ.get('OMB_UNRELATED_TEST_SENTINEL'),\n"
+            "})\n"
             "print(json.dumps(result))\n"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -208,8 +219,10 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
                 timeout=30,
             )
         result = json.loads(completed.stdout)
-        expected_root = str(_REPO_ROOT.resolve())
-        self.assertEqual(Path(result["root_after_import"]).resolve(), _REPO_ROOT.resolve())
+        self.assertEqual(result["root_after_import"], external["AGENT_MACHINERY_ROOT"])
+        self.assertTrue(result["after_import_present"])
+        self.assertEqual(result["unrelated_after_import"], "keep")
+        self.assertEqual(Path(result["root_after_import"]), Path(external["AGENT_MACHINERY_ROOT"]))
         self.assertEqual(Path(result["hub_root"]).resolve(), _REPO_ROOT.resolve())
         self.assertEqual(Path(result["model_selector_root"]), _REPO_ROOT / "model-selector")
         self.assertEqual(
@@ -224,8 +237,127 @@ class RunnerEnvironmentIsolationTests(IsolatedRunnerTestCase):
             Path(result["default_selector_state"]),
             _REPO_ROOT / "model-selector" / ".state" / "production.sqlite3",
         )
-        self.assertEqual(result["root_after_import"], expected_root)
         self.assertEqual(result["inside_selector_env"], {key: None for key in _SELECTOR_ENV_KEYS})
+        self.assertEqual(result["root_after_context"], external["AGENT_MACHINERY_ROOT"])
+        self.assertTrue(result["after_context_present"])
+        self.assertEqual(result["unrelated_after_context"], "keep")
+
+    def test_child_import_only_restores_absent_empty_and_external_configuration(self):
+        script = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(_TEST_DIR)!r})\n"
+            "import runner_test_case\n"
+            "after_import = os.environ.get('AGENT_MACHINERY_ROOT')\n"
+            "after_import_present = 'AGENT_MACHINERY_ROOT' in os.environ\n"
+            "sentinel_after_import = os.environ.get('OMB_UNRELATED_TEST_SENTINEL')\n"
+            f"sys.path.insert(0, {str(_SRC_DIR)!r})\n"
+            "from omb_runner.config import HUB_ROOT, RunnerConfig\n"
+            "result = {'after_import': after_import,\n"
+            "          'after_import_present': after_import_present,\n"
+            "          'sentinel_after_import': sentinel_after_import,\n"
+            "          'hub_root': str(HUB_ROOT)}\n"
+            "with runner_test_case._isolated_host_tuning():\n"
+            "    inside_present = 'AGENT_MACHINERY_ROOT' in os.environ\n"
+            "    inside_root = os.environ.get('AGENT_MACHINERY_ROOT')\n"
+            "    inside_sentinel = os.environ.get('OMB_UNRELATED_TEST_SENTINEL')\n"
+            "    cfg = RunnerConfig.from_env(state_dir=Path(sys.argv[1]))\n"
+            "    inside_selector = str(cfg.model_selector_root)\n"
+            "result.update({\n"
+            "    'inside_present': inside_present,\n"
+            "    'inside_root': inside_root,\n"
+            "    'inside_sentinel': inside_sentinel,\n"
+            "    'inside_selector': inside_selector,\n"
+            "    'after_context': os.environ.get('AGENT_MACHINERY_ROOT'),\n"
+            "    'after_context_present': 'AGENT_MACHINERY_ROOT' in os.environ,\n"
+            "    'sentinel_after_context': os.environ.get('OMB_UNRELATED_TEST_SENTINEL'),\n"
+            "})\n"
+            "print(json.dumps(result))\n"
+        )
+        for label, value in (
+            ("absent", None),
+            ("empty", ""),
+            ("external", "/tmp/recheck-outside-hub"),
+        ):
+            with self.subTest(label=label):
+                env = dict(os.environ)
+                for key in (*_SELECTOR_ENV_KEYS, *_ROUTING_ENV_KEYS, "PYTHONPATH",
+                            "AGENT_MACHINERY_ROOT"):
+                    env.pop(key, None)
+                env["OMB_UNRELATED_TEST_SENTINEL"] = "keep"
+                if value is not None:
+                    env["AGENT_MACHINERY_ROOT"] = value
+                with tempfile.TemporaryDirectory() as directory:
+                    completed = subprocess.run(
+                        [sys.executable, "-B", "-c", script, str(Path(directory) / "state")],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        env=env,
+                        timeout=30,
+                    )
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["after_import_present"], value is not None)
+                self.assertEqual(result["after_import"], value)
+                self.assertEqual(result["sentinel_after_import"], "keep")
+                self.assertEqual(Path(result["hub_root"]).resolve(), _REPO_ROOT.resolve())
+                self.assertTrue(result["inside_present"])
+                self.assertEqual(Path(result["inside_root"]).resolve(), _REPO_ROOT.resolve())
+                self.assertEqual(result["inside_sentinel"], "keep")
+                self.assertEqual(Path(result["inside_selector"]), _REPO_ROOT / "model-selector")
+                self.assertEqual(result["after_context_present"], value is not None)
+                self.assertEqual(result["after_context"], value)
+                self.assertEqual(result["sentinel_after_context"], "keep")
+
+    def test_isolation_restores_absent_empty_and_external_configuration_with_errors(self):
+        for label, value in (
+            ("absent", None),
+            ("empty", ""),
+            ("external", "/tmp/recheck-outside-hub"),
+        ):
+            with self.subTest(label=label):
+                saved_root = os.environ.get("AGENT_MACHINERY_ROOT")
+                saved_present = "AGENT_MACHINERY_ROOT" in os.environ
+                saved_sentinel = os.environ.get("OMB_UNRELATED_TEST_SENTINEL")
+                try:
+                    os.environ.pop("AGENT_MACHINERY_ROOT", None)
+                    if value is not None:
+                        os.environ["AGENT_MACHINERY_ROOT"] = value
+                    os.environ["OMB_UNRELATED_TEST_SENTINEL"] = "keep"
+
+                    def assert_ambient_restored():
+                        self.assertEqual("AGENT_MACHINERY_ROOT" in os.environ, value is not None)
+                        self.assertEqual(os.environ.get("AGENT_MACHINERY_ROOT"), value)
+                        self.assertEqual(os.environ.get("OMB_UNRELATED_TEST_SENTINEL"), "keep")
+
+                    with _isolated_host_tuning():
+                        self.assertEqual(Path(os.environ["AGENT_MACHINERY_ROOT"]).resolve(),
+                                         _REPO_ROOT.resolve())
+                        self.assertEqual(os.environ.get("OMB_UNRELATED_TEST_SENTINEL"), "keep")
+                        os.environ["AGENT_MACHINERY_ROOT"] = "/tmp/body-override"
+                        with self.assertRaisesRegex(RuntimeError, "nested failure"):
+                            with _isolated_host_tuning():
+                                self.assertEqual(Path(os.environ["AGENT_MACHINERY_ROOT"]).resolve(),
+                                                 _REPO_ROOT.resolve())
+                                raise RuntimeError("nested failure")
+                        self.assertEqual(os.environ["AGENT_MACHINERY_ROOT"], "/tmp/body-override")
+                    assert_ambient_restored()
+
+                    with self.assertRaisesRegex(RuntimeError, "outer failure"):
+                        with _isolated_host_tuning():
+                            self.assertEqual(Path(os.environ["AGENT_MACHINERY_ROOT"]).resolve(),
+                                             _REPO_ROOT.resolve())
+                            raise RuntimeError("outer failure")
+                    assert_ambient_restored()
+                finally:
+                    if saved_present:
+                        os.environ["AGENT_MACHINERY_ROOT"] = saved_root
+                    else:
+                        os.environ.pop("AGENT_MACHINERY_ROOT", None)
+                    if saved_sentinel is None:
+                        os.environ.pop("OMB_UNRELATED_TEST_SENTINEL", None)
+                    else:
+                        os.environ["OMB_UNRELATED_TEST_SENTINEL"] = saved_sentinel
 
     def test_shared_base_preserves_vm_autostop_guard_during_context(self):
         from omb_runner import state_machine
