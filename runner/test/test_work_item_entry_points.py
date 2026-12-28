@@ -1,11 +1,21 @@
 from contextlib import closing, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from runner_test_case import IsolatedRunnerTestCase
 from unittest.mock import patch
+
+for _host_selector_var in (
+    "OMB_DEFAULT_CATALOG",
+    "OMB_DEFAULT_READINESS",
+    "OMB_DEFAULT_SELECTOR_STATE",
+    "OMB_MODEL_SELECTOR_ROOT",
+):
+    os.environ.pop(_host_selector_var, None)
+del _host_selector_var
 
 from omb_runner import cli, integrations, state_machine, store
 from test_branch_review_and_hardening import _commit_file, _git, _init_git_repo
