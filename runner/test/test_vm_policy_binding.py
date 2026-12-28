@@ -12,20 +12,28 @@ from unittest.mock import patch
 
 from runner_test_case import IsolatedRunnerTestCase
 
-from omb_runner import cli, repo_profile, state_machine, store, vm_context
+from omb_runner import cli, path_remap, repo_profile, state_machine, store, vm_context
 
 
 class VmPolicyBindingTests(IsolatedRunnerTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        temp_root = Path(tmp.name)
+        fixture = temp_root / "fixture"
+        fixture.mkdir()
+        fixture_alias = temp_root / "fixture-alias"
+        fixture_alias.symlink_to(fixture, target_is_directory=True)
+        # The VM checkout is a resolved destination. Host aliases are map inputs.
+        self.root = fixture_alias.resolve()
         self.repo = self.root / "repo"
         self.state = self.root / "state"
         self.workspaces = self.root / "workspaces"
         self.workspaces.mkdir()
         self.host_prefix = self.root / "host-prefix"
         self.repo.mkdir()
+        self.repo_alias = fixture_alias / self.repo.name
+        self.repo_aliases = path_remap.repo_path_aliases(self.repo_alias)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Runner Tests")
         self.git("config", "user.email", "tests@example.com")
@@ -89,7 +97,7 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
 
     def path_map(self):
         return {
-            str(self.repo): str(self.repo),
+            **dict.fromkeys(self.repo_aliases, str(self.repo)),
             str(self.host_prefix): str(self.workspaces),
         }
 
@@ -102,13 +110,13 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
             "operator_profile": {},
             "base_refs": {},
             "path_map": self.path_map(),
-            "repo_aliases": [str(self.repo)],
+            "repo_aliases": self.repo_aliases,
             "workspaces": str(self.workspaces),
             "merge_policy_commit": self.base_sha,
             "merge_profile_digest": vm_context.digest(self.base_profile),
         }
 
-    def review(self, handoff, *args, run_id="vm-binding"):
+    def review(self, handoff, *args, run_id="vm-binding", repo=None):
         output = io.StringIO()
         with patch.dict(
             os.environ, {vm_context.ENV: vm_context.encode(handoff)}, clear=False,
@@ -116,7 +124,7 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
             code = cli.main([
                 "--state-dir", str(self.state),
                 "--db", str(self.state / "runner.sqlite3"),
-                "review", "--repo", str(self.repo), "--stage", "merge",
+                "review", "--repo", str(repo or self.repo), "--stage", "merge",
                 "--base", self.base_sha, "--candidate-sha", self.candidate,
                 "--run-id", run_id, *args,
             ])
@@ -126,7 +134,6 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
         remapped = repo_profile._validate_profile_dict(
             copy.deepcopy(self.base_profile), self.repo / ".omb-runner.json",
         )
-        from omb_runner import path_remap
         remapped = path_remap.remap_profile_paths(remapped, self.path_map())
         handoff = self.handoff(remapped)
 
@@ -147,8 +154,23 @@ class VmPolicyBindingTests(IsolatedRunnerTestCase):
                 f"{self.workspaces}/app.bin",
             )
 
+    def test_symlink_repo_alias_preserves_policy_binding(self):
+        valid = path_remap.remap_profile_paths(self.base_profile, self.path_map())
+        code, result = self.review(
+            self.handoff(valid), "--preview-policy", repo=self.repo_alias,
+        )
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "preview")
+
+        tampered = copy.deepcopy(valid)
+        tampered["verification_policy"]["merge_review_profile"] = "other-profile"
+        code, result = self.review(
+            self.handoff(tampered), "--preview-policy", repo=self.repo_alias,
+        )
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["error"], "changed_vm_merge_policy")
+
     def test_tampered_vm_merge_profile_blocks_before_plan_or_execution(self):
-        from omb_runner import path_remap
         valid = path_remap.remap_profile_paths(
             copy.deepcopy(self.base_profile), self.path_map(),
         )
