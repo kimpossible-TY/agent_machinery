@@ -5,6 +5,7 @@ ambiguous PRs and real status-posting defects, original-task immutability,
 and structured blocking of malformed checkpoint acceptance.
 """
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,8 +13,10 @@ from unittest import mock
 
 from runner_test_case import IsolatedRunnerTestCase
 
-from omb_runner import state_machine, store
+from omb_runner import state_machine, store, verifiers
+from omb_runner.adapters.base import CliResult
 from omb_runner.config import RunnerConfig
+from omb_runner.repo_profile import clean_git_env
 from omb_runner.review_scope import (
     BRANCH_REVIEW_AGGREGATE_ACCEPTANCE,
     BRANCH_REVIEW_TASK_ID,
@@ -830,6 +833,203 @@ class MalformedCheckpointIntegrationTests(IsolatedRunnerTestCase):
             "malformed_merge_checkpoint_acceptance" in item
             for item in entry["findings"]
         ), entry)
+
+    def _init_git_pair(self, repo: Path):
+        env = {
+            **clean_git_env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            return proc.stdout.strip()
+
+        git("init", "-q")
+        (repo / "src").mkdir(parents=True, exist_ok=True)
+        (repo / "src" / "x.py").write_text("value = 1\n", encoding="utf-8")
+        git("add", "src/x.py")
+        git("commit", "-q", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+        (repo / "src" / "x.py").write_text("value = 2\n", encoding="utf-8")
+        git("add", "src/x.py")
+        git("commit", "-q", "-m", "candidate")
+        candidate_sha = git("rev-parse", "HEAD")
+        return base_sha, candidate_sha
+
+    def test_valid_checkpoint_normal_path_rejects_non_dict_verification_plan(self):
+        # Normal deep-review path with a real git diff: non-dict or missing
+        # verification_plan (alongside non-dict verification_results /
+        # verifier_substeps) must never crash with AttributeError/KeyError,
+        # must never pass or invoke any verifier, and must persist structured
+        # unverified evidence (preserving any completed finder findings).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+            base_sha, candidate_sha = self._init_git_pair(repo)
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "db.sqlite3")
+            run = {
+                "run_id": "r-normal", "task_id": "BRANCH-REVIEW",
+                "repo_root": str(repo), "base_sha": base_sha,
+                "current_sha": candidate_sha,
+            }
+
+            def forbidden(*args, **kwargs):
+                raise AssertionError("verifier candidate must not run when verification_plan is malformed")
+
+            bad_plans = (
+                ("str", "malformed-plan"),
+                ("none", None),
+                ("list", ["src/x.py"]),
+                ("int", 42),
+                ("missing", object()),
+            )
+            missing_sentinel = bad_plans[-1][1]
+            for label, bad_plan in bad_plans:
+                with self.subTest(plan=label):
+                    ctx = branch_ctx(
+                        ["check the diff"],
+                        merge_candidate={"base_sha": base_sha, "candidate_sha": candidate_sha},
+                        verification_results="malformed-results",
+                        verifier_substeps="malformed-substeps",
+                    )
+                    if bad_plan is not missing_sentinel:
+                        ctx["verification_plan"] = bad_plan
+                    records, status, _ = _run_code_review_deep(
+                        None, config, run, ctx, {"role": "code-reviewer"},
+                        pick_candidate_fn=forbidden, next_attempt_fn=forbidden,
+                        now_fn=lambda: 0,
+                    )
+                    self.assertEqual((records, status), ([], "done"))
+                    self.assertIsInstance(ctx["verification_results"], dict)
+                    entry = ctx["verification_results"]["code-reviewer"]
+                    self.assertEqual(entry["verdict"], "unverified")
+                    self.assertEqual(entry["incomplete_reason"], "merge_review_diff_incomplete")
+                    self.assertIn("merge_review_diff_incomplete", entry["findings"])
+                    self.assertIn("merge_review_diff_incomplete", entry["unverified_items"])
+
+            # Completed Finder findings are preserved when verification_plan is non-dict.
+            ctx_resumed = branch_ctx(
+                ["check the diff"],
+                merge_candidate={"base_sha": base_sha, "candidate_sha": candidate_sha},
+                verification_plan="malformed-plan",
+                verification_results="malformed-results",
+                verifier_substeps={
+                    "code-reviewer": {"finders": {
+                        "finder1": {
+                            "verdict": "fail",
+                            "checked_sha": candidate_sha,
+                            "findings": ["BLOCKER: src/x.py:1 preserved finder defect"],
+                            "evidence": ["src/x.py: inspected diff for value update"],
+                            "unverified_items": ["finder1 unverified detail"],
+                        },
+                    }},
+                },
+            )
+            records, status, _ = _run_code_review_deep(
+                None, config, run, ctx_resumed, {"role": "code-reviewer"},
+                pick_candidate_fn=forbidden, next_attempt_fn=forbidden,
+                now_fn=lambda: 0,
+            )
+            self.assertEqual((records, status), ([], "done"))
+            entry = ctx_resumed["verification_results"]["code-reviewer"]
+            self.assertEqual(entry["verdict"], "unverified")
+            self.assertEqual(entry["incomplete_reason"], "merge_review_diff_incomplete")
+            self.assertIn("BLOCKER: src/x.py:1 preserved finder defect", entry["findings"])
+            self.assertIn("finder1 unverified detail", entry["unverified_items"])
+
+    def test_valid_checkpoint_normal_path_rejects_non_dict_merge_candidate(self):
+        for bad_merge in ("malformed-merge", {"base_sha": "b" * 40}):
+            with self.subTest(merge=bad_merge):
+                ctx = branch_ctx(
+                    ["check the diff"],
+                    merge_candidate=bad_merge,
+                    verification_results="malformed-results",
+                    verifier_substeps="malformed-substeps",
+                )
+                records, status, entry = self._run_deep(ctx)
+                self.assertEqual((records, status), ([], "done"))
+                self.assertEqual(entry["verdict"], "unverified")
+                self.assertIn("merge_review_revision_mismatch", entry["findings"])
+
+    def test_valid_checkpoint_normal_path_tolerates_non_dict_preflight_and_finder_entry(self):
+        # Contrast / adjacent non-dict review fields on a valid merge checkpoint:
+        # non-dict verification_preflight, verification_results, and a non-dict
+        # resumed finder entry must not crash with AttributeError or bypass
+        # running the finder; a clean pass still completes normally.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            state_dir = root / "state"
+            base_sha, candidate_sha = self._init_git_pair(repo)
+            config = RunnerConfig(state_dir=state_dir, db_path=state_dir / "db.sqlite3")
+            run = {
+                "run_id": "r-valid", "task_id": "BRANCH-REVIEW",
+                "repo_root": str(repo), "base_sha": base_sha,
+                "current_sha": candidate_sha,
+            }
+            ctx = branch_ctx(
+                ["check the diff"],
+                merge_candidate={"base_sha": base_sha, "candidate_sha": candidate_sha},
+                verification_plan={"changed_paths": ["src/x.py"]},
+                verification_preflight="malformed-preflight",
+                verification_results="malformed-results",
+                verifier_substeps={
+                    "code-reviewer": {"finders": {"finder1": "malformed-finder"}},
+                },
+            )
+            called_steps: list[str] = []
+
+            def fake_cli(_cfg, _run, step, _cand, _prompt, _att, _now):
+                called_steps.append(step)
+                out = {
+                    "role": "code-reviewer",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": candidate_sha,
+                    "evidence": ["src/x.py: reviewed the single-line value assignment change"],
+                    "unverified_items": [],
+                    "next_action": None,
+                }
+                return 0, 1, CliResult(
+                    status="ok", exit_code=0, session_id=None,
+                    structured_output=out, stdout_log_path="", stderr_log_path="",
+                    error_detail=None, retry_after_sec=None,
+                )
+
+            with mock.patch.object(verifiers, "_run_fresh_verifier_cli", side_effect=fake_cli):
+                records, status, _ = _run_code_review_deep(
+                    None, config, run, ctx, {"role": "code-reviewer"},
+                    pick_candidate_fn=lambda _ctx, _spec: {
+                        "executor": "mock",
+                        "id": "mock-profile",
+                        "model": "mock",
+                        "quota_group": "mock",
+                    },
+                    next_attempt_fn=lambda _conn, _rid, _step: 1,
+                    now_fn=lambda: 0,
+                )
+            self.assertEqual(status, "done")
+            self.assertEqual(len(records), 3)
+            self.assertEqual(
+                set(called_steps),
+                {
+                    "verify:code-reviewer:finder1",
+                    "verify:code-reviewer:finder2",
+                    "verify:code-reviewer:synth",
+                },
+            )
+            entry = ctx["verification_results"]["code-reviewer"]
+            self.assertEqual(entry["verdict"], "pass")
+            self.assertEqual(entry["checked_sha"], candidate_sha)
 
 
 if __name__ == "__main__":

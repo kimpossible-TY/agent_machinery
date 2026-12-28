@@ -101,7 +101,7 @@ def _record_incomplete_deep_review(
     reports_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_path = reports_dir / "code-review-deep.md"
     merge = ctx.get("merge_candidate")
-    expected_sha = (merge.get("candidate_sha") if isinstance(merge, dict) else None) or run["current_sha"]
+    expected_sha = _as_dict(merge).get("candidate_sha") or run["current_sha"]
     preserved = collect_blocking_findings(finders_done, expected_sha=expected_sha)
     combined_findings = list(failure_reasons)
     for item in preserved:
@@ -161,20 +161,18 @@ def preserve_exhausted_deep_reviews(
     reason: str | None = None,
 ) -> None:
     """Persist completed Finder blocking findings before terminal BLOCKED exits."""
-    substeps = ctx.get("verifier_substeps")
-    substeps = substeps if isinstance(substeps, dict) else {}
-    results = ctx.get("verification_results")
-    results = results if isinstance(results, dict) else {}
+    substeps = _as_dict(ctx.get("verifier_substeps"))
+    results = _as_dict(ctx.get("verification_results"))
     for spec in specs or []:
         if not isinstance(spec, dict) or spec.get("strategy") != "code-review-deep":
             continue
         role = spec.get("role")
         if not isinstance(role, str) or role in results:
             continue
-        sub = substeps.get(role)
-        sub = sub if isinstance(sub, dict) else {}
-        finders_done = sub.get("finders")
-        finders_done = finders_done if isinstance(finders_done, dict) else {}
+        sub = _as_dict(substeps.get(role))
+        finders_done = {
+            k: v for k, v in _as_dict(sub.get("finders")).items() if isinstance(v, dict)
+        }
         if not finders_done:
             continue
         missing_finders = [k for k in ("finder1", "finder2") if k not in finders_done]
@@ -250,14 +248,11 @@ def _run_code_review_deep(
         # Preserve any Finder findings already recorded on a resumed
         # checkpoint before this structural early exit, like every other
         # incomplete-review path below.
-        resumed_substeps = ctx.get("verifier_substeps")
-        resumed_role = (
-            resumed_substeps.get(role) if isinstance(resumed_substeps, dict) else None
-        )
-        resumed_finders = (
-            resumed_role.get("finders") if isinstance(resumed_role, dict) else None
-        )
-        finders_done = dict(resumed_finders) if isinstance(resumed_finders, dict) else {}
+        resumed_substeps = _as_dict(ctx.get("verifier_substeps"))
+        resumed_role = _as_dict(resumed_substeps.get(role))
+        finders_done = {
+            k: v for k, v in _as_dict(resumed_role.get("finders")).items() if isinstance(v, dict)
+        }
         _record_incomplete_deep_review(
             config,
             run,
@@ -278,7 +273,9 @@ def _run_code_review_deep(
 
     substeps = _as_dict(ctx.get("verifier_substeps"))
     sub = _as_dict(substeps.get(role)) or {"finders": {}}
-    finders_done = _as_dict(sub.get("finders"))
+    finders_done = {
+        k: v for k, v in _as_dict(sub.get("finders")).items() if isinstance(v, dict)
+    }
 
     try:
         profile = _pkg().repo_profile.load_run_profile(config, Path(run["repo_root"]), ctx)
@@ -298,7 +295,11 @@ def _run_code_review_deep(
 
     effective_base_sha, review_base_ref, review_base_err = _pkg()._resolve_effective_review_base(run, ctx, spec, profile)
     merge = ctx.get("merge_candidate")
-    if merge and (effective_base_sha != merge["base_sha"] or run["current_sha"] != merge["candidate_sha"]):
+    merge_info = _as_dict(merge)
+    if merge and (
+        effective_base_sha != merge_info.get("base_sha")
+        or run["current_sha"] != merge_info.get("candidate_sha")
+    ):
         review_base_err = "merge_review_revision_mismatch"
     if review_base_err or not effective_base_sha:
         _record_incomplete_deep_review(
@@ -328,7 +329,7 @@ def _run_code_review_deep(
     else:
         if merge and diff_bundle.get("file_truncated"):
             reason = "merge_review_full_diff_truncated"
-        elif merge and diff_bundle["changed_files"] != ctx["verification_plan"].get("changed_paths"):
+        elif merge and diff_bundle["changed_files"] != _as_dict(ctx.get("verification_plan")).get("changed_paths"):
             reason = "merge_review_diff_incomplete"
     if reason:
         _record_incomplete_deep_review(
@@ -433,7 +434,7 @@ def _run_code_review_deep(
         )
 
     preflight_context = review_evidence_lines(
-        ctx.get("verification_preflight"), effective_base_sha, run["current_sha"],
+        _as_dict(ctx.get("verification_preflight")), effective_base_sha, run["current_sha"],
     )
     preflight_context_path = _artifact_path("preflight", "txt")
     preflight_context_raw = "\n".join(preflight_context)
