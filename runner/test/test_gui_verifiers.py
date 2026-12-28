@@ -526,6 +526,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             cand = {"id": "fake", "executor": "codex", "model": "m", "quota_group": "q"}
             plan = root / "acceptance-plan.json"
             bound = {"cases": [{"id": "open"}, {"id": "select"}]}
+            plan.write_text(json.dumps(bound), encoding="utf-8")
             backend = SimpleNamespace(
                 name="fake",
                 prepare_session=lambda *a, **k: SimpleNamespace(env_overrides=(), audit_log_path=root / "audit"),
@@ -1647,6 +1648,57 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                     self.assertEqual(handoff["passed_background_cases"], expected_passed)
                     self.assertEqual(handoff["deferred_cases"], expected_deferred)
 
+    def test_external_gui_checks_only_the_bounded_results_snapshot(self):
+        from unittest.mock import patch
+        from omb_runner import verifiers
+        from omb_runner.verifiers.gui import _MAX_GUI_RESULTS_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = dict(run_id="external", task_id="review", current_sha="a" * 40, repo_root=tmp)
+            config = cfg_mod.RunnerConfig(state_dir=root / "state")
+            spec = dict(role="gui-external")
+            plan = root / "plan.json"
+            plan.touch()
+            submitted = root / "results.json"
+            valid = json.dumps({"revision": run["current_sha"]}).encode()
+            for fixture, expected in (
+                ("symlink", "acceptance_results_unreadable"),
+                ("oversize", "acceptance_results_unreadable"),
+                ("wrong_sha", "acceptance_results_revision_mismatch"),
+                ("valid", None),
+            ):
+                with self.subTest(fixture=fixture):
+                    submitted.unlink(missing_ok=True)
+                    if fixture == "symlink":
+                        target = root / "target.json"
+                        target.write_bytes(valid)
+                        submitted.symlink_to(target)
+                    elif fixture == "oversize":
+                        with submitted.open("wb") as stream:
+                            stream.truncate(_MAX_GUI_RESULTS_BYTES + 1)
+                    else:
+                        submitted.write_bytes(valid if fixture == "valid" else b'{"revision":"old"}')
+                    ctx = {"acceptance_plan_path": str(plan), "acceptance_results_path": str(submitted),
+                           "gui_results_submitted": True}
+
+                    def check(_config, _plan, snapshot):
+                        submitted.write_bytes(b"replaced before checker")
+                        self.assertEqual(Path(snapshot).read_bytes(), valid)
+                        return 0, {"status": "ok"}, ""
+
+                    with patch.object(verifiers.integrations, "acceptance_check", side_effect=check) as checker:
+                        self.assertEqual(verifiers._run_gui_external(config, run, ctx, spec), ([], "done", None))
+                    result = ctx["verification_results"]["gui-external"]
+                    self.assertEqual(result["evidence"], [str(submitted)])
+                    if expected:
+                        self.assertEqual(result["findings"], [expected])
+                        checker.assert_not_called()
+                    else:
+                        self.assertEqual(result["verdict"], "pass")
+                        checker.assert_called_once()
+                        self.assertFalse(Path(checker.call_args.args[2]).exists())
+
     def test_live_plan_mismatch_is_not_skipped_or_reused_from_background_plan(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -1682,7 +1734,8 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
             background = dict(role="gui-background", strategy="gui-background", required=False,
                               acceptance_plan_path=str(plan_a))
             live = dict(role="gui-live", strategy="gui-live", required=False, only_unresolved=True,
-                        acceptance_plan_path=str(plan_b))
+                        resources=[gui_backends.LIVE_GUI_FOCUS_RESOURCE])
+            gui_cfg = {"acceptance_plan_path": str(plan_b)}
             calls = []
             backend = SimpleNamespace(
                 name="fake",
@@ -1724,7 +1777,7 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                                        "unverified_items": [], "next_action": None},
                 )
 
-            with patch.object(repo_profile, "load_run_profile", return_value={}), \
+            with patch.object(repo_profile, "load_run_profile", return_value={"gui_test": gui_cfg}), \
                     patch.object(gui_backends, "resolve_gui_backend", return_value=(backend, None, None)), \
                     patch.object(gui_backends, "probe_frontmost_app", return_value=None), \
                     patch.object(verifiers, "_snapshot_worktree_files", return_value={}), \
@@ -1736,22 +1789,70 @@ class GuiBackendsUnitTest(IsolatedRunnerTestCase):
                 )
                 self.assertEqual(outcome, "done")
                 self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "pass")
-                self.assertFalse(skip_live_after_background(ctx, live, current_sha=sha))
-                self.assertFalse(reuse_background_cases(ctx, live, current_sha=sha))
-                ctx["live_gui_authorized"] = True
-                _, live_outcome, _ = _run_gui_verify(
-                    None, cfg, run, ctx, live, pick_candidate_fn=lambda *_: cand,
-                    next_attempt_fn=lambda *_: 2, now_fn=lambda: 100,
-                )
-                self.assertEqual(live_outcome, "done")
+                self.assertFalse(skip_live_after_background(ctx, live, current_sha=sha, gui_cfg=gui_cfg))
+                self.assertFalse(reuse_background_cases(ctx, live, current_sha=sha, gui_cfg=gui_cfg))
+                ctx.update(live_gui_authorized=True, verification_specs=[background, live],
+                           verification_preflight_invalidated=True)
+                ctx["merge_candidate"]["merge_findings_version"] = sm.MERGE_FINDINGS_VERSION
+                for race in (False, True):
+                    # During the race, every dispatcher check sees the old
+                    # default and every verifier check sees the new default.
+                    load_dispatch_config = sm.load_gui_config
+                    if race:
+                        load_dispatch_config = lambda *_: {"acceptance_plan_path": str(plan_a)}
+                    with self.subTest(plan_changed_between_reads=race), \
+                            contextlib.closing(store.connect(root / f"runner-{race}.sqlite3")) as conn, \
+                            patch.object(sm, "load_gui_config", side_effect=load_dispatch_config), \
+                            patch.object(sm, "_pick_verifier_candidate", return_value=cand), \
+                            patch.object(store, "acquire_leases", wraps=store.acquire_leases) as acquire:
+                        store.create_run(conn, run_id=run["run_id"], task_id=run["task_id"], plan_id="plan",
+                                         repo_root=tmp, base_sha=sha, context=ctx)
+                        with store.transaction(conn):
+                            conn.execute("UPDATE runs SET state='VERIFYING' WHERE run_id=?", (run["run_id"],))
+                        before = len(calls)
+                        row = store.load_run(conn, run["run_id"])
+                        result = sm._handle_verifying(conn, cfg, row, lambda: 100)
+                        if race:
+                            self.assertEqual(result["state"], "VERIFYING")
+                            acquire.assert_not_called()
+                            self.assertEqual(len(calls), before)
+                            result = sm._handle_verifying(conn, cfg, result, lambda: 101)
+                        self.assertEqual(result["state"], "GATING")
+                        acquire.assert_called_once()
+                        self.assertIn(f"res:{gui_backends.LIVE_GUI_FOCUS_RESOURCE}",
+                                      acquire.call_args.kwargs["resource_keys"])
+                        self.assertEqual(len(calls), before + 1)
+                        self.assertIn("plan_id='acc-close'", calls[-1].prompt)
+                        live_result = result["context"]["verification_results"]["gui-live"]
+                        self.assertEqual(live_result["verdict"], "pass", live_result)
+                        self.assertIn("close", json.dumps(live_result))
 
-            self.assertEqual(len(calls), 2)
-            self.assertIn("plan_id='acc-close'", calls[1].prompt)
-            self.assertIn("close", calls[1].prompt)
-            self.assertNotIn("Cases YOU MUST verify in this `live` pass: open", calls[1].prompt)
-            live_result = ctx["verification_results"]["gui-live"]
-            self.assertEqual(live_result["verdict"], "pass", live_result)
-            self.assertIn("close", " ".join(live_result["evidence"]) + " " + json.dumps(live_result))
+                with self.subTest(regression="same source path edited before retry"):
+                    plan_a.write_bytes(plan_b.read_bytes())
+                    matching_live = {**live, "acceptance_plan_path": str(plan_a)}
+                    self.assertFalse(skip_live_after_background(ctx, matching_live, current_sha=sha))
+                    _, outcome, _ = _run_gui_verify(
+                        None, cfg, run, ctx, background, pick_candidate_fn=lambda *_: cand,
+                        next_attempt_fn=lambda *_: 2, now_fn=lambda: 101,
+                    )
+                    self.assertEqual(outcome, "done")
+                    self.assertIn("plan_id='acc-close'", calls[-1].prompt)
+                    self.assertEqual(list(ctx["gui_passed_cases"]), ["close"])
+                    self.assertTrue(skip_live_after_background(ctx, matching_live, current_sha=sha))
+                    self.assertTrue(skip_live_after_background(ctx, live, current_sha=sha))
+
+                with self.subTest(regression="unreadable source cannot use the saved binding"):
+                    plan_a.unlink()
+                    self.assertFalse(skip_live_after_background(ctx, matching_live, current_sha=sha))
+                    self.assertFalse(skip_live_after_background(ctx, live, current_sha=sha))
+                    before = len(calls)
+                    _, outcome, _ = _run_gui_verify(
+                        None, cfg, run, ctx, background, pick_candidate_fn=lambda *_: cand,
+                        next_attempt_fn=lambda *_: 3, now_fn=lambda: 102,
+                    )
+                    self.assertEqual(outcome, "done")
+                    self.assertEqual(ctx["verification_results"]["gui-background"]["verdict"], "blocked")
+                    self.assertEqual(len(calls), before)
 
     def test_gui_acceptance_results_reader_enforces_shared_size_limit(self):
         from types import SimpleNamespace

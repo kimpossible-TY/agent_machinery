@@ -6,12 +6,13 @@ import re
 import subprocess
 import tempfile
 
-from . import gui_backends, integrations, repo_profile, store, verifiers
+from . import gui_backends, repo_profile, store, verifiers
 from .verifiers.gui import (
     DEFAULT_GUI_OWNER,
     _MAX_GUI_RESULTS_BYTES,
     _read_regular_file_bounded,
     capture_digest,
+    check_gui_results_snapshot,
 )
 
 
@@ -181,9 +182,7 @@ def _verify(conn, config, repo, identity, profile, spec, tmp):
                               ("target_surface", plan["target_surface"]), ("artifact_id", artifact)):
             if report.get(key) != expected:
                 return {"reason": f"gui_{key}_mismatch"}
-    results = tmp / "results.json"
-    results.write_bytes(data)
-    rc, output, _ = integrations.acceptance_check(config, str(plan_file), str(results))
+    rc, output, _ = check_gui_results_snapshot(config, plan_file, data, directory=tmp)
     result = (output or {}).get("result") or {}
     if (rc or not output or output.get("status") != "ok" or result.get("phase") != "reported_results"
             or result.get("case_contract_sha256") != contracts or not result.get("required_cases")

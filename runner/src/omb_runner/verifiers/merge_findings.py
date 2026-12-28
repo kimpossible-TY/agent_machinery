@@ -45,15 +45,16 @@ _BLOCKING_LABEL_RE = re.compile(
 _TRAILING_DOT_RE = re.compile(r"\s*\.\s*$")
 
 _EN_ARTICLE = r"(?:(?:the|this run's) )?"
+_EN_PR = r"(?:PR|pull request)(?: #?\d+)?"
 _EN_EXPLICIT_STEP = (
     rf"{_EN_ARTICLE}"
     r"(?:`?omb-runner/merge`? status(?: publication)?"
     r"|merge status(?: publication)?"
     r"|status publication"
-    r"|PR(?: #\d+)?(?:'s merge| merge)"
+    rf"|{_EN_PR}(?:'s merge| merge)"
     r"|final gate (?:verdict|decision))"
 )
-_EN_PR_ONLY_STEP = rf"{_EN_ARTICLE}PR(?: #\d+)?"
+_EN_PR_ONLY_STEP = rf"{_EN_ARTICLE}{_EN_PR}"
 _EN_GENERAL_PRED = (
     r"(?:(?:(?:is|was|are|were) (?:still )?)?(?:pending|incomplete|unverified|missing)"
     r"|(?:is|was|are|were|has|have) not (?:(?:yet )?(?:been )?(?:published|posted|merged|completed|verified|confirmed)"
@@ -74,25 +75,49 @@ _EN_SHARED_PRED_RE = re.compile(rf"^(.*?) ({_EN_GENERAL_PRED}){_EN_RUN_SUFFIX}$"
 _EN_SHARED_MERGE_PRED_RE = re.compile(rf"^(.*?) ({_EN_MERGE_PRED}){_EN_RUN_SUFFIX}$", re.I)
 _EN_ANY_STEP_RE = re.compile(rf"(?:{_EN_EXPLICIT_STEP}|{_EN_PR_ONLY_STEP})", re.I)
 _EN_VERIFY_PREFIX_RE = re.compile(
-    r"^(?:could not|unable to|failed to) (?:verify|confirm)(?: whether)? ",
+    r"^(?:could not|unable to|failed to) (?:verify|confirm)(?: (whether|that))? ",
+    re.I,
+)
+_EN_INSTRUCTION_RE = re.compile(r"^(?:confirm|verify|check|ensure|validate|report)(?: (whether|that))? ", re.I)
+_EN_DELIVER_RE = re.compile(
+    rf"(?:(?:deliver|ship|merge) {_EN_PR_ONLY_STEP}(?: (?:cleanly )?into [\w./-]+)?)",
+    re.I,
+)
+_EN_COMPLETED_CLAUSE_RE = re.compile(
+    rf"(?:{_EN_PR_ONLY_STEP} (?:is|was|has been) merged"
+    rf"|{_EN_EXPLICIT_STEP} (?:is|was|has been) (?:published|posted|merged|completed)"
+    rf"|(?:this|the current) (?:run|review) (?:has )?"
+    rf"(?:(?:published|posted|completed) {_EN_EXPLICIT_STEP}|merged {_EN_PR_ONLY_STEP}))"
+    rf"{_EN_RUN_SUFFIX}",
     re.I,
 )
 
 
-def _is_en_stale_outcome(text: str) -> bool:
+def _is_en_stale_outcome(text: str, *, instruction: bool) -> bool:
     if not text.isascii() and "`" not in text:
         return False
-    m_prefix = _EN_VERIFY_PREFIX_RE.match(text)
+    if instruction and _EN_DELIVER_RE.fullmatch(text):
+        return True
+    m_prefix = _EN_VERIFY_PREFIX_RE.match(text) or (instruction and _EN_INSTRUCTION_RE.match(text))
     if m_prefix:
         rest = text[m_prefix.end():]
         tail_m = re.search(rf"{_EN_RUN_SUFFIX}$", rest, re.I)
         if tail_m and tail_m.start() < len(rest):
             rest = rest[:tail_m.start()]
         parts = _EN_JOIN_RE.split(rest)
-        return bool(parts) and all(_EN_EXPLICIT_STEP_RE.fullmatch(part) for part in parts)
+        return all(
+            _EN_EXPLICIT_STEP_RE.fullmatch(part)
+            or ((instruction or m_prefix[1]) and (
+                _EN_COMPLETED_CLAUSE_RE.fullmatch(part) or _EN_CLAUSE_RE.fullmatch(part)
+            ))
+            for part in parts
+        )
 
     parts = _EN_JOIN_RE.split(text)
-    if parts and all(_EN_CLAUSE_RE.fullmatch(part) for part in parts):
+    if all(
+        _EN_CLAUSE_RE.fullmatch(part) or (instruction and _EN_COMPLETED_CLAUSE_RE.fullmatch(part))
+        for part in parts
+    ):
         return True
 
     # Shared predicate form: "the X and the Y were not verified/merged".
@@ -108,7 +133,7 @@ def _is_en_stale_outcome(text: str) -> bool:
     return False
 
 
-_KO_RUN_PREFIX_RE = re.compile(r"(?:아직\s+)?(?:(?:이|이번|해당)\s+(?:실행|검수)(?:의|에서(?:는)?)\s+)?")
+_KO_RUN_PREFIX_RE = re.compile(r"(?:아직\s+)?(?:(?:이|이번|현재|해당)\s+(?:실행|검수)(?:의|에서(?:는)?)\s+)?")
 _KO_EXPLICIT_STEP_STR = (
     r"(?:`?omb-runner/merge`?\s+상태(?:\s*게시)?"
     r"|상태\s*게시"
@@ -158,6 +183,15 @@ _KO_MERGE_CONN_RE = _ko_restricted_pred_re(r"병합", terminal=False)
 _KO_PUBLISH_TERM_RE = _ko_restricted_pred_re(r"게시", terminal=True)
 _KO_PUBLISH_CONN_RE = _ko_restricted_pred_re(r"게시", terminal=False)
 _KO_INTER_CLAUSE_WS_RE = re.compile(r"\s+")
+_KO_CONFIRM_INSTRUCTION = r"(?:확인|검증)(?:해\s*주세요|하라|한다|하세요|할\s*것)?"
+_KO_INSTRUCTION_RE = {
+    kind: re.compile(rf"{predicate}{_KO_CONFIRM_INSTRUCTION}")
+    for kind, predicate in (
+        ("explicit", r"(?:(?:완료(?:\s+여부)?|여부)[를을이가은는]?\s*)?"),
+        ("merge", r"병합\s*(?:됐는지|되었는지|되었는지를)\s*"),
+        ("publish", r"게시\s*(?:됐는지|되었는지|되었는지를)\s*"),
+    )
+}
 
 
 def _match_ko_subjects(text: str, pos: int) -> tuple[int, str] | None:
@@ -197,7 +231,7 @@ def _match_ko_subjects(text: str, pos: int) -> tuple[int, str] | None:
     return cur, (next(iter(bare)) if bare else "explicit")
 
 
-def _is_ko_stale_outcome(text: str) -> bool:
+def _is_ko_stale_outcome(text: str, *, instruction: bool) -> bool:
     pos = 0
     n = len(text)
     clauses = 0
@@ -232,11 +266,11 @@ def _is_ko_stale_outcome(text: str) -> bool:
         tm = term_re.match(text, pos)
         if tm and tm.end() == n:
             return True
-        return False
+        return instruction and _KO_INSTRUCTION_RE[kind].fullmatch(text, pos) is not None
     return clauses > 0
 
 
-_PR_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])PR\s*#?\s*(\d+)(?!\d)", re.I)
+_PR_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])(?:PR|pull request)\s*#?\s*(\d+)(?!\d)", re.I)
 
 
 def _normalize_pr_number(value) -> int | None:
@@ -259,28 +293,22 @@ def current_pr_number(ctx) -> int | None:
         if direct is not None:
             return direct
     task = ctx.get("task_snapshot")
-    if isinstance(task, dict):
-        acceptance = task.get("acceptance")
-        if not isinstance(acceptance, list):
-            acceptance = []
-        values = [task.get("title"), task.get("task_ref"), *acceptance, task.get("goal")]
-        for value in values:
-            if not isinstance(value, str):
-                continue
-            match = _PR_NUMBER_RE.search(value)
-            if match:
-                return int(match.group(1))
-        task_id = task.get("task_id")
-        if isinstance(task_id, str):
-            match = re.search(r"(?:^|-)pr-(\d+)(?:$|-)", task_id, re.I)
-            if match:
-                return int(match.group(1))
-    for key in ("task_id", "work_item_id"):
-        value = ctx.get(key)
+    task = task if isinstance(task, dict) else {}
+    for value in (task.get("task_id"), ctx.get("task_id"), ctx.get("work_item_id")):
         if isinstance(value, str):
             match = re.search(r"(?:^|-)pr-(\d+)(?:$|-)", value, re.I)
             if match:
                 return int(match.group(1))
+    acceptance = task.get("acceptance")
+    if not isinstance(acceptance, list):
+        acceptance = []
+    values = [task.get("title"), task.get("task_ref"), *acceptance, task.get("goal")]
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        match = _PR_NUMBER_RE.search(value)
+        if match:
+            return int(match.group(1))
     return None
 
 
@@ -302,8 +330,10 @@ def is_stale_delivery_outcome_finding(item, *, pr_number: int | None = None) -> 
     return is_stale_delivery_outcome_text(stripped[m.end():], pr_number=pr_number)
 
 
-def is_stale_delivery_outcome_text(item, *, pr_number: int | None = None) -> bool:
-    """Recognize a plain stale downstream-outcome note (e.g. an old unverified item)."""
+def is_stale_delivery_outcome_text(
+    item, *, pr_number: int | None = None, instruction: bool = False,
+) -> bool:
+    """Recognize a pure downstream outcome in evidence or in a verifier instruction."""
     if not isinstance(item, str) or item.splitlines() != [item]:
         return False
     text = _TRAILING_DOT_RE.sub("", item.strip())
@@ -311,7 +341,7 @@ def is_stale_delivery_outcome_text(item, *, pr_number: int | None = None) -> boo
         return False
     if not _pr_numbers_match(text, pr_number):
         return False
-    return _is_en_stale_outcome(text) or _is_ko_stale_outcome(text)
+    return _is_en_stale_outcome(text, instruction=instruction) or _is_ko_stale_outcome(text, instruction=instruction)
 
 
 def _parse_location(location: str) -> tuple[str, int] | None:

@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import sys
+import tempfile
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
@@ -21,6 +22,33 @@ from .common import _write_text_atomic
 
 def _pkg():
     return sys.modules[__package__]
+
+
+GUI_LIVE_LEASE_REQUIRED = "gui_live_foreground_lease_required"
+
+
+def check_gui_results_snapshot(config, plan_path, data, *, directory=None):
+    """Pass the checked bytes to acceptance-check through a private snapshot."""
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        snapshot = Path(tmp) / "results.json"
+        snapshot.write_bytes(data)
+        return _pkg().integrations.acceptance_check(config, str(plan_path), str(snapshot))
+
+
+def check_external_gui_results(config, plan_path, results_path, *, revision=None):
+    data = _read_regular_file_bounded(Path(results_path), max_bytes=_MAX_GUI_RESULTS_BYTES)
+    if data is None:
+        return None, "acceptance_results_unreadable"
+    if revision is not None:
+        try:
+            report = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, "acceptance_results_invalid_json"
+        if not isinstance(report, dict) or report.get("revision") != revision:
+            return None, "acceptance_results_revision_mismatch"
+    rc, checked, _ = check_gui_results_snapshot(config, plan_path, data)
+    return checked, "acceptance_check_failed" if rc else None
+
 
 def _run_gui_external(
     config: RunnerConfig,
@@ -39,17 +67,9 @@ def _run_gui_external(
     ap = ctx.get("acceptance_plan_path")
     ar = ctx.get("acceptance_results_path")
 
-    if ap and ar and Path(ap).is_file() and Path(ar).is_file():
-        rev_ok = False
-        raw_ar = _read_regular_file_bounded(Path(ar), max_bytes=_MAX_GUI_RESULTS_BYTES)
-        if raw_ar is not None:
-            try:
-                ar_data = json.loads(raw_ar.decode("utf-8"))
-                rev_ok = isinstance(ar_data, dict) and ar_data.get("revision") == run["current_sha"]
-            except (UnicodeDecodeError, ValueError):
-                rev_ok = False
-        rc_ac, ac_out, _ = _pkg().integrations.acceptance_check(config, ap, ar)
-        if rc_ac == 0 and rev_ok:
+    if ap and ar and Path(ap).is_file():
+        _, reason = check_external_gui_results(config, ap, ar, revision=run["current_sha"])
+        if reason is None:
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
                 "role": role,
@@ -64,7 +84,6 @@ def _run_gui_external(
             return [], "done", None
 
         if ctx.get("gui_results_submitted"):
-            reason = "acceptance_results_revision_mismatch" if not rev_ok else "acceptance_check_failed"
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
                 "role": role,
@@ -100,43 +119,28 @@ def _run_gui_external(
     )
     return [], "paused_approval", "awaiting_external_gui_verification"
 
-def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
+def load_gui_config(config, repo_root, ctx):
+    try:
+        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
+    except (ValueError, OSError):
+        profile = None
+    gui_cfg = (profile or {}).get("gui_test")
+    return gui_cfg if isinstance(gui_cfg, dict) else {}
+
+
+def _resolve_gui_plan_source(repo_root: Path | None, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
     raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path") or gui_cfg.get("acceptance_plan_path")
     if not isinstance(raw, str) or not raw.strip():
         return None
     p = Path(raw.strip())
     if p.is_absolute():
         return p.resolve()
-    rp = PurePosixPath(raw.strip())
-    if ".." in rp.parts:
+    if ".." in PurePosixPath(raw.strip()).parts:
         return None
-    return (repo_root / rp).resolve()
-
-
-def _gui_plan_source_key(raw, *, repo_root: Path | None = None) -> str | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    p = Path(text)
-    if p.is_absolute():
-        return str(p.resolve())
+    repo_root = repo_root or ctx.get("canonical_repo_root") or ctx.get("repo_root")
     if repo_root is not None:
-        rp = PurePosixPath(text)
-        if ".." in rp.parts:
-            return None
-        return str((Path(repo_root) / rp).resolve())
-    return PurePosixPath(text).as_posix()
-
-
-def _live_gui_plan_source_key(ctx: dict, spec: dict, *, plan_src=None, repo_root=None, gui_cfg=None) -> str | None:
-    if plan_src is not None:
-        return str(Path(plan_src).resolve())
-    raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path")
-    if raw is None and isinstance(gui_cfg, dict):
-        raw = gui_cfg.get("acceptance_plan_path")
-    if repo_root is None:
-        repo_root = ctx.get("canonical_repo_root") or ctx.get("repo_root")
-    return _gui_plan_source_key(raw, repo_root=repo_root)
+        p = Path(repo_root) / p
+    return p.resolve()
 
 
 def _gui_bound_plan_entry(ctx: dict, role: str | None) -> dict | None:
@@ -147,53 +151,37 @@ def _gui_bound_plan_entry(ctx: dict, role: str | None) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
-def _role_bound_plan(ctx: dict, role: str, revision: str) -> tuple[Path | None, str | None]:
-    plans = ctx.get("gui_bound_acceptance_plans")
-    if isinstance(plans, dict):
-        entry = plans.get(role)
-        if isinstance(entry, dict) and entry.get("sha") == revision:
-            raw_path = entry.get("path")
-            if isinstance(raw_path, str) and raw_path:
-                return Path(raw_path), entry.get("source")
-        return None, None
-    raw_path = ctx.get("gui_bound_acceptance_plan_path")
-    if isinstance(raw_path, str) and raw_path and ctx.get("gui_bound_plan_sha") == revision:
-        return Path(raw_path), None
-    return None, None
-
-
 def _background_plan_matches_live(
     ctx: dict, spec: dict, *, plan_src=None, repo_root=None, gui_cfg=None,
 ) -> bool:
-    recorded = "gui_background_plan_source" in ctx
-    has_bg = recorded
-    bg_source = ctx.get("gui_background_plan_source")
-    if not has_bg:
-        owner = gui_background_owner(ctx)
-        entry = _gui_bound_plan_entry(ctx, owner)
-        if entry is not None:
-            has_bg = True
-            bg_source = entry.get("source")
-    live_source = _live_gui_plan_source_key(
-        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
-    )
-    if not has_bg:
-        return live_source is None
+    entry = _gui_bound_plan_entry(ctx, gui_background_owner(ctx)) or {}
+    bg_source = ctx.get("gui_background_plan_source", entry.get("source"))
+    live_source = plan_src or _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg or {})
     if live_source is None:
-        return True
-    if not isinstance(bg_source, str) or not bg_source:
-        return False
-    if str(Path(bg_source).resolve()) != str(Path(live_source).resolve()):
-        return False
-    bg_digest = ctx.get("gui_background_plan_digest")
-    if isinstance(bg_digest, str) and bg_digest and Path(live_source).is_file():
-        hashed = _hash_regular_file_bounded(Path(live_source), max_bytes=_MAX_GUI_RESULTS_BYTES)
-        if hashed is None or hashed[0] != bg_digest:
+        if bg_source is None:
+            return True
+        # An unspecified live plan can use the background plan's evidence.
+        if not isinstance(bg_source, str) or not bg_source:
             return False
-    return True
+        live_source = Path(bg_source)
+    if bg_source != str(live_source):
+        return False
+    # Legacy entries could stamp a digest from bytes other than the bound plan.
+    bg_digest = entry.get("source_digest")
+    if not bg_digest or bg_digest != ctx.get("gui_background_plan_digest"):
+        return False
+    hashed = _hash_regular_file_bounded(live_source, max_bytes=_MAX_GUI_RESULTS_BYTES)
+    return hashed is not None and hashed[0] == bg_digest
 
 
 DEFAULT_GUI_OWNER = "omb-runner-gui"
+
+
+def _read_gui_plan_source(plan_src: Path) -> tuple[bytes | None, str | None]:
+    if not plan_src.is_file():
+        return None, f"acceptance_plan_not_found:{plan_src}"
+    data = _read_regular_file_bounded(plan_src, max_bytes=_MAX_GUI_RESULTS_BYTES)
+    return (data, None) if data is not None else (None, f"acceptance_plan_unreadable:{plan_src}")
 
 
 def _prepare_bound_acceptance_plan(
@@ -205,21 +193,21 @@ def _prepare_bound_acceptance_plan(
     artifact_id: str | None,
     reports_dir: Path,
     role: str | None = None,
+    source_bytes: bytes | None = None,
 ) -> tuple[Path | None, dict | None, dict[str, str], str | None]:
     """Load and bind an acceptance plan to `current_sha` + `artifact_id`, returning contract hashes."""
-    if not plan_src.is_file():
-        return None, None, {}, f"acceptance_plan_not_found:{plan_src}"
-    raw_plan_bytes = _read_regular_file_bounded(plan_src, max_bytes=_MAX_GUI_RESULTS_BYTES)
-    if raw_plan_bytes is None:
-        return None, None, {}, f"acceptance_plan_unreadable:{plan_src}"
+    if source_bytes is None:
+        source_bytes, error = _read_gui_plan_source(plan_src)
+        if error:
+            return None, None, {}, error
     try:
-        raw_plan = json.loads(raw_plan_bytes.decode("utf-8"))
+        source_text = source_bytes.decode("utf-8")
+        bound_plan = json.loads(source_text)
     except (UnicodeDecodeError, ValueError) as exc:
         return None, None, {}, f"acceptance_plan_invalid_json:{exc}"
-    if not isinstance(raw_plan, dict):
+    if not isinstance(bound_plan, dict):
         return None, None, {}, "acceptance_plan_not_object"
 
-    bound_plan = json.loads(json.dumps(raw_plan))
     needs_rewrite = False
     cur_sha = run["current_sha"]
 
@@ -245,20 +233,14 @@ def _prepare_bound_acceptance_plan(
             case["owner"] = default_owner
             needs_rewrite = True
 
-    if needs_rewrite:
-        payload = json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n"
-        if role:
-            role_token = gui_backends.gui_role_token(role)
-            effective_path = reports_dir / f"gui-{role_token}-bound-acceptance-plan.json"
-            effective_path.write_text(payload, encoding="utf-8")
-            shared_path = reports_dir / "gui-bound-acceptance-plan.json"
-            if shared_path != effective_path:
-                shared_path.write_text(payload, encoding="utf-8")
-        else:
-            effective_path = reports_dir / "gui-bound-acceptance-plan.json"
-            effective_path.write_text(payload, encoding="utf-8")
-    else:
-        effective_path = plan_src
+    payload = json.dumps(bound_plan, indent=2, ensure_ascii=False) + "\n" if needs_rewrite else source_text
+    shared_path = reports_dir / "gui-bound-acceptance-plan.json"
+    effective_path = shared_path
+    if role:
+        role_token = gui_backends.gui_role_token(role)
+        effective_path = reports_dir / f"gui-{role_token}-bound-acceptance-plan.json"
+        _write_text_atomic(effective_path, payload)
+    _write_text_atomic(shared_path, payload)
 
     rc_ac, ac_out, ac_err = _pkg().integrations.acceptance_check(config, str(effective_path))
     if rc_ac != 0 or not isinstance(ac_out, dict) or ac_out.get("status") != "ok":
@@ -973,18 +955,10 @@ def _run_gui_verify(
         else None
     )
 
-    try:
-        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
-    except (ValueError, OSError):
-        profile = None
-    gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
+    gui_cfg = load_gui_config(config, repo_root, ctx)
     resolved_plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
-    plan_source_key = str(resolved_plan_src.resolve()) if resolved_plan_src is not None else None
+    plan_source_key = str(resolved_plan_src) if resolved_plan_src is not None else None
     plan_source_digest = None
-    if resolved_plan_src is not None:
-        hashed_plan = _hash_regular_file_bounded(resolved_plan_src, max_bytes=_MAX_GUI_RESULTS_BYTES)
-        if hashed_plan is not None:
-            plan_source_digest = hashed_plan[0]
 
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already found a product failure, skip live screen interruption so FIX_LOOP/GATING runs immediately.
     if mode == "live" and background_failure_blocks_live(
@@ -1098,7 +1072,7 @@ def _run_gui_verify(
     # retry so the dispatcher re-evaluates and acquires the lease first.
     # Callers that do not set the marker keep the legacy direct-call path.
     if mode == "live" and ctx.get("gui_live_foreground_lease_held") is False:
-        return [], "retry", "gui_live_foreground_lease_required"
+        return [], "retry", GUI_LIVE_LEASE_REQUIRED
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -1182,23 +1156,20 @@ def _run_gui_verify(
     bound_plan_path: Path | None = None
     bound_plan: dict | None = None
     contracts: dict[str, str] = {}
-    cached_bound, cached_source = _role_bound_plan(ctx, role, run["current_sha"])
-    if (
-        cached_bound is not None
-        and cached_bound.is_file()
-        and cached_source == plan_source_key
-    ):
-        plan_src = cached_bound
     if plan_src is not None:
-        bound_plan_path, bound_plan, contracts, plan_err = _pkg()._prepare_bound_acceptance_plan(
-            config,
-            plan_src=plan_src,
-            run=run,
-            default_owner=DEFAULT_GUI_OWNER,
-            artifact_id=artifact_id,
-            reports_dir=reports_dir,
-            role=role,
-        )
+        source_bytes, plan_err = _read_gui_plan_source(plan_src)
+        if source_bytes is not None:
+            plan_source_digest = hashlib.sha256(source_bytes).hexdigest()
+            bound_plan_path, bound_plan, contracts, plan_err = _pkg()._prepare_bound_acceptance_plan(
+                config,
+                plan_src=plan_src,
+                run=run,
+                default_owner=DEFAULT_GUI_OWNER,
+                artifact_id=artifact_id,
+                reports_dir=reports_dir,
+                role=role,
+                source_bytes=source_bytes,
+            )
         if plan_err:
             results = dict(ctx.get("verification_results") or {})
             results[role] = {
@@ -1221,6 +1192,7 @@ def _run_gui_verify(
                 "path": str(bound_plan_path),
                 "sha": run["current_sha"],
                 "source": plan_source_key,
+                "source_digest": plan_source_digest,
             }
             ctx["gui_bound_acceptance_plans"] = plans
         if bound_plan and not artifact_id:

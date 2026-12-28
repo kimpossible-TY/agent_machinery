@@ -127,6 +127,44 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         self.assertRegex(first["merge_candidate"]["policy_sha256"], r"^[a-f0-9]{64}$")
         self.assertEqual(second["merge_candidate"], first["merge_candidate"])
 
+    def test_pr_review_id_reuses_only_matching_requests(self):
+        self.commit("docs/review.md", "# First candidate")
+        args = ("review", "--repo", str(self.repo), "--stage", "pr")
+        code, first = self.runner(*args)
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["state"], "DONE")
+        explicit = (*args, "--run-id", first["run_id"])
+        self.assertEqual(self.runner(*explicit)[1]["run_id"], first["run_id"])
+
+        for extra in (("--goal", "Check candidate serialization"), ("--stage", "slice"),
+                      ("--test-cmd", "true")):
+            with self.subTest(extra=extra):
+                code, collision = self.runner(*explicit, *extra)
+                self.assertEqual(code, 2, collision)
+
+        (self.repo / "docs/review.md").write_text("# Uncommitted candidate")
+        self.assertEqual(self.runner(*explicit)[0], 2)
+        second_sha = self.commit("docs/review.md", "# Second candidate")
+        code, collision = self.runner(*explicit)
+        self.assertEqual(code, 2, collision)
+        code, fresh = self.runner(*args)
+        self.assertEqual(code, 0, fresh)
+        self.assertEqual(fresh["current_sha"], second_sha)
+        self.assertNotEqual(fresh["run_id"], first["run_id"])
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            saved = store.load_run(conn, first["run_id"])
+            self.assertEqual(saved["state"], "DONE")
+            ctx = saved["context"]
+            for key in ("review_head_sha", "review_worktree", "review_settings_id"):
+                ctx.pop(key)
+            with store.transaction(conn):
+                conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(ctx), first["run_id"]))
+        self.assertEqual(self.runner(*explicit)[0], 2)
+        self.git("checkout", "--detach", saved["current_sha"])
+        code, legacy = self.runner(*explicit)
+        self.assertEqual(code, 0, legacy)
+        self.assertEqual(legacy["run_id"], first["run_id"])
+
     def test_shared_merge_review_links_registered_items_on_reuse(self):
         candidate = self.commit("docs/README.md", "# Candidate")
         with closing(store.connect(self.state / "runner.sqlite3")) as conn:
@@ -808,6 +846,51 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
         self.assertEqual(again["run_id"], legacy_id)
         self.assertIn(finding, str(again["verification_results"]["code-reviewer"]["findings"]))
 
+    def test_legacy_merge_retry_chain_preserves_a_successors_finder_defect(self):
+        import hashlib
+
+        candidate = self.commit("src/legacy_retry.py", "value = 1\n")
+        finding = "SHOULD_FIX: src/legacy_retry.py:1 drops a validation guard"
+        with patch.object(verifiers, "_capture_diff_bundle",
+                          side_effect=subprocess.TimeoutExpired(["git", "diff"], 30)):
+            code, first = self.merge_review(candidate)
+        self.assertEqual(code, 1, first)
+
+        def response(step):
+            return {"verdict": "fail", "findings": [finding]} if step == "finder1" else {}
+
+        code, second = self.run_deep_review(candidate, response, check_reuse=False)
+        self.assertEqual(code, 1, second)
+        self.assertIn(finding, str(second["verification_results"]))
+        self.assertNotEqual(first["run_id"], second["run_id"])
+
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            initial = store.load_run(conn, first["run_id"])
+            ctx = initial["context"]
+            key = json.dumps([ctx["canonical_repo_root"], ctx["merge_candidate"]], sort_keys=True).encode()
+            legacy_root = "merge-" + hashlib.sha256(key).hexdigest()
+            legacy_retry = "merge-" + hashlib.sha256(key + legacy_root.encode()).hexdigest()
+            for summary, legacy_id in ((first, legacy_root), (second, legacy_retry)):
+                with store.transaction(conn):
+                    conn.execute("PRAGMA defer_foreign_keys=ON")
+                    conn.execute("UPDATE runs SET run_id=? WHERE run_id=?", (legacy_id, summary["run_id"]))
+                    for table in ("transition_events", "step_attempts"):
+                        conn.execute(f"UPDATE {table} SET run_id=? WHERE run_id=?", (legacy_id, summary["run_id"]))
+            retry_ctx = store.load_run(conn, legacy_retry)["context"]
+            retry_ctx["retry_of_diff_incomplete_run"] = legacy_root
+            with store.transaction(conn):
+                conn.execute("UPDATE runs SET context_json=? WHERE run_id=?", (json.dumps(retry_ctx), legacy_retry))
+            before = [store.load_run(conn, run_id) for run_id in (legacy_root, legacy_retry)]
+            self.assertTrue(state_machine._is_retryable_diff_incomplete_merge(before[0]))
+
+        with patch.object(state_machine, "drive", side_effect=AssertionError("existing legacy retry must be used")):
+            code, again = self.merge_review(candidate, "--run-id", "ignored-for-merge")
+        self.assertEqual(code, 1, again)
+        self.assertEqual(again["run_id"], legacy_retry)
+        self.assertIn(finding, str(again["verification_results"]))
+        with closing(store.connect(self.state / "runner.sqlite3")) as conn:
+            self.assertEqual([store.load_run(conn, run_id) for run_id in (legacy_root, legacy_retry)], before)
+
     def test_stale_completed_merge_with_blocked_evidence_is_rejected_not_returned_as_success(self):
         candidate = self.commit("src/stale_done.py", "value = 1\n")
         code, done = self.run_deep_review(candidate, check_reuse=False)
@@ -994,6 +1077,11 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
     def test_cached_old_scope_finder_defects_prevent_both_diff_retry_paths(self):
         cases = {
             "downstream_outcome": {},
+            "whether_merged": {"unverified_items": ["Unable to verify whether PR #38 was merged."]},
+            "other_pr": {"unverified_items": ["Unable to verify whether PR #39 was merged."]},
+            "mixed_outcome": {
+                "unverified_items": ["Unable to verify whether PR #38 was merged and audit the caller."],
+            },
             "outcome_in_audit": {
                 "unverified_items": ["이번 실행의 omb-runner/merge 상태 게시 완료를 확인하지 못했습니다."],
             },
@@ -1018,6 +1106,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                 # in addition to the generic diff-failure result.
                 with closing(store.connect(self.state / "runner.sqlite3")) as conn:
                     ctx = store.load_run(conn, first["run_id"])["context"]
+                    ctx["pr_number"] = 38
                     if case == "outcome_in_audit":
                         ctx["verifier_substeps"]["code-reviewer"] = {"stale_finder_defects": overrides}
                         ctx["verification_results"]["code-reviewer"]["unverified_items"].extend(
@@ -1031,7 +1120,7 @@ class MergePolicyGateTest(IsolatedRunnerTestCase):
                         conn.execute("UPDATE runs SET context_json=? WHERE run_id=?",
                                      (json.dumps(ctx), first["run_id"]))
 
-                if case in ("downstream_outcome", "outcome_in_audit"):
+                if case in ("downstream_outcome", "outcome_in_audit", "whether_merged"):
                     code, second = self.run_deep_review(candidate)
                     self.assertEqual(code, 0, second)
                     self.assertNotEqual(second["run_id"], first["run_id"])

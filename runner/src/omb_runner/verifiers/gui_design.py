@@ -9,7 +9,7 @@ from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import store
 from ..preflight import VERIFIER_SCOPE_ACCEPTANCE, verifier_scope_required, verifier_task
-from .gui import _reset_gui_artifacts
+from .gui import _reset_gui_artifacts, load_gui_config
 
 def _pkg():
     return sys.modules[__package__]
@@ -112,11 +112,7 @@ def _run_gui_design(
                    else f"gui-{safe_role}-design-review.md")
     report_path = reports_dir / report_name
 
-    try:
-        profile = _pkg().repo_profile.load_run_profile(config, repo_root, ctx)
-    except (ValueError, OSError):
-        profile = None
-    gui_cfg = (profile or {}).get("gui_test") if isinstance((profile or {}).get("gui_test"), dict) else {}
+    gui_cfg = load_gui_config(config, repo_root, ctx)
 
     skill_refs = list(spec.get("design_skills") or gui_cfg.get("design_skills") or [])
     loaded_skills, missing_skills = _pkg()._resolve_design_skill_docs(repo_root, canonical_root, skill_refs)

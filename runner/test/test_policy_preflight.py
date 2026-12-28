@@ -27,6 +27,26 @@ from omb_runner.preflight import (
 
 
 class VerifierTaskTests(unittest.TestCase):
+    def test_scope_filters_only_the_current_delivery_outcome(self):
+        for text, downstream in (
+            ("Verify omb-runner/merge status payload serialization.", False),
+            ("Confirm that PR #38 has been merged.", True),
+            ("Confirm that PR #39 has been merged.", False),
+            ("Confirm that PR #38 was merged and verify payload serialization.", False),
+            ("Confirm that PR #38 was verified.", False),
+            ("이번 실행에서 PR #38 병합 완료 여부를 확인하지 못합니다.", True),
+            ("이번 실행에서 PR #38이 병합되었는지 확인하세요.", True),
+        ):
+            with self.subTest(text=text):
+                task = {"title": "PR #38", "goal": text, "acceptance": [text]}
+                ctx = {
+                    "task_snapshot": task, "deliver_mode": True, "deliver_pr": 38,
+                    "deliver_base_ref": "main", "merge_candidate": {"candidate_sha": "a" * 40},
+                }
+                scoped = verifier_task(ctx)
+                self.assertEqual(scoped["goal"] == text, not downstream)
+                self.assertEqual(text in scoped["acceptance"], not downstream)
+
     def test_deliver_verifier_does_not_need_its_own_result(self):
         aggregate = "All --stage merge tests and verifiers pass for PR #37 against main"
         task = {"title": "PR #37", "goal": "Deliver the PR", "acceptance": [aggregate, "verify status publishing code"]}

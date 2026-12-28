@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from . import __version__, merge_gui, selection_policy
+from . import __version__, gui_backends, merge_gui, selection_policy
 from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
@@ -57,8 +57,16 @@ from . import store
 from . import work_items
 from . import verification_policy
 from . import verifiers
+from .utf8_safe import sanitize_utf8_value
 from .verifiers.code_review import _discard_stale_finder_evidence, preserve_exhausted_deep_reviews
-from .verifiers.gui import clear_gui_background_state, discard_stale_gui_background_state, gui_background_owner
+from .verifiers.gui import (
+    GUI_LIVE_LEASE_REQUIRED,
+    check_external_gui_results,
+    clear_gui_background_state,
+    discard_stale_gui_background_state,
+    gui_background_owner,
+    load_gui_config,
+)
 from .verifiers.common import collect_changed_paths
 from .verifiers.merge_findings import (
     MERGE_FINDINGS_VERSION,
@@ -482,7 +490,7 @@ def _build_initial_context(
         "review_base_ref": review_base_ref,
         "review_base_sha": review_base_sha,
         "acceptance_plan_path": str(Path(acceptance_plan_path).resolve()) if acceptance_plan_path else None,
-        "acceptance_results_path": str(Path(acceptance_results_path).resolve()) if acceptance_results_path else None,
+        "acceptance_results_path": str(Path(acceptance_results_path).absolute()) if acceptance_results_path else None,
         "handoff_path": str(Path(handoff_path).resolve()) if handoff_path else None,
         "selector_results_path": str(Path(selector_results_path).resolve()) if selector_results_path else None,
         "allow_simulation_packet": bool(allow_simulation_packet),
@@ -789,6 +797,22 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str)
     return profile, identity
 
 
+def _review_settings_id(ctx: dict, profile: dict | None) -> str:
+    keys = (
+        "review_base_ref", "review_base_sha", "task_snapshot", "verification_plan",
+        "verification_specs", "explicit_verification_specs", "acceptance_plan_path",
+        "catalog_path", "readiness_path", "selector_state_path", "decision_file",
+        "live_gui_authorized", "live_selector", "live_egm", "strict_unittest_log",
+    )
+    return integrations.canonical_digest(sanitize_utf8_value([
+        profile, {key: ctx.get(key) for key in keys},
+    ]))
+
+
+def _merge_review_run_id(key: bytes, previous_id: str = "") -> str:
+    return "merge-" + hashlib.sha256(key + previous_id.encode()).hexdigest()
+
+
 def start_review_run(
     conn,
     config: RunnerConfig,
@@ -1024,6 +1048,7 @@ def start_review_run(
         context["verification_specs"] = verification_plan["verification_specs"]
         context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
+    checks = {}
     if merge_candidate:
         checks = merge_gui.check(conn, config, target_repo, merge_candidate, profile, context["verification_specs"])
         if checks:
@@ -1037,45 +1062,60 @@ def start_review_run(
         scope_id = verifier_scope_id(context) if verifier_scope_required(context) else None
         context["verifier_scope_id"] = scope_id
         key = json.dumps([context["canonical_repo_root"], merge_candidate, scope_id], sort_keys=True).encode()
-        run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
         legacy_key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
-        legacy_run_id = f"merge-{hashlib.sha256(legacy_key).hexdigest()}"
-        primary_run_id = run_id
+        run_id = _merge_review_run_id(key)
+        lookup_ids = (run_id, _merge_review_run_id(legacy_key))
     else:
-        legacy_run_id = None
-        primary_run_id = None
+        dirty = status_out["result"].get("dirty") is True
+        worktree = _policy_snapshot(target_repo, head_sha) if dirty else None
+        if dirty and worktree is None:
+            raise RunnerError("review_candidate_unreadable")
+        context.update(review_head_sha=head_sha, review_worktree=worktree,
+                       review_settings_id=_review_settings_id(context, profile))
+        lookup_ids = (run_id,)
     while True:
         existing = None
-        try:
-            existing = store.load_run(conn, run_id)
-        except store.RunNotFoundError:
-            existing = None
-        if (existing is None and merge_candidate and run_id == primary_run_id
-                and legacy_run_id and legacy_run_id != run_id):
+        for lookup_id in lookup_ids:
             try:
-                legacy = store.load_run(conn, legacy_run_id)
+                existing = store.load_run(conn, lookup_id)
             except store.RunNotFoundError:
-                legacy = None
-            if legacy is not None:
-                legacy_ctx = legacy.get("context")
-                if isinstance(legacy_ctx, dict) and legacy_ctx.get("merge_candidate") == merge_candidate:
-                    existing = legacy
+                continue
+            break
         if existing is not None:
             existing_ctx = existing["context"]
             existing_run_id = existing["run_id"]
-            if existing_ctx.get("merge_candidate") != merge_candidate:
-                raise
+            if (not existing_ctx.get("review_only")
+                    or existing["canonical_repo_root"] != context["canonical_repo_root"]
+                    or existing_ctx.get("merge_candidate") != merge_candidate):
+                raise RunnerError(f"review_run_identity_mismatch:{existing_run_id}")
+            if not merge_candidate:
+                saved_settings = existing_ctx.get("review_settings_id")
+                if saved_settings is None:
+                    saved_settings = _review_settings_id(existing_ctx, existing_ctx.get("verification_repo_profile"))
+                preflight = existing_ctx.get("verification_preflight") or {}
+                saved_worktree = existing_ctx.get("review_worktree", preflight.get("fingerprint")
+                                                  if preflight.get("dirty") else None)
+                if (existing["repo_root"] != target_repo
+                        or existing["base_sha"] != review_base_sha
+                        or existing_ctx.get("review_head_sha", existing["current_sha"]) != head_sha
+                        or (existing["state"] == "DONE" and existing["current_sha"] != head_sha)
+                        or saved_settings != context["review_settings_id"]
+                        or saved_worktree != worktree
+                        or (worktree is None and _is_dirty_review_only_run(existing))):
+                    raise RunnerError(f"review_run_identity_mismatch:{existing_run_id}")
             # Existing runs and concurrent inserts follow the same retry
             # rules and converge on the same successor ID.
             retry_key = None
             try:
                 spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
             except ValueError:
+                if not merge_candidate:
+                    raise
                 retry_key = "retry_of_spec_run"
             else:
-                if _is_retryable_diff_incomplete_merge(existing):
+                if merge_candidate and _is_retryable_diff_incomplete_merge(existing):
                     retry_key = "retry_of_diff_incomplete_run"
-                elif _cached_merge_is_stale(existing, context):
+                elif merge_candidate and _cached_merge_is_stale(existing, context):
                     retry_key = "retry_of_stale_scope_run"
                 elif (existing["state"] == "BLOCKED" and checks
                       and all(check.get("verdict") == "pass" for check in checks.values())
@@ -1086,8 +1126,12 @@ def start_review_run(
                 if retry_key == "retry_of_stale_scope_run":
                     _carry_forward_stale_synth_defects(existing, context)
                 context[retry_key] = existing_run_id
-                run_id = "merge-" + hashlib.sha256(key + existing_run_id.encode()).hexdigest()
-                primary_run_id = None
+                following_legacy_chain = existing_run_id != run_id
+                run_id = _merge_review_run_id(key, existing_run_id)
+                # Old releases also used their key for successors. Check them
+                # before creating or reusing a successor under the current key.
+                lookup_ids = ((_merge_review_run_id(legacy_key, existing_run_id), run_id)
+                              if following_legacy_chain else (run_id,))
                 continue
             if existing["state"] == "DONE" and _completed_merge_result_is_stale(existing, context):
                 # The stored review cannot be reused and its evidence defects
@@ -1118,9 +1162,9 @@ def start_review_run(
             )
             break
         except sqlite3.IntegrityError as exc:
-            if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
                 raise
-            primary_run_id = None
+            lookup_ids = (run_id,)
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
@@ -1154,6 +1198,15 @@ def _handle_init(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             now=now,
         )
     base_sha = status_out["result"]["head"]
+    expected_head = ctx.get("review_head_sha")
+    if expected_head and (
+        base_sha != expected_head
+        or (status_out["result"].get("dirty") is True) != (ctx["review_worktree"] is not None)
+        or (ctx["review_worktree"] is not None
+            and _policy_snapshot(run["repo_root"], base_sha) != ctx["review_worktree"])
+    ):
+        return store.commit_step(conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                                 context=ctx, now=now)
 
     merge_candidate = ctx.get("merge_candidate")
     if merge_candidate and merge_candidate.get("merge_findings_version") != MERGE_FINDINGS_VERSION:
@@ -2918,18 +2971,17 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         first_tier = [s for s in specialized_specs if s.get("strategy") not in ("gui-live", "gui-design")]
         second_tier = [s for s in specialized_specs if s.get("strategy") == "gui-live"]
         spec = first_tier[0] if first_tier else (second_tier[0] if second_tier else specialized_specs[0])
-        needs_lease = not (
-            spec.get("strategy") == "gui-live"
-            and (
-                not ctx.get("live_gui_authorized")
-                or verifiers.background_failure_blocks_live(
-                    ctx, spec, repo_root=Path(run["repo_root"]),
-                )
-                or verifiers.skip_live_after_background(
-                    ctx, spec, current_sha=run["current_sha"], repo_root=Path(run["repo_root"]),
-                )
+        is_gui_live = spec.get("strategy") == "gui-live"
+        force_live_lease = is_gui_live and ctx.get("gui_live_lease_retry_role") == spec["role"]
+        needs_lease = not is_gui_live or bool(ctx.get("live_gui_authorized"))
+        if is_gui_live and needs_lease and not force_live_lease:
+            root = Path(run["repo_root"])
+            gui_cfg = load_gui_config(config, root, ctx)
+            needs_lease = not (
+                verifiers.background_failure_blocks_live(ctx, spec, repo_root=root, gui_cfg=gui_cfg)
+                or verifiers.skip_live_after_background(ctx, spec, current_sha=run["current_sha"],
+                                                        repo_root=root, gui_cfg=gui_cfg)
             )
-        )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
         if res_keys:
             ok, conflicts = store.acquire_leases(
@@ -2959,9 +3011,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         # background results file vanished); without this signal a live
         # dispatch could proceed unleased. The marker is transient: it is
         # removed before any context commit below.
-        is_gui_live = spec.get("strategy") == "gui-live"
         if is_gui_live:
-            ctx["gui_live_foreground_lease_held"] = bool(needs_lease)
+            ctx["gui_live_foreground_lease_held"] = f"res:{gui_backends.LIVE_GUI_FOCUS_RESOURCE}" in res_keys
         try:
             attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
                 conn,
@@ -2979,6 +3030,19 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             if res_keys:
                 store.release_resource_keys(conn, run_id, res_keys)
 
+        if force_live_lease:
+            ctx.pop("gui_live_lease_retry_role", None)
+        if is_gui_live and outcome_kind == "retry" and pause_reason == GUI_LIVE_LEASE_REQUIRED:
+            if needs_lease:
+                outcome_kind = "no_candidate"
+            else:
+                # The evidence changed between the two reads. Re-dispatch once
+                # with the lease even if the earlier skip check passes again.
+                ctx["gui_live_lease_retry_role"] = spec["role"]
+                return store.commit_step(
+                    conn, run_id, next_state="VERIFYING", reason=pause_reason,
+                    context=ctx, attempt_records=attempt_records, now=int(now_fn()),
+                )
         results = ctx.get("verification_results") or {}
         if spec["role"] in results:
             results[spec["role"]] = stamp_verifier_result(ctx, results[spec["role"]])
@@ -3338,13 +3402,16 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 4. Run acceptance-check if acceptance plan is attached
     if ctx.get("acceptance_plan_path"):
-        rc_ac, ac_out, err_ac = integrations.acceptance_check(
-            config,
-            ctx["acceptance_plan_path"],
-            ctx.get("acceptance_results_path"),
-        )
-        gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
-        if rc_ac != 0:
+        ap, ar = ctx["acceptance_plan_path"], ctx.get("acceptance_results_path")
+        if not merge and ar and any(spec.get("strategy") == "gui-external" for spec in specs):
+            ac_out, error = check_external_gui_results(config, ap, ar)
+            gate_checks["acceptance_check"] = ac_out or {"error": error}
+            failed = error is not None
+        else:
+            rc_ac, ac_out, err_ac = integrations.acceptance_check(config, ap, ar)
+            gate_checks["acceptance_check"] = ac_out or {"error": err_ac[:300]}
+            failed = rc_ac != 0
+        if failed:
             failures.append({"gate": "acceptance_check", "reason": "acceptance_check_failed"})
 
     # 5. Run pm-packet check if handoff & selector results are attached
@@ -3832,7 +3899,7 @@ def approve_run(
     if acceptance_plan_path:
         ctx["acceptance_plan_path"] = str(Path(acceptance_plan_path).resolve())
     if acceptance_results_path:
-        ctx["acceptance_results_path"] = str(Path(acceptance_results_path).resolve())
+        ctx["acceptance_results_path"] = str(Path(acceptance_results_path).absolute())
         ctx["gui_results_submitted"] = True
     if authorize_live_gui or run.get("pause_reason") == "awaiting_live_gui_authorization":
         ctx["live_gui_authorized"] = True
