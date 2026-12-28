@@ -1,7 +1,6 @@
 """Process-isolated CLI runner with timeout group kill and 429/auth classification."""
 from __future__ import annotations
 
-from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -13,59 +12,9 @@ from .adapters.base import normalize_worker_result
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
+from .provider_diagnostics import AUTH_ERR_RE, QUOTA_429_RE, parse_retry_after_sec
 
 TAIL_BYTES = 65536
-
-QUOTA_429_RE = re.compile(
-    r"(?:\b429\b|rate[_ -]?limit|too many requests|quota(?: exceeded| exhausted)?|usage[_ ]limit|limit[_ ]reset)",
-    re.IGNORECASE,
-)
-AUTH_ERR_RE = re.compile(
-    r"(?:\bunauthorized\b|not logged in|invalid[_ ]api[_ ]key|expired token|authentication failed|auth(?:entication)? required)",
-    re.IGNORECASE,
-)
-RETRY_DURATION_RE = re.compile(
-    r"(?:retry[- ]after|try again in|resets? in)\s*[:=]?\s*(\d+)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)?",
-    re.IGNORECASE,
-)
-RESET_EPOCH_RE = re.compile(r"(?:reset(?:s)?[_ ]at|retry[_ ]at)\s*[:=]\s*(\d{10,13})", re.IGNORECASE)
-RESET_DATE_RE = re.compile(
-    r"try again (?:at|on)\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
-    re.IGNORECASE,
-)
-
-
-def parse_retry_after_sec(text: str, *, now: int | None = None) -> int | None:
-    current = int(time.time()) if now is None else now
-    epoch_match = RESET_EPOCH_RE.search(text)
-    if epoch_match:
-        raw = int(epoch_match.group(1))
-        if raw > 10_000_000_000:
-            raw //= 1000
-        if raw > current:
-            return raw - current
-    date_match = RESET_DATE_RE.search(text)
-    if date_match:
-        cleaned = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", date_match.group(1), flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s+", " ", cleaned.strip())
-        for fmt in ("%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d, %Y %I:%M%p", "%B %d, %Y %I:%M%p"):
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                ts = int(dt.timestamp())
-                if ts > current:
-                    return ts - current
-            except ValueError:
-                continue
-    dur_match = RETRY_DURATION_RE.search(text)
-    if dur_match:
-        qty = int(dur_match.group(1))
-        unit = (dur_match.group(2) or "s").lower()
-        if unit.startswith("h"):
-            return qty * 3600
-        if unit.startswith("m"):
-            return qty * 60
-        return qty
-    return None
 
 
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:

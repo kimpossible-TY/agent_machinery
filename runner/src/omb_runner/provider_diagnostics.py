@@ -1,4 +1,4 @@
-"""Provider failure policy for the standalone Runner."""
+"""Shared provider failure policy (vendored identically to standalone runners)."""
 from datetime import datetime
 from fractions import Fraction
 import math

@@ -108,7 +108,7 @@ def _extract_progress_report(raw_text: str) -> dict | None:
     return None
 
 
-EGM_EVENT_LIMIT = 8 * 1024 * 1024
+EGM_EVENT_LIMIT = MAX_PARSE_STDOUT_BYTES
 EGM_LOG_LIMIT = 64 * 1024 * 1024
 EGM_RECORD_LIMIT = 100_000
 
@@ -227,8 +227,10 @@ def _overflow_progress(
         scan_start = max(tail_start, opening_end_offset)
     if parent_known and scan_start > processed_until:
         # Skipping an unread gap invalidates any pre-gap active response so
-        # a later finish cannot certify text across unobserved events.
-        reducer.reset_response()
+        # a later finish cannot certify text across unobserved events, while
+        # retaining superseded keys so pre-gap trailing fragments cannot
+        # reactivate a response or clear a provider diagnostic.
+        reducer.reset_response(preserve_seen=True)
     stream.seek(scan_start)
     if 0 < scan_start < size:
         stream.seek(scan_start - 1)
@@ -350,7 +352,12 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
             progress.session_id = reducer.parent
             if outcome.ignored:
                 continue
+            if outcome.response_invalidated:
+                progress.report_is_current = False
             if outcome.kind == "background_wait":
+                if outcome.response_reset or outcome.response_invalidated:
+                    progress.waiting_jobs.clear()
+                    continue
                 jobs = event.get("jobs")
                 progress.waiting_jobs = {
                     job["id"]: job["title"] for job in jobs
@@ -389,7 +396,7 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 )
                 if isinstance(report, dict):
                     progress.pending_at_report.clear()
-                    progress.report_message_id = message_id_string(outcome.completed_key[0])
+                    progress.report_message_id = message_id_string(outcome.completed_key)
                     progress.report = report
                     progress.report_timestamp = event.get("timestamp")
                     progress.report_is_current = True
@@ -680,9 +687,9 @@ class OpencodeAdapter:
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
         # Both worker and verifier enforce step completion when step protocol
-        # events are present; worker_output never retains step_start/step_finish
-        # lines so its retained output stays non-protocol while direct adapter
-        # calls reject unfinished step_start + text streams consistently.
+        # events are present; worker_output emits the reducer-certified protocol
+        # framing for completed responses so direct adapter calls and the worker
+        # path apply the same completion condition.
         sid, result = parse_envelope_output(
             stdout_tail,
             resume_session_id=req.resume_session_id,

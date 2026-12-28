@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import codecs
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -169,8 +170,30 @@ def part_id_of(part):
 
 
 def response_key(event, part):
-    """Full (message key, part id) tracking key for an event/part pair."""
-    return (response_message_id(event, part), part_id_of(part))
+    """Tracking key for an event/part pair.
+
+    Text fragments of one message can arrive in different part ids; they
+    belong to the same response and are assembled until the matching
+    ``step_finish`` certifies completion.
+    """
+    return response_message_id(event, part)
+
+
+def _part_text_is_error_envelope(part) -> bool:
+    if not isinstance(part, dict):
+        return False
+    part_text = part.get("text")
+    if not isinstance(part_text, str) or "error" not in part_text:
+        return False
+    stripped = part_text.strip()
+    if not stripped:
+        return False
+    objects = extract_json_objects(stripped)
+    return bool(objects) and is_error_envelope(objects[-1])
+
+
+def _part_has_error_envelope(part) -> bool:
+    return is_error_envelope(part) or _part_text_is_error_envelope(part)
 
 
 def find_structured_payload(event, part, candidate_fn):
@@ -178,8 +201,12 @@ def find_structured_payload(event, part, candidate_fn):
 
     Delegates to ``envelope.scan_envelope_channels`` so OpenCode and sibling
     adapters share a single fail-closed channel-scanning policy. Part text is
-    assembled separately so its fragments are never mistaken for envelopes.
+    assembled separately so its fragments are never mistaken for envelopes,
+    but a complete error envelope carried in part.text still conflicts with
+    any structured payload channel and fails closed.
     """
+    if _part_text_is_error_envelope(part):
+        return None, True
     return scan_envelope_channels(
         event,
         ENVELOPE_KEYS,
@@ -264,11 +291,12 @@ def extract_single_json_object(text) -> dict | None:
 # ---------------------------------------------------------------------------
 
 _WS_SCAN_RE = re.compile(rb"[^ \t\r\n]")
-_STR_SCAN_RE = re.compile(rb'["\\]')
-_DELIM_SCAN_RE = re.compile(rb'["{}\[\]]')
-_SCALAR_END_RE = re.compile(rb"[ \t\r\n,}]")
+_STR_SCAN_RE = re.compile(rb'[\x00-\x1f"\\]')
+_SCALAR_END_RE = re.compile(rb"[ \t\r\n,}\]]")
 _JSON_NUM_RE = re.compile(rb"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
 _JSON_LITERALS = frozenset({b"true", b"false", b"null", b"NaN", b"Infinity", b"-Infinity"})
+_ESCAPE_SIMPLE = frozenset(b'"\\/bfnrt')
+_HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 _TOP_SESSION_KEYS = frozenset(SESSION_ID_KEYS)
 _NESTED_SESSION_KEYS = frozenset(SESSION_NESTED_KEYS)
 _MAX_KEY_BYTES = 128
@@ -277,6 +305,15 @@ _MAX_NESTED_BYTES = 16384
 _MAX_SCALAR_BYTES = 128
 _MAX_SKIP_DEPTH = 1024
 
+_OBJ_KEY_OR_END = 0
+_OBJ_KEY = 1
+_OBJ_COLON = 2
+_OBJ_VALUE = 3
+_OBJ_COMMA_OR_END = 4
+_ARR_VALUE_OR_END = 0
+_ARR_VALUE = 1
+_ARR_COMMA_OR_END = 2
+
 
 class _TopLevelSessionScanner:
     """Linear-time, O(1)-memory top-level JSON object session scanner.
@@ -284,14 +321,18 @@ class _TopLevelSessionScanner:
     Reads an entire JSON object line (possibly chunked across megabytes)
     without buffering large payload fields, collecting all top-level
     ``SESSION_ID_KEYS`` and bounded ``SESSION_NESTED_KEYS`` objects with
-    ``json.loads`` duplicate-key semantics. Only a complete, cleanly closed
-    JSON object can prove foreign-session attribution; truncated, corrupt,
-    or ambiguous records always fail closed (return False).
+    ``json.loads`` duplicate-key semantics. The complete JSON grammar
+    (strings, escapes, containers, literals, numbers, trailing data, and
+    UTF-8) is validated while skipping values. Only a complete, cleanly
+    closed JSON object can prove foreign-session attribution; truncated,
+    corrupt, or ambiguous records always fail closed (return False).
     """
 
     __slots__ = (
         "state", "fields", "uncertain_nested", "current_key",
-        "buf", "buf_limit", "escaped", "in_str", "stack",
+        "buf", "buf_limit", "frames", "scalar_buf", "nested_depth",
+        "string_purpose", "str_escape", "unicode_left",
+        "_decoder", "_utf8_final",
     )
 
     def __init__(self):
@@ -301,96 +342,297 @@ class _TopLevelSessionScanner:
         self.current_key: str | None = None
         self.buf: bytearray | None = None
         self.buf_limit = 0
-        self.escaped = False
-        self.in_str = False
-        self.stack: list[int] = []
+        self.frames: list[list[int]] = []
+        self.scalar_buf: bytearray | None = None
+        self.nested_depth: int | None = None
+        self.string_purpose: str | None = None
+        self.str_escape = 0
+        self.unicode_left = 0
+        self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        self._utf8_final = False
 
     def _fail(self):
         self.state = "INVALID"
 
-    def _skip_ws(self, chunk: bytes, pos: int) -> int:
+    def _skip_ws_append(self, chunk: bytes, pos: int) -> int:
         match = _WS_SCAN_RE.search(chunk, pos)
-        return match.start() if match else len(chunk)
+        end = match.start() if match else len(chunk)
+        self._append_nested(chunk, pos, end)
+        return end
 
-    def _scan_string(self, chunk: bytes, pos: int, capture: bool) -> tuple[int, bool]:
-        """Advance through a JSON string body after opening quote.
-
-        Returns ``(new_pos, closed)``. Appends scanned bytes to ``self.buf``
-        when ``capture`` is True and ``self.buf is not None``.
-        """
-        n = len(chunk)
-        start = pos
-        if self.escaped:
-            if pos >= n:
-                return pos, False
-            pos += 1
-            self.escaped = False
-        while pos < n:
-            match = _STR_SCAN_RE.search(chunk, pos)
-            if match is None:
-                if capture and self.buf is not None:
-                    self._append_buf(chunk[start:n])
-                return n, False
-            idx = match.start()
-            if chunk[idx] == 92:  # '\\'
-                if idx + 1 >= n:
-                    if capture and self.buf is not None:
-                        self._append_buf(chunk[start:n])
-                    self.escaped = True
-                    return n, False
-                pos = idx + 2
-                continue
-            # Unescaped closing '"'
-            end = idx + 1
-            if capture and self.buf is not None:
-                self._append_buf(chunk[start:end])
-            return end, True
-        if capture and self.buf is not None:
-            self._append_buf(chunk[start:n])
-        return n, False
-
-    def _append_buf(self, data: bytes):
-        if self.buf is None:
+    def _append_nested(self, chunk: bytes, start: int, end: int):
+        if end <= start or self.nested_depth is None:
             return
-        if len(self.buf) + len(data) > self.buf_limit:
+        if len(self.frames) < self.nested_depth or self.buf is None:
+            return
+        if len(self.buf) + (end - start) > self.buf_limit:
+            self.buf = None
+            self.uncertain_nested = True
+            return
+        self.buf.extend(chunk[start:end])
+
+    def _append_token(self, chunk: bytes, start: int, end: int, capture: bool):
+        if not capture or end <= start or self.buf is None:
+            return
+        if len(self.buf) + (end - start) > self.buf_limit:
             self.buf = None
             return
-        self.buf.extend(data)
+        self.buf.extend(chunk[start:end])
+
+    def _scan_string(self, chunk: bytes, pos: int, capture: bool) -> tuple[int, bool]:
+        """Validate and advance through a JSON string body after opening quote."""
+        n = len(chunk)
+        while pos < n:
+            if self.str_escape:
+                if self.str_escape == 2:
+                    byte = chunk[pos]
+                    if byte not in _HEX_DIGITS:
+                        self._fail()
+                        return pos, False
+                    self._append_token(chunk, pos, pos + 1, capture)
+                    pos += 1
+                    self.unicode_left -= 1
+                    if self.unicode_left == 0:
+                        self.str_escape = 0
+                    continue
+                byte = chunk[pos]
+                if byte in _ESCAPE_SIMPLE:
+                    self._append_token(chunk, pos, pos + 1, capture)
+                    self.str_escape = 0
+                    pos += 1
+                    continue
+                if byte == 117:  # 'u'
+                    self._append_token(chunk, pos, pos + 1, capture)
+                    self.str_escape = 2
+                    self.unicode_left = 4
+                    pos += 1
+                    continue
+                self._fail()
+                return pos, False
+            match = _STR_SCAN_RE.search(chunk, pos)
+            if match is None:
+                self._append_token(chunk, pos, n, capture)
+                return n, False
+            idx = match.start()
+            byte = chunk[idx]
+            if byte == 34:  # closing '"'
+                self._append_token(chunk, pos, idx + 1, capture)
+                return idx + 1, True
+            if byte == 92:  # '\'
+                self._append_token(chunk, pos, idx + 1, capture)
+                pos = idx + 1
+                self.str_escape = 1
+                continue
+            # Unescaped control character inside a string is invalid JSON.
+            self._fail()
+            return idx, False
+        return n, False
+
+    def _pop_frame(self):
+        self.frames.pop()
+        if self.nested_depth is not None and len(self.frames) < self.nested_depth:
+            buf = self.buf
+            self.buf = None
+            self.buf_limit = 0
+            self.nested_depth = None
+            if buf is not None:
+                try:
+                    nested = json.loads(buf.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    self._fail()
+                    return
+                self.fields[self.current_key] = nested if isinstance(nested, dict) else None
+        if not self.frames:
+            self.state = "DONE"
+
+    def _start_generic_value(self, chunk: bytes, pos: int) -> int:
+        byte = chunk[pos]
+        if byte == 34:  # '"'
+            self._append_nested(chunk, pos, pos + 1)
+            self.string_purpose = "skip"
+            self.str_escape = 0
+            self.state = "STRING"
+            return pos + 1
+        if byte == 123:  # '{'
+            self._append_nested(chunk, pos, pos + 1)
+            if len(self.frames) >= _MAX_SKIP_DEPTH:
+                self._fail()
+                return pos + 1
+            self.frames.append([0, _OBJ_KEY_OR_END])
+            self.state = "CONTAINER"
+            return pos + 1
+        if byte == 91:  # '['
+            self._append_nested(chunk, pos, pos + 1)
+            if len(self.frames) >= _MAX_SKIP_DEPTH:
+                self._fail()
+                return pos + 1
+            self.frames.append([1, _ARR_VALUE_OR_END])
+            self.state = "CONTAINER"
+            return pos + 1
+        if byte in (44, 125, 93, 58):  # ',', '}', ']', ':'
+            self._fail()
+            return pos
+        self.scalar_buf = bytearray()
+        self.state = "SCALAR"
+        return pos
+
+    def _start_container_value(self, chunk: bytes, pos: int):
+        """Dispatch a value inside an object/array or at the root object."""
+        frame = self.frames[-1]
+        is_root = len(self.frames) == 1
+        key = self.current_key if is_root else None
+        byte = chunk[pos]
+        if is_root and key in _TOP_SESSION_KEYS and byte == 34:  # '"'
+            frame[1] = _OBJ_COMMA_OR_END
+            self._append_nested(chunk, pos, pos + 1)
+            self.buf = bytearray(b'"')
+            self.buf_limit = _MAX_SID_VALUE_BYTES
+            self.string_purpose = "sid"
+            self.str_escape = 0
+            self.state = "STRING"
+            return pos + 1
+        if is_root and key in _NESTED_SESSION_KEYS and byte == 123:  # '{'
+            frame[1] = _OBJ_COMMA_OR_END
+            if len(self.frames) >= _MAX_SKIP_DEPTH:
+                self._fail()
+                return pos
+            self.frames.append([0, _OBJ_KEY_OR_END])
+            self.nested_depth = len(self.frames)
+            self.buf = bytearray()
+            self.buf_limit = _MAX_NESTED_BYTES
+            self._append_nested(chunk, pos, pos + 1)
+            return pos + 1
+        if is_root and key in _TOP_SESSION_KEYS:
+            self.fields[key] = None
+        elif is_root and key in _NESTED_SESSION_KEYS:
+            self.fields[key] = None
+        frame[1] = _OBJ_COMMA_OR_END
+        return self._start_generic_value(chunk, pos)
 
     def feed(self, chunk: bytes) -> bool:
         """Feed bytes; returns False once the scanner enters INVALID state."""
+        if self.state == "INVALID":
+            return False
+        if not chunk:
+            return True
+        try:
+            self._decoder.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            self._fail()
+            return False
         pos = 0
         n = len(chunk)
         while pos < n and self.state != "INVALID":
             st = self.state
             if st == "START":
-                pos = self._skip_ws(chunk, pos)
+                pos = self._skip_ws_append(chunk, pos)
                 if pos >= n:
                     break
                 if chunk[pos] == 123:  # '{'
                     pos += 1
-                    self.state = "KEY_OR_END"
+                    self.frames.append([0, _OBJ_KEY_OR_END])
+                    self.state = "CONTAINER"
                 else:
                     self._fail()
-            elif st in ("KEY_OR_END", "KEY_AFTER_COMMA"):
-                pos = self._skip_ws(chunk, pos)
-                if pos >= n:
+            elif st == "CONTAINER":
+                frame = self.frames[-1]
+                if frame[0] == 0:  # object
+                    phase = frame[1]
+                    if phase in (_OBJ_KEY_OR_END, _OBJ_KEY):
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        byte = chunk[pos]
+                        if phase == _OBJ_KEY_OR_END and byte == 125:  # '}'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            self._pop_frame()
+                        elif byte == 34:  # '"'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            self.str_escape = 0
+                            if len(self.frames) == 1:
+                                self.buf = bytearray(b'"')
+                                self.buf_limit = _MAX_KEY_BYTES
+                                self.string_purpose = "key"
+                            else:
+                                self.string_purpose = "obj_key"
+                            self.state = "STRING"
+                        else:
+                            self._fail()
+                    elif phase == _OBJ_COLON:
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        if chunk[pos] == 58:  # ':'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            frame[1] = _OBJ_VALUE
+                        else:
+                            self._fail()
+                    elif phase == _OBJ_VALUE:
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        pos = self._start_container_value(chunk, pos)
+                    else:  # _OBJ_COMMA_OR_END
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        byte = chunk[pos]
+                        if byte == 44:  # ','
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            frame[1] = _OBJ_KEY
+                        elif byte == 125:  # '}'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            self._pop_frame()
+                        else:
+                            self._fail()
+                else:  # array
+                    phase = frame[1]
+                    if phase in (_ARR_VALUE_OR_END, _ARR_VALUE):
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        byte = chunk[pos]
+                        if phase == _ARR_VALUE_OR_END and byte == 93:  # ']'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            self._pop_frame()
+                        elif byte == 93:
+                            self._fail()
+                        else:
+                            frame[1] = _ARR_COMMA_OR_END
+                            pos = self._start_generic_value(chunk, pos)
+                    else:  # _ARR_COMMA_OR_END
+                        pos = self._skip_ws_append(chunk, pos)
+                        if pos >= n:
+                            break
+                        byte = chunk[pos]
+                        if byte == 44:  # ','
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            frame[1] = _ARR_VALUE
+                        elif byte == 93:  # ']'
+                            self._append_nested(chunk, pos, pos + 1)
+                            pos += 1
+                            self._pop_frame()
+                        else:
+                            self._fail()
+            elif st == "STRING":
+                start = pos
+                capture = self.string_purpose in ("key", "sid")
+                pos, closed = self._scan_string(chunk, pos, capture)
+                self._append_nested(chunk, start, pos)
+                if self.state == "INVALID":
                     break
-                byte = chunk[pos]
-                if byte == 125 and st == "KEY_OR_END":  # '}'
-                    pos += 1
-                    self.state = "DONE"
-                elif byte == 34:  # '"'
-                    pos += 1
-                    self.buf = bytearray(b'"')
-                    self.buf_limit = _MAX_KEY_BYTES
-                    self.escaped = False
-                    self.state = "IN_KEY"
-                else:
-                    self._fail()
-            elif st == "IN_KEY":
-                pos, closed = self._scan_string(chunk, pos, capture=True)
-                if closed:
+                if not closed:
+                    break
+                purpose = self.string_purpose
+                self.string_purpose = None
+                if purpose == "key":
                     if self.buf is not None:
                         try:
                             key = json.loads(self.buf.decode("utf-8"))
@@ -401,72 +643,13 @@ class _TopLevelSessionScanner:
                     else:
                         self.current_key = None
                     self.buf = None
-                    self.state = "COLON"
-            elif st == "COLON":
-                pos = self._skip_ws(chunk, pos)
-                if pos >= n:
-                    break
-                if chunk[pos] == 58:  # ':'
-                    pos += 1
-                    self.state = "VALUE"
-                else:
-                    self._fail()
-            elif st == "VALUE":
-                pos = self._skip_ws(chunk, pos)
-                if pos >= n:
-                    break
-                byte = chunk[pos]
-                key = self.current_key
-                if key in _TOP_SESSION_KEYS:
-                    if byte == 34:  # '"'
-                        pos += 1
-                        self.buf = bytearray(b'"')
-                        self.buf_limit = _MAX_SID_VALUE_BYTES
-                        self.escaped = False
-                        self.state = "IN_CAPTURE_STR"
-                        continue
-                    # Non-string value overwrites any earlier duplicate key.
-                    self.fields[key] = None
-                elif key in _NESTED_SESSION_KEYS:
-                    if byte == 123:  # '{'
-                        pos += 1
-                        self.buf = bytearray(b"{")
-                        self.buf_limit = _MAX_NESTED_BYTES
-                        self.stack = [125]  # '}'
-                        self.in_str = False
-                        self.escaped = False
-                        self.state = "IN_CAPTURE_NESTED"
-                        continue
-                    self.fields[key] = None
-                if byte == 34:  # '"'
-                    pos += 1
-                    self.escaped = False
-                    self.state = "SKIP_STR"
-                elif byte == 123:  # '{'
-                    pos += 1
-                    self.stack = [125]
-                    self.in_str = False
-                    self.escaped = False
-                    self.state = "SKIP_CONTAINER"
-                elif byte == 91:  # '['
-                    pos += 1
-                    self.stack = [93]  # ']'
-                    self.in_str = False
-                    self.escaped = False
-                    self.state = "SKIP_CONTAINER"
-                elif byte in (44, 125, 93, 58):  # ',', '}', ']', ':'
-                    self._fail()
-                else:
-                    self.buf = bytearray()
-                    self.buf_limit = _MAX_SCALAR_BYTES
-                    self.state = "SKIP_SCALAR"
-            elif st == "IN_CAPTURE_STR":
-                pos, closed = self._scan_string(chunk, pos, capture=True)
-                if self.buf is None:
-                    # Oversized session-id string: fail closed.
-                    self._fail()
-                    break
-                if closed:
+                    self.frames[-1][1] = _OBJ_COLON
+                elif purpose == "obj_key":
+                    self.frames[-1][1] = _OBJ_COLON
+                elif purpose == "sid":
+                    if self.buf is None:
+                        self._fail()
+                        break
                     try:
                         val = json.loads(self.buf.decode("utf-8"))
                     except (UnicodeDecodeError, ValueError):
@@ -474,109 +657,41 @@ class _TopLevelSessionScanner:
                         break
                     self.fields[self.current_key] = val
                     self.buf = None
-                    self.state = "COMMA_OR_END"
-            elif st == "SKIP_STR":
-                pos, closed = self._scan_string(chunk, pos, capture=False)
-                if closed:
-                    self.state = "COMMA_OR_END"
-            elif st in ("IN_CAPTURE_NESTED", "SKIP_CONTAINER"):
-                capture = st == "IN_CAPTURE_NESTED"
-                while pos < n and self.stack:
-                    if self.in_str:
-                        pos, closed = self._scan_string(chunk, pos, capture=capture)
-                        if capture and self.buf is None:
-                            self.uncertain_nested = True
-                            capture = False
-                            self.state = "SKIP_CONTAINER"
-                        if closed:
-                            self.in_str = False
-                        continue
-                    match = _DELIM_SCAN_RE.search(chunk, pos)
-                    if match is None:
-                        if capture and self.buf is not None:
-                            self._append_buf(chunk[pos:n])
-                            if self.buf is None:
-                                self.uncertain_nested = True
-                                capture = False
-                                self.state = "SKIP_CONTAINER"
-                        pos = n
-                        break
-                    idx = match.start()
-                    end = idx + 1
-                    if capture and self.buf is not None:
-                        self._append_buf(chunk[pos:end])
-                        if self.buf is None:
-                            self.uncertain_nested = True
-                            capture = False
-                            self.state = "SKIP_CONTAINER"
-                    pos = end
-                    byte = chunk[idx]
-                    if byte == 34:  # '"'
-                        self.in_str = True
-                        self.escaped = False
-                    elif byte == 123:  # '{'
-                        if len(self.stack) >= _MAX_SKIP_DEPTH:
-                            self._fail()
-                            break
-                        self.stack.append(125)
-                    elif byte == 91:  # '['
-                        if len(self.stack) >= _MAX_SKIP_DEPTH:
-                            self._fail()
-                            break
-                        self.stack.append(93)
-                    elif self.stack[-1] == byte:
-                        self.stack.pop()
-                    else:
-                        self._fail()
-                        break
-                if self.state == "INVALID":
-                    break
-                if not self.stack:
-                    if capture and self.buf is not None:
-                        try:
-                            nested = json.loads(self.buf.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError, RecursionError):
-                            self._fail()
-                            break
-                        self.fields[self.current_key] = nested if isinstance(nested, dict) else None
-                    self.buf = None
-                    self.state = "COMMA_OR_END"
-            elif st == "SKIP_SCALAR":
+                self.state = "CONTAINER"
+            elif st == "SCALAR":
                 match = _SCALAR_END_RE.search(chunk, pos)
                 end = match.start() if match else n
-                if self.buf is not None:
-                    self._append_buf(chunk[pos:end])
-                if self.buf is None:
-                    self._fail()
-                    break
+                if end > pos:
+                    self._append_nested(chunk, pos, end)
+                    if self.scalar_buf is not None:
+                        if len(self.scalar_buf) + (end - pos) > _MAX_SCALAR_BYTES:
+                            self.scalar_buf = None
+                        else:
+                            self.scalar_buf.extend(chunk[pos:end])
                 pos = end
                 if match is not None:
-                    token = bytes(self.buf)
-                    self.buf = None
-                    if token not in _JSON_LITERALS and not _JSON_NUM_RE.match(token):
+                    token = bytes(self.scalar_buf) if self.scalar_buf is not None else None
+                    self.scalar_buf = None
+                    if token is None or (token not in _JSON_LITERALS and not _JSON_NUM_RE.match(token)):
                         self._fail()
                         break
-                    self.state = "COMMA_OR_END"
-            elif st == "COMMA_OR_END":
-                pos = self._skip_ws(chunk, pos)
-                if pos >= n:
-                    break
-                byte = chunk[pos]
-                if byte == 44:  # ','
-                    pos += 1
-                    self.state = "KEY_AFTER_COMMA"
-                elif byte == 125:  # '}'
-                    pos += 1
-                    self.state = "DONE"
-                else:
-                    self._fail()
+                    self.state = "CONTAINER"
             elif st == "DONE":
-                pos = self._skip_ws(chunk, pos)
+                pos = self._skip_ws_append(chunk, pos)
                 if pos < n:
                     self._fail()
         return self.state != "INVALID"
 
+    def _finish_utf8(self):
+        if not self._utf8_final:
+            self._utf8_final = True
+            try:
+                self._decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                self._fail()
+
     def is_foreign_session(self, parent) -> bool:
+        self._finish_utf8()
         parent_norm = normalize_session_id(parent)
         if not parent_norm or self.state != "DONE":
             return False
@@ -729,13 +844,19 @@ class OpenCodeStreamReducer:
         self.failure_retry_only = True
         self.text_since_failure = False
 
-    def reset_response(self):
-        """Clear both active and completed response state."""
+    def reset_response(self, *, preserve_seen: bool = False):
+        """Clear active/completed response state.
+
+        ``preserve_seen`` retains superseded message keys when an unread
+        log gap is skipped, so trailing fragments of pre-gap messages
+        cannot later certify or clear a provider diagnostic.
+        """
         self.active_key = None
         self.active_structured = None
         self.active_chunks.clear()
         self.chunk_bytes = 0
-        self.seen_keys.clear()
+        if not preserve_seen:
+            self.seen_keys.clear()
         self.finished = False
         self.completed_key = None
         self.completed_structured = None
@@ -765,7 +886,7 @@ class OpenCodeStreamReducer:
     def feed_non_json_line(self) -> StreamStepResult:
         """Handle a non-blank non-JSON line (banner before parent, reset after)."""
         if self.parent is not None or self.allow_legacy_without_parent:
-            self.reset_response()
+            self.reset_response(preserve_seen=True)
             return StreamStepResult(response_reset=True, response_invalidated=True)
         return StreamStepResult(ignored=True)
 
@@ -785,7 +906,9 @@ class OpenCodeStreamReducer:
         kind = raw_kind if isinstance(raw_kind, str) else None
         malformed_type = raw_kind is not None and kind is None
         sid = self.extract_session_id(event)
-        diagnostic = is_diagnostic_event(event, failed=self.failed)
+        part_for_error = event.get("part")
+        part_error = _part_has_error_envelope(part_for_error)
+        diagnostic = is_diagnostic_event(event, failed=self.failed) or part_error
 
         just_established = False
         if self.parent is None:
@@ -882,7 +1005,7 @@ class OpenCodeStreamReducer:
 
         if kind == "step_finish":
             self.saw_step_protocol = True
-            if self.active_key is not None and finishes_response(event, self.active_key[0]):
+            if self.active_key is not None and finishes_response(event, self.active_key):
                 if (
                     self.provider_error
                     and self.failure_retry_only
@@ -1043,7 +1166,17 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
 
     if reducer.invalid_stream:
         return sanitize_utf8_value(reducer.session_id), None
-    if require_step_completion and reducer.saw_step_protocol and not reducer.finished:
+    if (
+        require_step_completion
+        and not reducer.finished
+        and (
+            reducer.saw_step_protocol
+            or (
+                reducer.stream_started
+                and (reducer.parent is not None or reducer.session_id is not None)
+            )
+        )
+    ):
         return sanitize_utf8_value(reducer.session_id), None
 
     structured = None
@@ -1063,7 +1196,11 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_sessio
 
 
 def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None, raw_session_id=False):
-    """Keep the bounded parent stream and diagnostics for the terminal result."""
+    """Keep the bounded parent stream and diagnostics for the terminal result.
+
+    Completed reducer responses are returned with their certified protocol
+    framing so the shared parser applies one completion condition everywhere.
+    """
     def candidate(value):
         if candidate_matches is not None:
             return value if candidate_matches(value) else None
@@ -1113,6 +1250,8 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
             collect_chunks=False,
         )
         expired = False
+        protocol_start_raw: bytes | None = None
+        completed_raw: bytes | None = None
 
         while stream.tell() < end:
             if time.monotonic() >= deadline:
@@ -1161,6 +1300,10 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 raw=raw,
                 allow_clear_retry=lambda: not expired and size <= limit,
             )
+            if outcome.kind == "step_start" and not outcome.ignored:
+                protocol_start_raw = raw
+            if outcome.completed:
+                completed_raw = raw
             if outcome.response_reset:
                 retained.clear()
                 size = 0
@@ -1184,7 +1327,24 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
         or (reducer.foreign_session and not retained and not reducer.finished)
     ):
         return session_result(reducer.parent), "", failure or INCOMPLETE_LOG
-    return session_result(reducer.parent), b"".join(retained).decode("utf-8", "replace"), failure
+
+    def _line(raw: bytes) -> bytes:
+        return raw if raw.endswith(b"\n") else raw + b"\n"
+
+    parts: list[bytes] = []
+    if reducer.finished and completed_raw is not None:
+        start = protocol_start_raw
+        if start is None and reducer.parent is not None:
+            start = (
+                json.dumps({"type": "step_start", "sessionID": reducer.parent}, ensure_ascii=True) + "\n"
+            ).encode("utf-8")
+        if start is not None:
+            parts.append(_line(start))
+        parts.extend(retained)
+        parts.append(_line(completed_raw))
+    else:
+        parts.extend(retained)
+    return session_result(reducer.parent), b"".join(parts).decode("utf-8", "replace"), failure
 
 
 _JSON_SCALAR_START = re.compile(

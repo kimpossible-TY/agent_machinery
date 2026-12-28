@@ -329,6 +329,11 @@ OpenCode의 `codebase-details` 렌즈는 기본 CLI 마감에 도달하면 부�
 `codebase_required_jobs`에 필수 하위 작업의 설명을 문자열 배열로 지정할 수 있습니다.
 그 작업을 실제로 시작했고 마감 시 기다리고 있으면 최대 120초를 한 번 추가합니다.
 마감까지 판정을 확정하지 못하면 기존 지적을 보존하고 검수를 `unverified`로 기록합니다.
+정상 종료 후에도 필수 하위 작업의 완료는 부모 세션 export에서 각 작업의 완료 알림이
+최종 부모 응답보다 앞서고 시작할 때 기록한 하위 세션 ID·설명과 일치하는 경우에만 인정합니다.
+최종 검수 보고서가 스키마를 만족하지 않거나, 완료 알림이 없거나 최종 응답 뒤에 오거나,
+export가 실패·한도를 초과하거나, 최종 판정의 `checked_sha`가 검수 대상 SHA와 다르면
+검수는 `invalid_output`과 `egm_required_jobs_unverified`로 거부됩니다.
 
 `codebase-details`는 검수 SHA에서 문서가 인용한 경로를 찾아 `reports/egm/document_references.json`에 저장합니다.
 모델을 호출하기 전에 문서에 인용된 식별자를 검색하고, 구현·테스트 후보의 위치와 발췌를 같은 파일에 저장합니다.

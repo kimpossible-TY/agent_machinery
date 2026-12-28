@@ -600,12 +600,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             last_message_path=cmd.last_message_path,
         )
     elif req.executor == "opencode" and req.result_kind == "worker":
-        parent, output, failure = (
-            (req.resume_session_id, "", None) if timed_out else
-            worker_output(
-                stdout_path, req.resume_session_id, failed=exit_code != 0, raw_session_id=True,
-                candidate_matches=lambda val: extract_last_expected_result(val, "worker") is not None)
-        )
+        parent, output, failure = worker_output(
+            stdout_path, req.resume_session_id, failed=exit_code != 0, raw_session_id=True,
+            candidate_matches=lambda val: extract_last_expected_result(val, "worker") is not None)
+        if timed_out:
+            # A timed-out first worker attempt must still preserve the parent
+            # session established by step_start in the log for resume state.
+            parent = parent or req.resume_session_id
+            output, failure = "", None
         session_id, structured = adapter.parse_output(req_with_schema, output, cmd.last_message_path)
         session_id = sanitize_utf8_value(parent or session_id)
         plain = _diagnostic_tail(stdout_path, parent_session_id=parent)
