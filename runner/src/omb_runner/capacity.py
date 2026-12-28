@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import time
 
 _PEAK = ContextVar("observed_peak", default=0)
@@ -49,6 +50,8 @@ def connect(root):
           id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, owner TEXT, job TEXT,
           kind TEXT, bucket TEXT, active INTEGER DEFAULT 0, generation INTEGER DEFAULT 0,
           requested REAL, started REAL, reserved INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS cli_groups (
+          ticket INTEGER PRIMARY KEY, pgid INTEGER NOT NULL, boot TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS quota (
           bucket TEXT PRIMARY KEY, until_ts INTEGER DEFAULT 0, ceiling INTEGER,
           successes INTEGER DEFAULT 0, raised_at INTEGER DEFAULT 0, generation INTEGER DEFAULT 0);
@@ -98,14 +101,65 @@ def priority(row, active, spent, now):
     return (1, peers, cost)
 
 
+def group_alive(db, ticket):
+    group = db.execute("SELECT pgid,boot FROM cli_groups WHERE ticket=?", (ticket,)).fetchone()
+    if group is None:
+        return False
+    pgid, boot = group
+    if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A leader can exit before its workers. Zombies no longer consume a slot.
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_bytes().rsplit(b") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            return True
+        if int(fields[2]) == pgid and fields[0] not in (b"X", b"Z"):
+            return True
+    return False
+
+
+def release(db, ticket):
+    if group_alive(db, ticket):
+        # finish() may have returned while descendants outlive their leader.
+        db.execute("UPDATE tickets SET pid=0 WHERE id=?", (ticket,))
+        return False
+    db.execute("DELETE FROM cli_groups WHERE ticket=?", (ticket,))
+    db.execute("DELETE FROM tickets WHERE id=?", (ticket,))
+    return True
+
+
+def exec_reserved(root, ticket, argv):
+    # Register from inside the new session *before* exec. If the parent died
+    # and its reservation was reclaimed first, the model will never start.
+    pid = os.getpid()
+    if os.getpgrp() != pid or os.getsid(0) != pid:
+        raise RuntimeError("expected a fresh CLI session")
+    with closing(connect(root)) as db, transaction(db):
+        row = db.execute("SELECT * FROM tickets WHERE id=? AND active=1", (ticket,)).fetchone()
+        if not row or row["pid"] != os.getppid() or owner(row["pid"]) != row["owner"]:
+            raise RuntimeError("lost VM capacity reservation")
+        db.execute("INSERT INTO cli_groups VALUES (?,?,?)",
+                   (ticket, pid, row["owner"].split(":")[0]))
+    os.execvp(argv[0], argv)
+
+
 def select_ticket(db, config, free, now, runs):
     """Skip blocked groups. Prefer a run without a reviewer, then FIFO."""
     rows = db.execute("SELECT * FROM tickets ORDER BY id").fetchall()
     live = []
     for row in rows:
-        if owner(row["pid"]) != row["owner"]:
-            db.execute("DELETE FROM tickets WHERE id=?", (row["id"],))
-        elif (row["kind"] == "run") == runs:
+        if owner(row["pid"]) != row["owner"] and release(db, row["id"]):
+            continue
+        if (row["kind"] == "run") == runs:
             live.append(row)
     active = [row for row in live if row["active"]]
     pending = [row for row in live if not row["active"]]
@@ -152,7 +206,7 @@ def select_ticket(db, config, free, now, runs):
 def finish(db, ticket, result, config, now, peak):
     with transaction(db):
         row = db.execute("SELECT * FROM tickets WHERE id=?", (ticket,)).fetchone()
-        db.execute("DELETE FROM tickets WHERE id=?", (ticket,))
+        release(db, ticket)
         if not row or not row["active"] or row["kind"] == "run":
             return
         if row["kind"] in WEIGHTS:
@@ -183,6 +237,14 @@ def finish(db, ticket, result, config, now, peak):
 class Ticket:
     result = None
     cooldown = 0
+    expired = False
+    key = None
+
+    def command(self, argv):
+        if self.key is None:
+            return argv
+        return [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                str(self.root), str(self.key), *argv]
 
 
 @contextmanager
@@ -191,7 +253,8 @@ def admit(config, job, kind="run", group=None):
     if os.environ.get("OMB_VM_CAPACITY") != "1":
         yield ticket
         return
-    with closing(connect(Path.home() / ".local/state/omb-capacity")) as db:
+    ticket.root = Path.home() / ".local/state/omb-capacity"
+    with closing(connect(ticket.root)) as db:
         pid = os.getpid()
         identity = owner(pid)
         if not identity:
@@ -216,14 +279,20 @@ def admit(config, job, kind="run", group=None):
                             break
                     winner = select_ticket(db, config, available_mb(), now, kind == "run")
                     if winner and winner[0] == key:
+                        ticket.key = key
                         db.execute("""UPDATE tickets SET active=1,started=?,reserved=?,generation=?
                                       WHERE id=?""", (now, winner[1], winner[2], key))
                         break
                 if time.monotonic() - since > 1800:
-                    raise TimeoutError("VM capacity unavailable for 30 minutes")
+                    ticket.expired = True
+                    break
                 time.sleep(0.25)
             yield ticket
         finally:
             peak = _PEAK.get()
             _PEAK.reset(token)
             finish(db, key, ticket.result, config, int(time.time()), peak)
+
+
+if __name__ == "__main__":
+    exec_reserved(Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3:])

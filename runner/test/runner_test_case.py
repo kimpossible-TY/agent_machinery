@@ -27,7 +27,7 @@ def _isolation_env_keys() -> frozenset[str]:
     if _ISOLATION_ENV_KEYS is None:
         from omb_runner.config import HOST_ENV_KEYS
 
-        _ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV"})
+        _ISOLATION_ENV_KEYS = frozenset(HOST_ENV_KEYS | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "OMB_VM_CAPACITY"})
     return _ISOLATION_ENV_KEYS
 
 

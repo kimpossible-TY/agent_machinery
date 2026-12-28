@@ -420,13 +420,15 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     kind = getattr(req, "workload", None) or req.result_kind
     with capacity.admit(config, req.run_id, kind, req.quota_group) as slot:
+        if slot.expired:
+            return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
         if slot.cooldown:
             return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
-        slot.result = _run_admitted_cli(req, config)
+        slot.result = _run_admitted_cli(req, config, slot)
         return slot.result
 
 
-def _run_admitted_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Ticket) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:
@@ -472,7 +474,9 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
             env[str(k)] = str(v)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["NO_COLOR"] = "1"
-    spawn_argv = _build_spawn_argv(cmd.argv, config.subprocess_nice)
+    # Child tests must never enqueue themselves behind the supervising runner.
+    env.pop("OMB_VM_CAPACITY", None)
+    spawn_argv = slot.command(_build_spawn_argv(cmd.argv, config.subprocess_nice))
 
     if config.block_on_critical_memory_pressure:
         pressure = _host_memory_pressure_level(config.linux_critical_mem_available_mb)
