@@ -113,13 +113,14 @@ def dispatch(host, config, request):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
         raise ValueError("expected an SSH host alias")
     argv = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-            "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15"]
+            "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15",
+            "-oServerAliveInterval=30", "-oServerAliveCountMax=3"]
     if config:
         argv.extend(["-F", config])
     # Only trusted launcher code goes in argv. Stream plans over SSH stdin.
     argv.extend([host, shlex.join(["python3", "-I", "-B", "-c", Path(__file__).read_text()])])
     proc = subprocess.run(argv, input=json.dumps(request), text=True,
-                          stdout=subprocess.PIPE, timeout=3900, check=True)
+                          stdout=subprocess.PIPE, check=True)
     return json.loads(proc.stdout)
 
 

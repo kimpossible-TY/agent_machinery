@@ -160,7 +160,10 @@ def run_runner(runtime, state_dir, args):
     env["AGENT_MACHINERY_ROOT"] = str(runtime)
     proc = command(
         [str(runtime / "runner/bin/omb-runner"), "--state-dir", str(state_dir), *args],
-        cwd=runtime, env=env, check=False, timeout=3600,
+        # VM admission and each actual model/test step have separate deadlines.
+        # Killing the state machine between them would lose durable evidence.
+        cwd=runtime, env=env, check=False,
+        timeout=None if env.get("OMB_VM_CAPACITY") == "1" else 3600,
     )
     try:
         result = json.loads(proc.stdout)

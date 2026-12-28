@@ -418,11 +418,13 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 
 
 def _lease_lost():
-    return CliResult("invalid_output", None, None, None, "", "", "worker_resource_lease_lost", None)
+    return CliResult("invalid_output", None, None, None, "", "", "resource_lease_lost", None)
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     kind = getattr(req, "workload", None) or req.result_kind
+    if req.result_kind == "verifier" and config.verifier_lease_guard:
+        req = replace(req, renew_leases=config.verifier_lease_guard)
     renew = getattr(req, "renew_leases", None)
     if renew and not renew(capacity.WAIT_SECONDS + req.timeout_sec + 60):
         return _lease_lost()

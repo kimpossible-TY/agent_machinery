@@ -558,6 +558,7 @@ def commit_step(
     bead_id=_UNSET,
     base_sha=_UNSET,
     current_sha=_UNSET,
+    expected_run: dict | None = None,
     resolved_catalog_sha=_UNSET,
     retry_count=_UNSET,
     pause_reason=_UNSET,
@@ -575,6 +576,10 @@ def commit_step(
         row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (safe_run_id,)).fetchone()
         if row is None:
             raise RunNotFoundError(f"unknown run_id: {safe_run_id}")
+        # Compare under the same BEGIN IMMEDIATE as the transition and release.
+        # Another drive may have claimed the run while this caller was queued.
+        if expected_run is not None and _row_to_run(row) != expected_run:
+            return _row_to_run(row)
         from_state = row["state"]
         allowed = ALLOWED_TRANSITIONS.get(from_state, set())
         if safe_next_state not in allowed:
@@ -814,11 +819,11 @@ def acquire_leases(
     return True, []
 
 
-def renew_worker_leases(conn, run_id, keys, *, now, ttl_sec):
+def renew_run_leases(conn, run_id, keys, *, now, ttl_sec, state="EXECUTING"):
     """Extend only existing unexpired grants. Never reclaim a resource lost while queued."""
     with transaction(conn):
         run = conn.execute("SELECT state,authorized FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        if not run or run["state"] != "EXECUTING" or not run["authorized"]:
+        if not run or run["state"] != state or not run["authorized"]:
             return False
         held = {row[0] for row in conn.execute(
             "SELECT resource_key FROM resource_leases WHERE run_id=? AND expires_at>?", (run_id, now)
