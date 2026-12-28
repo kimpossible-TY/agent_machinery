@@ -201,8 +201,8 @@ _ARRAY_LITERAL = re.compile(r"(?:true|false|null|NaN|Infinity)(?=[ \t\r\n,\]]|$)
 _NUMBERED_PROSE_LABEL = re.compile(r"-?[0-9]+[.:](?=[ \t])")
 
 
-def _structured_end(text: str, start: int, *, array: bool, prose_label: bool = False) -> int | None:
-    """Locate the end of a candidate, treating braces in prose labels as text."""
+def _structured_end(text: str, start: int, *, array: bool) -> int | None:
+    """Locate the end of a JSON candidate; object-bearing arrays fail closed."""
     depth = 1
     quoted = False
     escaped = -1
@@ -218,8 +218,7 @@ def _structured_end(text: str, start: int, *, array: bool, prose_label: bool = F
         elif char == '"':
             quoted = True
         elif char == "{" and array:
-            if not prose_label:
-                return None
+            return None
         elif char in "{[":
             depth += 1
         elif char == "]" or (char == "}" and not array):
@@ -292,19 +291,14 @@ def extract_json_objects(text) -> list[dict] | None:
         first = text[idx]
         array = opener[0] == "["
         if array:
-            # Skip balanced labels like [1. {path}] as one span, without
-            # promoting objects nested inside that span to top-level results.
-            if _NUMBERED_PROSE_LABEL.match(text, idx):
-                end = _structured_end(text, start, array=True, prose_label=True)
-                if end is None:
-                    return None
-                pos = end
-                continue
-            if first not in '"{[-]0123456789' and not _ARRAY_LITERAL.match(text, idx):
-                # A non-JSON bracket span is either an ordinary prose label
-                # (optionally with prose braces) or a malformed array wrapper.
-                # Never search inside the span for top-level objects; an
-                # object-bearing malformed wrapper fails closed as a whole.
+            # Numbered labels like [1. {path}] and other non-JSON bracket
+            # spans share one context rule: ordinary prose braces are skipped
+            # as a whole, while any object-bearing span fails closed so it
+            # cannot promote nested or following reports to top-level results.
+            numbered_prose = _NUMBERED_PROSE_LABEL.match(text, idx) is not None
+            if numbered_prose or (
+                first not in '"{[-]0123456789' and not _ARRAY_LITERAL.match(text, idx)
+            ):
                 end, has_object = _bracket_prose_span(text, start)
                 if has_object:
                     return None

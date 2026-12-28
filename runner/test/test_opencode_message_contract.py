@@ -1,6 +1,7 @@
 """Table-driven OpenCode JSONL message-state and record-validation contracts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -147,9 +148,31 @@ class MessageContractTableTests(_PathMixin, unittest.TestCase):
                     _start(), _text(f"[true, {report}]", part_id="w1"), _finish()], None),
                 ("numbered_prose_before_report", [
                     _start(), _text(numbered, part_id="w1"), _finish()], payload),
+                ("numbered_plain_prose_before_report", [
+                    _start(), _text(f"Checked [1. 설명]\n{report}", part_id="w1"),
+                    _finish()], payload),
                 ("numbered_prose_without_report", [
                     _start(), _text("Checked [1. {path}]\nNo report.", part_id="w1"),
                     _finish()], None),
+                ("numbered_error_object_wrapper_before_report", [
+                    _start(),
+                    _text('[1. {"is_error": true, "message": "request failed"}]\n' + report,
+                          part_id="w1"),
+                    _finish()], None),
+                ("numbered_status_object_wrapper_before_report", [
+                    _start(),
+                    _text('[2: {"status": "error", "message": "request failed"}]\n' + report,
+                          part_id="w1"),
+                    _finish()], None),
+                ("numbered_embedded_report_wrapper", [
+                    _start(), _text(f"[1. {report}]", part_id="w1"), _finish()], None),
+                ("numbered_embedded_report_then_following_report", [
+                    _start(), _text(f"[1. {report}]\n{report}", part_id="w1"), _finish()], None),
+                ("numbered_wrapper_then_following_text_report", [
+                    _start(),
+                    _text('[1. {"is_error": true, "message": "request failed"}]',
+                          mid="m", part_id="p1"),
+                    _text(report, mid="m", part_id="p2"), _finish("m")], None),
                 ("late_pass_after_reject_no_parent_start", [
                     _start(),
                     _text('{"is_error": true, "message": "request failed"}',
@@ -382,6 +405,103 @@ class RecordValidationParityTests(unittest.TestCase):
                 self.assertIsNone(outcomes[0][1], label)
             else:
                 self.assertFalse(outcomes[0][0], label)
+
+
+@unittest.skipUnless(
+    hasattr(sys, "get_int_max_str_digits") and hasattr(sys, "set_int_max_str_digits"),
+    "runtime integer digit limit API is unavailable",
+)
+class RuntimeIntLimitParityTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, self.previous_limit)
+
+    @contextmanager
+    def _limit(self, value):
+        previous = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(value)
+        try:
+            yield
+        finally:
+            sys.set_int_max_str_digits(previous)
+
+    @staticmethod
+    def _record(value, pad_len=600):
+        return (
+            '{"sessionID":"child","type":"text","pad":"' + "p" * pad_len
+            + '","x":' + value + '}'
+        )
+
+    @staticmethod
+    def _report_prefix():
+        start = {"type": "step_start", "sessionID": "parent"}
+        body = {
+            "type": "text", "sessionID": "parent",
+            "part": {"messageID": "m", "text": json.dumps(VERIFIER)},
+        }
+        finish = {
+            "type": "step_finish", "sessionID": "parent",
+            "part": {"messageID": "m", "reason": "stop"},
+        }
+        return "".join(json.dumps(event) + "\n" for event in (start, body, finish))
+
+    def _assert_record_parity(self, record, valid, *, check_paths=True):
+        raw = (record + "\n").encode("utf-8")
+        if valid:
+            event = decode_event_line(raw)
+            self.assertEqual(event.get("sessionID"), "child")
+        else:
+            with self.assertRaises((ValueError, UnicodeError, RecursionError)):
+                decode_event_line(raw)
+        self.assertIs(is_child_line(record.encode("utf-8"), "parent"), valid)
+        if not check_paths:
+            return
+        prefix = self._report_prefix()
+        outcomes = []
+        for limit in (len(record) + 100, 512):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp, \
+                    patch("omb_runner.adapters.opencode.EGM_EVENT_LIMIT", limit):
+                log = Path(tmp) / "log"
+                log.write_text(prefix + record + "\n", encoding="utf-8")
+                progress = read_review_progress(log, final=True)
+                outcomes.append(
+                    (progress.report_is_current and progress.report == VERIFIER,
+                     progress.provider_error)
+                )
+        self.assertEqual(outcomes[0], outcomes[1])
+        if valid:
+            self.assertTrue(outcomes[0][0])
+            self.assertIsNone(outcomes[0][1])
+        else:
+            self.assertFalse(outcomes[0][0])
+
+    def test_runtime_int_limit_boundaries_match_small_and_oversized_paths(self):
+        cases = [
+            ("positive_before_limit", "1" * 639, True),
+            ("positive_at_limit", "1" * 640, True),
+            ("positive_after_limit", "1" * 641, False),
+            ("negative_before_limit", "-" + "1" * 639, True),
+            ("negative_at_limit", "-" + "1" * 640, True),
+            ("negative_after_limit", "-" + "1" * 641, False),
+        ]
+        with self._limit(640):
+            for label, value, valid in cases:
+                with self.subTest(case=label):
+                    self._assert_record_parity(self._record(value), valid)
+
+    def test_runtime_int_limit_release_and_restore(self):
+        with self._limit(640):
+            with self.assertRaises((ValueError, UnicodeError, RecursionError)):
+                decode_event_line((self._record("1" * 641) + "\n").encode("utf-8"))
+            self.assertFalse(is_child_line(self._record("1" * 641).encode("utf-8"), "parent"))
+        self.assertEqual(sys.get_int_max_str_digits(), self.previous_limit)
+        with self._limit(0):
+            self._assert_record_parity(self._record("9" * 641), True)
+        self.assertEqual(sys.get_int_max_str_digits(), self.previous_limit)
+        restored = sys.get_int_max_str_digits()
+        self.assertEqual(restored, self.previous_limit)
+        probe = 641 if restored == 0 or restored >= 641 else restored
+        self._assert_record_parity(self._record("1" * probe), True, check_paths=False)
 
 
 if __name__ == "__main__":

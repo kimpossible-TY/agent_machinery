@@ -327,10 +327,17 @@ _MAX_KEY_BYTES = 128
 _MAX_SID_VALUE_BYTES = 4096
 _MAX_NESTED_BYTES = 16384
 _MAX_SKIP_DEPTH = 1024
-try:
-    _MAX_INT_DIGITS = sys.get_int_max_str_digits()
-except AttributeError:  # pragma: no cover - older Python without digit cap
-    _MAX_INT_DIGITS = 0
+
+
+def _int_max_str_digits() -> int:
+    """Read the runtime integer-string digit limit (0 when unlimited/absent)."""
+    getter = getattr(sys, "get_int_max_str_digits", None)
+    if getter is None:
+        return 0
+    try:
+        return getter()
+    except ValueError:  # pragma: no cover - defensive for non-CPython hosts
+        return 0
 
 
 class _JsonScalarValidator:
@@ -451,7 +458,8 @@ class _JsonScalarValidator:
 
     def finish(self) -> bool:
         if self.state in ("ZERO", "INT"):
-            if _MAX_INT_DIGITS and self.int_digits > _MAX_INT_DIGITS:
+            int_limit = _int_max_str_digits()
+            if int_limit and self.int_digits > int_limit:
                 return self._fail()
             return True
         if self.state in ("FRAC", "EXP", "DONE_LITERAL"):
