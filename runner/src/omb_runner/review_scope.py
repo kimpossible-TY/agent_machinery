@@ -216,15 +216,20 @@ _KO_PRED = (
     r"(?:(?:완료|게시|병합|확인|검증)?(?:이|가)?\s*되지\s*(?:않았습니다|않습니다|않음|않다)"
     r"|미완료|미확인|미검증)"
 )
-_KO_CLAUSE_RE = re.compile(
-    rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_SUBJECTS}\s*(?:이|가|을|를|은|는)?\s*{_KO_PRED}$"
-)
-_KO_CONFIRM_RE = re.compile(
+# Object shared by Korean statements and instructions:
+# [run prefix] subjects [(완료) 여부] [particle]
+_KO_OBJECT = (
     rf"^(?:아직\s+)?{_KO_RUN_PREFIX}{_KO_SUBJECTS}"
-    r"(?:\s*(?:완료\s*)?여부)?(?:를|을|이|가)?\s*"
-    r"(?:확인하지\s*(?:못합니다|못했습니다|못함)|확인할\s*수\s*(?:없습니다|없었습니다|없음))$"
+    r"(?:\s*(?:완료\s*)?여부)?(?:를|을|이|가|은|는)?\s*"
 )
-_KO_INSTRUCTION_SUFFIX_RE = re.compile(r"(?:확인(?:해\s*주세요|하라|하세요|할\s*것)?)$")
+_KO_CLAUSE_RE = re.compile(
+    rf"{_KO_OBJECT}(?:{_KO_PRED}"
+    r"|확인하지\s*(?:못합니다|못했습니다|못함)"
+    r"|확인할\s*수\s*(?:없습니다|없었습니다|없음))$"
+)
+_KO_INSTRUCTION_RE = re.compile(
+    rf"{_KO_OBJECT}(?:확인(?:해\s*주세요|하라|하세요|할\s*것)?)$"
+)
 
 
 def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
@@ -249,13 +254,9 @@ def _is_en_pure_outcome(text: str, *, instruction: bool) -> bool:
 
 
 def _is_ko_pure_outcome(text: str, *, instruction: bool) -> bool:
-    if _KO_CLAUSE_RE.match(text) or _KO_CONFIRM_RE.match(text):
+    if _KO_CLAUSE_RE.match(text):
         return True
-    if instruction and _KO_INSTRUCTION_SUFFIX_RE.search(text):
-        # e.g. "PR 병합 완료 여부를 확인하라" -- subject part must be pure.
-        head = _KO_INSTRUCTION_SUFFIX_RE.sub("", text).strip()
-        return bool(_KO_CONFIRM_RE.match(head + " 여부를 확인하지 못합니다"))
-    return False
+    return bool(instruction and _KO_INSTRUCTION_RE.match(text))
 
 
 def is_pure_downstream_outcome(text, *, instruction: bool = False) -> bool:

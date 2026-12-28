@@ -170,6 +170,50 @@ class ProjectionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(is_pure_downstream_outcome(text))
 
+    def test_ko_followup_instruction_forms_table(self):
+        # (text, pure as instruction, removed for current PR #38)
+        current_pr_rows = [
+            "PR 병합 완료 여부를 확인하라",
+            "PR #38 병합 완료 여부를 확인하라",
+            "PR 병합 완료 여부를 확인해 주세요",
+            "상태 게시 완료 여부를 확인하라",
+        ]
+        for text in current_pr_rows:
+            with self.subTest(text=text, case="pure_instruction"):
+                self.assertTrue(is_pure_downstream_outcome(text, instruction=True))
+                self.assertFalse(is_pure_downstream_outcome(text))
+            with self.subTest(text=text, case="current_pr_removed"):
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertEqual(
+                    projected["acceptance"],
+                    ["check the diff", VERIFIER_SCOPE_ACCEPTANCE],
+                )
+            with self.subTest(text=text, case="unknown_target_preserved"):
+                projected = verifier_task(branch_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+
+        # Other PR: pure instruction, but preserved because it is not #38.
+        for text in (
+            "PR #99 병합 완료 여부를 확인하라",
+            "PR #99 병합 완료 여부를 확인해 주세요",
+        ):
+            with self.subTest(text=text, case="other_pr_preserved"):
+                self.assertTrue(is_pure_downstream_outcome(text, instruction=True))
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+
+        # Real defect / mixed requests mentioning the outcome are not pure.
+        for text in (
+            "PR #38 병합 완료 여부를 확인하라: src/status.py:34 상태 게시 코드가 오류를 버린다",
+            "상태 게시 완료 여부를 확인하라 (src/status.py:34 상태 게시 코드 오류)",
+            "PR 병합 완료 여부를 확인하라 그리고 후보 테스트를 실행하라",
+            "상태 게시 코드가 PR 병합을 깨뜨려 완료되지 않았습니다",
+        ):
+            with self.subTest(text=text, case="defect_or_mixed_preserved"):
+                self.assertFalse(is_pure_downstream_outcome(text, instruction=True))
+                projected = verifier_task(deliver_ctx([text, "check the diff"]))
+                self.assertIn(text, projected["acceptance"])
+
 
 class MalformedCheckpointIntegrationTests(unittest.TestCase):
     def test_deep_review_blocks_structurally_without_running_finders(self):
