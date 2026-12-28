@@ -15,6 +15,7 @@ import sys
 import time
 from typing import BinaryIO
 
+from . import capacity
 from .adapters import CliRequest, CliResult, get_adapter
 from .adapters.opencode import OpenCodeReviewProgress, read_review_progress
 from .config import RunnerConfig
@@ -275,6 +276,7 @@ def _wait_with_memory_guard(
             if report_ready is not None and report_ready():
                 return None, EGM_REPORT_READY, None
             rss_mb = _process_group_rss_mb(proc.pid) if max_rss_mb > 0 else None
+            capacity.sample(rss_mb)
             if rss_mb is not None and rss_mb > max_rss_mb:
                 breach_streak += 1
                 if breach_streak >= RSS_BREACH_STREAK:
@@ -416,6 +418,14 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    with capacity.admit(config, req.run_id, req.result_kind, req.quota_group) as slot:
+        if slot.cooldown:
+            return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
+        slot.result = _run_admitted_cli(req, config)
+        return slot.result
+
+
+def _run_admitted_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
     adapter = get_adapter(req.executor)
     preflight_err = adapter.preflight(req)
     if preflight_err:

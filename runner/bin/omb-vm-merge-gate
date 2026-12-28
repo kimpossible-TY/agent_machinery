@@ -88,6 +88,7 @@ def worker():
         ):
             del os.environ[key]
     os.environ["PATH"] = str(Path.home() / ".local/bin") + os.pathsep + os.environ["PATH"]
+    os.environ["OMB_VM_CAPACITY"] = "1"
     selector = Path.home() / "Developer/agent_machinery/model-selector/.state"
     os.environ["OMB_DEFAULT_READINESS"] = str(
         (selector if selector.is_dir() else root) / "readiness.local.json"

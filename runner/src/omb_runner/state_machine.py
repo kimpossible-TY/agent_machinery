@@ -21,7 +21,7 @@ from .selection_policy import next_candidate as _pick_next_candidate
 from .adapters import CliRequest
 from .cli_runner import run_cli
 from .config import RunnerConfig
-from . import integrations
+from . import capacity, integrations
 from .preflight import review_evidence_lines
 from .prompts import (
     FIX_RETRY_GUIDANCE,
@@ -3403,7 +3403,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with _acquire_run_slot_lock(config):
+    with capacity.admit(config, run_id), _acquire_run_slot_lock(config):
         store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
