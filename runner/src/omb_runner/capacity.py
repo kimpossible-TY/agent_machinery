@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import time
 
+WAIT_SECONDS = 1800
 _PEAK = ContextVar("observed_peak", default=0)
 
 
@@ -246,7 +247,7 @@ def admit(config, job, kind="run", group=None):
                         db.execute("""UPDATE tickets SET active=1,started=?,reserved=?,generation=?
                                       WHERE id=?""", (now, winner[1], winner[2], key))
                         break
-                if time.monotonic() - since > 1800:
+                if time.monotonic() - since > WAIT_SECONDS:
                     ticket.expired = True
                     break
                 time.sleep(0.25)

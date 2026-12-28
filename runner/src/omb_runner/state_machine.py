@@ -1554,10 +1554,17 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         fresh_session_retry=resume_sid is None,
     )
     started_at = now
+    def renew_leases(duration):
+        keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        return store.renew_worker_leases(
+            conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
+        )
+
     res = run_cli(
         CliRequest(
             run_id=run_id,
             step_name="exec",
+            renew_leases=renew_leases if os.environ.get("OMB_VM_CAPACITY") == "1" else None,
             repo_root=run["repo_root"],
             executor=cand["executor"],
             model=cand["model"],
@@ -3352,6 +3359,12 @@ def _acquire_run_slot_lock(config: RunnerConfig):
     if slots < 1:
         raise ValueError(f"max_concurrent_runs must be a positive integer >= 1, got {slots!r}")
     locks_dir = config.state_dir / "locks"
+    if os.environ.get("OMB_VM_CAPACITY") == "1":
+        # The dedicated VM's idle timer and local runners observe this flock
+        # directory. Keep job databases and evidence in their own state dirs.
+        host = Path.home() / "Developer/agent_machinery/runner/state"
+        if host.is_dir() and not host.is_symlink():
+            locks_dir = host / "locks"
     if locks_dir.is_symlink():
         raise OSError(f"refusing symlink locks directory: {locks_dir}")
     locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3419,6 +3432,11 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                 resumable = False
             if resumable:
                 ctx["paused_from_state"] = state
+            else:
+                preserve_exhausted_deep_reviews(
+                    config, current, ctx, list(ctx.get("verification_specs") or []),
+                    reason="vm_capacity_timeout",
+                )
             store.commit_step(conn, run_id, context=ctx,
                               next_state="PAUSED_QUOTA" if resumable else "BLOCKED",
                               reason="vm_capacity_timeout", pause_reason="vm_capacity_timeout",

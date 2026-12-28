@@ -538,7 +538,9 @@ VM 검수기는 Linux에서 `OMB_VM_CAPACITY=1`을 설정합니다. 같은 계�
 `~/.local/state/omb-capacity/capacity.sqlite3`에서 실행 슬롯과 모델 CLI 자리를 각각 예약합니다.
 `host.env`의 동일한 상한을 사용하세요. `OMB_MAX_CONCURRENT_RUNS`는 진행 중인 실행 수를,
 `OMB_MAX_PARALLEL_VERIFIERS`는 중첩된 Finder와 렌즈를 포함한 동시 모델 CLI 수를 제한합니다.
-공유 풀을 사용하지 않는 기존 프로세스나 모델 내부 HTTP 요청은 세지 않습니다.
+기존 VM의 `~/Developer/agent_machinery/runner/state`가 있으면 실행 슬롯 잠금을 공유해
+유휴 종료 타이머가 진행 중인 실행을 감지하도록 합니다. 검수와 코딩 기록은 분리됩니다.
+공유 풀을 사용하지 않는 기존 프로세스의 모델 호출이나 모델 내부 HTTP 요청은 세지 않습니다.
 
 MemAvailable에서 기존 보호선과 진행 중인 예약량을 빼고 실행당 512 MiB, CLI당 기본
 1536 MiB 또는 최근 관측한 RSS 피크의 120% 중 큰 값을 요구합니다. CLI 예약은 기존

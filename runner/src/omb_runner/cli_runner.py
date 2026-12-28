@@ -417,7 +417,14 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
         os.close(lock_fd)
 
 
+def _lease_lost():
+    return CliResult("invalid_output", None, None, None, "", "", "worker_resource_lease_lost", None)
+
+
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
+    renew = getattr(req, "renew_leases", None)
+    if renew and not renew(capacity.WAIT_SECONDS + req.timeout_sec + 60):
+        return _lease_lost()
     with capacity.admit(config, req.run_id, req.result_kind, req.quota_group) as slot:
         if slot.expired:
             return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
@@ -498,6 +505,9 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
             )
 
     with _quota_group_queue_lock(config, req.quota_group):
+        # Both pool admission and a serialized provider may have queued us.
+        if req.renew_leases and not req.renew_leases(req.timeout_sec + 60):
+            return _lease_lost()
         with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
             try:
                 proc = subprocess.Popen(
