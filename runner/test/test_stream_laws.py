@@ -81,6 +81,19 @@ class StreamLaws(IsolatedRunnerTestCase):
                     progress = read_review_progress(self.log, final=True)
                     self.assertEqual(progress.report if progress.report_is_current else None, expected)
 
+    def test_stream_uses_shared_record_and_state_modules(self):
+        from omb_runner import opencode_records, opencode_state
+
+        self.assertIs(decode_event_line, opencode_records.decode_event_line)
+        self.assertIs(is_child_line, opencode_records.is_child_line)
+        reducer = OpenCodeStreamReducer(candidate_fn=lambda _: None)
+        raw = stream(event("step_start"), fragment("sealed"), stop())
+        for record in raw.splitlines(keepends=True):
+            _, outcome = reducer.feed_record(record.encode())
+        self.assertIsInstance(outcome, opencode_state.StreamStepResult)
+        self.assertTrue(outcome.completed)
+        self.assertEqual((outcome.completed_key, outcome.completed_text), (("str", "m"), "sealed"))
+
     def test_terminal_error_on_stop_vetoes_structured_result(self):
         for kind, payload in RESULTS.items():
             with self.subTest(kind=kind):

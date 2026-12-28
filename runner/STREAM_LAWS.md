@@ -3,7 +3,10 @@
 [The runner contract](README.md) requires a completed response from the parent
 session. The direct adapter, worker file reader and verifier snapshot use
 `OpenCodeStreamReducer` to make that decision. Bounded readers continue with
-the same reducer at a record boundary.
+the same reducer at a record boundary. `opencode_records.py` owns byte-level
+record validation and bounded session extraction. `opencode_state.py` defines
+message identity, provisional diagnostics and transition results used by the
+reducer.
 
 ## Framing and ownership
 
