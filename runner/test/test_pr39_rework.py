@@ -271,7 +271,7 @@ time.sleep(30)
         notice = {
             "type": "synthetic",
             "metadata": {"source": "subagent", "childID": child, "state": "completed"},
-            "text": f'<background-result kind="subagent" sessionID="{child}" state="completed">'
+            "text": f'<background-result kind="subagent" sessionID="{child}" state="completed" description="check docs">'
                     "Checked docs.</background-result>",
         }
         assistant = {"id": "m", "type": "assistant"}

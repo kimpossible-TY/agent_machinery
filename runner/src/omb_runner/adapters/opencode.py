@@ -17,6 +17,7 @@ from ..opencode_stream import (
     consume_oversized_line_is_child,
     decode_event_line,
     extract_single_json_object,
+    is_child_line,
     message_id_string,
     normalize_session_id,
     parse_envelope_output,
@@ -63,6 +64,13 @@ class OpenCodeReviewProgress:
     @property
     def raw_session_id(self) -> str | None:
         return self._identity.session_id if self._identity is not None else self.session_id
+
+    @property
+    def raw_report_message_id(self) -> str | None:
+        return self._matching_identity().message_id
+
+    def launched_titles(self) -> set[str]:
+        return set(self._matching_identity().launched_jobs.values())
 
     def _matching_identity(self) -> _ReviewIdentity:
         return self._identity or _ReviewIdentity(
@@ -138,14 +146,9 @@ def _overflow_progress(
     *,
     processed_until: int = 0,
     final: bool = False,
-    allow_active_response: bool = True,
     may_be_single_envelope: bool = False,
 ) -> OpenCodeReviewProgress:
     """Recover diagnostics from bounded complete records via the shared reducer."""
-    reducer.collect_chunks = False
-    reducer.max_chunk_bytes = None
-    if not allow_active_response:
-        reducer.clear_active_preserve_seen()
     if not final:
         result = OpenCodeReviewProgress(session_id=reducer.parent, provider_error=reducer.provider_error)
         result._may_be_single_envelope = may_be_single_envelope
@@ -200,7 +203,7 @@ def _overflow_progress(
                 continue
             if event is None:
                 continue
-            reducer.feed_event(event)
+            reducer.feed_event(event, raw=raw)
             if reducer.parent is not None:
                 parent_end_offset = stream.tell()
                 break
@@ -246,6 +249,10 @@ def _overflow_progress(
     for raw in _iter_bytes_lines(data):
         if not raw.strip():
             continue
+        if len(raw) > EGM_EVENT_LIMIT:
+            if not is_child_line(raw, reducer.parent):
+                reducer.feed_corrupt_line()
+            continue
         try:
             event = decode_event_line(raw)
         except (ValueError, UnicodeError, RecursionError):
@@ -254,7 +261,7 @@ def _overflow_progress(
         if event is None:
             reducer.feed_non_json_line()
             continue
-        reducer.feed_event(event)
+        reducer.feed_event(event, raw=raw)
 
     result = OpenCodeReviewProgress(
         session_id=reducer.parent,
@@ -272,8 +279,7 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
         failed=failed,
         candidate_fn=_verifier_candidate,
         diagnostic_limit=TAIL_BYTES,
-        collect_chunks=True,
-        max_chunk_bytes=EGM_EVENT_LIMIT,
+        max_response_bytes=EGM_EVENT_LIMIT,
     )
     job_size = 0
     with path.open("rb") as stream:
@@ -282,14 +288,13 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
         saw_non_blank_line = False
         saw_complete_json_line = False
 
-        def _overflow(processed_until=None, *, allow_active_response=True):
+        def _overflow(processed_until=None):
             return _overflow_progress(
                 stream,
                 size,
                 reducer,
                 processed_until=stream.tell() if processed_until is None else processed_until,
                 final=final,
-                allow_active_response=allow_active_response,
                 may_be_single_envelope=may_be_single_envelope,
             )
 
@@ -348,7 +353,7 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 # single envelope (e.g. ``{}`` inside an array) must not
                 # flip the single-envelope heuristic.
                 saw_complete_json_line = True
-            outcome = reducer.feed_event(event)
+            outcome = reducer.feed_event(event, raw=line)
             progress.session_id = reducer.parent
             if outcome.ignored:
                 continue
@@ -371,28 +376,26 @@ def read_review_progress(path: Path, *, final=False, failed=False, resume_sessio
                 progress.pending_at_report.update(progress.waiting_jobs)
                 continue
             progress.waiting_jobs.clear()
-            if outcome.kind == "tool_use":
+            if (outcome.kind == "tool_use" and not outcome.diagnostic
+                    and reducer.parent is not None and extract_session_id_from_obj(event) == reducer.parent):
                 part = event.get("part")
                 if isinstance(part, dict) and part.get("tool") == "subagent":
                     state = as_object(part.get("state"))
                     metadata = as_object(as_object(state.get("metadata")).get("metadata"))
                     child = metadata.get("sessionID")
                     title = as_object(state.get("input")).get("description")
-                    if state.get("status") == "completed" and isinstance(child, str) and isinstance(title, str):
+                    if (state.get("status") == "completed" and not is_error_envelope(state)
+                            and isinstance(child, str) and isinstance(title, str)):
                         if child not in progress.launched_jobs:
                             job_size += len(child) + len(title) + 1
                             if job_size > EGM_EVENT_LIMIT:
                                 return _overflow()
                             progress.launched_jobs[child] = title
-            if outcome.chunk_limit_exceeded:
-                return _overflow(allow_active_response=False)
-            if outcome.response_invalidated:
-                progress.report_is_current = False
             if outcome.completed:
                 report = (
                     outcome.completed_structured
                     if outcome.completed_structured is not None
-                    else _extract_progress_report("".join(outcome.completed_chunks))
+                    else _extract_progress_report(outcome.completed_text)
                 )
                 if isinstance(report, dict):
                     progress.pending_at_report.clear()
@@ -495,18 +498,19 @@ def completed_review_jobs(progress, transcript):
         child = metadata.get("childID")
         if metadata.get("source") != "subagent" or not isinstance(child, str):
             continue
+        title = identity.launched_jobs.get(child)
+        if title is None:
+            continue
         # Outstanding descendants can leave the envelope running even after
         # the immediate child has finished. Only the envelope can attest state.
-        prefix = f'<background-result kind="subagent" sessionID="{child}" state="completed"'
         text = info.get("text")
-        title = identity.launched_jobs.get(child)
-        body = ""
         closing = "</background-result>"
-        if isinstance(text, str) and text.rstrip().endswith(closing):
-            for header in (prefix + ">", f'{prefix} description="{title}">'):
-                if text.startswith(header):
-                    body = text.rstrip()[len(header):-len(closing)].strip()
-                    break
+        text = text.rstrip() if isinstance(text, str) else ""
+        body = ""
+        if len(text) > len(child) + len(title) and text.endswith(closing):
+            header = f'<background-result kind="subagent" sessionID="{child}" state="completed" description="{title}">'
+            if text.startswith(header):
+                body = text[len(header):-len(closing)].strip()
         if metadata.get("state") == "completed" and body and body != "Subagent completed without a text response.":
             done.add(child)
         else:
@@ -693,9 +697,7 @@ class OpencodeAdapter:
         sid, result = parse_envelope_output(
             stdout_tail,
             resume_session_id=req.resume_session_id,
-            extract_session_id=extract_session_id_from_obj,
             try_decode=lambda value: extract_last_expected_result(value, req.result_kind),
             matches=lambda item: looks_like_expected_result(item, req.result_kind) and not is_error_envelope(item),
-            require_step_completion=True,
         )
         return sanitize_utf8_value(sid), sanitize_utf8_value(result)

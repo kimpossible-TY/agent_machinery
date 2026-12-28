@@ -28,6 +28,7 @@ from .opencode_stream import (
 )
 from .utf8_safe import sanitize_utf8_value, utf8_bytes
 from .config import RunnerConfig
+from .envelope import VERIFIER_RESULT_KEYS, WORKER_RESULT_KEYS
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
 from .provider_diagnostics import parse_retry_after_sec, provider_failure
@@ -41,13 +42,11 @@ EGM_DEADLINE_FAIL = "egm_deadline_fail"
 EGM_DEADLINE_UNVERIFIED = "egm_deadline_unverified"
 EGM_REPORT_READY = "egm_report_ready"
 EGM_FINDING_REF = re.compile(r"`([^\n`]+?):([1-9]\d*)(?:[-,]\d+)*`")
-WORKER_KEYS = frozenset({"status", "changed_files", "commit_sha", "test_summary", "remaining_issues", "question"})
-VERIFIER_KEYS = frozenset({"role", "verdict", "findings", "checked_sha", "evidence", "unverified_items", "next_action"})
 
 def validate_worker_result(obj) -> str | None:
     if not isinstance(obj, dict):
         return "worker_output_not_object"
-    if set(obj.keys()) != WORKER_KEYS:
+    if obj.keys() != WORKER_RESULT_KEYS:
         return "worker_output_keys_mismatch"
     if obj["status"] not in ("completed", "needs_input", "blocked"):
         return "worker_output_invalid_status"
@@ -67,7 +66,7 @@ def validate_worker_result(obj) -> str | None:
 def validate_verifier_result(obj) -> str | None:
     if not isinstance(obj, dict):
         return "verifier_output_not_object"
-    if set(obj.keys()) != VERIFIER_KEYS:
+    if obj.keys() != VERIFIER_RESULT_KEYS:
         return "verifier_output_keys_mismatch"
     if not isinstance(obj["role"], str) or not obj["role"].strip():
         return "verifier_output_invalid_role"
@@ -722,8 +721,14 @@ def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
 
     if req.result_kind == "verifier":
         if req.egm_required_jobs:
-            finished = _export_completed_jobs(progress, config, cmd, env) if progress else set()
-            if not set(req.egm_required_jobs).issubset(finished) or structured["checked_sha"] != req.egm_checked_sha:
+            required = set(req.egm_required_jobs)
+            if (
+                structured["checked_sha"] != req.egm_checked_sha
+                or progress is None
+                or not progress.raw_report_message_id
+                or not required.issubset(progress.launched_titles())
+                or not required.issubset(_export_completed_jobs(progress, config, cmd, env))
+            ):
                 return CliResult(
                     status="invalid_output", exit_code=exit_code, session_id=session_id,
                     structured_output=structured, stdout_log_path=str(stdout_path),

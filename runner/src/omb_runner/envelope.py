@@ -198,10 +198,11 @@ def extract_session_id_from_obj(obj) -> str | None:
 _JSON_OPEN = re.compile(r"[{\[]")
 _JSON_DELIMITER = re.compile(r'["\\{}\[\]]')
 _ARRAY_LITERAL = re.compile(r"(?:true|false|null|NaN|Infinity)(?=[ \t\r\n,\]]|$)")
+_NUMBERED_PROSE_LABEL = re.compile(r"-?[0-9]+[.:](?=[ \t])")
 
 
-def _structured_end(text: str, start: int, *, array: bool) -> int | None:
-    """Return the end of the candidate or reject an incomplete/object-bearing array."""
+def _structured_end(text: str, start: int, *, array: bool, prose_label: bool = False) -> int | None:
+    """Locate the end of a candidate, treating braces in prose labels as text."""
     depth = 1
     quoted = False
     escaped = -1
@@ -217,7 +218,8 @@ def _structured_end(text: str, start: int, *, array: bool) -> int | None:
         elif char == '"':
             quoted = True
         elif char == "{" and array:
-            return None
+            if not prose_label:
+                return None
         elif char in "{[":
             depth += 1
         elif char == "]" or (char == "}" and not array):
@@ -244,6 +246,14 @@ def extract_json_objects(text) -> list[dict] | None:
         first = text[idx]
         array = opener[0] == "["
         if array:
+            # Skip balanced labels like [1. {path}] as one span, without
+            # promoting objects nested inside that span to top-level results.
+            if _NUMBERED_PROSE_LABEL.match(text, idx):
+                end = _structured_end(text, start, array=True, prose_label=True)
+                if end is None:
+                    return None
+                pos = end
+                continue
             if first not in '"{[-]0123456789' and not _ARRAY_LITERAL.match(text, idx):
                 continue
         elif first in "{[":

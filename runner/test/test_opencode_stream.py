@@ -212,7 +212,7 @@ class OverflowOpeningScanTests(unittest.TestCase):
         data = (filler * 10000 + json.dumps(START) + "\n" + filler * 10000
                 + json.dumps(ev("error", message="late boom")) + "\n").encode()
         reducer = OpenCodeStreamReducer(
-            candidate_fn=lambda v: None, diagnostic_limit=65536, collect_chunks=False)
+            candidate_fn=lambda v: None, diagnostic_limit=65536)
         counted = CountingBytesIO(data)
         began = time.monotonic()
         progress = _overflow_progress(counted, len(data), reducer, final=True)
@@ -242,7 +242,7 @@ class OverflowOpeningScanTests(unittest.TestCase):
         data = (pre_line + (json.dumps(START) + "\n").encode()
                 + (json.dumps(ev("error", message="tail boom")) + "\n").encode())
         reducer = OpenCodeStreamReducer(
-            candidate_fn=lambda v: None, diagnostic_limit=65536, collect_chunks=False)
+            candidate_fn=lambda v: None, diagnostic_limit=65536)
         reducer.feed_event(pre)
         counted = CountingBytesIO(data)
         progress = _overflow_progress(
@@ -323,7 +323,7 @@ class StreamParityTests(unittest.TestCase):
     def test_overflow_preserves_malformed_type_diagnostic(self):  # (d)
         reducer = OpenCodeStreamReducer(
             resume_session_id="parent", failed=True,
-            candidate_fn=lambda v: None, diagnostic_limit=65536, collect_chunks=False)
+            candidate_fn=lambda v: None, diagnostic_limit=65536)
         data = (json.dumps(START) + "\n" + json.dumps(
             {"type": [], "is_error": True, "sessionID": "parent", "result": "boom"}) + "\n").encode()
         progress = _overflow_progress(io.BytesIO(data), len(data), reducer, final=True)

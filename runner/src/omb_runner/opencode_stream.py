@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 import codecs
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import re
@@ -179,34 +180,20 @@ def response_key(event, part):
     return response_message_id(event, part)
 
 
-def _part_text_is_error_envelope(part) -> bool:
-    if not isinstance(part, dict):
-        return False
-    part_text = part.get("text")
-    if not isinstance(part_text, str) or "error" not in part_text:
-        return False
-    stripped = part_text.strip()
-    if not stripped:
-        return False
-    objects = extract_json_objects(stripped)
-    return bool(objects) and is_error_envelope(objects[-1])
-
-
-def _part_has_error_envelope(part) -> bool:
-    return is_error_envelope(part) or _part_text_is_error_envelope(part)
+def _terminal_text_error(text) -> dict | None:
+    objects = extract_json_objects(text) if isinstance(text, str) else None
+    if objects and is_error_envelope(objects[-1]):
+        return objects[-1]
+    return None
 
 
 def find_structured_payload(event, part, candidate_fn):
     """Find the first valid payload, provided no channel signals an error.
 
     Delegates to ``envelope.scan_envelope_channels`` so OpenCode and sibling
-    adapters share a single fail-closed channel-scanning policy. Part text is
-    assembled separately so its fragments are never mistaken for envelopes,
-    but a complete error envelope carried in part.text still conflicts with
-    any structured payload channel and fails closed.
+    adapters share a single fail-closed channel-scanning policy. The reducer
+    inspects part.text separately, including as an assembled response.
     """
-    if _part_text_is_error_envelope(part):
-        return None, True
     return scan_envelope_channels(
         event,
         ENVELOPE_KEYS,
@@ -255,7 +242,8 @@ def classify_single_envelope(envelope, *, failed=False) -> str:
     """Typed single events cannot establish completion."""
     if not isinstance(envelope, dict):
         return "incomplete"
-    if is_diagnostic_event(envelope, failed=failed):
+    part = as_object(envelope.get("part"))
+    if is_diagnostic_event(envelope, failed=failed) or is_error_envelope(part) or _terminal_text_error(part.get("text")):
         return "diagnostic"
     if envelope.get("type") is not None:
         return "incomplete"
@@ -778,11 +766,11 @@ class StreamStepResult:
     response_invalidated: bool = False
     key_switched: bool = False
     response_accepted: bool = False
-    chunk_limit_exceeded: bool = False
+    diagnostic: bool = False
     completed: bool = False
     completed_key: tuple | None = None
     completed_structured: dict | None = None
-    completed_chunks: tuple[str, ...] = ()
+    completed_text: str = ""
 
 
 class OpenCodeStreamReducer:
@@ -802,28 +790,25 @@ class OpenCodeStreamReducer:
         failed: bool = False,
         candidate_fn,
         extract_session_id=extract_session_id_from_obj,
-        allow_legacy_without_parent: bool = False,
         legacy_envelope: bool = False,
+        allow_parentless_text: bool = False,
         diagnostic_limit: int = 65536,
         format_diagnostic=None,
-        collect_chunks: bool = True,
-        max_chunk_bytes: int | None = None,
+        max_response_bytes: int | None = None,
     ):
         self.parent = normalize_session_id(resume_session_id)
         self.session_id = self.parent
         self.failed = failed
         self.candidate_fn = candidate_fn
         self.extract_session_id = extract_session_id
-        self.allow_legacy_without_parent = allow_legacy_without_parent
         self.legacy_envelope = legacy_envelope
+        self.allow_parentless_text = allow_parentless_text
         self.diagnostic_limit = diagnostic_limit
         self.format_diagnostic = format_diagnostic or (
             lambda ev, _raw: json.dumps(ev, ensure_ascii=False)
         )
-        self.collect_chunks = collect_chunks
-        self.max_chunk_bytes = max_chunk_bytes
+        self.max_response_bytes = MAX_PARSE_STDOUT_BYTES if max_response_bytes is None else max_response_bytes
 
-        self.saw_step_protocol = False
         self.stream_started = False
         self.foreign_session = False
         self.invalid_stream = False
@@ -831,45 +816,54 @@ class OpenCodeStreamReducer:
         self.active_key: tuple | None = None
         self.active_structured: dict | None = None
         self.active_chunks: list[str] = []
-        self.chunk_bytes = 0
+        self.response_bytes = 0
+        self.response_oversized = False
         self.seen_keys: set[tuple] = set()
+        self.seen_key_bytes = 0
 
         self.finished = False
-        self.completed_key: tuple | None = None
         self.completed_structured: dict | None = None
-        self.completed_chunks: tuple[str, ...] = ()
+        self.completed_text = ""
 
         self.pre_parent_errors = EarlyDiagnosticBuffer(diagnostic_limit)
         self.provider_error: str | None = None
         self.failure_retry_only = True
         self.text_since_failure = False
 
-    def reset_response(self, *, preserve_seen: bool = False):
-        """Clear active/completed response state.
-
-        ``preserve_seen`` retains superseded message keys when an unread
-        log gap is skipped, so trailing fragments of pre-gap messages
-        cannot later certify or clear a provider diagnostic.
-        """
+    def _clear_active(self):
         self.active_key = None
         self.active_structured = None
         self.active_chunks.clear()
-        self.chunk_bytes = 0
+        self.response_bytes = 0
+        self.response_oversized = False
+        self.text_since_failure = False
+
+    def reset_response(self, *, preserve_seen: bool = False):
+        """Clear the response, optionally retaining keys across unread gaps."""
+        self._clear_active()
         if not preserve_seen:
             self.seen_keys.clear()
+            self.seen_key_bytes = 0
         self.finished = False
-        self.completed_key = None
         self.completed_structured = None
-        self.completed_chunks = ()
-        self.text_since_failure = False
+        self.completed_text = ""
 
-    def clear_active_preserve_seen(self):
-        """Drop active response on overflow while retaining superseded keys."""
-        self.active_key = None
-        self.active_structured = None
-        self.active_chunks.clear()
-        self.chunk_bytes = 0
-        self.text_since_failure = False
+    def _remember_key(self, key: tuple) -> bool:
+        # Bound the per-step history without evicting superseded keys: eviction
+        # would let a late fragment masquerade as a new response. Charge each
+        # entry even when its key contains no string message id.
+        message_id = message_id_string(key)
+        cost = 64 + (len(message_id.encode("utf-8", "surrogatepass")) if message_id else 0)
+        if self.seen_key_bytes + cost > self.max_response_bytes:
+            return False
+        self.seen_keys.add(key)
+        self.seen_key_bytes += cost
+        return True
+
+    def _reject_response_key(self, key: tuple):
+        self.reset_response(preserve_seen=True)
+        if key not in self.seen_keys and not self._remember_key(key):
+            self.feed_corrupt_line()
 
     def _append_diagnostic(self, text: str):
         if self.provider_error:
@@ -885,7 +879,7 @@ class OpenCodeStreamReducer:
 
     def feed_non_json_line(self) -> StreamStepResult:
         """Handle a non-blank non-JSON line (banner before parent, reset after)."""
-        if self.parent is not None or self.allow_legacy_without_parent:
+        if self.parent is not None or self.allow_parentless_text:
             self.reset_response(preserve_seen=True)
             return StreamStepResult(response_reset=True, response_invalidated=True)
         return StreamStepResult(ignored=True)
@@ -900,92 +894,71 @@ class OpenCodeStreamReducer:
         event: dict,
         *,
         raw: bytes | None = None,
-        allow_clear_retry=None,
+        allow_retry_recovery: bool = True,
     ) -> StreamStepResult:
         raw_kind = event.get("type")
         kind = raw_kind if isinstance(raw_kind, str) else None
         malformed_type = raw_kind is not None and kind is None
         sid = self.extract_session_id(event)
-        part_for_error = event.get("part")
-        part_error = _part_has_error_envelope(part_for_error)
-        diagnostic = is_diagnostic_event(event, failed=self.failed) or part_error
+        if self.parent is not None and sid and sid != self.parent:
+            self.foreign_session = True
+            return StreamStepResult(ignored=True, kind=kind)
 
-        just_established = False
-        if self.parent is None:
+        part = as_object(event.get("part"))
+        part_error = is_error_envelope(part) or _terminal_text_error(part.get("text")) is not None
+        diagnostic = is_diagnostic_event(event, failed=self.failed) or part_error
+        if not diagnostic and kind in ("step_finish", "tool_use"):
+            _, diagnostic = find_structured_payload(event, part, lambda _: None)
+
+        parentless_text = self.allow_parentless_text and self.parent is None and sid is None and kind == "text"
+        if self.parent is None and not (self.legacy_envelope or parentless_text):
             if kind == "step_start" and sid:
                 self.parent = sid
-                self.session_id = sid
-                just_established = True
-            elif not self.allow_legacy_without_parent:
+                matching = self.pre_parent_errors.matching(sid)
+                if matching:
+                    self.failure_retry_only = all(ekind == "retry" for _, ekind in matching)
+                    self._append_diagnostic("\n".join(text for text, _ in matching))
+            else:
                 if diagnostic:
                     self.pre_parent_errors.append(sid, self.format_diagnostic(event, raw), kind)
+                    if self.allow_parentless_text:
+                        self.feed_corrupt_line()
                 elif sid or kind or malformed_type:
                     self.invalid_stream = True
                 return StreamStepResult(ignored=True, kind=kind)
-        else:
-            if sid and sid != self.parent:
-                self.foreign_session = True
-                return StreamStepResult(ignored=True, kind=kind)
-            if sid is None and not (
-                self.legacy_envelope or diagnostic or is_error_envelope(event) or kind in RESET_EVENT_TYPES
-            ):
-                return StreamStepResult(ignored=True, kind=kind)
-
-        # A step_finish without an established parent session can never certify
-        # buffered text: enter step protocol, discard state, and never leak a
-        # foreign session id.
-        if kind == "step_finish" and self.parent is None:
-            self.saw_step_protocol = True
-            self.session_id = None
-            self.reset_response()
-            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+        elif sid is None and not (self.legacy_envelope or parentless_text or diagnostic or kind in RESET_EVENT_TYPES):
+            return StreamStepResult(ignored=True, kind=kind)
 
         if kind == "step_start":
-            self.saw_step_protocol = True
-            self.stream_started = True
-            if self.parent is not None and sid == self.parent:
+            if sid == self.parent and sid is not None:
                 self.invalid_stream = False
                 self.session_id = sid
-            elif self.parent is None:
-                self.session_id = None
-            self.reset_response()
-            if just_established:
-                matching = self.pre_parent_errors.matching(self.parent)
-                if matching:
-                    if not all(ekind == "retry" for _, ekind in matching):
-                        self.failure_retry_only = False
-                    self._append_diagnostic("\n".join(text for text, _ in matching))
-            if diagnostic or is_error_envelope(event):
-                # A step_start carrying an error envelope is a diagnostic
-                # (legacy read_review_progress converted it to "error").
-                self.failure_retry_only = False
-                if self.parent is not None:
-                    self._append_diagnostic(self.format_diagnostic(event, raw))
-            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+            self.stream_started = True
+            if not diagnostic:
+                self.reset_response()
+                return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
-        # Check diagnostic / error envelopes BEFORE malformed_type so
-        # {"type": [], "is_error": true, "sessionID": "parent", ...} preserves
-        # its provider diagnostic uniformly across all parsers and overflow.
-        if diagnostic or is_error_envelope(event):
-            if kind in RESET_EVENT_TYPES:
-                self.saw_step_protocol = True
+        # Attribute provider diagnostics even when their event type is malformed.
+        if diagnostic:
             if kind:
                 self.stream_started = True
             if self.parent is not None and sid:
                 self.session_id = sid
-            self.reset_response()
+            # A later payload for the same response cannot supersede an error
+            # in its text channel. A real step boundary permits key reuse.
+            response_error = kind == "text" or (raw_kind is None and part_error)
+            if response_error:
+                self._reject_response_key(response_key(event, part))
+            else:
+                self.reset_response()
             if kind != "retry":
                 self.failure_retry_only = False
-            if self.parent is not None or not self.allow_legacy_without_parent:
-                self._append_diagnostic(self.format_diagnostic(event, raw))
-            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+            self._append_diagnostic(self.format_diagnostic(event, raw))
+            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True, diagnostic=True)
 
         if malformed_type:
             self.reset_response()
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
-
-        if self.saw_step_protocol and self.parent is None:
-            return StreamStepResult(ignored=True, kind=kind)
 
         if sid:
             self.session_id = sid
@@ -996,7 +969,6 @@ class OpenCodeStreamReducer:
             return StreamStepResult(kind=kind)
 
         if kind in RESET_EVENT_TYPES:
-            self.saw_step_protocol = True
             self.reset_response()
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
@@ -1004,41 +976,34 @@ class OpenCodeStreamReducer:
             return StreamStepResult(kind=kind)
 
         if kind == "step_finish":
-            self.saw_step_protocol = True
-            if self.active_key is not None and finishes_response(event, self.active_key):
-                if (
-                    self.provider_error
-                    and self.failure_retry_only
-                    and self.text_since_failure
-                    and (allow_clear_retry is None or allow_clear_retry())
-                ):
-                    self.provider_error = None
-                done_key = self.active_key
-                done_structured = self.active_structured
-                done_chunks = tuple(self.active_chunks)
-                self.active_key = None
-                self.active_structured = None
-                self.active_chunks.clear()
-                self.chunk_bytes = 0
-                self.seen_keys.clear()
-                self.text_since_failure = False
-                self.finished = True
-                self.completed_key = done_key
-                self.completed_structured = done_structured
-                self.completed_chunks = done_chunks
-                return StreamStepResult(
-                    kind=kind,
-                    response_invalidated=True,
-                    completed=True,
-                    completed_key=done_key,
-                    completed_structured=done_structured,
-                    completed_chunks=done_chunks,
-                )
+            if self.active_key is None or self.response_oversized or not finishes_response(event, self.active_key):
+                self.reset_response()
+                return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+            text = "".join(self.active_chunks)
+            error = _terminal_text_error(text) if len(self.active_chunks) > 1 else None
+            if error is not None:
+                self.failure_retry_only = False
+                self._append_diagnostic(json.dumps(error, ensure_ascii=False))
+                self.reset_response()
+                return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True, diagnostic=True)
+            if allow_retry_recovery and self.provider_error and self.failure_retry_only and self.text_since_failure:
+                self.provider_error = None
+            done_key = self.active_key
+            done_structured = self.active_structured
             self.reset_response()
-            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+            self.finished = True
+            self.completed_structured = done_structured
+            self.completed_text = text
+            return StreamStepResult(
+                kind=kind,
+                response_invalidated=True,
+                completed=True,
+                completed_key=done_key,
+                completed_structured=done_structured,
+                completed_text=text,
+            )
 
         if kind in ("thinking", "reasoning"):
-            self.saw_step_protocol = True
             if self.finished or self.active_key is None:
                 # Post-stop or idle thinking/reasoning reopens the step and
                 # invalidates any earlier finished response.
@@ -1052,72 +1017,49 @@ class OpenCodeStreamReducer:
             self.reset_response()
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
-        # kind in (None, "text"): evaluate structured channels before part.text.
-        part = event.get("part")
+        # Track all part text for the same message, even when a structured
+        # payload takes precedence, so an error split across parts can veto it.
         payload, envelope_error = find_structured_payload(event, part, self.candidate_fn)
-        part_text = part.get("text") if isinstance(part, dict) else None
-        if envelope_error or (payload is None and not isinstance(part_text, str)):
+        part_text = part.get("text")
+        key = response_key(event, part)
+        # Direct adapter callers can still supply legacy plain-text JSONL
+        # fragments. Structured channels require attribution and a stop.
+        if parentless_text and (payload is not None or key[0] == "malformed"):
+            return self.feed_corrupt_line()
+        if envelope_error:
+            self._reject_response_key(key)
+            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+        if payload is None and not isinstance(part_text, str):
             self.reset_response()
             return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
-        # Any new response after a finished step resets the closed step first
-        # so seen_keys is never poisoned by the previous step's key.
-        was_finished = self.finished
-        if was_finished:
+        if self.finished:
             self.reset_response()
 
-        key = response_key(event, part if isinstance(part, dict) else {})
-        if key != self.active_key and key in self.seen_keys:
-            # Trailing fragment/payload of a superseded key must not replace
-            # or reactivate an earlier response.
-            return StreamStepResult(kind=kind, response_invalidated=was_finished)
-
-        if payload is not None:
-            switched = was_finished or key != self.active_key
-            if self.active_key is not None and key != self.active_key:
-                self.seen_keys.add(self.active_key)
-                self.active_chunks.clear()
-                self.chunk_bytes = 0
+        switched = key != self.active_key
+        if switched:
+            if key in self.seen_keys:
+                return StreamStepResult(kind=kind)
+            if not self._remember_key(key):
+                self.feed_corrupt_line()
+                return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
+            self._clear_active()
             self.active_key = key
-            self.seen_keys.add(key)
-            self.active_structured = payload
+
+        record_bytes = len(raw) if raw is not None else len(json.dumps(event).encode("utf-8"))
+        self.response_bytes += record_bytes
+        if self.response_bytes > self.max_response_bytes:
+            # Keep the identity so a suffix cannot complete this response.
+            self.response_oversized = True
             self.active_chunks.clear()
-            self.chunk_bytes = 0
-            self.text_since_failure = True
-            return StreamStepResult(
-                kind=kind,
-                response_invalidated=True,
-                key_switched=switched,
-                response_accepted=True,
-            )
-
-        # Plain part.text fragment.
-        if self.active_structured is not None and key == self.active_key:
-            # Same part as an adopted structured payload: structured precedence.
-            return StreamStepResult(kind=kind, response_invalidated=True)
-
-        switched = was_finished or key != self.active_key
-        if key != self.active_key:
-            if self.active_key is not None:
-                self.seen_keys.add(self.active_key)
-            self.active_key = key
-            self.seen_keys.add(key)
             self.active_structured = None
-            self.active_chunks.clear()
-            self.chunk_bytes = 0
-            self.text_since_failure = False
+            return StreamStepResult(kind=kind, response_reset=True, response_invalidated=True)
 
-        self.text_since_failure |= has_response_text(part_text)
-        if self.collect_chunks:
-            next_bytes = (self.chunk_bytes if self.active_chunks else 0) + len(part_text) + 1
-            if self.max_chunk_bytes is not None and next_bytes > self.max_chunk_bytes:
-                return StreamStepResult(
-                    kind=kind,
-                    response_invalidated=True,
-                    chunk_limit_exceeded=True,
-                )
-            self.chunk_bytes = next_bytes
+        if isinstance(part_text, str):
             self.active_chunks.append(part_text)
+        if payload is not None:
+            self.active_structured = payload
+        self.text_since_failure |= payload is not None or has_response_text(part_text)
         return StreamStepResult(
             kind=kind,
             response_invalidated=True,
@@ -1126,72 +1068,45 @@ class OpenCodeStreamReducer:
         )
 
 
-def parse_envelope_output(stdout_tail, *, resume_session_id=None, extract_session_id=extract_session_id_from_obj,
-                          try_decode, matches, require_step_completion=False):
-    """Frame JSON/JSONL and track parent message parts via ``OpenCodeStreamReducer``."""
-    def _candidate_fn(value):
+def parse_envelope_output(stdout_tail, *, resume_session_id=None, try_decode, matches):
+    """Parse legacy adapter input or a completed parent JSONL response."""
+    def candidate(value):
         cand = try_decode(value)
         if cand is not None and matches(cand) and not is_error_envelope(cand):
             return cand
         return None
 
-    whole = decode_json_value(stdout_tail.strip())
-    legacy_envelope = isinstance(whole, dict) and whole.get("type") is None
+    encoded = stdout_tail.encode("utf-8", "surrogatepass")
+    whole = decode_json_value(stdout_tail.strip()) if len(encoded) <= MAX_PARSE_STDOUT_BYTES else None
+    legacy = isinstance(whole, dict) and classify_single_envelope(whole) == "legacy"
     reducer = OpenCodeStreamReducer(
         resume_session_id=resume_session_id,
-        candidate_fn=_candidate_fn,
-        extract_session_id=extract_session_id,
-        allow_legacy_without_parent=True,
-        legacy_envelope=legacy_envelope,
-        collect_chunks=True,
+        candidate_fn=candidate,
+        legacy_envelope=legacy,
+        allow_parentless_text=not isinstance(whole, (dict, list)),
     )
-
     if isinstance(whole, dict):
-        reducer.feed_event(whole)
-    elif isinstance(whole, list):
-        reducer.feed_corrupt_line()
-    else:
-        for raw_line in stdout_tail.split("\n"):
-            line = raw_line.strip()
-            if not line:
-                continue
-            if not line.startswith("{"):
-                reducer.feed_non_json_line()
-                continue
-            obj = decode_json_value(line)
-            if not isinstance(obj, dict):
-                reducer.feed_corrupt_line()
-                continue
-            reducer.feed_event(obj)
-
-    if reducer.invalid_stream:
-        return sanitize_utf8_value(reducer.session_id), None
-    if (
-        require_step_completion
-        and not reducer.finished
-        and (
-            reducer.saw_step_protocol
-            or (
-                reducer.stream_started
-                and (reducer.parent is not None or reducer.session_id is not None)
-            )
-        )
-    ):
-        return sanitize_utf8_value(reducer.session_id), None
-
-    structured = None
-    if reducer.finished:
-        if reducer.completed_structured is not None:
-            structured = reducer.completed_structured
-        elif reducer.completed_chunks:
-            structured = _candidate_fn("".join(reducer.completed_chunks))
-    else:
-        if reducer.active_structured is not None:
-            structured = reducer.active_structured
-        elif reducer.active_key is not None:
-            structured = _candidate_fn("".join(reducer.active_chunks))
-
-    # Session ids compared raw above; sanitize only at this boundary.
+        reducer.feed_event(whole, raw=encoded)
+    elif not isinstance(whole, list):
+        with io.BytesIO(encoded) as stream:
+            for raw in stream:
+                if len(raw) > MAX_PARSE_STDOUT_BYTES:
+                    if not is_child_line(raw, reducer.parent):
+                        reducer.feed_corrupt_line()
+                    continue
+                try:
+                    event = decode_event_line(raw)
+                except (ValueError, UnicodeError, RecursionError):
+                    reducer.feed_corrupt_line()
+                    continue
+                if event is not None:
+                    reducer.feed_event(event, raw=raw)
+                elif raw.strip():
+                    reducer.feed_non_json_line()
+    structured = reducer.completed_structured or candidate(reducer.completed_text)
+    if not reducer.invalid_stream and not reducer.response_oversized and (legacy or reducer.parent is None):
+        structured = reducer.active_structured or candidate("".join(reducer.active_chunks))
+    # Compare session ids before sanitizing at the return boundary.
     return sanitize_utf8_value(reducer.session_id), sanitize_utf8_value(structured)
 
 
@@ -1215,7 +1130,6 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
     limit = MAX_PARSE_STDOUT_BYTES
     parent = normalize_session_id(resume_id)
     retained: deque[bytes] = deque()
-    size = 0
 
     with path.open("rb") as stream:
         end = path.stat().st_size
@@ -1247,10 +1161,8 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
             candidate_fn=candidate,
             diagnostic_limit=diagnostic_limit,
             format_diagnostic=lambda _ev, raw: raw.decode("utf-8", "replace") if raw is not None else "",
-            collect_chunks=False,
         )
         expired = False
-        protocol_start_raw: bytes | None = None
         completed_raw: bytes | None = None
 
         while stream.tell() < end:
@@ -1259,17 +1171,16 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 expired = True
                 reducer.feed_corrupt_line()
                 retained.clear()
-                size = 0
                 start = max(stream.tell(), end - diagnostic_limit)
                 if start:
                     stream.seek(start - 1)
                     if stream.read(1) != b"\n":
                         stream.readline(min(limit, end - stream.tell()))
                 deadline = float("inf")
-            raw = stream.readline(min(limit, end - stream.tell()))
+            raw = stream.readline(min(limit + 1, end - stream.tell()))
             if not raw:
                 break
-            if len(raw) == limit and stream.tell() < end and not raw.endswith(b"\n"):
+            if len(raw) > limit:
                 is_child, _ = consume_oversized_line_is_child(
                     raw, stream, end - stream.tell(), reducer.parent, deadline=deadline,
                 )
@@ -1278,7 +1189,6 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 else:
                     reducer.feed_corrupt_line()
                     retained.clear()
-                    size = 0
                 continue
             try:
                 event = decode_event_line(raw)
@@ -1286,62 +1196,38 @@ def worker_output(path, resume_id=None, *, failed=False, candidate_matches=None,
                 # Corrupt/malformed JSON lines never qualify as child events.
                 reducer.feed_corrupt_line()
                 retained.clear()
-                size = 0
                 continue
             if event is None:
                 if raw.strip():
                     outcome = reducer.feed_non_json_line()
                     if outcome.response_reset:
                         retained.clear()
-                        size = 0
                 continue
-            outcome = reducer.feed_event(
-                event,
-                raw=raw,
-                allow_clear_retry=lambda: not expired and size <= limit,
-            )
-            if outcome.kind == "step_start" and not outcome.ignored:
-                protocol_start_raw = raw
+            outcome = reducer.feed_event(event, raw=raw, allow_retry_recovery=not expired)
             if outcome.completed:
                 completed_raw = raw
-            if outcome.response_reset:
+            if outcome.response_reset or outcome.key_switched:
                 retained.clear()
-                size = 0
-            elif outcome.response_accepted:
-                if outcome.key_switched:
-                    retained.clear()
-                    size = 0
-                size += len(raw)
-                if size > limit:
-                    # Never interpret a suffix of an oversized message in isolation.
-                    retained.clear()
-                else:
-                    retained.append(raw)
+            if outcome.response_accepted:
+                retained.append(raw)
 
     failure = reducer.finalize_provider_error()
     if (
         reducer.invalid_stream
         or expired
-        or size > limit
         or ((reducer.stream_started or reducer.active_key is not None) and not reducer.finished)
         or (reducer.foreign_session and not retained and not reducer.finished)
     ):
         return session_result(reducer.parent), "", failure or INCOMPLETE_LOG
 
-    def _line(raw: bytes) -> bytes:
-        return raw if raw.endswith(b"\n") else raw + b"\n"
-
     parts: list[bytes] = []
     if reducer.finished and completed_raw is not None:
-        start = protocol_start_raw
-        if start is None and reducer.parent is not None:
-            start = (
-                json.dumps({"type": "step_start", "sessionID": reducer.parent}, ensure_ascii=True) + "\n"
-            ).encode("utf-8")
-        if start is not None:
-            parts.append(_line(start))
+        if reducer.parent is not None:
+            start = json.dumps({"type": "step_start", "sessionID": reducer.parent},
+                               ensure_ascii=False, separators=(",", ":"))
+            parts.append((start + "\n").encode("utf-8", "backslashreplace"))
         parts.extend(retained)
-        parts.append(_line(completed_raw))
+        parts.append(completed_raw)
     else:
         parts.extend(retained)
     return session_result(reducer.parent), b"".join(parts).decode("utf-8", "replace"), failure

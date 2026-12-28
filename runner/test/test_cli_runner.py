@@ -763,6 +763,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
             notice["text"] = valid.replace('>Checked references.<', f' description="check">\n{body}\n<')
             self.assertFalse(completed_review_jobs(progress, transcript))
         notice["text"] = valid
+        self.assertFalse(completed_review_jobs(progress, transcript))
+        notice["text"] = valid.replace('>Checked', ' description="check">Checked')
         self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
         transcript["messages"].append(dict(notice))
         self.assertEqual(completed_review_jobs(progress, transcript), {"check"})
@@ -814,7 +816,8 @@ class CliRunnerTests(IsolatedRunnerTestCase):
             transcript = {"info": {"id": "parent"}, "messages": [
                 {"type": "synthetic", "metadata": {"source": "subagent", "childID": "child",
                                                    "state": "completed" if finish_after_grace else "error"},
-                 "text": '<background-result kind="subagent" sessionID="child" state="completed">Checked references.</background-result>'},
+                 "text": '<background-result kind="subagent" sessionID="child" state="completed" description="check docs">'
+                         'Checked references.</background-result>'},
                 {"id": "m", "type": "assistant"},
             ]}
             bin_path = _write_exec(root / "mock-opencode", (
@@ -3093,7 +3096,7 @@ sys.stderr.write({stderr!r})
             with self.subTest(child=child_id, message=message_id):
                 synthetic = {"type": "synthetic", "metadata": {
                     "source": "subagent", "childID": child_id, "state": "completed"},
-                    "text": f'<background-result kind="subagent" sessionID="{child_id}" state="completed">'
+                    "text": f'<background-result kind="subagent" sessionID="{child_id}" state="completed" description="check">'
                             "evidence</background-result>"}
                 transcript = {"info": {"id": "parent"}, "messages": [
                     synthetic, {"id": message_id, "type": "assistant"}]}
