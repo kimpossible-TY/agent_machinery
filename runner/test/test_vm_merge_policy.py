@@ -118,3 +118,121 @@ class VMMergeTests(unittest.TestCase):
                 VM["review_or_resume"](*args)
             self.assertEqual(VM["review_or_resume"](*args), (0, self.result))
         gate.run_runner.assert_called_once_with(ROOT, ROOT, ["resume", "--run-id", "r"])
+
+    def test_merge_rechecks_both_statuses_and_current_main(self):
+        gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY, PULL_ENDPOINT=GATE.PULL_ENDPOINT)
+        ok = {"statuses": [{"context": GATE.CONTEXT, "state": "success",
+                            "target_url": f"https://github.com/{GATE.REPOSITORY}/pull/1"}]}
+        gate.resolve_candidate.return_value = self.c
+        with tempfile.TemporaryDirectory() as d:
+            args = (gate, Path(d), 1, self.c, "success", "run")
+            gate.github.side_effect = [ok, {"statuses": []}]
+            with self.assertRaises(ValueError):
+                VM["publish_once"](*args, merge=True)
+            gate.github.side_effect = [ok, ok]
+            gate.resolve_candidate.side_effect = [self.c, None]
+            with self.assertRaises(ValueError):
+                VM["publish_once"](*args, merge=True)
+            gate.resolve_candidate.side_effect = None
+            gate.github.side_effect = [ok, ok, {"merged": True, "sha": "f"*40}]
+            with patch("builtins.print"):
+                VM["publish_once"](*args, merge=True)
+            gate.publish.assert_called_once()
+            self.assertIn("sha=" + self.c.head, gate.github.call_args.args)
+            self.assertIn("PUT", gate.github.call_args.args)
+            gate.github.side_effect = [ok, ok]
+            with self.assertRaises(FileExistsError):
+                VM["publish_once"](*args, merge=True)
+
+    def test_merge_lost_response_stops_reissue(self):
+        gate = Mock(CONTEXT=GATE.CONTEXT, REPOSITORY=GATE.REPOSITORY, PULL_ENDPOINT=GATE.PULL_ENDPOINT)
+        ok = {"statuses": [{"context": GATE.CONTEXT, "state": "success",
+                            "target_url": f"https://github.com/{GATE.REPOSITORY}/pull/1"}]}
+        gate.resolve_candidate.return_value = self.c
+        gate.github.side_effect = [ok, ok, TimeoutError, ok, ok]
+        with tempfile.TemporaryDirectory() as d:
+            args = (gate, Path(d), 1, self.c, "success", "r")
+            with self.assertRaises(TimeoutError):
+                VM["publish_once"](*args, merge=True)
+            with self.assertRaises(FileExistsError):
+                VM["publish_once"](*args, merge=True)
+            self.assertEqual(sum("PUT" in c.args for c in gate.github.call_args_list), 1)
+
+
+class CodingDispatch(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.task = dict(task_id="t", write_paths=["runner/src/example.py"])
+        self.plan = dict(plan_id="plan", tasks=[self.task], project_root=str(self.root))
+        self.req = dict(plan=self.plan, task="t", base="a"*40, authorize=True)
+        self.args = Mock(plan=str(self.root / "p.json"), task_id="t", authorize=False,
+                         local=False, live_selector=False, host="vm", ssh_config=None)
+        self.gate = Mock(REPOSITORY=GATE.REPOSITORY)
+        self.send = Mock()
+        self.enterContext(patch.dict(VM["schedule"].__globals__, {
+            "dispatch": self.send, "publisher": lambda runtime: self.gate,
+        }))
+        self.enterContext(patch("platform.system", return_value="Linux"))
+        self.enterContext(patch("platform.machine", return_value="x86_64"))
+
+    def schedule(self):
+        Path(self.args.plan).write_text(json.dumps(self.plan))
+        with patch("builtins.print"):
+            return VM["schedule"](self.root, self.gate, self.args)
+
+    def test_preview_local_only_and_dirty_tree(self):
+        self.assertEqual(self.schedule(), 11)
+        self.send.assert_not_called()
+        self.args.authorize = True
+        with patch("subprocess.call", return_value=11) as start:
+            for item in ["GUI", "macOS", "xcodebuild", "osascript"]:
+                with patch.dict(self.task, verification=[item]):
+                    self.assertEqual(self.schedule(), 11)
+                    self.assertEqual(start.call_args.args[0][:2], ["omb-runner", "start"])
+                    with self.assertRaises(ValueError):
+                        VM["start_remote"](self.root, self.req)
+        self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], " M x"]
+        with self.assertRaises(ValueError):
+            self.schedule()
+        self.send.assert_not_called()
+
+    def test_only_authorized_clean_matching_main_dispatched(self):
+        self.args.authorize = True
+        self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
+        receipt = dict(state="PAUSED_QUOTA", run_id=VM["coding_id"](self.plan, "t"), task_id="t",
+                       base_sha="a"*40)
+        self.send.return_value = {"result": receipt, "exit_code": 10}
+        self.assertEqual(self.schedule(), 10)
+        self.send.assert_called_once_with("vm", None, dict(self.req, live_selector=False))
+
+    def test_stale_coding_receipt_rejected(self):
+        self.args.authorize = True
+        self.gate.git.side_effect = ["a"*40, VM["ORIGIN"], "", "a"*40, ""]
+        self.send.return_value = {"result": {"base_sha": "b"*40, "state": "DONE"}, "exit_code": 0}
+        with self.assertRaises(ValueError):
+            self.schedule()
+
+    def test_disconnected_writer_reuses_status_not_start(self):
+        with patch.dict(self.req, authorize=False), self.assertRaises(ValueError):
+            VM["start_remote"](self.root, self.req)
+        def runtime(job, base):
+            job.mkdir(exist_ok=True)
+            return job / "trusted"
+        results = {}
+        def run(trusted, root, argv):
+            if argv[0] == "start":
+                results.update(run_id=argv[argv.index("--run-id")+1], state="PAUSED_APPROVAL",
+                               repo_root=argv[argv.index("--repo")+1], task_id="t", base_sha="a"*40)
+                raise TimeoutError
+            return 0, results
+        self.gate.run_runner.side_effect = run
+        with patch.dict(VM["start_remote"].__globals__, trusted_runtime=runtime):
+            with self.assertRaises(TimeoutError):
+                VM["start_remote"](self.root, self.req)
+            self.assertEqual(VM["start_remote"](self.root, self.req)["exit_code"], 11)
+            with patch.dict(self.req, base="e"*40), self.assertRaises(ValueError):
+                VM["start_remote"](self.root, self.req)
+            results.update(state="PAUSED_QUOTA", resume_after=1)
+            VM["start_remote"](self.root, self.req)
+            self.assertEqual([m.args[2][0] for m in self.gate.run_runner.call_args_list],
+                             ["start", "status", "status", "resume"])

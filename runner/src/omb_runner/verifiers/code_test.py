@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import store
 from .common import (
@@ -73,7 +74,6 @@ def _run_isolated_tester_cli(
 ) -> tuple[int, int, object]:
     started_at = int(now_fn())
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
-    from ..capacity import workload
     res = _pkg().run_cli(
         CliRequest(
             workload=workload(run),

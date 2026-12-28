@@ -20,8 +20,8 @@ class SharedCapacity(IsolatedRunnerTestCase):
 
     def add(self, job, group="g", kind="verifier", active=0, generation=0):
         self.db.execute("INSERT OR IGNORE INTO quota(bucket,ceiling) VALUES (?,4)", (group,))
-        return self.db.execute("""INSERT INTO tickets(pid,owner,job,kind,bucket,active,generation,requested,reserved)
-            VALUES (?,?,?,?,?,?,?,100,?)""", (os.getpid(), "boot", job, kind, group, active,
+        return self.db.execute("""INSERT INTO tickets(pid,owner,job,kind,bucket,active,generation,requested,started,reserved)
+            VALUES (?,?,?,?,?,?,?,100,100,?)""", (os.getpid(), "boot", job, kind, group, active,
                                              generation, active * 1536)).lastrowid
 
     def pick(self, free=25000, now=101, runs=False):
@@ -94,6 +94,23 @@ class SharedCapacity(IsolatedRunnerTestCase):
             self.addCleanup(db.close)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
 
+    def test_reviews_ahead_of_new_runs_until_age_limit(self):
+        new = self.add("a", "implement", "run")
+        review = self.add("b", "merge", "run")
+        self.assertEqual(self.pick(runs=True)[0], review)
+        self.assertEqual(self.pick(runs=True, now=160)[0], new)
+
+    def test_model_shares_decay_and_lend_idle_slots(self):
+        for kind in ("review", "implement"):
+            ticket = self.add("x", kind=kind, active=1)
+            capacity.finish(self.db, ticket, None, self.config, 110, 0)
+        self.assertEqual(capacity.usage(self.db, 410)["review"], 5)
+        coding = self.add("a", kind="implement")
+        self.assertEqual(self.pick(now=111)[0], coding)
+        review = self.add("b", kind="review")
+        self.assertEqual(self.pick(now=111)[0], review)
+        self.assertEqual(self.pick(now=161)[0], coding)
+
     def test_run_admission_leaves_model_headroom(self):
         key = self.add("job", kind="run")
         self.assertIsNone(self.pick(5119, runs=True))
@@ -131,3 +148,15 @@ with capacity.admit(RunnerConfig(), "child", "worker", "g"):
             with capacity.transaction(db):
                 capacity.select_ticket(db, RunnerConfig(), 20000, 1, False)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+
+
+class WorkloadPolicy(IsolatedRunnerTestCase):
+    def test_classification(self):
+        run = {"context": {}}
+        self.assertEqual(capacity.workload(run, coding=True), "implement")
+        self.assertEqual(capacity.workload(run), "review")
+        run["context"]["merge_candidate"] = {"sha": "x"}
+        self.assertEqual(capacity.workload(run), "merge")
+        run["retry_count"] = 1
+        self.assertEqual(capacity.workload(run, coding=True), "fix")
+        self.assertEqual(capacity.workload(run), "reverify")

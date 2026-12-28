@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delegate the pilot's exact merge review to a pinned Linux host. Publish locally only."""
+"""Route coding or exact merge review to a pinned Linux host. Only the Mac publishes and merges."""
 import argparse
 import fcntl
 import hashlib
@@ -156,7 +156,8 @@ def merge_verified(gate, root, number, candidate, run_id):
     for sha in (candidate.merge, candidate.head):
         statuses = gate.github(f"repos/{gate.REPOSITORY}/commits/{sha}/status")
         check = next((row for row in statuses["statuses"] if row["context"] == gate.CONTEXT), None)
-        if not check or check["state"] != "success":
+        if (not check or check["state"] != "success"
+                or check.get("target_url") != f"https://github.com/{gate.REPOSITORY}/pull/{number}"):
             raise ValueError("required status is no longer successful")
     if gate.resolve_candidate(number) != candidate:
         raise ValueError("main advanced; sync the PR and verify its new candidate")
@@ -198,21 +199,26 @@ def target_for(plan, task_id):
     if len(matches) != 1:
         raise ValueError("expected one matching task")
     task = matches[0]
-    scope = json.dumps([task.get(k) for k in (
-        "write_paths", "verification", "resources", "required_tools", "environment"
-    )]).lower()
-    if any(term in scope for term in ("macos", "swiftc", "xcodebuild", "flow:test",
-                                      "flow-app.py", "gui", "foreground-focus", ".app/", "/users/")):
+    scope = json.dumps(task, ensure_ascii=False).lower()
+    local_terms = ("macos", "darwin", "swiftc", "xcode", "flow:test", "osascript",
+                   "appkit", "맥 전용", "화면 제어", "mac-only", "cua-driver",
+                   "flow-app.py", "gui-", "gui_", "foreground-focus", ".app/", "/users/")
+    if re.search(r"(?<![a-z])gui(?![a-z])", scope) or any(term in scope for term in local_terms):
         return "local"
     return "vm"
 
 
+def coding_id(plan, task):
+    identity = [plan["plan_id"], task]
+    return "coding-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def start_remote(root, request):
-    if (request.get("authorize") is not True or platform.system() != "Linux"
+    if (request.get("authorize") is not True or (platform.system(), platform.machine()) != ("Linux", "x86_64")
             or target_for(request["plan"], request["task"]) != "vm"):
         raise ValueError("unauthorized or local-only task")
-    key = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
-    run_id = "coding-" + key
+    digest = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    run_id = coding_id(request["plan"], request["task"])
     job = root / run_id
     with (root / (run_id + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -221,6 +227,8 @@ def start_remote(root, request):
         checkout, plan = job / "checkout", job / "plan.json"
         issued = job / "issued"
         if issued.exists():
+            if issued.read_text() != digest:
+                raise ValueError("existing coding task has a different plan or base")
             # Never reissue a write after a lost response or guess approval.
             code, result = gate.run_runner(runtime, root, ["status", "--run-id", run_id])
             if (code or result["run_id"] != run_id or result["base_sha"] != request["base"]
@@ -235,24 +243,31 @@ def start_remote(root, request):
             gate.git(job, "clone", "--quiet", "--no-local", str(runtime), str(checkout))
             gate.git(checkout, "remote", "set-url", "origin", ORIGIN)
             plan.write_text(json.dumps(dict(request["plan"], project_root=str(checkout))))
-            issued.touch(exist_ok=False)
+            with issued.open("x") as marker:
+                marker.write(digest)
             code, result = gate.run_runner(runtime, root, [
                 "start", "--plan", str(plan), "--task-id", request["task"], "--repo", str(checkout),
                 "--run-id", run_id, "--stage", "slice", "--authorize", "--require-clean-commit",
+                *(["--live-selector"] if request.get("live_selector") else []),
             ])
+        if (result.get("run_id") != run_id or result.get("base_sha") != request["base"]
+                or result.get("task_id") != request["task"] or result.get("repo_root") != str(checkout)):
+            raise ValueError(f"verify coding receipt on VM for {run_id}")
         return {"exit_code": code, "result": result}
 
 
 def schedule(runtime, gate, args):
     plan = json.loads(Path(args.plan).read_text())
     repo = Path(plan["project_root"]).resolve(strict=True)
-    target = "local" if args.local else target_for(plan, args.task_id)
+    target = target_for(plan, args.task_id)
+    if args.local:
+        target = "local"
     if not args.authorize:
         print(json.dumps(dict(target=target, task_id=args.task_id, authorized=False)))
         return 11
     if target == "local":
-        return subprocess.call([str(runtime / "runner/bin/omb-runner"), "start",
-                                "--plan", args.plan, "--task-id", args.task_id, "--authorize"])
+        return subprocess.call(["omb-runner", "start", "--plan", args.plan, "--task-id", args.task_id,
+                                "--authorize", *(["--live-selector"] if args.live_selector else [])])
     base = gate.git(repo, "rev-parse", "HEAD")
     if (gate.git(repo, "remote", "get-url", "origin") not in
             (ORIGIN, "git@github.com:" + gate.REPOSITORY + ".git")
@@ -261,17 +276,24 @@ def schedule(runtime, gate, args):
             or gate.git(runtime, "status", "--porcelain", "-uall")):
         raise ValueError("VM coding requires a clean checkout of the trusted main revision")
     packet = dispatch(args.host, args.ssh_config, dict(plan=plan, task=args.task_id,
-                                                        base=base, authorize=True))
-    print(json.dumps(packet["result"]))
+                                                        base=base, authorize=True, live_selector=args.live_selector))
+    result = packet["result"]
+    if (result.get("base_sha") != base or result.get("task_id") != args.task_id
+            or result.get("run_id") != coding_id(plan, args.task_id)
+            or type(packet["exit_code"]) is not int
+            or (packet["exit_code"] == 0) != (result.get("state") == "DONE")):
+        raise ValueError("unexpected coding receipt")
+    print(json.dumps(result))
     return packet["exit_code"]
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("pr", type=int, nargs="?")
     parser.add_argument("--plan")
     parser.add_argument("--task-id")
     parser.add_argument("--authorize", action="store_true")
+    parser.add_argument("--live-selector", action="store_true")
     parser.add_argument("--local", action="store_true", help="keep a coding task on this host")
     parser.add_argument("--host", required=True, help="trusted, pinned SSH host alias")
     parser.add_argument("--ssh-config")
@@ -282,7 +304,7 @@ def main():
         parser.error("--merge requires explicit --publish")
     runtime = Path(__file__).resolve().parents[2]
     gate = publisher(runtime)
-    if args.plan or args.task_id or args.authorize or args.local:
+    if args.plan or args.task_id or args.authorize or args.local or args.live_selector:
         if args.pr is not None or args.publish or not args.plan or not args.task_id:
             parser.error("coding requires --plan and --task-id without PR or publication options")
         return schedule(runtime, gate, args)

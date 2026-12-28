@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from ..adapters import CliRequest
+from ..capacity import workload
 from ..config import RunnerConfig
 from .. import store
 from ..utf8_safe import sanitize_utf8_text, sanitize_utf8_value, truncate_utf8, utf8_bytes
@@ -713,7 +714,6 @@ def _run_fresh_verifier_cli(
 ) -> tuple[int, int, object]:
     started_at = int(now_fn())
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
-    from ..capacity import workload
     res = _pkg().run_cli(
         CliRequest(
             workload=workload(run),
