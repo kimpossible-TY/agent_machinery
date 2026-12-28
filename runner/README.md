@@ -503,6 +503,33 @@ GitHub ruleset이 확인하는 PR 머리 SHA에도 같은 결과를 게시합니
 전체 개발 테스트는 별도 환경에서 실행할 수 있습니다. Docker 데몬, 고정 Python
 이미지, 저장소 소유자의 `gh` 인증과 사용 가능한 모델 프로필이 실행에 필요합니다.
 
+##### Linux VM에서 공식 병합 검수 실행
+
+깨끗한 최신 `main`에서 소유자가 다음 명령으로 테스트와 코드 검수(두 Finder 및 종합 판정)를
+전용 Linux x86_64 VM에 위임할 수 있습니다. 첫 명령은 실제 검수 비용이 발생하며 게시를
+생략합니다. 같은 후보로 두 번째 명령을 실행하면 runner가 기존 실행과 증거의 유효성을
+다시 확인합니다.
+
+```sh
+runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm
+runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish
+```
+
+`review-vm`은 운영자가 호스트 키를 확인해 등록한 신뢰된 SSH 별칭입니다. 필요하면
+`--ssh-config PATH`로 별도 설정을 지정합니다. Python 3.11+, Git, 정책의 Docker 이미지와
+모델 CLI가 필요합니다. VM에는 병합·상태 게시 권한을 부여하지 마세요. 이 경로는
+공개 저장소를 읽으며 Mac의 인증 파일을 복사하지 않습니다. VM 홈의
+`.local/state/omb-merge-review`에 실행 기록과 슬롯을 공유하고, 기존
+`~/Developer/agent_machinery/model-selector/.state`가 있으면 그곳의 readiness를 사용합니다.
+VM의 기존 host.env 한도와 메모리 보호를 유지합니다.
+
+Mac이 최신 후보, 정책, 계획과 필수 역할별 결과를 대조합니다. GUI를 포함하는 계획은
+기존 로컬 게이트에서 처리하세요. SSH가 끊기면 같은 호스트에서 같은 명령으로 확인하고
+중복 기동하지 마세요. 실행 중이거나 미확정인 작업은 게시하지 않습니다.
+게시 응답이 끊기면 Mac의 `~/.local/state/omb-merge-publisher/<후보 SHA>.publication`과
+GitHub 양쪽 SHA의 상태를 먼저 대조하세요. 중복 게시 방지를 위해 자동 재전송하지
+않습니다. 최종 병합은 별도로 Mac에서 수행합니다.
+
 ##### Runner CI의 최종 후보 확인
 
 `runner/**`, `common-tools/**`, `.github/workflows/runner-test.yml`을 변경하는 일반 PR은

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Delegate the pilot's exact merge review to a pinned Linux host. Publish locally only."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+ORIGIN = "https://github.com/kimpossible-TY/agent_machinery.git"
+
+
+def publisher(root):
+    return SimpleNamespace(**runpy.run_path(str(root / "runner/bin/omb-github-merge-gate")))
+
+
+def request_for(number, candidate, digest):
+    return dict(pr=number, base=candidate.base, head=candidate.head, merge=candidate.merge,
+                policy=digest, system="Linux", machine="x86_64")
+
+
+def execute(request, root):
+    """Only the trusted base supplies the runner. No GitHub API calls on this path."""
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        runtime = Path(tmp) / "trusted"
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--quiet",
+                        "--depth=1", "--branch=main", ORIGIN, str(runtime)], check=True, timeout=120)
+        revision = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"],
+                                           text=True, timeout=15).strip()
+        if revision != request["base"]:
+            raise ValueError("main moved before VM review")
+        gate = publisher(runtime)
+        candidate = gate.Candidate(revision, request["head"], request["merge"])
+        if gate.trusted_policy_digest(runtime, candidate) != request["policy"]:
+            raise ValueError("different policy on VM")
+        with gate.candidate_checkout(root, request["pr"], candidate) as checkout:
+            code, result = gate.run_review(runtime, root, checkout, candidate)
+        return {"request": request, "exit_code": code, "result": result}
+
+
+def once(root, request):
+    if (platform.system(), platform.machine()) != (request["system"], request["machine"]):
+        raise ValueError("unexpected VM platform")
+    if not re.fullmatch("[0-9a-f]{40}", request["merge"]):
+        raise ValueError("invalid merge identity")
+    # Re-enter the trusted runner on reconnect, so it can validate durable
+    # evidence against current policy. Its stable candidates.git identity
+    # deduplicates the run even if the SSH client died before receiving stdout.
+    with (root / (request["merge"] + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return execute(request, root)
+
+
+def worker():
+    os.umask(0o077)
+    root = Path.home() / ".local/state/omb-merge-review"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Keep the VM's own model logins, host limits and shared readiness. Never take
+    # executable overrides, GitHub environment tokens or runner paths from SSH.
+    for key in list(os.environ):
+        if key.startswith(("GH_", "GITHUB_", "GIT_", "OMB_")) or key in (
+            "AGENT_MACHINERY_ROOT", "PYTHONPATH", "PYTHONHOME"
+        ):
+            del os.environ[key]
+    os.environ["PATH"] = str(Path.home() / ".local/bin") + os.pathsep + os.environ["PATH"]
+    selector = Path.home() / "Developer/agent_machinery/model-selector/.state"
+    os.environ["OMB_DEFAULT_READINESS"] = str(
+        (selector if selector.is_dir() else root) / "readiness.local.json"
+    )
+    request = json.loads(sys.argv[1])
+    print(json.dumps(once(root, request)))
+
+
+def dispatch(host, config, request):
+    import shlex
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        raise ValueError("expected an SSH host alias")
+    argv = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=15"]
+    if config:
+        argv.extend(["-F", config])
+    argv.extend([host, shlex.join(["python3", "-I", "-B", "-", json.dumps(request)])])
+    proc = subprocess.run(argv, input=Path(__file__).read_text(), text=True,
+                          stdout=subprocess.PIPE, timeout=3900, check=True)
+    return json.loads(proc.stdout)
+
+
+def accept(gate, request, candidate, preview, packet):
+    if packet["request"] != request or type(packet["exit_code"]) is not int:
+        raise ValueError("wrong VM receipt")
+    result = packet["result"]
+    if (not result.get("run_id") or result.get("current_sha") != candidate.merge
+            or result["merge_candidate"] != preview["merge_candidate"]
+            or result["verification_plan"] != preview["verification_plan"]):
+        raise ValueError("VM candidate or verification plan changed")
+    state, _ = gate.validate_evidence(packet["exit_code"], result, candidate, request["policy"])
+    if state == "success":
+        for spec in preview["verification_plan"]["verification_specs"]:
+            if not spec.get("required", True):
+                continue
+            proof = result["verification_results"][spec["role"]]
+            if (proof["checked_sha"] != candidate.merge or proof["verdict"] != "pass"
+                    or proof.get("unverified_items") or not proof.get("evidence")):
+                raise ValueError("incomplete required verification")
+            if spec["strategy"] == "code-review-deep" and (
+                proof.get("synthesizer_skipped") or
+                proof["merge_findings_version"] != preview["merge_candidate"]["merge_findings_version"]
+            ):
+                raise ValueError("missing current synthesis")
+    return state, result["run_id"]
+
+
+def publish_once(gate, root, number, candidate, state, run_id):
+    # Serialize only the local publication. On uncertain POST do not blindly retry.
+    with (root / "publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if gate.resolve_candidate(number) != candidate:
+            raise ValueError("candidate changed before publication")
+        marker = root / (candidate.merge + ".publication")
+        with marker.open("x") as f:
+            f.write(f"pending {run_id}\n")
+        gate.publish(number, candidate, state, run_id, root)
+        marker.write_text(f"{state} {run_id}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--host", required=True, help="trusted, pinned SSH host alias")
+    parser.add_argument("--ssh-config")
+    parser.add_argument("--publish", action="store_true", help="publish on this machine after validation")
+    args = parser.parse_args()
+    runtime = Path(__file__).resolve().parents[2]
+    gate = publisher(runtime)
+    if args.pr <= 0 or gate.github("user").get("login") != gate.OWNER:
+        parser.error("expected the repository owner and a positive PR number")
+    candidate = gate.resolve_candidate(args.pr)
+    digest = gate.trusted_policy_digest(runtime, candidate)
+    root = Path.home() / ".local/state/omb-merge-publisher"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with gate.candidate_checkout(root, args.pr, candidate) as checkout:
+        code, preview = gate.run_review(runtime, root, checkout, candidate, preview=True)
+    if code or preview["status"] != "preview" or any(
+        s["strategy"].startswith("gui-") for s in preview["verification_plan"]["verification_specs"]
+    ):
+        raise ValueError("cannot delegate this policy; use the local gate")
+    request = request_for(args.pr, candidate, digest)
+    packet = dispatch(args.host, args.ssh_config, request)
+    state, run_id = accept(gate, request, candidate, preview, packet)
+    if gate.resolve_candidate(args.pr) != candidate or gate.trusted_policy_digest(runtime, candidate) != digest:
+        raise ValueError("candidate or policy changed during review")
+    if args.publish:
+        publish_once(gate, root, args.pr, candidate, state, run_id)
+    else:
+        print(json.dumps(dict(request=request, state=state, run_id=run_id, published=False)))
+    return 0 if state == "success" else 1
+
+
+if __name__ == "__main__":
+    if sys.argv[0] == "-":
+        worker()
+    else:
+        sys.exit(main())
