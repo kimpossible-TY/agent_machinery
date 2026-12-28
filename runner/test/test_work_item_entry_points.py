@@ -78,7 +78,8 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
             _commit_file(self.repo, "page.txt", branch)
             self.write_plan(branch)
             start = self.invoke("start", *source)
-            checked = self.invoke(*review, *(source if branch == "pr-one" else ["--work-item-id", "W1"]))
+            checked = self.invoke(*review, *(source if branch == "pr-one" else ["--work-item-id", "W1"]),
+                                  expected_code=1)
             self.assertEqual(start["state"], "PLAN_VALIDATED")
             self.assertEqual(checked["state"], "PLAN_VALIDATED")
             expected.update([start["run_id"], checked["run_id"]])
@@ -86,7 +87,7 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
 
         del self.task["work_item_id"]
         self.write_plan("legacy")
-        legacy = [self.invoke("start", *source), self.invoke(*review)]
+        legacy = [self.invoke("start", *source), self.invoke(*review, expected_code=1)]
         with closing(store.connect(self.db)) as conn:
             linked = {r[0] for r in conn.execute("SELECT run_id FROM work_item_runs WHERE work_item_id='W1'")}
             self.assertEqual(linked, expected)
@@ -135,8 +136,8 @@ class WorkItemEntryPointTests(IsolatedRunnerTestCase):
         self.plan_file.write_text(json.dumps(data))
         first = self.invoke("start", *source)
         self.write_plan("second")
-        second = self.invoke(*review, *source)
-        third = self.invoke(*review, "--work-item-id", "W1")
+        second = self.invoke(*review, *source, expected_code=1)
+        third = self.invoke(*review, "--work-item-id", "W1", expected_code=1)
         for run in (first, second, third, self.invoke("status", "--run-id", third["run_id"]),
                     self.invoke("work-item", "status", "--id", "W1"),
                     self.invoke("work-item", "list")["items"][0]):

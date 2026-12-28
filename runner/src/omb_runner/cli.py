@@ -29,7 +29,7 @@ def _exit_code_for_state(state: str) -> int:
         return 10
     if state == "PAUSED_APPROVAL":
         return 11
-    if state in ("BLOCKED", "FAILED"):
+    if state in ("BLOCKED", "FAILED", "CANCELLED"):
         return 1
     return 0
 
@@ -453,7 +453,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 if preview:
                     return 0
                 exit_code = _exit_code_for_state(summary["state"])
-                if args.candidate_sha and summary["state"] != "DONE":
+                if summary["state"] != "DONE":
                     return exit_code or 1
                 return exit_code
 

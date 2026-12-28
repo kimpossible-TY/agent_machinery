@@ -49,7 +49,7 @@ from . import work_items
 from . import verification_policy
 from . import verifiers
 from .verifiers.code_review import preserve_exhausted_deep_reviews
-from .verifiers.common import collect_changed_paths
+from .verifiers.common import collect_changed_paths, snapshot_ignored_paths, spec_copy_ignored_paths
 from .verifiers.merge_findings import (
     MERGE_FINDINGS_VERSION,
     collect_blocking_findings,
@@ -769,6 +769,15 @@ def start_review_run(
         context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
     dirty = status_out["result"].get("dirty") is True
+    ignored_paths = spec_copy_ignored_paths(context.get("verification_specs"))
+    ignored_inputs_sha = snapshot_ignored_paths(Path(target_repo), ignored_paths) if ignored_paths else None
+    if ignored_paths and ignored_inputs_sha is None:
+        raise RunnerError("review_candidate_unreadable")
+    context.update(
+        review_repo_profile_sha256=review_cache.profile_sha256(profile),
+        acceptance_plan_sha256=review_cache.acceptance_plan_sha256(context, target_repo, profile),
+        review_ignored_inputs_sha256=ignored_inputs_sha,
+    )
     worktree = None
     if not merge_candidate:
         worktree = _policy_snapshot(target_repo, head_sha) if dirty else None
@@ -779,8 +788,6 @@ def start_review_run(
             review_worktree=worktree,
             review_settings_id=review_cache.review_settings_id(context),
         )
-    else:
-        context.update(review_settings_id=review_cache.review_settings_id(context))
 
     if merge_candidate:
         checks = merge_gui.check(conn, config, target_repo, merge_candidate, profile, context["verification_specs"])
@@ -789,6 +796,10 @@ def start_review_run(
             context["merge_gui"] = checks
             merge_candidate["gui_sha256"] = integrations.canonical_digest(checks)
         context["merge_candidate"] = merge_candidate
+        context.update(
+            review_settings_id=review_cache.review_settings_id(context),
+            merge_settings_id=review_cache.merge_settings_id(context),
+        )
         key = json.dumps([context["canonical_repo_root"], merge_candidate], sort_keys=True).encode()
         run_id = f"merge-{hashlib.sha256(key).hexdigest()}"
         # Preserve each failed audit. Concurrent retries converge on the same
@@ -826,10 +837,26 @@ def start_review_run(
         if merge_candidate:
             if existing_ctx.get("merge_candidate") != merge_candidate:
                 raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+            if existing.get("base_sha") != merge_candidate["base_sha"]:
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
             if review_cache.review_goal_id(existing_ctx) != review_cache.review_goal_id(context):
                 raise RunnerError(f"review_run_identity_mismatch:{run_id}")
-            if existing["state"] == "DONE" and _is_stale_merge_run(existing_ctx, completed=True):
-                raise RunnerError("stale_merge_review")
+            if review_cache.merge_settings_mismatch(existing_ctx, context):
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+            is_done = existing["state"] == "DONE"
+            if review_cache.effective_review_base_mismatch(
+                existing_ctx,
+                merge_candidate["base_sha"],
+                merge_candidate["candidate_sha"],
+                require_result_base=is_done,
+            ):
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+            if is_done:
+                if _is_stale_merge_run(existing_ctx, completed=True):
+                    raise RunnerError("stale_merge_review")
+                if (existing.get("current_sha") != merge_candidate["candidate_sha"]
+                        or not review_cache.is_complete_success(existing)):
+                    raise RunnerError(f"review_run_identity_mismatch:{run_id}")
         elif review_cache.identity_mismatch(
             existing,
             new_context=context,
@@ -2274,6 +2301,16 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
     if policy is None and not commands and not invariant_rules:
         return None
+    ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
+    ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
+    if ignored_paths and ignored_fp is None:
+        preserve_exhausted_deep_reviews(
+            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_unreadable",
+        )
+        return store.commit_step(
+            conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
+            context=ctx, now=now,
+        )
     # Python imports can otherwise create untracked files during the check.
     preflight_env = {"PYTHONDONTWRITEBYTECODE": "1"}
     results, failures = _run_plan_commands(
@@ -2287,9 +2324,12 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     failures.extend(invariant_failures)
     if fingerprint != _policy_snapshot(run["repo_root"], snapshot["head"]):
         failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
+    elif ignored_paths and ignored_fp != snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths):
+        failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     evidence = {
         "base_sha": base_sha, "candidate_sha": snapshot["head"], "dirty": snapshot.get("dirty"),
-        "fingerprint": fingerprint, "results": results, "failures": failures,
+        "fingerprint": fingerprint, "ignored_inputs_sha256": ignored_fp,
+        "results": results, "failures": failures,
         "invariant_results": invariant_results, "warnings": warnings,
     }
     if policy is None:
@@ -2336,14 +2376,64 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         if transition is not None:
             return transition
     preflight = ctx.get("verification_preflight")
-    if preflight and preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"]):
-        preserve_exhausted_deep_reviews(
-            config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
-        )
-        return store.commit_step(
-            conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
-            context=ctx, now=now,
-        )
+    ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
+    if preflight:
+        current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
+        if (preflight["fingerprint"] != _policy_snapshot(run["repo_root"], run["current_sha"])
+                or (ignored_paths and preflight.get("ignored_inputs_sha256") != current_ignored_fp)):
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                context=ctx, now=now,
+            )
+    elif ctx.get("review_only") and not ctx.get("merge_candidate") and not ctx.get("verification_preflight_invalidated"):
+        rc_vs, st_vs, _ = integrations.repo_status(config, run["repo_root"])
+        if rc_vs or not st_vs or st_vs.get("status") != "ok":
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_preflight_repo_status_failed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_preflight_repo_status_failed",
+                context=ctx, now=now,
+            )
+        vs_res = st_vs["result"]
+        if vs_res["head"] != run["current_sha"]:
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                context=ctx, now=now,
+            )
+        snap_fp = _policy_snapshot(run["repo_root"], vs_res["head"])
+        current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
+        if snap_fp is None or (ignored_paths and current_ignored_fp is None):
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_unreadable",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_unreadable",
+                context=ctx, now=now,
+            )
+        checked = {
+            "head": vs_res["head"],
+            "dirty": vs_res.get("dirty") is True,
+            "fingerprint": snap_fp,
+            "ignored_inputs_sha256": current_ignored_fp,
+        }
+        prior_checked = ctx.get("review_checked_snapshot")
+        if prior_checked is None:
+            ctx["review_checked_snapshot"] = checked
+        elif prior_checked != checked:
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                context=ctx, now=now,
+            )
     linked = conn.execute("SELECT 1 FROM work_item_epochs WHERE run_id=?", (run_id,)).fetchone()
 
     def clean_candidate():
@@ -3023,13 +3113,23 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     # 3. Run verification commands declared in plan
     preflight = ctx.get("verification_preflight")
+    ignored_paths = spec_copy_ignored_paths(ctx.get("verification_specs"))
+    current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
     if preflight:
         verify_results = preflight["results"]
         failures.extend(preflight["failures"])
         if (preflight["candidate_sha"] != cur_sha
-                or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)):
+                or preflight["fingerprint"] != _policy_snapshot(run["repo_root"], cur_sha)
+                or (ignored_paths and preflight.get("ignored_inputs_sha256") != current_ignored_fp)):
             failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
     else:
+        checked_snap = ctx.get("review_checked_snapshot")
+        if checked_snap:
+            if (checked_snap.get("head") != cur_sha
+                    or checked_snap.get("dirty") is not dirty
+                    or checked_snap.get("fingerprint") != _policy_snapshot(run["repo_root"], cur_sha)
+                    or (ignored_paths and checked_snap.get("ignored_inputs_sha256") != current_ignored_fp)):
+                failures.append({"gate": "verification", "reason": "policy_candidate_changed"})
         verify_results, command_failures = _run_plan_commands(
             config, run, ctx, task.get("verification", []), f"gate-attempt-{attempt}-verify",
         )
