@@ -398,3 +398,29 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
             result = cli_runner.run_cli(req, cfg)
             self.assertEqual(result.status, "timed_out")
             self.assertEqual(result.error_detail, "cli_timeout_expired")
+
+    def test_live_vm_waiter_survives_recovery_and_releases_on_error(self):
+        from contextlib import closing, contextmanager
+        from omb_runner import lifecycle, state_machine, store
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db, \
+                patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+            cfg = RunnerConfig(state_dir=Path(home))
+            old = store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=home,
+                                   base_sha="a"*40, context={}, now=0)
+
+            @contextmanager
+            def waiting(*args, **kwargs):
+                run = store.load_run(db, "r")
+                self.assertEqual(run["owner_pid"], os.getpid())
+                self.assertFalse(store.is_run_stalled(run, now=301))
+                self.assertFalse(store.claim_waiting_run(db, run, pid=os.getpid(), now=301))
+                for stale in ([], [old]):
+                    with patch.object(lifecycle, "find_stalled_runs", return_value=stale):
+                        answer = lifecycle.recover_stalled_runs(db, cfg, now=301)
+                    self.assertEqual(answer["recovered_count"], 0)
+                self.assertEqual(store.load_run(db, "r")["state"], "INIT")
+                raise RuntimeError("interrupted wait")
+                yield
+            with patch.object(capacity, "admit", waiting), self.assertRaisesRegex(RuntimeError, "interrupted wait"):
+                state_machine.drive(db, cfg, "r", now_fn=lambda: 0)
+            self.assertIsNone(store.load_run(db, "r")["owner_pid"])

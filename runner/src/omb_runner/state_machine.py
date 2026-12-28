@@ -3458,12 +3458,25 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
+    vm = os.environ.get("OMB_VM_CAPACITY") == "1"
+    if vm and not store.claim_waiting_run(conn, run, pid=pid, now=int(now_fn())):
+        return build_summary(conn, run_id)
+    try:
+        return _drive_admitted(conn, config, run, pid, vm, now_fn)
+    finally:
+        if vm:
+            store.release_waiting_run(conn, run_id, pid)
+
+
+def _drive_admitted(conn, config, run, pid, vm, now_fn):
+    run_id = run["run_id"]
     with capacity.admit(config, run_id) as slot, (
         nullcontext() if slot.expired else _acquire_run_slot_lock(config, slot)
     ):
         if slot.expired:
             current = store.load_run(conn, run_id)
-            if current["state"] in store.TERMINAL_OR_PAUSED or current["owner_pid"]:
+            if (current["state"] in store.TERMINAL_OR_PAUSED
+                    or current["owner_pid"] != (pid if vm else None)):
                 return build_summary(conn, run_id)
             ctx = dict(current["context"])
             now = int(now_fn())
@@ -3485,21 +3498,24 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                               resume_after=now + 60 if resumable else None,
                               current_sha=candidate or current["current_sha"], now=now)
             return build_summary(conn, run_id)
-        store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
+        if not vm:
+            store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:
                 run = store.load_run(conn, run_id)
-                if run["state"] in store.TERMINAL_OR_PAUSED:
+                if run["state"] in store.TERMINAL_OR_PAUSED or (vm and run["owner_pid"] != pid):
                     return build_summary(conn, run_id)
                 store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
                 handler = HANDLERS[run["state"]]
                 handler(conn, config, run, now_fn)
-                store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
+                if not vm:
+                    store.touch_run_heartbeat(conn, run_id, pid=pid, now=int(now_fn()))
         finally:
-            try:
-                store.clear_run_owner(conn, run_id)
-            except Exception:
-                pass
+            if not vm:
+                try:
+                    store.clear_run_owner(conn, run_id)
+                except Exception:
+                    pass
 
 
 def resume_run(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:

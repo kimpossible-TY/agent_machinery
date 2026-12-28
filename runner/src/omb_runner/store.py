@@ -701,6 +701,24 @@ def commit_step(
     return load_run(conn, safe_run_id)
 
 
+def claim_waiting_run(conn, snapshot, *, pid, now):
+    """Register a live owner before any VM admission wait, without stealing a run."""
+    with transaction(conn):
+        current = load_run(conn, snapshot["run_id"])
+        if (current != snapshot or current["owner_pid"] is not None
+                or current["state"] not in ACTIVE_STATES):
+            return False
+        conn.execute("UPDATE runs SET owner_pid=?, heartbeat_at=? WHERE run_id=?",
+                     (pid, now, snapshot["run_id"]))
+        return True
+
+
+def release_waiting_run(conn, run_id, pid):
+    with transaction(conn):
+        conn.execute("UPDATE runs SET owner_pid=NULL, heartbeat_at=NULL WHERE run_id=? AND owner_pid=?",
+                     (run_id, pid))
+
+
 def claim_run_owner(
     conn: sqlite3.Connection,
     run_id: str,
