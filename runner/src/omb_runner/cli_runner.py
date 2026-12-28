@@ -392,7 +392,7 @@ def _review_deadline(
 
 
 @contextmanager
-def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
+def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None, ticket=None):
     """Serialize concurrent CLI invocations for rate-limited quota groups via an OS flock queue."""
     if not quota_group or quota_group not in config.serialized_quota_groups:
         yield
@@ -408,7 +408,17 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     lock_fd = os.open(lock_path, flags, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if ticket is None or ticket.deadline is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not ticket.wait(0.25):
+                        yield
+                        return
         try:
             yield
         finally:
@@ -506,7 +516,9 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 retry_after_sec=60,
             )
 
-    with _quota_group_queue_lock(config, req.quota_group):
+    with _quota_group_queue_lock(config, req.quota_group, slot):
+        if slot.expired:
+            return CliResult("transient_error", None, None, None, "", "", "vm_capacity_timeout", 60)
         # Both pool admission and a serialized provider may have queued us.
         if req.renew_leases and not req.renew_leases(req.timeout_sec + 60):
             return _lease_lost()

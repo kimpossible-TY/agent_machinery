@@ -3390,7 +3390,7 @@ def _open_run_slot_lock(locks_dir: Path, idx: int) -> int:
 
 
 @contextmanager
-def _acquire_run_slot_lock(config: RunnerConfig):
+def _acquire_run_slot_lock(config: RunnerConfig, ticket=None):
     """Acquire a global OS flock slot under <state_dir>/locks/run-slot-{idx}.lock."""
     slots = config.max_concurrent_runs
     if slots < 1:
@@ -3406,7 +3406,7 @@ def _acquire_run_slot_lock(config: RunnerConfig):
         raise OSError(f"refusing symlink locks directory: {locks_dir}")
     locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    if slots == 1:
+    if slots == 1 and (ticket is None or ticket.deadline is None):
         lock_fd = _open_run_slot_lock(locks_dir, 0)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -3434,7 +3434,12 @@ def _acquire_run_slot_lock(config: RunnerConfig):
                 os.close(fd)
                 raise
         if acquired_fd is None:
-            time.sleep(backoff)
+            if ticket is None:
+                time.sleep(backoff)
+            elif not ticket.wait(backoff):
+                # The caller handles both admission failures identically.
+                yield
+                return
             backoff = min(backoff * 1.5, max_backoff)
 
     try:
@@ -3454,7 +3459,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
         return build_summary(conn, run_id)
     pid = os.getpid()
     with capacity.admit(config, run_id) as slot, (
-        nullcontext() if slot.expired else _acquire_run_slot_lock(config)
+        nullcontext() if slot.expired else _acquire_run_slot_lock(config, slot)
     ):
         if slot.expired:
             current = store.load_run(conn, run_id)
