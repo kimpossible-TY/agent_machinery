@@ -407,7 +407,7 @@ def main(argv=None, *, now_fn=time.time) -> int:
                 return 0 if preview else _exit_code_for_state(summary["state"])
 
             if args.command == "review":
-                run_id = args.run_id or _default_run_id("REVIEW")
+                run_id = args.run_id or (None if args.candidate_sha is not None else _default_run_id("REVIEW"))
                 summary = sm.start_review_run(
                     conn,
                     config,

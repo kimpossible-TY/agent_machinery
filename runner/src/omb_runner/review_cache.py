@@ -10,12 +10,15 @@ introduced; the stored context fields already present in a run row are enough.
 """
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import subprocess
 
-from . import integrations
+from . import integrations, repo_profile
 
 
 _REVIEW_BASE_REQUIRED_STRATEGIES = frozenset({"code-review-deep", "code-test-isolated"})
+MAX_ACCEPTANCE_PLAN_BYTES = 16 * 1024 * 1024
+_UNSET_EVIDENCE = object()
 
 
 def profile_sha256(profile: dict | None) -> str | None:
@@ -40,8 +43,57 @@ def file_sha256(path: str | Path | None) -> str | None:
         return "unreadable"
 
 
+def _bounded_plan_file_sha256(path: str | Path) -> str:
+    """Hash a referenced plan file while bounding the bytes read into the fingerprint."""
+    p = Path(path)
+    try:
+        if not p.exists():
+            return "dangling_symlink" if p.is_symlink() else "missing"
+        if not p.is_file():
+            return "not_file"
+        if p.stat().st_size > MAX_ACCEPTANCE_PLAN_BYTES:
+            return "oversize"
+        return integrations.sha256_file(p)
+    except OSError:
+        return "unreadable"
+
+
+def _git_blob_sha256(repo: str | Path, commit: str, raw_path: str) -> str:
+    """Hash a trusted policy tree blob without consulting the candidate checkout."""
+    rel = raw_path.strip()
+    posix = PurePosixPath(rel)
+    if not rel or posix.is_absolute() or ".." in posix.parts or ".git" in posix.parts:
+        return "invalid_path"
+    try:
+        size_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo), "cat-file", "-s", f"{commit}:{rel}"],
+            capture_output=True, timeout=30, check=False,
+            env=repo_profile.clean_git_env(),
+        )
+        if size_proc.returncode != 0:
+            return "missing"
+        size = int(size_proc.stdout.strip())
+        if size < 0 or size > MAX_ACCEPTANCE_PLAN_BYTES:
+            return "oversize"
+        blob_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo), "cat-file", "blob", f"{commit}:{rel}"],
+            capture_output=True, timeout=30, check=False,
+            env=repo_profile.clean_git_env(),
+        )
+        if blob_proc.returncode != 0:
+            return "missing"
+        if len(blob_proc.stdout) > MAX_ACCEPTANCE_PLAN_BYTES:
+            return "oversize"
+        return hashlib.sha256(blob_proc.stdout).hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unreadable"
+
+
 def acceptance_plan_sha256(context: dict, target_repo: str | Path, profile: dict | None) -> str | None:
     """Hash all referenced acceptance plan files so content edits invalidate reuse."""
+    merge_candidate = (context or {}).get("merge_candidate")
+    if isinstance(merge_candidate, dict) and merge_candidate:
+        return merge_acceptance_plan_sha256(context, target_repo, profile, merge_candidate)
     repo = Path(target_repo)
     candidates: list[tuple[str, Path]] = []
     ctx_plan = (context or {}).get("acceptance_plan_path")
@@ -60,7 +112,38 @@ def acceptance_plan_sha256(context: dict, target_repo: str | Path, profile: dict
         candidates.append(("profile", p if p.is_absolute() else repo / p))
     if not candidates:
         return None
-    entries = {label: file_sha256(path) for label, path in sorted(candidates)}
+    entries = {label: _bounded_plan_file_sha256(path) for label, path in sorted(candidates)}
+    payload = json.dumps(entries, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def merge_acceptance_plan_sha256(
+    context: dict,
+    target_repo: str | Path,
+    profile: dict | None,
+    merge_candidate: dict,
+) -> str | None:
+    """Bind merge plan fingerprints to the trusted policy tree, never candidate files."""
+    identity = merge_candidate or {}
+    commit = identity.get("policy_commit") or identity.get("base_sha")
+    if not isinstance(commit, str) or not commit:
+        return None
+    candidates: list[tuple[str, str]] = []
+    for spec in (context or {}).get("verification_specs") or []:
+        if not isinstance(spec, dict):
+            continue
+        raw = spec.get("acceptance_plan_path")
+        if isinstance(raw, str) and raw.strip():
+            candidates.append((f"spec:{spec.get('role')}", raw))
+    gui_plan = ((profile or {}).get("gui_test") or {}).get("acceptance_plan_path")
+    if isinstance(gui_plan, str) and gui_plan.strip():
+        candidates.append(("profile", gui_plan))
+    if not candidates:
+        return None
+    entries = {
+        label: _git_blob_sha256(target_repo, commit, raw)
+        for label, raw in sorted(candidates)
+    }
     payload = json.dumps(entries, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -250,6 +333,88 @@ def verification_provenance_mismatch(existing_ctx: dict, new_context: dict, *, r
             return True
     elif require_evidence and expected_catalog is not None:
         return True
+    resolution_catalog = ctx.get("review_resolution_catalog_sha256")
+    if resolution_catalog is not None and resolution_catalog != expected_catalog:
+        return True
+    return False
+
+
+def verification_evidence_mismatch(
+    ctx: dict,
+    *,
+    candidate_sha: str,
+    base_sha: str | None = None,
+    fingerprint: object = _UNSET_EVIDENCE,
+    ignored_inputs_sha256: str | None = None,
+    acceptance_plan_sha256: str | None = None,
+    catalog_sha256: str | None = None,
+    require_source: bool = False,
+    require_checked_dirty: bool | None = None,
+    require_preflight_candidate: bool = False,
+    require_checked_head: bool = False,
+    check_ignored: bool = True,
+    check_plan: bool = True,
+    check_catalog: bool = True,
+    check_recorded_catalog: bool = False,
+    check_recorded_plan: bool = False,
+) -> bool:
+    """Compare stored verification evidence against the current/shared inputs."""
+    ctx = ctx or {}
+    preflight = ctx.get("verification_preflight") or {}
+    checked_snap = ctx.get("review_checked_snapshot") or {}
+    source = preflight or checked_snap
+    if not source:
+        return bool(require_source)
+    if preflight:
+        preflight_candidate = preflight.get("candidate_sha")
+        if require_preflight_candidate:
+            if preflight_candidate != candidate_sha:
+                return True
+        elif preflight_candidate is not None and preflight_candidate != candidate_sha:
+            return True
+        if base_sha is not None and preflight.get("base_sha") not in (None, base_sha):
+            return True
+        if fingerprint is not _UNSET_EVIDENCE and preflight.get("fingerprint") != fingerprint:
+            return True
+        if require_checked_dirty is not None:
+            dirty = preflight.get("dirty")
+            if dirty is None or bool(dirty) != bool(require_checked_dirty):
+                return True
+    if checked_snap:
+        checked_head = checked_snap.get("head")
+        if require_checked_head:
+            if checked_head != candidate_sha:
+                return True
+        elif checked_head is not None and checked_head != candidate_sha:
+            return True
+        if (fingerprint is not _UNSET_EVIDENCE
+                and "fingerprint" in checked_snap
+                and checked_snap.get("fingerprint") != fingerprint):
+            return True
+        if require_checked_dirty is not None:
+            dirty = checked_snap.get("dirty")
+            if dirty is None or bool(dirty) != bool(require_checked_dirty):
+                return True
+    if check_ignored:
+        for evidence in (preflight, checked_snap):
+            if evidence and evidence.get("ignored_inputs_sha256") != ignored_inputs_sha256:
+                return True
+    if check_plan:
+        for evidence in (preflight, checked_snap):
+            if "acceptance_plan_sha256" in evidence and evidence.get("acceptance_plan_sha256") != acceptance_plan_sha256:
+                return True
+    if check_catalog:
+        for evidence in (preflight, checked_snap):
+            if "catalog_sha256" in evidence and evidence.get("catalog_sha256") != catalog_sha256:
+                return True
+    if check_recorded_catalog:
+        recorded = ctx.get("review_verified_catalog_sha256")
+        if recorded is not None and catalog_sha256 is not None and recorded != catalog_sha256:
+            return True
+    if check_recorded_plan:
+        recorded_plan = ctx.get("review_verified_acceptance_plan_sha256")
+        if recorded_plan is not None and acceptance_plan_sha256 is not None and recorded_plan != acceptance_plan_sha256:
+            return True
     return False
 
 
@@ -268,7 +433,8 @@ def identity_mismatch(
     ctx = existing.get("context") or {}
     if not ctx.get("review_only"):
         return True
-    if bool(ctx.get("merge_candidate")) != bool(new_context.get("merge_candidate")):
+    is_merge = bool(ctx.get("merge_candidate"))
+    if is_merge != bool(new_context.get("merge_candidate")):
         return True
     if existing.get("repo_root") != target_repo:
         return True
@@ -276,8 +442,14 @@ def identity_mismatch(
         return True
     if existing.get("base_sha") != review_base_sha:
         return True
-    if ctx.get("review_head_sha", existing.get("current_sha")) != head_sha:
-        return True
+    if is_merge:
+        if ctx.get("merge_candidate") != new_context.get("merge_candidate"):
+            return True
+        if merge_settings_mismatch(ctx, new_context):
+            return True
+    else:
+        if ctx.get("review_head_sha", existing.get("current_sha")) != head_sha:
+            return True
     is_done = existing.get("state") == "DONE"
     if effective_review_base_mismatch(
         ctx, review_base_sha, head_sha,
@@ -289,46 +461,51 @@ def identity_mismatch(
     # hide) the earlier run's outcome, whether it passed or recorded defects.
     if review_goal_id(ctx) != review_goal_id(new_context):
         return True
-    saved_settings = ctx.get("review_settings_id")
-    if saved_settings is None:
-        if "catalog_sha256" not in ctx:
+    if not is_merge:
+        saved_settings = ctx.get("review_settings_id")
+        if saved_settings is None:
+            if "catalog_sha256" not in ctx:
+                return True
+            saved_settings = review_settings_id(ctx)
+        if saved_settings != new_context.get("review_settings_id", review_settings_id(new_context)):
             return True
-        saved_settings = review_settings_id(ctx)
-    if saved_settings != new_context.get("review_settings_id", review_settings_id(new_context)):
-        return True
-    if ctx.get("review_ignored_inputs_sha256") != new_context.get("review_ignored_inputs_sha256"):
-        return True
+        if ctx.get("review_ignored_inputs_sha256") != new_context.get("review_ignored_inputs_sha256"):
+            return True
     if verification_provenance_mismatch(ctx, new_context, require_evidence=is_done):
         return True
     preflight = ctx.get("verification_preflight") or {}
     checked_snap = ctx.get("review_checked_snapshot") or {}
     checked_source = preflight or checked_snap
     checked_worktree = checked_source.get("fingerprint") if checked_source.get("dirty") else None
-    saved_worktree = ctx.get("review_worktree", checked_worktree)
-    if saved_worktree != worktree:
+    expected_dirty = False if is_merge else (worktree is not None)
+    if not is_merge:
+        saved_worktree = ctx.get("review_worktree", checked_worktree)
+        if saved_worktree != worktree:
+            return True
+    if (checked_source or is_done) and verification_evidence_mismatch(
+        ctx,
+        candidate_sha=head_sha,
+        base_sha=review_base_sha,
+        require_source=is_done,
+        require_checked_dirty=expected_dirty if is_done else None,
+        require_preflight_candidate=is_merge,
+        require_checked_head=True,
+        check_ignored=False,
+        check_plan=False,
+        check_catalog=False,
+    ):
         return True
     if is_done:
         if existing.get("current_sha") != head_sha:
             return True
         if not is_complete_success(existing):
             return True
-        if preflight and preflight.get("base_sha") not in (None, review_base_sha):
-            return True
         gate_repo = ((ctx.get("gate_summary") or {}).get("checks") or {}).get("repo_status") or {}
         gate_dirty = gate_repo.get("dirty")
-        if gate_dirty is not None and bool(gate_dirty) != (worktree is not None):
+        if gate_dirty is not None and bool(gate_dirty) != expected_dirty:
             return True
-        # Require verified checkout evidence from preflight or verify+gate;
-        # never trust a registration-time snapshot alone for a DONE run.
-        if not checked_source:
+        if not is_merge and checked_worktree != worktree:
             return True
-        checked_dirty = checked_source.get("dirty")
-        if checked_dirty is None or bool(checked_dirty) != (worktree is not None):
-            return True
-        if checked_snap and not preflight and checked_snap.get("head") != head_sha:
-            return True
-        if checked_worktree != worktree:
-            return True
-    if worktree is None and existing_dirty:
+    if not is_merge and worktree is None and existing_dirty:
         return True
     return False
