@@ -660,8 +660,10 @@ def _run_gui_verify(
     frontmost_before = _pkg().gui_backends.probe_frontmost_app()
 
     started_at = int(now_fn())
+    from ..capacity import workload
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run_id,
             step_name=step_name,
             repo_root=str(repo_root),

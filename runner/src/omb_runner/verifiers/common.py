@@ -713,8 +713,10 @@ def _run_fresh_verifier_cli(
 ) -> tuple[int, int, object]:
     started_at = int(now_fn())
     log_dir = config.state_dir / "runs" / run["run_id"] / "logs"
+    from ..capacity import workload
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run["run_id"],
             step_name=step_name,
             repo_root=run["repo_root"],

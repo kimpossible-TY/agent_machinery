@@ -49,6 +49,8 @@ def connect(root):
         CREATE TABLE IF NOT EXISTS quota (
           bucket TEXT PRIMARY KEY, until_ts INTEGER DEFAULT 0, ceiling INTEGER,
           successes INTEGER DEFAULT 0, raised_at INTEGER DEFAULT 0, generation INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS usage (
+          kind TEXT PRIMARY KEY, seconds REAL, updated INTEGER);
         CREATE TABLE IF NOT EXISTS peaks (kind TEXT PRIMARY KEY, mb INTEGER);
     """)
     return db
@@ -63,6 +65,34 @@ def transaction(db):
     except BaseException:
         db.rollback()
         raise
+
+
+# Relative shares of model time under contention. Idle shares are loaned.
+WEIGHTS = {"implement": 15, "review": 40, "fix": 20, "reverify": 15, "merge": 10}
+
+
+def workload(run, *, coding=False):
+    if coding:
+        return "fix" if run.get("retry_count") else "implement"
+    if run.get("retry_count"):
+        return "reverify"
+    return "merge" if run.get("context", {}).get("merge_candidate") else "review"
+
+
+def usage(db, now):
+    # Decay rather than accumulating an unbounded debt during idle periods.
+    return {kind: seconds * 0.5 ** (max(0, now - updated) / 300)
+            for kind, seconds, updated in db.execute("SELECT kind,seconds,updated FROM usage")}
+
+
+def priority(row, active, spent, now):
+    if now - row["requested"] >= 60:
+        return (0, 0, 0)
+    kind = row["kind"]
+    peers = sum(a["job"] == row["job"] for a in active)
+    occupied = sum(a["kind"] == kind for a in active)
+    cost = (spent.get(kind, 0) + 30 * occupied) / WEIGHTS.get(kind, 1)
+    return (1, peers, cost)
 
 
 def select_ticket(db, config, free, now, runs):
@@ -86,13 +116,17 @@ def select_ticket(db, config, free, now, runs):
     if runs:
         if len(active) >= config.max_concurrent_runs or not pending or budget < 512:
             return None
+        # Prefer draining existing reviews before feeding more work. Ageing
+        # restores FIFO for long-waiting tasks. No idle reserved slots.
+        pending.sort(key=lambda r: (0 if now - r["requested"] >= 60 else
+                                    2 if r["bucket"] == "implement" else 1))
         return pending[0]["id"], 512, 0
     if len(active) >= limit:
         return None
     peaks = dict(db.execute("SELECT kind,mb FROM peaks"))
     groups = {r["bucket"]: r for r in db.execute("SELECT * FROM quota")}
-    pending.sort(key=lambda r: -1 if now - r["requested"] >= 60 else
-                 sum(a["job"] == r["job"] for a in active))
+    spent = usage(db, now)
+    pending.sort(key=lambda r: priority(r, active, spent, now))
     for row in pending:
         group = row["bucket"]
         q = groups[group]
@@ -113,6 +147,9 @@ def finish(db, ticket, result, config, now, peak):
         db.execute("DELETE FROM tickets WHERE id=?", (ticket,))
         if not row or not row["active"] or row["kind"] == "run":
             return
+        if row["kind"] in WEIGHTS:
+            total = usage(db, now).get(row["kind"], 0) + max(1, now - row["started"])
+            db.execute("INSERT OR REPLACE INTO usage VALUES (?,?,?)", (row["kind"], total, now))
         if peak:
             db.execute("""INSERT INTO peaks VALUES (?,?) ON CONFLICT(kind)
                           DO UPDATE SET mb=max(excluded.mb,cast(mb*0.9 AS INTEGER))""",

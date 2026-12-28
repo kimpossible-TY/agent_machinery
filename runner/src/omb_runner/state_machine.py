@@ -1557,6 +1557,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     res = run_cli(
         CliRequest(
             run_id=run_id,
+            workload=capacity.workload(run, coding=True),
             step_name="exec",
             repo_root=run["repo_root"],
             executor=cand["executor"],
@@ -1925,6 +1926,7 @@ def _run_verifier_once(config: RunnerConfig, run: dict, ctx: dict, spec: dict, c
     rdir = _run_dir(config, run["run_id"])
     res = run_cli(
         CliRequest(
+            workload=capacity.workload(run),
             run_id=run["run_id"],
             step_name=f"verify:{role}",
             repo_root=run["repo_root"],
@@ -3403,7 +3405,8 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
     if run["state"] in store.TERMINAL_OR_PAUSED:
         return build_summary(conn, run_id)
     pid = os.getpid()
-    with capacity.admit(config, run_id), _acquire_run_slot_lock(config):
+    lane = capacity.workload(run, coding=not run["context"].get("review_only"))
+    with capacity.admit(config, run_id, group=lane), _acquire_run_slot_lock(config):
         store.claim_run_owner(conn, run_id, pid=pid, now=int(now_fn()))
         try:
             while True:

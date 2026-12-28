@@ -418,7 +418,8 @@ def _quota_group_queue_lock(config: RunnerConfig, quota_group: str | None):
 
 
 def run_cli(req: CliRequest, config: RunnerConfig) -> CliResult:
-    with capacity.admit(config, req.run_id, req.result_kind, req.quota_group) as slot:
+    kind = getattr(req, "workload", None) or req.result_kind
+    with capacity.admit(config, req.run_id, kind, req.quota_group) as slot:
         if slot.cooldown:
             return CliResult("quota_429", None, None, None, "", "", "shared_quota_cooldown", slot.cooldown)
         slot.result = _run_admitted_cli(req, config)

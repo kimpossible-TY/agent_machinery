@@ -28,6 +28,7 @@ class CliRequest:
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
+    workload: str | None = None
 
 
 @dataclass(frozen=True)

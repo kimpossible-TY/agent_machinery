@@ -264,8 +264,10 @@ def _run_gui_design(
 
     before_snap = _pkg()._snapshot_worktree_files(repo_root)
     started_at = int(now_fn())
+    from ..capacity import workload
     res = _pkg().run_cli(
         CliRequest(
+            workload=workload(run),
             run_id=run_id,
             step_name=step_name,
             repo_root=str(repo_root),
