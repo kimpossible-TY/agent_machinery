@@ -326,7 +326,11 @@ _NESTED_SESSION_KEYS = frozenset(SESSION_NESTED_KEYS)
 _MAX_KEY_BYTES = 128
 _MAX_SID_VALUE_BYTES = 4096
 _MAX_NESTED_BYTES = 16384
-_MAX_SKIP_DEPTH = 1024
+# Total container frames (root object included) accepted by the streaming
+# validator. Kept well below CPython's default JSON decoder recursion budget
+# (~995 nested containers at recursionlimit 1000) so every record the linear
+# scanner accepts can still be decoded by ``json.loads`` on every path.
+_MAX_SKIP_DEPTH = 512
 
 
 def _int_max_str_digits() -> int:
