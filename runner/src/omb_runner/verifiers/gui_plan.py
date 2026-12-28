@@ -66,39 +66,69 @@ def read_plan_bytes(path):
         os.close(fd)
 
 
-def plan_source_digest(path):
-    if path is None:
-        return None
-    data = read_plan_bytes(Path(path))
+def plan_digest_from_bytes(data):
     if data is None:
         return None
     return hashlib.sha256(data).hexdigest()
 
 
+def plan_source_digest(path):
+    if path is None:
+        return None
+    return plan_digest_from_bytes(read_plan_bytes(Path(path)))
+
+
+def _valid_source(value):
+    return isinstance(value, str) and bool(value)
+
+
+def live_plan_source(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+    """Resolved live plan, or the inherited background plan when unspecified.
+
+    Raises ValueError for an invalid explicit path (via resolve). Returns
+    None only when neither live nor background recorded a plan.
+    """
+    ctx = ctx or {}
+    live_source = plan_src if plan_src is not None else resolve_gui_plan_source(
+        repo_root, ctx, spec, gui_cfg or {})
+    if live_source is not None:
+        return Path(live_source)
+    bg_source = ctx.get("gui_background_plan_source")
+    if _valid_source(bg_source):
+        return Path(bg_source)
+    return None
+
+
 def background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
-    """True only when live may rely on background evidence for the same plan bytes."""
+    """True only when live may rely on background evidence for the same plan bytes.
+
+    Fail closed: whenever either side names a plan, both the background
+    source (non-empty str equal to the live source) and its digest
+    (non-empty str equal to the live plan's current digest) are required.
+    The no-plan legacy path is preserved only when live and background
+    sources are both absent, no bound plan is recorded, and no digest is
+    recorded.
+    """
+    ctx = ctx or {}
     bg_source = ctx.get("gui_background_plan_source")
     bg_digest = ctx.get("gui_background_plan_digest")
     try:
-        live_source = plan_src if plan_src is not None else resolve_gui_plan_source(
-            repo_root, ctx, spec, gui_cfg or {})
+        live_source = live_plan_source(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
     except ValueError:
         return False
     if live_source is None:
-        if bg_source is None:
-            return bg_digest is None
-        # An unspecified live plan inherits the exact background plan.
-        live_source = Path(str(bg_source))
-    if bg_source is not None and str(live_source) != str(bg_source):
-        return False
-    if bg_digest:
-        if not isinstance(bg_digest, str):
+        if bg_source is not None:
             return False
-        return plan_source_digest(live_source) == bg_digest
-    if bg_source is not None:
-        # Legacy stamped source without a digest: exact path match only.
-        return True
-    return bg_digest is None
+        bound = ctx.get("gui_bound_acceptance_plan_path")
+        if _valid_source(bound):
+            return False
+        return bg_digest is None
+    if not _valid_source(bg_source) or str(live_source) != bg_source:
+        return False
+    if not _valid_source(bg_digest):
+        return False
+    return plan_source_digest(live_source) == bg_digest
 
 
 def required_case_ids_from_plan(path):

@@ -70,13 +70,10 @@ from .code_test import (
 from .gui import (
     skip_live_after_background,
     reuse_background_cases,
-    _background_plan_matches_live,
     _blocked_plan_result,
     _build_gui_verifier_prompt,
     _merge_acceptance_results,
-    _plan_source_digest,
     _prepare_bound_acceptance_plan,
-    _resolve_gui_plan_source,
     _run_gui_external,
     _run_gui_verify,
     _safe_gui_token,
@@ -89,6 +86,12 @@ from .gui_plan import (
     required_case_ids_from_plan,
     resolve_gui_plan_source,
 )
+
+# Backwards-compatible private aliases point at the single gui_plan
+# implementations above (no separate pass-through wrappers to diverge).
+_background_plan_matches_live = background_plan_matches_live
+_plan_source_digest = plan_source_digest
+_resolve_gui_plan_source = resolve_gui_plan_source
 from .gui_design import (
     MAX_DESIGN_SKILL_CHARS,
     MAX_DESIGN_SKILLS_TOTAL_CHARS,

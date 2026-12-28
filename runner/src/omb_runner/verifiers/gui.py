@@ -10,6 +10,8 @@ from ..config import RunnerConfig
 from .. import gui_backends, store
 from .gui_plan import (
     background_plan_matches_live,
+    live_plan_source,
+    plan_digest_from_bytes,
     plan_source_digest,
     read_plan_bytes,
     required_case_ids_from_plan,
@@ -140,11 +142,13 @@ def _prepare_bound_acceptance_plan(
     default_owner: str,
     artifact_id: str | None,
     reports_dir: Path,
+    plan_bytes: bytes | None = None,
 ) -> tuple[Path | None, dict | None, dict[str, str], str | None]:
     """Load and bind an acceptance plan to `current_sha` + `artifact_id`, returning contract hashes."""
-    if not Path(plan_src).exists():
-        return None, None, {}, f"acceptance_plan_not_found:{plan_src}"
-    plan_bytes = read_plan_bytes(Path(plan_src))
+    if plan_bytes is None:
+        if not Path(plan_src).exists():
+            return None, None, {}, f"acceptance_plan_not_found:{plan_src}"
+        plan_bytes = _pkg().read_plan_bytes(Path(plan_src))
     if plan_bytes is None:
         return None, None, {}, f"acceptance_plan_unreadable:{plan_src}"
     try:
@@ -386,28 +390,67 @@ def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=
                 ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg))
 
 
+def _effective_plan_source(ctx, spec, run, *, mode, resolved_plan_src, repo_root, gui_cfg):
+    """Single fallback resolution for an unspecified plan.
+
+    Only live mode inherits. The cached bound copy is reused only when it
+    still corresponds to the verified background plan; otherwise the exact
+    background source is bound fresh (or None when there is no background
+    source to bind).
+    """
+    if resolved_plan_src is not None:
+        return Path(resolved_plan_src)
+    if mode != "live":
+        return None
+    bg_source = ctx.get("gui_background_plan_source")
+    cached_bound = ctx.get("gui_bound_acceptance_plan_path")
+    if (
+        isinstance(cached_bound, str) and cached_bound
+        and ctx.get("gui_bound_plan_sha") == run["current_sha"]
+        and Path(cached_bound).is_file()
+        and _pkg()._background_plan_matches_live(
+            ctx, spec, plan_src=None, repo_root=repo_root, gui_cfg=gui_cfg)
+    ):
+        return Path(cached_bound)
+    if isinstance(bg_source, str) and bg_source:
+        return Path(bg_source)
+    return None
+
+
+def _has_pending_matching_gui_live(ctx, repo_root, gui_cfg):
+    """True when a pending gui-live verifier inherits/matches the background plan."""
+    results = ctx.get("verification_results") or {}
+    for s in ctx.get("verification_specs") or []:
+        if s.get("strategy") != "gui-live" or s.get("role") in results:
+            continue
+        if _pkg()._background_plan_matches_live(
+                ctx, s, repo_root=repo_root, gui_cfg=gui_cfg):
+            return True
+    return False
+
+
 def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
     if not (reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
             and ctx.get("gui_background_completed")
             and not ctx.get("gui_deferred_cases")):
         return False
-    # When a background plan is recorded, every required case must be among
-    # the passed cases; a merely empty deferred list does not prove coverage.
-    bg_source = ctx.get("gui_background_plan_source")
-    bound = ctx.get("gui_bound_acceptance_plan_path")
-    coverage_path = Path(str(bg_source)) if bg_source else None
-    if coverage_path is None and isinstance(bound, str) and bound and Path(bound).is_file():
-        coverage_path = Path(bound)
-    if coverage_path is None and plan_src is not None:
-        coverage_path = Path(plan_src)
-    if coverage_path is not None:
-        required_ids = required_case_ids_from_plan(coverage_path)
-        if required_ids is None:
-            return False
-        passed = ctx.get("gui_passed_cases") or {}
-        if any(cid not in passed for cid in required_ids):
-            return False
-    return True
+    # Verify required-case coverage against the resolved live plan (which
+    # inherits the background plan only when unspecified); fail closed
+    # when that plan is missing/unreadable. A merely empty deferred list
+    # does not prove coverage.
+    try:
+        coverage_path = live_plan_source(
+            ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+    except ValueError:
+        return False
+    if coverage_path is None:
+        # Legacy no-plan path: reuse already proved no plan/bound/digest.
+        return True
+    required_ids = _pkg().required_case_ids_from_plan(coverage_path)
+    if required_ids is None:
+        return False
+    passed = ctx.get("gui_passed_cases") or {}
+    return not any(cid not in passed for cid in required_ids)
 
 
 def _run_gui_verify(
@@ -477,6 +520,13 @@ def _run_gui_verify(
     except ValueError as exc:
         return _pkg()._blocked_plan_result(ctx, role, run, [str(exc)])
 
+    if mode == "background":
+        # A fresh background attempt must not inherit a previous attempt's
+        # stamped source/digest; they are re-stamped only on a successful
+        # bind of this attempt's explicit plan below.
+        ctx["gui_background_plan_source"] = None
+        ctx["gui_background_plan_digest"] = None
+
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
     if skip_live_after_background(ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
         bg_res = ctx.get("gui_background_results_path")
@@ -511,21 +561,15 @@ def _run_gui_verify(
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
     plan_src = resolved_plan_src
-    bg_plan_source = ctx.get("gui_background_plan_source")
-    cached_bound_early = ctx.get("gui_bound_acceptance_plan_path")
-    effective_plan_src = plan_src
-    if effective_plan_src is None and isinstance(cached_bound_early, str) and cached_bound_early \
-            and ctx.get("gui_bound_plan_sha") == run["current_sha"] and Path(cached_bound_early).is_file():
-        effective_plan_src = Path(cached_bound_early)
-    if effective_plan_src is None and isinstance(bg_plan_source, str) and bg_plan_source:
-        effective_plan_src = Path(bg_plan_source)
+    effective_plan_src = _effective_plan_source(
+        ctx, spec, run, mode=mode, resolved_plan_src=resolved_plan_src,
+        repo_root=repo_root, gui_cfg=gui_cfg)
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
         reusable_bg = reuse_background_cases(
             ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-        handoff_plan = resolved_plan_src or (
-            Path(bg_plan_source) if isinstance(bg_plan_source, str) and bg_plan_source else None)
+        handoff_plan = effective_plan_src
         handoff_file = reports_dir / "gui-live-handoff.json"
         handoff_file.write_text(
             json.dumps(
@@ -556,6 +600,15 @@ def _run_gui_verify(
         return _pkg()._blocked_plan_result(
             ctx, role, run,
             [f"gui_deferred_cases_without_acceptance_plan:{deferred}"])
+
+    # Deferred required cases belong to the background plan; a live run on
+    # a different (or unverifiable) plan must not silently drop them.
+    if mode == "live" and ctx.get("gui_deferred_cases") and not _pkg()._background_plan_matches_live(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
+        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+        return _pkg()._blocked_plan_result(
+            ctx, role, run,
+            [f"gui_deferred_cases_plan_mismatch:{deferred}"])
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -640,42 +693,37 @@ def _run_gui_verify(
     bound_plan: dict | None = None
     contracts: dict[str, str] = {}
     plan_source_for_stamp = plan_src
-    plan_source_stamp_digest = _pkg()._plan_source_digest(plan_src) if plan_src is not None else None
-    if plan_src is None:
-        # Only an unspecified plan inherits the cached bound plan (or the
-        # exact background source); a specified live plan is never masked.
-        cached_bound = ctx.get("gui_bound_acceptance_plan_path")
-        if (
-            isinstance(cached_bound, str)
-            and cached_bound
-            and ctx.get("gui_bound_plan_sha") == run["current_sha"]
-            and Path(cached_bound).is_file()
-        ):
-            plan_src = Path(cached_bound)
-        elif isinstance(bg_plan_source, str) and bg_plan_source:
-            plan_src = Path(bg_plan_source)
-    if plan_src is not None:
-        bound_plan_path, bound_plan, contracts, plan_err = _pkg()._prepare_bound_acceptance_plan(
+    # Read the source plan exactly once when binding: the stamp digest is
+    # computed from the same bytes handed to the binder, never a re-read.
+    # Only an unspecified live plan inherits (via _effective_plan_source);
+    # a specified live plan is never masked and background never inherits.
+    bind_src = effective_plan_src
+    plan_bytes_for_bind = (
+        _pkg().read_plan_bytes(Path(bind_src)) if bind_src is not None else None)
+    plan_source_stamp_digest = (
+        plan_digest_from_bytes(plan_bytes_for_bind)
+        if mode == "background" and plan_source_for_stamp is not None
+        and bind_src is not None and Path(bind_src) == Path(plan_source_for_stamp)
+        else None)
+    if bind_src is not None:
+        prepare_fn = _pkg()._prepare_bound_acceptance_plan
+        bind_kwargs = (
+            {"plan_bytes": plan_bytes_for_bind}
+            if prepare_fn is globals().get("_prepare_bound_acceptance_plan")
+            and plan_bytes_for_bind is not None else {})
+        bound_plan_path, bound_plan, contracts, plan_err = prepare_fn(
             config,
-            plan_src=plan_src,
+            plan_src=bind_src,
             run=run,
             default_owner=DEFAULT_GUI_OWNER,
             artifact_id=artifact_id,
             reports_dir=reports_dir,
+            **bind_kwargs,
         )
         if plan_err:
-            results = dict(ctx.get("verification_results") or {})
-            results[role] = {
-                "role": role,
-                "verdict": "blocked",
-                "findings": [plan_err],
-                "checked_sha": run["current_sha"],
-                "evidence": [str(bound_plan_path)] if bound_plan_path else [],
-                "unverified_items": [f"{role}:acceptance_plan"],
-                "next_action": "fix acceptance-plan.json schema/binding and re-run",
-            }
-            ctx["verification_results"] = results
-            return [], "done", None
+            return _pkg()._blocked_plan_result(
+                ctx, role, run, [plan_err],
+                evidence=[str(bound_plan_path)] if bound_plan_path else [])
         if bound_plan_path:
             ctx["gui_bound_acceptance_plan_path"] = str(bound_plan_path)
             ctx["gui_bound_plan_sha"] = run["current_sha"]
@@ -845,12 +893,11 @@ def _run_gui_verify(
     failed_case_ids: list[str] = []
     deferred_case_ids: list[str] = []
 
+    # Deferral-with-pass is allowed only when a pending gui-live verifier
+    # resolves to this same plan (or omits its plan to inherit it).
     has_pending_gui_live = (
         mode == "background"
-        and any(
-            s.get("strategy") == "gui-live" and s["role"] not in (ctx.get("verification_results") or {})
-            for s in (ctx.get("verification_specs") or [])
-        )
+        and _has_pending_matching_gui_live(ctx, repo_root, gui_cfg)
     )
 
     if bound_plan_path and bound_plan:

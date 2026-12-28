@@ -2604,12 +2604,31 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         first_tier = [s for s in specialized_specs if s.get("strategy") not in ("gui-live", "gui-design")]
         second_tier = [s for s in specialized_specs if s.get("strategy") == "gui-live"]
         spec = first_tier[0] if first_tier else (second_tier[0] if second_tier else specialized_specs[0])
+        # Evaluate the live-skip decision with the same repo_root/gui_cfg
+        # _run_gui_verify will load, so the foreground-focus lease is
+        # released exactly when (and only when) live will actually skip.
+        skip_live = False
+        if spec.get("strategy") == "gui-live" and ctx.get("live_gui_authorized") \
+                and not ctx.get("gui_background_failed"):
+            try:
+                _profile = repo_profile.load_run_profile(
+                    config, Path(run["repo_root"]), ctx)
+            except Exception:
+                # Fail closed on the lease decision: keep the lease and
+                # let _run_gui_verify surface any profile error itself.
+                _profile = None
+                skip_live = False
+            else:
+                _gui_cfg = (_profile or {}).get("gui_test") \
+                    if isinstance((_profile or {}).get("gui_test"), dict) else {}
+                skip_live = verifiers.skip_live_after_background(
+                    ctx, spec, repo_root=Path(run["repo_root"]), gui_cfg=_gui_cfg)
         needs_lease = not (
             spec.get("strategy") == "gui-live"
             and (
                 not ctx.get("live_gui_authorized")
                 or bool(ctx.get("gui_background_failed"))
-                or verifiers.skip_live_after_background(ctx, spec)
+                or skip_live
             )
         )
         res_keys = store.build_resource_keys(run["repo_root"], [], spec.get("resources", [])) if needs_lease else []
@@ -3257,6 +3276,8 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx["gui_built_sha"] = None
     ctx["gui_bound_acceptance_plan_path"] = None
     ctx["gui_bound_plan_sha"] = None
+    ctx["gui_background_plan_source"] = None
+    ctx["gui_background_plan_digest"] = None
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     ctx["fix_minimum_tier_override"] = None
