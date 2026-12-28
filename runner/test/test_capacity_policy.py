@@ -93,3 +93,41 @@ class SharedCapacity(IsolatedRunnerTestCase):
             db = capacity.connect(self.root / ".local/state/omb-capacity")
             self.addCleanup(db.close)
             self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+
+    def test_run_admission_leaves_model_headroom(self):
+        key = self.add("job", kind="run")
+        self.assertIsNone(self.pick(5119, runs=True))
+        self.assertEqual(self.pick(5120, runs=True)[0], key)
+        self.db.execute("INSERT INTO peaks VALUES ('worker',4000)")
+        self.assertIsNone(self.pick(8383, runs=True))
+        self.assertEqual(self.pick(8384, runs=True)[0], key)
+
+
+class ProcessOwnership(IsolatedRunnerTestCase):
+    def test_zombie_does_not_keep_reserved_memory(self):
+        with patch.object(Path, "read_bytes", return_value=b"8 (some) worker) Z " + b"0 " * 20):
+            self.assertIsNone(capacity.owner(8))
+
+    def test_separate_process_releases_capacity_on_abrupt_exit(self):
+        import subprocess
+        import sys
+        if not Path("/proc/self/stat").exists():
+            self.skipTest("requires Linux procfs")
+        child = """
+from omb_runner import capacity
+from omb_runner.config import RunnerConfig
+import os
+capacity.available_mb = lambda: 20000
+with capacity.admit(RunnerConfig(), "child", "worker", "g"):
+    os._exit(0)
+"""
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ, HOME=home, OMB_VM_CAPACITY="1", PYTHONPATH=str(Path(capacity.__file__).parents[1])
+        ):
+            subprocess.run([sys.executable, "-B", "-c", child], check=True, timeout=15)
+            db = capacity.connect(Path(home) / ".local/state/omb-capacity")
+            self.addCleanup(db.close)
+            self.assertEqual(db.execute("SELECT active FROM tickets").fetchone()[0], 1)
+            with capacity.transaction(db):
+                capacity.select_ticket(db, RunnerConfig(), 20000, 1, False)
+            self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
