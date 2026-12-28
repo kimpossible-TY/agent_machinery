@@ -1,0 +1,275 @@
+"""Snapshot format compatibility regressions for legacy v2 preflight evidence."""
+from contextlib import closing
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from contextlib import redirect_stdout
+
+from runner_test_case import IsolatedRunnerTestCase
+
+for _host_selector_var in (
+    "OMB_DEFAULT_CATALOG",
+    "OMB_DEFAULT_READINESS",
+    "OMB_DEFAULT_SELECTOR_STATE",
+    "OMB_MODEL_SELECTOR_ROOT",
+):
+    os.environ.pop(_host_selector_var, None)
+del _host_selector_var
+
+from omb_runner import cli, integrations, review_cache, state_machine, store
+
+
+class LegacyPreflightSnapshotCompatibilityTests(IsolatedRunnerTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Runner Tests")
+        self.git("config", "user.email", "tests@example.com")
+        (self.repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-qb", "feature")
+        (self.repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+        self.git("commit", "-qam", "candidate")
+        self.head = self.git("rev-parse", "HEAD")
+        (self.repo / ".git" / "info" / "exclude").write_text(".env\n", encoding="utf-8")
+        self.env_file = self.repo / ".env"
+        self.env_file.write_text("TOKEN=original\n", encoding="utf-8")
+        self.state = self.root / "state"
+        self.db = self.state / "runner.sqlite3"
+        self.catalog = self.root / "catalog.json"
+        self.catalog.write_text(json.dumps({"profiles": [{
+            "id": "test-profile", "executor": "codex", "model": "test-model",
+            "effort": "high", "environment": "local", "quota_group": "test-group",
+            "availability": "available", "capability_tier": 2,
+            "tools": ["repository", "shell"],
+        }]}), encoding="utf-8")
+        self.ignored_fp = state_machine.snapshot_ignored_paths(self.repo, [".env"])
+        self.fingerprint = state_machine._policy_snapshot(str(self.repo), self.head)
+        self.assertIsNotNone(self.ignored_fp)
+        self.assertIsNotNone(self.fingerprint)
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "--no-optional-locks", *args], cwd=self.repo,
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def _context(self, preflight, *, review_ignored=None):
+        catalog_sha = review_cache.file_sha256(self.catalog)
+        ctx = {
+            "review_only": True,
+            "canonical_repo_root": str(self.repo.resolve()),
+            "review_base_sha": self.base,
+            "review_head_sha": self.head,
+            "review_worktree": None,
+            "task_snapshot": {
+                "task_id": "TASK", "goal": "Verify candidate", "acceptance": ["ok"],
+                "verification": ["true"], "write_paths": [], "read_paths": [],
+                "resources": [], "required_tools": ["repository", "shell"],
+            },
+            "verification_specs": [{
+                "role": "code-tester", "strategy": "code-test-isolated",
+                "profile": "test-profile", "copy_ignored_paths": [".env"],
+                "test_commands": ["true"], "required": True,
+                "read_only": False, "resources": [],
+            }],
+            "verification_roles": ["code-tester"],
+            "verification_results": {
+                "code-tester": {
+                    "role": "code-tester", "verdict": "pass", "findings": [],
+                    "checked_sha": self.head, "evidence": ["ok"],
+                    "unverified_items": [], "review_base_sha": self.base,
+                },
+            },
+            "catalog_path": str(self.catalog),
+            "catalog_sha256": catalog_sha,
+            "review_verified_catalog_sha256": catalog_sha,
+            "readiness_path": None,
+            "selector_state_path": str(self.state / "selector.sqlite3"),
+            "decision_file": None,
+            "live_selector": False, "live_egm": False,
+            "strict_unittest_log": False, "live_gui_authorized": False,
+            "acceptance_plan_path": None,
+            "acceptance_plan_sha256": None,
+            "review_verified_acceptance_plan_sha256": None,
+            "review_repo_profile_sha256": None,
+            "review_ignored_inputs_sha256": (
+                self.ignored_fp if review_ignored is None else review_ignored
+            ),
+            "verification_preflight": preflight,
+        }
+        ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+        return ctx
+
+    def _legacy_preflight(self, **overrides):
+        preflight = {
+            "snapshot_version": 2,
+            "base_sha": self.base,
+            "candidate_sha": self.head,
+            "dirty": False,
+            "fingerprint": self.fingerprint,
+            "results": [{
+                "command": "true", "exit_code": 0, "timed_out": False,
+                "log_path": str(self.root / "old-preflight.log"),
+            }],
+            "failures": [],
+        }
+        preflight.update(overrides)
+        return preflight
+
+    def _seed_verifying(self, run_id, ctx):
+        with closing(store.connect(self.db)) as conn:
+            store.create_run(
+                conn, run_id=run_id, plan_id="plan", task_id="TASK",
+                repo_root=str(self.repo), base_sha=self.base,
+                context=ctx, authorized=True, max_retries=0, now=1,
+            )
+            run = None
+            for state in ("PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"):
+                run = store.commit_step(
+                    conn, run_id, next_state=state, reason="fixture",
+                    context=ctx, current_sha=self.head, now=1,
+                )
+            return run
+
+    def _resume(self, run_id):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = cli.main(
+                ["--state-dir", str(self.state), "--db", str(self.db),
+                 "resume", "--run-id", run_id],
+                now_fn=lambda: 100,
+            )
+        return code, json.loads(stdout.getvalue())
+
+    def test_old_v2_with_copy_ignored_paths_refreshes_instead_of_false_drift(self):
+        ctx = self._context(self._legacy_preflight())
+        self._seed_verifying("legacy-v2", ctx)
+        original = integrations.run_verification_command
+        commands = []
+
+        def counted(command, **kwargs):
+            commands.append(command)
+            return original(command, **kwargs)
+
+        with patch.object(integrations, "run_verification_command", side_effect=counted), \
+                patch.object(state_machine, "run_cli", side_effect=AssertionError("verifier must not run")):
+            code, result = self._resume("legacy-v2")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+        self.assertEqual(commands, ["true"])
+        with closing(store.connect(self.db)) as conn:
+            stored = store.load_run(conn, "legacy-v2")
+        preflight = stored["context"].get("verification_preflight")
+        self.assertIsInstance(preflight, dict)
+        self.assertEqual(preflight.get("ignored_inputs_sha256"), self.ignored_fp)
+        self.assertEqual(preflight.get("fingerprint"), self.fingerprint)
+        self.assertEqual(preflight.get("failures"), [])
+
+    def test_old_v2_refresh_keeps_existing_checkpoint_and_runs_once(self):
+        checked = {
+            "head": self.head, "dirty": False,
+            "fingerprint": self.fingerprint,
+            "ignored_inputs_sha256": self.ignored_fp,
+            "acceptance_plan_sha256": None,
+            "catalog_sha256": review_cache.file_sha256(self.catalog),
+        }
+        ctx = self._context(self._legacy_preflight())
+        ctx["review_checked_snapshot"] = checked
+        self._seed_verifying("legacy-checkpoint", ctx)
+        original = integrations.run_verification_command
+        commands = []
+
+        def counted(command, **kwargs):
+            commands.append(command)
+            return original(command, **kwargs)
+
+        with patch.object(integrations, "run_verification_command", side_effect=counted):
+            code, result = self._resume("legacy-checkpoint")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(commands, ["true"])
+        with closing(store.connect(self.db)) as conn:
+            stored = store.load_run(conn, "legacy-checkpoint")
+        self.assertEqual(stored["context"].get("review_checked_snapshot"), checked)
+        self.assertEqual(
+            stored["context"]["verification_preflight"].get("ignored_inputs_sha256"),
+            self.ignored_fp,
+        )
+
+    def test_old_v2_changed_ignored_input_is_blocked_without_rerun(self):
+        ctx = self._context(self._legacy_preflight())
+        self._seed_verifying("legacy-changed", ctx)
+        self.env_file.write_text("TOKEN=changed\n", encoding="utf-8")
+        with patch.object(
+            state_machine.integrations, "run_verification_command",
+            wraps=state_machine.integrations.run_verification_command,
+        ) as command:
+            code, result = self._resume("legacy-changed")
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result["state"], "BLOCKED")
+        with closing(store.connect(self.db)) as conn:
+            event = store.list_transition_events(conn, "legacy-changed")[-1]
+        self.assertEqual(event["reason"], "policy_candidate_changed")
+        self.assertEqual(command.call_count, 0)
+
+    def test_old_v2_changed_fingerprint_or_version_is_not_refreshed_as_compatible(self):
+        cases = {
+            "fingerprint": self._legacy_preflight(fingerprint="0" * 64),
+            "version": self._legacy_preflight(snapshot_version=3),
+            "corrupt_results": self._legacy_preflight(results="not-a-list"),
+            "mismatched_digest": {
+                **self._legacy_preflight(), "ignored_inputs_sha256": "1" * 64,
+            },
+        }
+        for name, preflight in cases.items():
+            with self.subTest(name=name):
+                run_id = f"legacy-bad-{name}"
+                self._seed_verifying(run_id, self._context(preflight))
+                with patch.object(
+                    state_machine.integrations, "run_verification_command",
+                    wraps=state_machine.integrations.run_verification_command,
+                ) as command:
+                    code, result = self._resume(run_id)
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result["state"], "BLOCKED")
+                with closing(store.connect(self.db)) as conn:
+                    event = store.list_transition_events(conn, run_id)[-1]
+                self.assertEqual(event["reason"], "policy_candidate_changed")
+                self.assertEqual(command.call_count, 0)
+
+    def test_current_preflight_without_ignored_paths_is_not_refreshed(self):
+        preflight = {
+            "base_sha": self.base, "candidate_sha": self.head,
+            "dirty": False, "fingerprint": self.fingerprint,
+            "ignored_inputs_sha256": None,
+            "acceptance_plan_sha256": None,
+            "catalog_sha256": review_cache.file_sha256(self.catalog),
+            "results": [], "failures": [],
+        }
+        ctx = self._context(preflight)
+        ctx["verification_specs"][0].pop("copy_ignored_paths")
+        ctx["review_ignored_inputs_sha256"] = None
+        ctx["review_settings_id"] = review_cache.review_settings_id(ctx)
+        self._seed_verifying("current-empty", ctx)
+        with patch.object(
+            state_machine.integrations, "run_verification_command",
+            side_effect=AssertionError("current evidence must be reused"),
+        ):
+            code, result = self._resume("current-empty")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["state"], "DONE")
+
+
+if __name__ == "__main__":
+    unittest.main()

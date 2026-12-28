@@ -2462,6 +2462,88 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec) -> bool:
     return False
 
 
+def _is_legacy_preflight_mismatch(
+    ctx: dict,
+    preflight: object,
+    *,
+    candidate_sha: str,
+    base_sha: str | None,
+    fingerprint: str | None,
+    ignored_paths: list[str],
+    ignored_inputs_sha256: str | None,
+    acceptance_plan_sha256: str | None,
+    catalog_sha256: str | None,
+    review_only: bool,
+) -> bool:
+    """Whether a v2-era preflight lacks ignored-input binding and must be refreshed.
+
+    Legacy v2 evidence has no ``ignored_inputs_sha256`` field.  Missing is not a
+    valid empty digest: when the current request copies ignored inputs, the old
+    evidence cannot prove which ignored bytes its checks consumed.  Refresh is
+    allowed only when every other binding still matches the current candidate;
+    changed inputs or malformed records must take the normal mismatch path.
+    """
+    if not isinstance(preflight, dict) or "ignored_inputs_sha256" in preflight:
+        return False
+    if not ignored_paths or not isinstance(ignored_inputs_sha256, str) or not ignored_inputs_sha256:
+        return False
+    if preflight.get("snapshot_version", 2) != 2:
+        return False
+    required = ("base_sha", "candidate_sha", "dirty", "fingerprint", "results", "failures")
+    if any(key not in preflight for key in required):
+        return False
+    if preflight.get("candidate_sha") != candidate_sha:
+        return False
+    if base_sha is None or preflight.get("base_sha") != base_sha:
+        return False
+    if not isinstance(fingerprint, str) or preflight.get("fingerprint") != fingerprint:
+        return False
+    if type(preflight.get("dirty")) is not bool:
+        return False
+    if not isinstance(preflight.get("results"), list) or not isinstance(preflight.get("failures"), list):
+        return False
+    if any(not isinstance(item, dict) for item in preflight["results"]):
+        return False
+    if any(not isinstance(item, dict) for item in preflight["failures"]):
+        return False
+    reviewed_ignored = ctx.get("review_ignored_inputs_sha256")
+    if reviewed_ignored is not None and reviewed_ignored != ignored_inputs_sha256:
+        return False
+    if ctx.get("review_only"):
+        saved_settings = ctx.get("review_settings_id")
+        if isinstance(saved_settings, str) and saved_settings:
+            if saved_settings != review_cache.review_settings_id(ctx):
+                return False
+    if ctx.get("merge_candidate") is not None:
+        saved_merge = ctx.get("merge_settings_id")
+        if isinstance(saved_merge, str) and saved_merge:
+            if saved_merge != review_cache.merge_settings_id(ctx):
+                return False
+    if review_cache.verification_evidence_mismatch(
+        ctx,
+        candidate_sha=candidate_sha,
+        base_sha=base_sha,
+        fingerprint=fingerprint,
+        ignored_inputs_sha256=ignored_inputs_sha256,
+        acceptance_plan_sha256=acceptance_plan_sha256,
+        catalog_sha256=catalog_sha256,
+        require_source=True,
+        require_preflight_candidate=True,
+        check_ignored=False,
+        check_catalog=review_only,
+        check_recorded_catalog=review_only,
+        check_recorded_plan=True,
+    ):
+        return False
+    checked_snap = ctx.get("review_checked_snapshot")
+    if isinstance(checked_snap, dict) and checked_snap:
+        if "ignored_inputs_sha256" not in checked_snap:
+            return False
+        if checked_snap.get("ignored_inputs_sha256") != ignored_inputs_sha256:
+            return False
+    return True
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2493,19 +2575,51 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         current_ignored_fp = snapshot_ignored_paths(Path(run["repo_root"]), ignored_paths) if ignored_paths else None
         current_plan_fp = _acceptance_plan_fingerprint(config, run, ctx)
         current_catalog_fp = review_cache.file_sha256(ctx.get("catalog_path"))
-        if review_cache.verification_evidence_mismatch(
+        current_base_sha = _policy_base_sha(run, ctx)
+        current_fingerprint = _policy_snapshot(run["repo_root"], run["current_sha"])
+        if _is_legacy_preflight_mismatch(
             ctx,
+            preflight,
             candidate_sha=run["current_sha"],
-            base_sha=_policy_base_sha(run, ctx),
-            fingerprint=_policy_snapshot(run["repo_root"], run["current_sha"]),
+            base_sha=current_base_sha,
+            fingerprint=current_fingerprint,
+            ignored_paths=ignored_paths,
             ignored_inputs_sha256=current_ignored_fp,
             acceptance_plan_sha256=current_plan_fp,
             catalog_sha256=current_catalog_fp,
-            require_source=True,
-            require_preflight_candidate=True,
-            check_catalog=review_only,
-            check_recorded_catalog=review_only,
-            check_recorded_plan=True,
+            review_only=review_only,
+        ):
+            # Re-run the latest preflight format instead of inheriting legacy
+            # evidence that never bound the ignored input bytes.
+            ctx.pop("verification_preflight", None)
+            transition = _verification_preflight(conn, config, run, ctx, now_fn)
+            if transition is not None:
+                return transition
+            preflight = ctx.get("verification_preflight")
+        if preflight and ignored_paths and "ignored_inputs_sha256" not in preflight:
+            preserve_exhausted_deep_reviews(
+                config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
+            )
+            return store.commit_step(
+                conn, run_id, next_state="BLOCKED", reason="policy_candidate_changed",
+                context=ctx, now=now,
+            )
+        if preflight and (
+            (ignored_paths and current_ignored_fp is None)
+            or review_cache.verification_evidence_mismatch(
+                ctx,
+                candidate_sha=run["current_sha"],
+                base_sha=current_base_sha,
+                fingerprint=current_fingerprint,
+                ignored_inputs_sha256=current_ignored_fp,
+                acceptance_plan_sha256=current_plan_fp,
+                catalog_sha256=current_catalog_fp,
+                require_source=True,
+                require_preflight_candidate=True,
+                check_catalog=review_only,
+                check_recorded_catalog=review_only,
+                check_recorded_plan=True,
+            )
         ):
             preserve_exhausted_deep_reviews(
                 config, run, ctx, list(ctx.get("verification_specs") or []), reason="policy_candidate_changed",
