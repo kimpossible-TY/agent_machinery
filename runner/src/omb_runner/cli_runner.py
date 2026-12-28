@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import sys
@@ -240,6 +241,38 @@ def _process_group_rss_mb(pid: int) -> float | None:
         return (total_kb / 1024.0) if found else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def _feed_prompt(proc, text, deadline, max_rss_mb):
+    """Write to a bounded pipe without waiting past the CLI deadline."""
+    data = memoryview(text.encode("utf-8", errors="replace"))
+    next_sample = time.monotonic() + RSS_POLL_INTERVAL_SEC
+    streak = 0
+    with proc.stdin as stream, selectors.DefaultSelector() as poll:
+        os.set_blocking(stream.fileno(), False)
+        poll.register(stream, selectors.EVENT_WRITE)
+        while data:
+            now = time.monotonic()
+            if now >= deadline:
+                return "timeout", None
+            if max_rss_mb and now >= next_sample:
+                rss = _process_group_rss_mb(proc.pid)
+                capacity.sample(rss)
+                streak = streak + 1 if rss is not None and rss > max_rss_mb else 0
+                if streak >= RSS_BREACH_STREAK:
+                    return "rss_exceeded", rss
+                next_sample = now + RSS_POLL_INTERVAL_SEC
+                continue
+            if not poll.select(min(deadline - now, RSS_POLL_INTERVAL_SEC)):
+                continue
+            try:
+                written = os.write(stream.fileno(), data[:65536])
+            except BlockingIOError:
+                continue
+            except BrokenPipeError:
+                break
+            data = data[written:]
+    return None, None
 
 
 def _wait_with_memory_guard(
@@ -548,12 +581,13 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                 )
 
             try:
+                started = time.monotonic()
+                deadline = started + req.timeout_sec
+                kill_reason = None
                 if cmd.stdin_text is not None and proc.stdin is not None:
-                    try:
-                        proc.stdin.write(cmd.stdin_text.encode("utf-8", errors="replace"))
-                        proc.stdin.close()
-                    except BrokenPipeError:
-                        pass
+                    kill_reason, rss_exceeded_mb = _feed_prompt(
+                        proc, cmd.stdin_text, deadline, config.max_subprocess_rss_mb,
+                    )
                 watch_egm = (
                     req.egm_checked_sha and req.result_kind == "verifier"
                     and req.executor == "opencode" and req.read_only and not req.resume_session_id
@@ -564,8 +598,6 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                     review_deadline_report = _egm_background_failure(req, stdout_path, err_f)
                     return review_deadline_report is not None
 
-                started = time.monotonic()
-                deadline = started + req.timeout_sec
                 midpoint_logged = False
 
                 def observe_review() -> bool:
@@ -587,12 +619,13 @@ def _run_admitted_cli(req: CliRequest, config: RunnerConfig, slot: capacity.Tick
                     poll_review = observe_review
                 elif watch_egm and not req.egm_required_jobs:
                     poll_review = capture_egm_failure
-                exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
-                    proc,
-                    req.timeout_sec,
-                    config.max_subprocess_rss_mb,
-                    report_ready=poll_review,
-                )
+                if kill_reason is None:
+                    exit_code, kill_reason, rss_exceeded_mb = _wait_with_memory_guard(
+                        proc,
+                        max(0, deadline - time.monotonic()),
+                        config.max_subprocess_rss_mb,
+                        report_ready=poll_review,
+                    )
                 if kill_reason == EGM_REPORT_READY:
                     review_deadline_detail = EGM_REPORT_READY
                 elif kill_reason == "timeout" and watch_egm:
