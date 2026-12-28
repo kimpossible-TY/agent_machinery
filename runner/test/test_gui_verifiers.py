@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -1323,6 +1324,440 @@ print(json.dumps({
             self.assertEqual(c_miss, 1, msg=r_miss)
             self.assertEqual(r_miss["verification_results"]["gui-design-reviewer"]["verdict"], "blocked")
             self.assertTrue(any("design_skill_not_found" in f for f in r_miss["verification_results"]["gui-design-reviewer"]["findings"]))
+
+
+class GuiVerifierFreshnessTest(IsolatedRunnerTestCase):
+    ARTIFACT_ID = "sha256:" + "0" * 64
+
+    def _background_fixture(self, root: Path, *, run_id: str):
+        from omb_runner import verifiers
+
+        repo = root / "repo"
+        head = _init_git_repo(repo)
+        plan_path = root / "acceptance-bound.json"
+        plan = {
+            "schema_version": 1,
+            "project_id": "gui-proj",
+            "plan_id": "acc-plan-1",
+            "task_id": "acc-task-1",
+            "stage": "bound",
+            "revision": head,
+            "target_surface": "native",
+            "artifact_id": self.ARTIFACT_ID,
+            "features": [{"id": "f1", "required_modes": ["native_interaction"]}],
+            "cases": [{
+                "id": "c-click",
+                "task_ref": "t1",
+                "feature_id": "f1",
+                "owner": "omb-runner-gui",
+                "role": "native tester",
+                "mode": "native_interaction",
+                "required": True,
+                "preconditions": ["app ready"],
+                "steps": ["click main button"],
+                "expected": ["status updates"],
+            }],
+        }
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        cfg = cfg_mod.RunnerConfig(
+            state_dir=root / "state",
+            db_path=root / "state" / "runner.sqlite3",
+            agent_desktop_bin=_make_mock_agent_desktop(root, granted=True),
+        )
+        rc, out, err = verifiers.integrations.acceptance_check(cfg, str(plan_path))
+        self.assertEqual(rc, 0, msg=err or out)
+        contracts = (out.get("result") or {}).get("case_contract_sha256") or {}
+        self.assertIn("c-click", contracts)
+        run = {
+            "run_id": run_id,
+            "task_id": "t1",
+            "current_sha": head,
+            "base_sha": head,
+            "repo_root": str(repo),
+        }
+        ctx = {
+            "task_snapshot": {
+                "task_id": "t1",
+                "title": "GUI feature",
+                "goal": "Update app",
+                "acceptance": ["GUI cases pass"],
+            },
+            "acceptance_plan_path": str(plan_path),
+        }
+        reports_dir = cfg.state_dir / "runs" / run_id / "reports"
+        artifacts_dir = reports_dir / "gui-artifacts" / "gui-background"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        old_shot = artifacts_dir / "c-click.png"
+        old_shot.write_bytes(b"\x89PNG\r\n\x1a\nold-attempt")
+        tier_results_path = reports_dir / "gui-gui-background-acceptance-results.json"
+
+        def stale_tier_payload(evidence_path: Path) -> dict:
+            return {
+                "schema_version": 1,
+                "project_id": plan["project_id"],
+                "plan_id": plan["plan_id"],
+                "task_id": plan["task_id"],
+                "revision": head,
+                "artifact_id": self.ARTIFACT_ID,
+                "cases": [{
+                    "id": "c-click",
+                    "owner": "omb-runner-gui",
+                    "mode": "native_interaction",
+                    "revision": head,
+                    "artifact_id": self.ARTIFACT_ID,
+                    "status": "passed",
+                    "assignment_ref": "stale-assign",
+                    "result_ref": "stale-result",
+                    "observed_at": "2026-12-20T00:00:00+09:00",
+                    "observed": "stale screen",
+                    "evidence": [str(evidence_path)],
+                    "contract_sha256": contracts["c-click"],
+                }],
+            }
+
+        return {
+            "verifiers": verifiers,
+            "cfg": cfg,
+            "run": run,
+            "ctx": ctx,
+            "reports_dir": reports_dir,
+            "artifacts_dir": artifacts_dir,
+            "old_shot": old_shot,
+            "tier_results_path": tier_results_path,
+            "stale_tier_payload": stale_tier_payload,
+            "contracts": contracts,
+        }
+
+    def _run_background(self, fixture: dict, fake_run_cli):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        verifiers = fixture["verifiers"]
+        cand = {
+            "id": "agy-neon-high",
+            "executor": "agy",
+            "model": "mock",
+            "effort": "high",
+            "quota_group": "mock",
+        }
+        spec = {
+            "role": "gui-background",
+            "strategy": "gui-background",
+            "backend": "agent-desktop",
+            "required": True,
+            "resources": [],
+        }
+        with (
+            patch.object(repo_profile, "load_run_profile", return_value={}),
+            patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}),
+            patch.object(verifiers, "run_cli", side_effect=fake_run_cli),
+        ):
+            _, outcome, _ = verifiers._run_gui_verify(
+                None,
+                fixture["cfg"],
+                fixture["run"],
+                fixture["ctx"],
+                spec,
+                pick_candidate_fn=lambda ctx, spec: cand,
+                next_attempt_fn=lambda conn, run_id, step: 1,
+                now_fn=lambda: 1000,
+            )
+        self.assertEqual(outcome, "done")
+        return fixture["ctx"]["verification_results"]["gui-background"]
+
+    def _fake_cli(self, fixture: dict, *, write_results=None):
+        from types import SimpleNamespace
+
+        run_id = fixture["run"]["run_id"]
+
+        def fake(req, config):
+            log_path = fixture["cfg"].state_dir / "runs" / run_id / "logs" / (
+                f"gui-gui-background-attempt-{req.attempt}.audit.jsonl"
+            )
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            events = [
+                {"backend": "agent-desktop", "mode": "background", "command": "snapshot",
+                 "exit_code": 0, "argv": ["snapshot", "--app", "Demo", "-i"]},
+                {"backend": "agent-desktop", "mode": "background", "command": "screenshot",
+                 "exit_code": 0, "argv": ["screenshot", "--app", "Demo", "-o", "shot.png"]},
+            ]
+            log_path.write_text(
+                "".join(json.dumps(event) + "\n" for event in events),
+                encoding="utf-8",
+            )
+            if write_results is not None:
+                match = re.search(r"Write your acceptance results JSON to: `([^`]+)`", req.prompt)
+                self.assertIsNotNone(match)
+                write_results(Path(match.group(1)))
+            return SimpleNamespace(
+                status="ok",
+                exit_code=0,
+                session_id="session-1",
+                structured_output={
+                    "role": "gui-background",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": fixture["run"]["current_sha"],
+                    "evidence": [str(fixture["old_shot"])],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=None,
+                stderr_log_path=None,
+                error_detail=None,
+                retry_after_sec=None,
+            )
+
+        return fake
+
+    def test_restart_does_not_read_stale_results_json_when_current_cli_writes_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self._background_fixture(Path(directory), run_id="restart-missing-results")
+            tier_path = fixture["tier_results_path"]
+            stale_bytes = json.dumps(fixture["stale_tier_payload"](fixture["old_shot"])).encode("utf-8")
+            tier_path.write_bytes(stale_bytes)
+
+            verdict = self._run_background(fixture, self._fake_cli(fixture))
+            self.assertEqual(verdict["verdict"], "unverified")
+            self.assertTrue(
+                any("gui_acceptance_results_missing_or_stale" in f for f in verdict["findings"]),
+                verdict["findings"],
+            )
+            self.assertEqual(tier_path.read_bytes(), stale_bytes)
+
+    def test_restart_does_not_count_unchanged_previous_screenshot_as_fresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self._background_fixture(Path(directory), run_id="restart-stale-shot")
+            tier_path = fixture["tier_results_path"]
+            stale_bytes = json.dumps(fixture["stale_tier_payload"](fixture["old_shot"])).encode("utf-8")
+            tier_path.write_bytes(stale_bytes)
+
+            def write_fresh_result(path: Path):
+                path.write_text(
+                    json.dumps(fixture["stale_tier_payload"](fixture["old_shot"])),
+                    encoding="utf-8",
+                )
+
+            verdict = self._run_background(
+                fixture, self._fake_cli(fixture, write_results=write_fresh_result),
+            )
+            self.assertEqual(verdict["verdict"], "unverified")
+            self.assertTrue(
+                any("stale_gui_evidence_file" in f for f in verdict["findings"]),
+                verdict["findings"],
+            )
+
+    def test_restart_accepts_fresh_result_and_screenshot_and_keeps_previous_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = self._background_fixture(Path(directory), run_id="restart-fresh")
+            tier_path = fixture["tier_results_path"]
+            stale_bytes = json.dumps(fixture["stale_tier_payload"](fixture["old_shot"])).encode("utf-8")
+            tier_path.write_bytes(stale_bytes)
+            fresh_shot = fixture["artifacts_dir"] / "fresh-click.png"
+
+            def write_fresh_result(path: Path):
+                fresh_shot.write_bytes(b"\x89PNG\r\n\x1a\ncurrent-attempt")
+                path.write_text(
+                    json.dumps(fixture["stale_tier_payload"](fresh_shot)),
+                    encoding="utf-8",
+                )
+
+            verdict = self._run_background(
+                fixture, self._fake_cli(fixture, write_results=write_fresh_result),
+            )
+            self.assertEqual(verdict["verdict"], "pass", verdict)
+            archived = tier_path.with_name(
+                "gui-gui-background-acceptance-results.attempt-1.previous.json"
+            )
+            self.assertEqual(archived.read_bytes(), stale_bytes)
+
+    def test_gui_design_restart_does_not_reuse_previous_attempt_screenshots(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import gui_backends, verifiers
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            head = _init_git_repo(repo)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            run = {
+                "run_id": "design-restart",
+                "task_id": "t1",
+                "current_sha": head,
+                "base_sha": head,
+                "repo_root": str(repo),
+            }
+            reports_dir = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            old_shot = reports_dir / "gui-artifacts" / "gui-background" / "old.png"
+            old_shot.parent.mkdir(parents=True)
+            old_shot.write_bytes(b"\x89PNG\r\n\x1a\nold-attempt")
+            ctx = {
+                "task_snapshot": {
+                    "task_id": "t1",
+                    "title": "GUI feature",
+                    "goal": "Update app",
+                    "acceptance": ["GUI cases pass"],
+                },
+                "canonical_repo_root": str(repo),
+                "verification_results": {},
+                "gui_passed_cases": {},
+                "gui_background_results_path": None,
+            }
+            readiness = gui_backends.GuiBackendReadiness(
+                backend="agent-desktop",
+                ready=False,
+                reason="agent_desktop_not_installed",
+                details={},
+                next_step=None,
+            )
+            cli = SimpleNamespace(
+                status="ok",
+                exit_code=0,
+                session_id="design-1",
+                structured_output={
+                    "role": "gui-design-reviewer",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": head,
+                    "evidence": [str(old_shot)],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=None,
+                stderr_log_path=None,
+                error_detail=None,
+                retry_after_sec=None,
+            )
+            with (
+                patch.object(repo_profile, "load_run_profile", return_value={}),
+                patch.object(gui_backends, "resolve_gui_backend", return_value=(None, readiness, None)),
+                patch.object(verifiers, "run_cli", return_value=cli) as run_cli_mock,
+            ):
+                _, outcome, _ = verifiers._run_gui_design(
+                    None,
+                    cfg,
+                    run,
+                    ctx,
+                    {"role": "gui-design-reviewer", "strategy": "gui-design", "required": True, "resources": []},
+                    pick_candidate_fn=lambda ctx, spec: {
+                        "id": "agy-neon-high", "executor": "agy", "model": "mock",
+                        "effort": "high", "quota_group": "mock",
+                    },
+                    next_attempt_fn=lambda conn, run_id, step: 1,
+                    now_fn=lambda: 1000,
+                )
+            self.assertEqual(outcome, "done")
+            self.assertEqual(run_cli_mock.call_count, 0)
+            verdict = ctx["verification_results"]["gui-design-reviewer"]
+            self.assertEqual(verdict["verdict"], "blocked")
+            self.assertTrue(
+                any("gui_design_no_backend_or_screenshots" in f for f in verdict["findings"]),
+                verdict["findings"],
+            )
+
+    def test_gui_design_old_screenshot_is_not_new_evidence_with_ready_backend(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from omb_runner import gui_backends, verifiers
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            head = _init_git_repo(repo)
+            cfg = cfg_mod.RunnerConfig(state_dir=root / "state", db_path=root / "state" / "runner.sqlite3")
+            run = {
+                "run_id": "design-stale-new",
+                "task_id": "t1",
+                "current_sha": head,
+                "base_sha": head,
+                "repo_root": str(repo),
+            }
+            reports_dir = cfg.state_dir / "runs" / run["run_id"] / "reports"
+            old_shot = reports_dir / "gui-artifacts" / "gui-background" / "old.png"
+            old_shot.parent.mkdir(parents=True)
+            old_shot.write_bytes(b"\x89PNG\r\n\x1a\nold-attempt")
+            ctx = {
+                "task_snapshot": {
+                    "task_id": "t1",
+                    "title": "GUI feature",
+                    "goal": "Update app",
+                    "acceptance": ["GUI cases pass"],
+                },
+                "canonical_repo_root": str(repo),
+                "verification_results": {},
+                "gui_passed_cases": {},
+                "gui_background_results_path": None,
+            }
+            audit_path = root / "design-audit.jsonl"
+            session = SimpleNamespace(
+                env_overrides=(),
+                audit_log_path=audit_path,
+            )
+
+            class FakeBackend:
+                name = "agent-desktop"
+
+                def prepare_session(self, config, **kwargs):
+                    return session
+
+                def build_tool_instructions(self, handle, *, artifacts_dir):
+                    return "mock tool instructions"
+
+                def audit_trace(self, handle):
+                    return SimpleNamespace(
+                        total_calls=0,
+                        policy_violations=(),
+                        raw_events=(),
+                    )
+
+            readiness = gui_backends.GuiBackendReadiness(
+                backend="agent-desktop", ready=True, reason=None, details={}, next_step=None,
+            )
+            cli = SimpleNamespace(
+                status="ok",
+                exit_code=0,
+                session_id="design-2",
+                structured_output={
+                    "role": "gui-design-reviewer",
+                    "verdict": "pass",
+                    "findings": [],
+                    "checked_sha": head,
+                    "evidence": [str(old_shot)],
+                    "unverified_items": [],
+                    "next_action": None,
+                },
+                stdout_log_path=None,
+                stderr_log_path=None,
+                error_detail=None,
+                retry_after_sec=None,
+            )
+            with (
+                patch.object(repo_profile, "load_run_profile", return_value={}),
+                patch.object(gui_backends, "resolve_gui_backend", return_value=(FakeBackend(), readiness, None)),
+                patch.object(verifiers, "_capture_diff_bundle", return_value={"changed_files": []}),
+                patch.object(verifiers, "run_cli", return_value=cli),
+            ):
+                _, outcome, _ = verifiers._run_gui_design(
+                    None,
+                    cfg,
+                    run,
+                    ctx,
+                    {"role": "gui-design-reviewer", "strategy": "gui-design", "required": True, "resources": []},
+                    pick_candidate_fn=lambda ctx, spec: {
+                        "id": "agy-neon-high", "executor": "agy", "model": "mock",
+                        "effort": "high", "quota_group": "mock",
+                    },
+                    next_attempt_fn=lambda conn, run_id, step: 1,
+                    now_fn=lambda: 1000,
+                )
+            self.assertEqual(outcome, "done")
+            verdict = ctx["verification_results"]["gui-design-reviewer"]
+            self.assertEqual(verdict["verdict"], "unverified")
+            self.assertTrue(
+                any("gui_design_no_visual_evidence" in f for f in verdict["findings"]),
+                verdict["findings"],
+            )
 
 
 if __name__ == "__main__":
