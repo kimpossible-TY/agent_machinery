@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 
+from . import path_remap
+
 ENV = "OMB_VM_RUN_CONTEXT"
 FIELDS = {"repo", "head", "profile", "protected_base", "operator_profile",
           "base_refs", "path_map", "repo_aliases", "workspaces", "merge_policy_commit", "merge_profile_digest"}
@@ -40,7 +42,19 @@ def _isolated_checkout(repo, canonical=None):
     return resolve_canonical_repo_root(repo) == mirror
 
 
-def validate(data, repo, head):
+def validate_merge_profile(data, base_profile):
+    """Bind the handed-off profile to the trusted base profile plus path remapping only."""
+    if not isinstance(data, dict) or data.get("merge_policy_commit") is None:
+        return data
+    if not isinstance(base_profile, dict) or digest(base_profile) != data.get("merge_profile_digest"):
+        raise ValueError("changed_vm_merge_policy")
+    expected = path_remap.remap_profile_paths(base_profile, data.get("path_map") or {})
+    if data.get("profile") != expected:
+        raise ValueError("changed_vm_merge_policy")
+    return data
+
+
+def validate(data, repo, head, *, base_profile=None):
     """Check the handoff before dispatch and again when Runner receives it."""
     if (not isinstance(data, dict) or data.keys() != FIELDS
             or data["repo"] != str(repo) or data["head"] != head
@@ -62,6 +76,12 @@ def validate(data, repo, head):
             or not all(_absolute(alias) and data["path_map"].get(alias) == data["repo"]
                        for alias in data["repo_aliases"])):
         raise ValueError("invalid_vm_run_context")
+    if data["merge_policy_commit"] is not None:
+        if base_profile is None and Path(repo, ".git").exists():
+            from .repo_profile import load_merge_policy_profile
+            base_profile = load_merge_policy_profile(Path(repo), data["merge_policy_commit"])
+        if base_profile is not None:
+            validate_merge_profile(data, base_profile)
     return data
 
 
