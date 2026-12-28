@@ -12,9 +12,40 @@ from .adapters.base import normalize_worker_result
 from .config import MathRunnerConfig
 from .process_groups import terminate_process_group as _terminate_process_group
 from .process_groups import wait_group as _wait_group
-from .provider_diagnostics import AUTH_ERR_RE, QUOTA_429_RE, parse_retry_after_sec
+from .provider_diagnostics import parse_retry_after_sec, provider_failure
 
 TAIL_BYTES = 65536
+
+
+def _provider_failure_result(
+    diagnosis: tuple[str, str, int | None] | None,
+    *,
+    exit_code: int,
+    session_id: str | None,
+    structured: dict | None,
+    stdout_path: Path,
+    stderr_path: Path,
+) -> CliResult | None:
+    """Convert the shared provider diagnosis into Math Runner's CLI result contract."""
+    if diagnosis is None:
+        return None
+    status, error_detail, retry_after_sec = diagnosis
+    if status == "transient_error":
+        # Math Runner's existing status contract has no transient_error status;
+        # preserve its prior nonzero-exit result for these provider failures.
+        status = "nonzero_exit"
+        error_detail = f"cli_exited_{exit_code}"
+        retry_after_sec = None
+    return CliResult(
+        status=status,
+        exit_code=exit_code,
+        session_id=session_id,
+        structured_output=structured,
+        stdout_log_path=str(stdout_path),
+        stderr_log_path=str(stderr_path),
+        error_detail=error_detail,
+        retry_after_sec=retry_after_sec,
+    )
 
 
 def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> str:
@@ -136,28 +167,16 @@ def run_cli(req: CliRequest, config: MathRunnerConfig, *, now_fn=time.time) -> C
 
     now_ts = int(now_fn())
     if exit_code != 0:
-        if QUOTA_429_RE.search(combined_tail):
-            return CliResult(
-                status="quota_429",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="quota_or_rate_limit_detected",
-                retry_after_sec=parse_retry_after_sec(combined_tail, now=now_ts),
-            )
-        if AUTH_ERR_RE.search(combined_tail):
-            return CliResult(
-                status="auth_error",
-                exit_code=exit_code,
-                session_id=session_id,
-                structured_output=structured,
-                stdout_log_path=str(stdout_path),
-                stderr_log_path=str(stderr_path),
-                error_detail="authentication_error_detected",
-                retry_after_sec=None,
-            )
+        failure = _provider_failure_result(
+            provider_failure(combined_tail, now=now_ts),
+            exit_code=exit_code,
+            session_id=session_id,
+            structured=structured,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+        )
+        if failure is not None:
+            return failure
         return CliResult(
             status="nonzero_exit",
             exit_code=exit_code,

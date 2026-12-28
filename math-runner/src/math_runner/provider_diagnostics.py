@@ -1,4 +1,9 @@
-"""Shared provider failure policy (vendored identically to standalone runners)."""
+"""Shared provider failure policy (vendored identically to standalone runners).
+
+``provider_failure`` is the single classification owner for both Runner and
+Math Runner.  Each product converts its ``(status, detail, retry_after)``
+result into its own CLI result/state contract.
+"""
 from datetime import datetime
 from fractions import Fraction
 import math
