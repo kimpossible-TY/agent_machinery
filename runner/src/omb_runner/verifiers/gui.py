@@ -1,13 +1,20 @@
 """GUI verification strategies (`gui-background`, `gui-live`, `gui-external`)."""
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import sys
 
 from ..adapters import CliRequest
 from ..config import RunnerConfig
 from .. import gui_backends, store
+from .gui_plan import (
+    background_plan_matches_live,
+    plan_source_digest,
+    read_plan_bytes,
+    required_case_ids_from_plan,
+    resolve_gui_plan_source,
+)
 
 def _pkg():
     return sys.modules[__package__]
@@ -93,16 +100,33 @@ def _safe_gui_token(value: str) -> str:
     return cleaned[:48] or "gui"
 
 def _resolve_gui_plan_source(repo_root: Path, ctx: dict, spec: dict, gui_cfg: dict) -> Path | None:
-    raw = ctx.get("acceptance_plan_path") or spec.get("acceptance_plan_path") or gui_cfg.get("acceptance_plan_path")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    p = Path(raw.strip())
-    if p.is_absolute():
-        return p.resolve()
-    rp = PurePosixPath(raw.strip())
-    if ".." in rp.parts:
-        return None
-    return (repo_root / rp).resolve()
+    # Confinement is enforced in gui_plan before any plan bytes are read;
+    # ValueError marks an invalid (escaping) path, distinct from unspecified.
+    return resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+
+
+def _plan_source_digest(path) -> str | None:
+    return plan_source_digest(Path(path) if path is not None else None)
+
+
+def _background_plan_matches_live(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None) -> bool:
+    return background_plan_matches_live(
+        ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+
+
+def _blocked_plan_result(ctx, role, run, findings, evidence=None):
+    results = dict(ctx.get("verification_results") or {})
+    results[role] = {
+        "role": role,
+        "verdict": "blocked",
+        "findings": list(findings),
+        "checked_sha": run["current_sha"],
+        "evidence": list(evidence or []),
+        "unverified_items": [f"{role}:acceptance_plan"],
+        "next_action": "fix acceptance-plan.json schema/binding and re-run",
+    }
+    ctx["verification_results"] = results
+    return [], "done", None
 
 
 DEFAULT_GUI_OWNER = "omb-runner-gui"
@@ -118,11 +142,14 @@ def _prepare_bound_acceptance_plan(
     reports_dir: Path,
 ) -> tuple[Path | None, dict | None, dict[str, str], str | None]:
     """Load and bind an acceptance plan to `current_sha` + `artifact_id`, returning contract hashes."""
-    if not plan_src.is_file():
+    if not Path(plan_src).exists():
         return None, None, {}, f"acceptance_plan_not_found:{plan_src}"
+    plan_bytes = read_plan_bytes(Path(plan_src))
+    if plan_bytes is None:
+        return None, None, {}, f"acceptance_plan_unreadable:{plan_src}"
     try:
-        raw_plan = json.loads(plan_src.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw_plan = json.loads(plan_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
         return None, None, {}, f"acceptance_plan_invalid_json:{exc}"
     if not isinstance(raw_plan, dict):
         return None, None, {}, "acceptance_plan_not_object"
@@ -352,14 +379,35 @@ def _build_gui_verifier_prompt(
     ])
     return "\n".join(lines)
 
-def reuse_background_cases(ctx, spec):
+def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
     return (spec.get("strategy") == "gui-live" and spec.get("only_unresolved", True)
-            and not (ctx.get("merge_candidate") and spec.get("required", True)))
+            and not (ctx.get("merge_candidate") and spec.get("required", True))
+            and _pkg()._background_plan_matches_live(
+                ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg))
 
 
-def skip_live_after_background(ctx, spec):
-    return (reuse_background_cases(ctx, spec) and ctx.get("gui_background_completed")
-            and not ctx.get("gui_deferred_cases"))
+def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
+    if not (reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+            and ctx.get("gui_background_completed")
+            and not ctx.get("gui_deferred_cases")):
+        return False
+    # When a background plan is recorded, every required case must be among
+    # the passed cases; a merely empty deferred list does not prove coverage.
+    bg_source = ctx.get("gui_background_plan_source")
+    bound = ctx.get("gui_bound_acceptance_plan_path")
+    coverage_path = Path(str(bg_source)) if bg_source else None
+    if coverage_path is None and isinstance(bound, str) and bound and Path(bound).is_file():
+        coverage_path = Path(bound)
+    if coverage_path is None and plan_src is not None:
+        coverage_path = Path(plan_src)
+    if coverage_path is not None:
+        required_ids = required_case_ids_from_plan(coverage_path)
+        if required_ids is None:
+            return False
+        passed = ctx.get("gui_passed_cases") or {}
+        if any(cid not in passed for cid in required_ids):
+            return False
+    return True
 
 
 def _run_gui_verify(
@@ -424,8 +472,13 @@ def _run_gui_verify(
         ctx["verification_results"] = results
         return [], "done", None
 
+    try:
+        resolved_plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    except ValueError as exc:
+        return _pkg()._blocked_plan_result(ctx, role, run, [str(exc)])
+
     # Tier 2 auto-skip: if Tier 1 (`gui-background`) already passed every required case, skip live screen interruption.
-    if skip_live_after_background(ctx, spec):
+    if skip_live_after_background(ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg):
         bg_res = ctx.get("gui_background_results_path")
         report_path.write_text(
             "\n".join([
@@ -457,10 +510,22 @@ def _run_gui_verify(
         return [], "done", None
 
     requested_backend = spec.get("backend") or gui_cfg.get("backend") or ("auto" if mode == "background" else "agent-desktop")
-    plan_src = _pkg()._resolve_gui_plan_source(repo_root, ctx, spec, gui_cfg)
+    plan_src = resolved_plan_src
+    bg_plan_source = ctx.get("gui_background_plan_source")
+    cached_bound_early = ctx.get("gui_bound_acceptance_plan_path")
+    effective_plan_src = plan_src
+    if effective_plan_src is None and isinstance(cached_bound_early, str) and cached_bound_early \
+            and ctx.get("gui_bound_plan_sha") == run["current_sha"] and Path(cached_bound_early).is_file():
+        effective_plan_src = Path(cached_bound_early)
+    if effective_plan_src is None and isinstance(bg_plan_source, str) and bg_plan_source:
+        effective_plan_src = Path(bg_plan_source)
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
+        reusable_bg = reuse_background_cases(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        handoff_plan = resolved_plan_src or (
+            Path(bg_plan_source) if isinstance(bg_plan_source, str) and bg_plan_source else None)
         handoff_file = reports_dir / "gui-live-handoff.json"
         handoff_file.write_text(
             json.dumps(
@@ -472,9 +537,9 @@ def _run_gui_verify(
                     "role": role,
                     "backend": requested_backend,
                     "resources": spec.get("resources", []),
-                    "acceptance_plan_path": str(plan_src) if plan_src else None,
-                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []),
-                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()),
+                    "acceptance_plan_path": str(handoff_plan) if handoff_plan else None,
+                    "deferred_cases": list(ctx.get("gui_deferred_cases") or []) if reusable_bg else [],
+                    "passed_background_cases": sorted((ctx.get("gui_passed_cases") or {}).keys()) if reusable_bg else [],
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -483,6 +548,14 @@ def _run_gui_verify(
             encoding="utf-8",
         )
         return [], "paused_approval", "awaiting_live_gui_authorization"
+
+    # Required deferred cases must go through the exact bound plan's
+    # acceptance-check; without any plan source live must not pass ad-hoc.
+    if mode == "live" and ctx.get("gui_deferred_cases") and effective_plan_src is None:
+        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+        return _pkg()._blocked_plan_result(
+            ctx, role, run,
+            [f"gui_deferred_cases_without_acceptance_plan:{deferred}"])
 
     backend, readiness, fallback_note = _pkg().gui_backends.resolve_gui_backend(
         config,
@@ -566,14 +639,21 @@ def _run_gui_verify(
     bound_plan_path: Path | None = None
     bound_plan: dict | None = None
     contracts: dict[str, str] = {}
-    cached_bound = ctx.get("gui_bound_acceptance_plan_path")
-    if (
-        isinstance(cached_bound, str)
-        and cached_bound
-        and ctx.get("gui_bound_plan_sha") == run["current_sha"]
-        and Path(cached_bound).is_file()
-    ):
-        plan_src = Path(cached_bound)
+    plan_source_for_stamp = plan_src
+    plan_source_stamp_digest = _pkg()._plan_source_digest(plan_src) if plan_src is not None else None
+    if plan_src is None:
+        # Only an unspecified plan inherits the cached bound plan (or the
+        # exact background source); a specified live plan is never masked.
+        cached_bound = ctx.get("gui_bound_acceptance_plan_path")
+        if (
+            isinstance(cached_bound, str)
+            and cached_bound
+            and ctx.get("gui_bound_plan_sha") == run["current_sha"]
+            and Path(cached_bound).is_file()
+        ):
+            plan_src = Path(cached_bound)
+        elif isinstance(bg_plan_source, str) and bg_plan_source:
+            plan_src = Path(bg_plan_source)
     if plan_src is not None:
         bound_plan_path, bound_plan, contracts, plan_err = _pkg()._prepare_bound_acceptance_plan(
             config,
@@ -599,8 +679,18 @@ def _run_gui_verify(
         if bound_plan_path:
             ctx["gui_bound_acceptance_plan_path"] = str(bound_plan_path)
             ctx["gui_bound_plan_sha"] = run["current_sha"]
+        if mode == "background" and plan_source_for_stamp is not None:
+            ctx["gui_background_plan_source"] = str(plan_source_for_stamp)
+            ctx["gui_background_plan_digest"] = plan_source_stamp_digest
         if bound_plan and not artifact_id:
             artifact_id = bound_plan.get("artifact_id")
+
+    if mode == "live" and bound_plan is None and (
+            ctx.get("gui_deferred_cases") or ctx.get("gui_background_plan_source")):
+        deferred = ",".join(str(c) for c in ctx.get("gui_deferred_cases") or [])
+        return _pkg()._blocked_plan_result(
+            ctx, role, run,
+            [f"gui_deferred_cases_without_acceptance_plan:{deferred}"])
 
     cand = pick_candidate_fn(ctx, spec)
     if cand is None:
@@ -623,7 +713,8 @@ def _run_gui_verify(
     for k, v in isolated_env_cfg.items():
         env_pairs.append((str(k), str(v)))
 
-    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(ctx, spec) else {}
+    already_passed_map: dict[str, dict] = dict(ctx.get("gui_passed_cases") or {}) if reuse_background_cases(
+        ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg) else {}
     target_case_ids: list[str] | None = None
     if bound_plan:
         all_case_ids = [str(c["id"]) for c in (bound_plan.get("cases") or []) if isinstance(c, dict) and isinstance(c.get("id"), str)]
