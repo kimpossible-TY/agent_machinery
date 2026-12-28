@@ -43,6 +43,7 @@ from .push_gate import (
     verify_push,
 )
 from . import repo_profile
+from . import review_cache
 from . import store
 from . import work_items
 from . import verification_policy
@@ -767,6 +768,20 @@ def start_review_run(
         context["verification_specs"] = verification_plan["verification_specs"]
         context["verification_roles"] = [spec["role"] for spec in context["verification_specs"]]
 
+    dirty = status_out["result"].get("dirty") is True
+    worktree = None
+    if not merge_candidate:
+        worktree = _policy_snapshot(target_repo, head_sha) if dirty else None
+        if dirty and worktree is None:
+            raise RunnerError("review_candidate_unreadable")
+        context.update(
+            review_head_sha=head_sha,
+            review_worktree=worktree,
+            review_settings_id=review_cache.review_settings_id(context),
+        )
+    else:
+        context.update(review_settings_id=review_cache.review_settings_id(context))
+
     if merge_candidate:
         checks = merge_gui.check(conn, config, target_repo, merge_candidate, profile, context["verification_specs"])
         if checks:
@@ -786,6 +801,8 @@ def start_review_run(
             prior_ctx = previous["context"]
             if prior_ctx.get("merge_candidate") != merge_candidate:
                 break
+            if review_cache.review_goal_id(prior_ctx) != review_cache.review_goal_id(context):
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
             try:
                 spec_successors.validate_cached_merge(conn, config, Path(target_repo), previous, work_item_id)
             except ValueError:
@@ -803,6 +820,43 @@ def start_review_run(
                 break
             context["retry_of_gui_run"] = run_id
             run_id = "merge-" + hashlib.sha256(key + run_id.encode()).hexdigest()
+
+    def _reuse_existing(existing: dict) -> dict:
+        existing_ctx = existing["context"]
+        if merge_candidate:
+            if existing_ctx.get("merge_candidate") != merge_candidate:
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+            if review_cache.review_goal_id(existing_ctx) != review_cache.review_goal_id(context):
+                raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+            if existing["state"] == "DONE" and _is_stale_merge_run(existing_ctx, completed=True):
+                raise RunnerError("stale_merge_review")
+        elif review_cache.identity_mismatch(
+            existing,
+            new_context=context,
+            target_repo=target_repo,
+            review_base_sha=review_base_sha,
+            head_sha=head_sha,
+            worktree=worktree,
+            existing_dirty=_is_dirty_review_only_run(existing),
+        ):
+            raise RunnerError(f"review_run_identity_mismatch:{run_id}")
+        spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
+        if work_item_id is not None:
+            with store.transaction(conn):
+                work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
+                store.link_work_item(conn, work_item_id, run_id)
+                goal = work_items.status(conn, work_item_id, int(now_fn()))
+                if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
+                    work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
+        return build_summary(conn, run_id)
+
+    if not merge_candidate:
+        try:
+            existing = store.load_run(conn, run_id)
+        except store.RunNotFoundError:
+            existing = None
+        if existing is not None:
+            return _reuse_existing(existing)
     try:
         store.create_run(
             conn,
@@ -818,22 +872,9 @@ def start_review_run(
             now=int(now_fn()),
         )
     except sqlite3.IntegrityError as exc:
-        if not merge_candidate or exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
             raise
-        existing = store.load_run(conn, run_id)
-        if existing["context"].get("merge_candidate") != merge_candidate:
-            raise
-        if existing["state"] == "DONE" and _is_stale_merge_run(existing["context"], completed=True):
-            raise RunnerError("stale_merge_review")
-        spec_successors.validate_cached_merge(conn, config, Path(target_repo), existing, work_item_id)
-        if work_item_id is not None:
-            with store.transaction(conn):
-                work_items.bind_display(conn, work_item_id, work_items.planner_display(task))
-                store.link_work_item(conn, work_item_id, run_id)
-                goal = work_items.status(conn, work_item_id, int(now_fn()))
-                if existing["state"] == "DONE" and goal["candidate_sha"] == existing["current_sha"]:
-                    work_items.attach_existing(conn, work_item_id, run_id, int(now_fn()))
-        return build_summary(conn, run_id)
+        return _reuse_existing(store.load_run(conn, run_id))
     return drive(conn, config, run_id, now_fn=now_fn)
 
 
