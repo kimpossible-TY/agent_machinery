@@ -30,10 +30,10 @@ class Candidate:
     merge: str
 
 
-def command(argv, *, cwd=None, env=None, timeout=30, check=True):
+def command(argv, *, cwd=None, env=None, timeout=30, check=True, umask=-1):
     return subprocess.run(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, timeout=timeout, check=check,
+        text=True, timeout=timeout, check=check, umask=umask,
     )
 
 
@@ -41,7 +41,7 @@ def github(endpoint, *args):
     return json.loads(command(["gh", "api", endpoint, *args]).stdout)
 
 
-def git(repo, *args):
+def git(repo, *args, umask=-1):
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -51,7 +51,7 @@ def git(repo, *args):
     }
     return command(
         ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-        env=env, timeout=120,
+        env=env, timeout=120, umask=umask,
     ).stdout.strip()
 
 
@@ -121,7 +121,13 @@ def candidate_checkout(state_dir, number, candidate, *, persistent=None):
     if persistent is not None:
         # Quota resumption must use the original checkout and catalog paths.
         if not persistent.exists():
-            git(objects, "worktree", "add", "--quiet", "--detach", str(persistent), candidate.merge)
+            # The worker uses umask 077. Container root with all capabilities
+            # dropped needs ordinary read/traverse bits on the public checkout.
+            # Keep its parent, runner state and logs private.
+            if persistent.parent.stat().st_mode & 0o077:
+                raise GateError("persistent checkout needs a private parent")
+            git(objects, "worktree", "add", "--quiet", "--detach", str(persistent), candidate.merge,
+                umask=0o022)
         common = git(persistent, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if (Path(common).resolve() != objects.resolve() or persistent.is_symlink()
                 or git(persistent, "rev-parse", "HEAD") != candidate.merge
