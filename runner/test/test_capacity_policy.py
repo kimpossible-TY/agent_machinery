@@ -266,13 +266,13 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                     self.assertFalse(acquire("other", 1801))
                     store.release_run_leases(db, "r")
                     self.assertTrue(acquire("other", now))
-                return store.renew_worker_leases(db, "r", keys, now=now, ttl_sec=duration)
+                return store.renew_run_leases(db, "r", keys, now=now, ttl_sec=duration)
             request = CliRequest(run_id="r", step_name="exec", repo_root=home, executor="opencode",
                                  model="example/model", effort=None, prompt="test", renew_leases=renew)
             with patch("subprocess.Popen") as launch:
                 result = cli_runner.run_cli(request, config)
             launch.assert_not_called()
-            self.assertEqual(result.error_detail, "worker_resource_lease_lost")
+            self.assertEqual(result.error_detail, "resource_lease_lost")
 
     def test_vm_slot_visible_to_host_idle_monitor(self):
         import fcntl
@@ -287,3 +287,51 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse((host / "runner.sqlite3").exists())
+
+    def test_concurrent_claim_wins_against_expired_waiter(self):
+        from contextlib import closing
+        from omb_runner import store, state_machine
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db:
+            cfg = RunnerConfig(state_dir=Path(home))
+            ctx = {"merge_candidate": {"candidate_sha": "a"*40}}
+            store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=home,
+                             base_sha="a"*40, context=ctx)
+            def claim(*args):
+                store.claim_run_owner(db, "r", pid=os.getpid())
+                store.acquire_leases(db, run_id="r", owner_step="VERIFYING", resource_keys=["res:gpu"])
+                return True
+            with patch.object(capacity.Ticket, "expired", True), \
+                    patch.object(state_machine, "_check_merge_checkout", side_effect=claim):
+                result = state_machine.drive(db, cfg, "r")
+            self.assertEqual(result["state"], "INIT")
+            self.assertEqual(store.load_run(db, "r")["owner_pid"], os.getpid())
+            self.assertEqual(db.execute("SELECT count(*) FROM resource_leases").fetchone()[0], 1)
+
+    def test_verifier_rechecks_leases_in_nested_threads_and_before_launch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        from omb_runner import store, state_machine
+        from omb_runner.adapters import CliRequest
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db:
+            cfg = RunnerConfig(state_dir=Path(home), opencode_bin="/bin/false")
+            store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=home,
+                             base_sha="a"*40, context={}, authorized=True)
+            for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "VERIFYING"]:
+                run = store.commit_step(db, "r", next_state=state, reason="fixture", context={})
+            keys = ["res:gpu"]
+            store.acquire_leases(db, run_id="r", owner_step="verify:test", resource_keys=keys, now=0)
+            with patch.dict(os.environ, OMB_VM_CAPACITY="1"):
+                cfg = state_machine._guard_verifier_leases(db, cfg, run, keys, lambda: 1790)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertTrue(pool.submit(cfg.verifier_lease_guard, 1800).result())
+            self.assertGreater(db.execute("SELECT expires_at FROM resource_leases").fetchone()[0], 1810)
+            req = CliRequest(run_id="r", step_name="verify:test", repo_root=home, executor="opencode",
+                             model="example/model", effort=None, prompt="test", result_kind="verifier")
+            def release(*args):
+                store.release_run_leases(db, "r")
+                return 1
+            with patch.object(cli_runner, "_host_memory_pressure_level", side_effect=release), \
+                    patch("subprocess.Popen") as launch:
+                result = cli_runner.run_cli(req, cfg)
+            launch.assert_not_called()
+            self.assertEqual(result.error_detail, "resource_lease_lost")

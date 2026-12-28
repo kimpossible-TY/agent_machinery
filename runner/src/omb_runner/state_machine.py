@@ -1,6 +1,7 @@
 """Deterministic state machine handlers and execution loop for omb-runner."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
 import copy
 import fcntl
 import hashlib
@@ -1556,7 +1557,7 @@ def _handle_executing(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     started_at = now
     def renew_leases(duration):
         keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
-        return store.renew_worker_leases(
+        return store.renew_run_leases(
             conn, run_id, keys, now=int(now_fn()), ttl_sec=max(config.default_lease_ttl_sec, duration),
         )
 
@@ -2287,6 +2288,32 @@ def _invalidate_preflight_after_writable_verifier(ctx, spec):
         ctx["verification_preflight_invalidated"] = True
 
 
+def _guard_verifier_leases(conn, config, run, keys, now_fn):
+    if not keys or os.environ.get("OMB_VM_CAPACITY") != "1":
+        return config
+    owner_thread = threading.get_ident()
+    database = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def renew(duration):
+        def check(db):
+            return store.renew_run_leases(
+                db, run["run_id"], keys, now=int(now_fn()), state="VERIFYING",
+                ttl_sec=max(config.default_lease_ttl_sec, duration),
+            )
+
+        if threading.get_ident() == owner_thread:
+            return check(conn)
+        # Nested Finders cannot borrow the dispatch thread's SQLite connection.
+        if not database:
+            return False
+        with closing(sqlite3.connect(Path(database).as_uri() + "?mode=rw",
+                                     uri=True, timeout=5, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            return check(db)
+
+    return replace(config, verifier_lease_guard=renew)
+
+
 def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     now = int(now_fn())
     run_id = run["run_id"]
@@ -2368,6 +2395,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 return store.commit_step(conn, run_id, next_state="BLOCKED",
                                          reason="verifier_selector_failed", context=ctx, now=now)
             ctx.setdefault("verifier_selections", {})[spec["role"]] = response
+
+    task_keys = []
+    if not ctx.get("review_only") and os.environ.get("OMB_VM_CAPACITY") == "1":
+        task = ctx["task_snapshot"]
+        task_keys = store.build_resource_keys(run["repo_root"], task["write_paths"], task["resources"])
+        config = _guard_verifier_leases(conn, config, run, task_keys, now_fn)
 
     parallel_specs = [
         s for s in pending
@@ -2643,6 +2676,8 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
                 )
 
         try:
+            if res_keys:
+                config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
             attempt_records, outcome_kind, pause_reason = verifiers.run_specialized_verifier(
                 conn,
                 config,
@@ -2655,7 +2690,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             )
         finally:
             if res_keys:
-                store.release_resource_keys(conn, run_id, res_keys)
+                store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
         _invalidate_preflight_after_writable_verifier(ctx, spec)
         bind_work_item_evidence()
@@ -2780,10 +2815,12 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
 
     attempt_num = store.next_attempt_number(conn, run_id, f"verify:{spec['role']}")
     try:
+        if res_keys:
+            config = _guard_verifier_leases(conn, config, run, task_keys + res_keys, now_fn)
         outcome = _run_verifier_once(config, run, ctx, spec, cand, attempt_num, now_fn)
     finally:
         if res_keys:
-            store.release_resource_keys(conn, run_id, res_keys)
+            store.release_resource_keys(conn, run_id, [k for k in res_keys if k not in task_keys])
 
     _invalidate_preflight_after_writable_verifier(ctx, spec)
 
@@ -3437,7 +3474,7 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
                     config, current, ctx, list(ctx.get("verification_specs") or []),
                     reason="vm_capacity_timeout",
                 )
-            store.commit_step(conn, run_id, context=ctx,
+            store.commit_step(conn, run_id, context=ctx, expected_run=current,
                               next_state="PAUSED_QUOTA" if resumable else "BLOCKED",
                               reason="vm_capacity_timeout", pause_reason="vm_capacity_timeout",
                               resume_after=now + 60 if resumable else None,

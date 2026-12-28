@@ -521,7 +521,9 @@ runner/bin/omb-vm-merge-gate PR_NUMBER --host review-vm --publish
 공개 저장소를 읽으며 Mac의 인증 파일을 복사하지 않습니다. VM 홈의
 `.local/state/omb-merge-review`에 실행 기록과 슬롯을 공유하고, 기존
 `~/Developer/agent_machinery/model-selector/.state`가 있으면 그곳의 readiness를 사용합니다.
-VM의 기존 host.env 한도와 메모리 보호를 유지합니다.
+VM의 기존 host.env 한도와 메모리 보호를 유지합니다. VM 실행에서는 각 슬롯 대기와
+명령에 설정한 제한 시간을 적용합니다. 전체가 한 시간을 넘어도 진행 중인 runner를
+강제 종료하지 않습니다. 연결 손실은 SSH keepalive로 감지합니다.
 
 Mac이 최신 후보, 정책, 계획과 필수 역할별 결과를 대조합니다. GUI를 포함하는 계획은
 기존 로컬 게이트에서 처리하세요. SSH가 끊기면 같은 호스트에서 같은 명령으로 확인하고
