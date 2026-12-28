@@ -1,9 +1,10 @@
 """Shared test-case base that isolates Runner suites from host tuning.
 
 Host tests must not depend on the developer's ``~/.config/omb-runner/host.env``,
-ambient ``OMB_*`` tuning variables, or the current machine's Linux memory
-pressure.  Inheriting from ``IsolatedRunnerTestCase`` applies those guards once
-for every test class, including suites that only invoke ``cli.main()`` or spawn
+ambient ``OMB_*`` tuning variables, an external ``AGENT_MACHINERY_ROOT`` hub
+checkout or selector paths, or the current machine's Linux memory pressure.
+Inheriting from ``IsolatedRunnerTestCase`` applies those guards once for every
+test class, including suites that only invoke ``cli.main()`` or spawn
 ``omb-runner``.
 """
 from __future__ import annotations
@@ -15,6 +16,11 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+# Tests must exercise the checkout's bundled model-selector catalog rather than
+# an ambient external hub checkout with a different catalog revision.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
+
 _ISOLATION_ENV_KEYS: frozenset[str] | None = None
 
 # Routing/path variables injected from outside the test process must not
@@ -25,6 +31,18 @@ _ROUTING_ENV_KEYS = frozenset({
     "OMB_RUNNER_DB",
     "OMB_RUNNER_STATE_DIR",
     "OMB_EXEC_TARGET",
+})
+
+# Selector path variables injected from outside the test process must not
+# replace the checkout's bundled catalog, readiness, or selector DB (or an
+# explicitly chosen test fixture path) during tests.  Values set explicitly by
+# a test body inside the isolation context remain effective until that context
+# exits, including for child processes.
+_SELECTOR_ENV_KEYS = frozenset({
+    "OMB_DEFAULT_CATALOG",
+    "OMB_MODEL_SELECTOR_ROOT",
+    "OMB_DEFAULT_READINESS",
+    "OMB_DEFAULT_SELECTOR_STATE",
 })
 
 
@@ -42,7 +60,13 @@ def _isolation_env_keys() -> frozenset[str]:
         _ISOLATION_ENV_KEYS = frozenset(
             HOST_ENV_KEYS
             | _ROUTING_ENV_KEYS
-            | {"OMB_HOST_ENV_FILE", "OMB_IGNORE_HOST_ENV", "OMB_REMOTE_MACHINERY_ROOT"}
+            | _SELECTOR_ENV_KEYS
+            | {
+                "OMB_HOST_ENV_FILE",
+                "OMB_IGNORE_HOST_ENV",
+                "OMB_REMOTE_MACHINERY_ROOT",
+                "AGENT_MACHINERY_ROOT",
+            }
         )
     return _ISOLATION_ENV_KEYS
 
@@ -59,6 +83,7 @@ def _isolated_host_tuning():
     # in-process tests additionally patch the pressure probe below.
     os.environ["OMB_IGNORE_HOST_ENV"] = "1"
     os.environ["OMB_LINUX_CRITICAL_MEM_AVAILABLE_MB"] = "1"
+    os.environ["AGENT_MACHINERY_ROOT"] = str(_REPO_ROOT)
     try:
         with (
             mock.patch("omb_runner.cli_runner._host_memory_pressure_level", return_value=1),
