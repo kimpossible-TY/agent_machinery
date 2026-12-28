@@ -384,3 +384,17 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 res = cli_runner.run_cli(req, cfg)
             self.assertEqual(res.error_detail, "vm_capacity_timeout")
             launch.assert_not_called()
+
+    def test_nonreading_cli_cannot_stall_large_prompt_past_timeout(self):
+        from omb_runner.adapters import CliRequest
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            exe = root / "mock-codex"
+            exe.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n")
+            exe.chmod(0o700)
+            cfg = RunnerConfig(state_dir=root, codex_bin=str(exe))
+            req = CliRequest(run_id="r", step_name="exec", repo_root=home, executor="codex",
+                             model="example", effort="high", prompt="a"*(2**20), timeout_sec=1)
+            result = cli_runner.run_cli(req, cfg)
+            self.assertEqual(result.status, "timed_out")
+            self.assertEqual(result.error_detail, "cli_timeout_expired")
