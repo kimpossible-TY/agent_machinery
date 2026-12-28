@@ -605,14 +605,18 @@ class OpencodeAdapter:
         )
 
     def parse_output(self, req: CliRequest, stdout_tail: str, last_message_path: str | None) -> tuple[str | None, dict | None]:
-        # Both worker and verifier enforce step completion when step protocol
-        # events are present; worker_output emits the reducer-certified protocol
-        # framing for completed responses so direct adapter calls and the worker
-        # path apply the same completion condition.
+        validate_legacy_failure = None
+        if req.result_kind == "verifier" and not req.egm_required_jobs:
+            # Import at call time because cli_runner owns schema validation
+            # and imports this adapter for the completed-report path.
+            from ..cli_runner import validate_verifier_result
+
+            validate_legacy_failure = validate_verifier_result
         sid, result = parse_envelope_output(
             stdout_tail,
             resume_session_id=req.resume_session_id,
             try_decode=lambda value: extract_last_expected_result(value, req.result_kind),
             matches=lambda item: looks_like_expected_result(item, req.result_kind) and not is_error_envelope(item),
+            validate_legacy_failure=validate_legacy_failure,
         )
         return sanitize_utf8_value(sid), sanitize_utf8_value(result)

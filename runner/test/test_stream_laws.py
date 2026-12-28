@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 from pathlib import Path
 import random
@@ -172,6 +173,82 @@ class StreamLaws(IsolatedRunnerTestCase):
                 completed = raw + stream(stop(sid=None))
                 self.check_paths(kind, completed, payload, overflow=1)
                 self.check_paths(kind, stream(event("step_start", None)) + completed, None, overflow=1)
+
+    def test_direct_sessionless_failure_diagnostic_is_partition_independent(self):
+        failure = dict(VERIFIER, verdict="fail", findings=["BLOCKER: missing guard"])
+        earlier = json.dumps(VERIFIER)
+        req = self.request("verifier")
+        for report, expected in ((failure, failure), (VERIFIER, None)):
+            body = json.dumps(report)
+            for cut in range(1, len(body) + 1):
+                parts = [body[:cut], body[cut:]] if cut < len(body) else [body]
+                with self.subTest(verdict=report["verdict"], cut=cut):
+                    # Superseded text on the first message cannot displace the second.
+                    distinct = stream(fragment(earlier, "first", None),
+                                      *(fragment(part, "last", None) for part in parts),
+                                      fragment(" Done.", "first", None))
+                    # Missing IDs assemble into one message, even across JSON objects.
+                    default = stream(*(event("text", None, part={"text": part})
+                                       for part in [earlier + "\n", *parts]))
+                    for raw in (distinct, default):
+                        self.assertEqual(self.adapter.parse_output(req, raw, None), (None, expected))
+
+    def test_direct_failure_diagnostic_never_becomes_a_runner_result(self):
+        failure = dict(VERIFIER, verdict="fail", findings=["BLOCKER: missing guard"])
+        req = self.request("verifier")
+        fragments = (fragment(json.dumps(failure), sid=None),)
+        for raw in (stream(*fragments).rstrip("\n"), stream(fragment("", sid=None), *fragments)):
+            self.assertEqual(self.adapter.parse_output(req, raw, None), (None, failure))
+            self.assertEqual(self.adapter.parse_output(self.request("worker"), raw, None), (None, None))
+            self.log.write_text(raw)
+            self.assertEqual(worker_output(self.log)[:2], (None, ""))
+            for limit in (nullcontext(), patch("omb_runner.adapters.opencode.EGM_RECORD_LIMIT", 1)):
+                with limit:
+                    progress = read_review_progress(self.log, final=True)
+                self.assertIsNone(progress.report)
+                self.assertFalse(progress.report_is_current)
+            result = self.cli("verifier", raw.encode())
+            self.assertEqual((result.status, result.session_id, result.structured_output),
+                             ("invalid_output", None, None))
+
+        completed = stream(*fragments, stop(sid=None))
+        result = self.cli("verifier", completed.encode())
+        self.assertEqual((result.status, result.structured_output), ("ok", failure))
+
+    def test_direct_failure_diagnostic_rejects_scoped_or_malformed_evidence(self):
+        failure = dict(VERIFIER, verdict="fail")
+        body = json.dumps(failure)
+        fail_part = fragment(body, sid=None)
+        req = self.request("verifier")
+        cases = {
+            "scoped": stream(fragment(body, sid="child")),
+            "scoped prefix": stream(fragment("child text", sid="child"), fail_part),
+            "scoped part": stream(event("text", None, part={"text": body, "sessionID": "child"})),
+            "malformed session": stream(fragment(body, sid=None, sessionID=[])),
+            "explicit start": stream(event("step_start", None), fail_part),
+            "wrong stop": stream(fail_part, stop("other", sid=None)),
+            "tool event": stream(event("tool_result", None), fail_part),
+            "superseded fail": stream(fail_part, fragment(json.dumps(VERIFIER), "later", None)),
+            "broken record": stream(fail_part, '{"type":"text"'),
+            "broken body": stream(fail_part, fragment(BROKEN_ERROR, sid=None)),
+            "malformed identity": stream(fragment(body, mid=None, sid=None)),
+            "malformed report": stream(fragment(json.dumps(dict(failure, findings="invalid")), sid=None)),
+            "structured channel": stream(fragment(body, sid=None, structured_output=failure)),
+            "inline verdict": stream(fragment(body, sid=None, **VERIFIER)),
+            "error channel": stream(fragment(body, sid=None, result={"is_error": True})),
+            "error body": stream(fragment('{"is_error":true}\n' + body, sid=None)),
+            "array wrapper": "[\n" + stream(fail_part) + "]\n",
+            "non-fail verdict": stream(fragment(json.dumps(dict(failure, verdict="blocked")), sid=None)),
+        }
+        for case, raw in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(self.adapter.parse_output(req, raw, None)[1])
+        for modified in (replace(req, resume_session_id="parent"),
+                         replace(req, egm_required_jobs=("review",))):
+            self.assertIsNone(self.adapter.parse_output(modified, stream(fail_part), None)[1])
+        raw = stream(fragment("", sid=None), fail_part)
+        with patch("omb_runner.opencode_stream.MAX_PARSE_STDOUT_BYTES", len(raw.encode()) - 1):
+            self.assertIsNone(self.adapter.parse_output(req, raw, None)[1])
 
     def test_gap_preserves_sealed_evidence_but_an_observed_reset_cancels_it(self):
         filler = stream(event("text", "child", text=" " * 1_100_000))

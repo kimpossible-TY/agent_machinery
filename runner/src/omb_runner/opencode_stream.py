@@ -10,10 +10,12 @@ import re
 import time
 
 from .envelope import (
+    SESSION_ID_KEYS,
     extract_json_objects,
     extract_last_expected_result,
     extract_session_id_from_obj,
     is_error_envelope,
+    looks_like_verifier_result,
     normalize_session_id,
     scan_envelope_channels,
     stringified_error_envelope,
@@ -614,8 +616,27 @@ class OpenCodeStreamReducer:
         )
 
 
-def parse_envelope_output(stdout_tail, *, resume_session_id=None, try_decode, matches):
-    """Parse legacy adapter input or a completed parent JSONL response."""
+def _is_sessionless_text_record(event: dict | None, outcome: StreamStepResult) -> bool:
+    if event is None or outcome.kind != "text" or outcome.response_reset:
+        return False
+    part = as_object(event.get("part"))
+    return (
+        isinstance(part.get("text"), str)
+        and response_key(event, part)[0] in ("str", "absent")
+        and not any(
+            extract_session_id_from_obj(source)
+            or any(key in source for key in SESSION_ID_KEYS)
+            or looks_like_verifier_result(source)
+            for source in (event, part)
+        )
+        and not any(key in event or (key != "text" and key in part) for key in ENVELOPE_KEYS)
+    )
+
+
+def parse_envelope_output(
+    stdout_tail, *, resume_session_id=None, try_decode, matches, validate_legacy_failure=None,
+):
+    """Parse completed output and optionally expose a direct verifier diagnostic."""
     def candidate(value):
         cand = try_decode(value)
         if cand is not None and matches(cand) and not is_error_envelope(cand):
@@ -623,22 +644,36 @@ def parse_envelope_output(stdout_tail, *, resume_session_id=None, try_decode, ma
         return None
 
     encoded = stdout_tail.encode("utf-8", "surrogatepass")
-    kind, whole = parse_single_envelope(encoded) if len(encoded) <= MAX_PARSE_STDOUT_BYTES else ("invalid", None)
+    within_limit = len(encoded) <= MAX_PARSE_STDOUT_BYTES
+    kind, whole = parse_single_envelope(encoded) if within_limit else ("invalid", None)
     legacy = kind == "legacy"
     reducer = OpenCodeStreamReducer(
         resume_session_id=resume_session_id, candidate_fn=candidate, legacy_envelope=legacy,
     )
+    text_only = validate_legacy_failure is not None and resume_session_id is None and within_limit
     if whole is not None:
-        reducer.feed_event(whole, raw=encoded)
+        outcome = reducer.feed_event(whole, raw=encoded)
+        text_only = text_only and _is_sessionless_text_record(whole, outcome)
     else:
         for raw in io.BytesIO(encoded):
             if len(raw) <= MAX_PARSE_STDOUT_BYTES:
-                reducer.feed_record(raw)
+                event, outcome = reducer.feed_record(raw)
+                if text_only and raw.strip():
+                    text_only = _is_sessionless_text_record(event, outcome)
             elif not is_child_line(raw, reducer.parent):
                 reducer.feed_corrupt_line()
     structured = reducer.completed_structured or candidate(reducer.completed_text)
     if legacy and not reducer.invalid_stream and not reducer.response_oversized:
         structured = reducer.active_structured or candidate("".join(reducer.active_chunks))
+    elif text_only and not reducer.finished and not reducer.invalid_stream and not reducer.response_oversized:
+        # Reuse the current message and its supersession rules. Inspect the
+        # assembled text once at EOF, without sealing the response.
+        text = "".join(reducer.active_chunks)
+        if _assembled_text_error(text) is None:
+            failure = candidate(text)
+            if (failure is not None and failure.get("verdict") == "fail"
+                    and validate_legacy_failure(failure) is None):
+                structured = failure
     return sanitize_utf8_value(reducer.session_id), sanitize_utf8_value(structured)
 
 

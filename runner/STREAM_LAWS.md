@@ -78,6 +78,25 @@ expected result fields. Ordinary snapshots can also expose partial-schema
 reports for compatibility. CLI schema validation and EGM transcript checks
 still apply before using a report.
 
+## Direct verifier failure diagnostic
+
+A direct verifier adapter call without a resume ID or required EGM jobs can
+return an explicit `fail` with a null session ID at EOF. The complete input
+must fit the 16 MiB adapter byte limit and consist of blank lines and valid
+`text` records. The records must be sessionless and carry their response
+content only in `part.text`. Message IDs must resolve to a string identity
+or be absent under the reducer's identity rules. A scoped record, malformed
+record, other event kind or competing payload channel disqualifies the input.
+
+The adapter checks the reducer's current assembled message after reading the
+whole input. Superseded messages stay superseded. The last verifier-shaped
+object must say `fail` and pass the runner's verifier schema validation.
+Malformed assembled text and explicit error envelopes disqualify the
+diagnostic. The adapter exposes this failure through its existing return
+tuple for direct callers. It leaves the reducer unsealed and supplies no
+session to resume. Worker output, verifier file snapshots and CLI completion
+require the normal completion evidence for event streams.
+
 ## Counterexamples covered by the Python laws
 
 | Input or boundary | Required observation |
@@ -91,7 +110,8 @@ still apply before using a report.
 | A gap follows a complete parent response, then a reset is observed | The earlier report is stale. |
 | A superseded fragment follows a newer sealed result | The snapshot follows the reducer's invalidation decision. |
 | The last session-key duplicate changes ownership | Bounded child attribution uses the winning value. |
-| Sessionless response fragments end at EOF or the stop names another message | No result. The same fragments followed by a matching stop can complete. |
+| Sessionless response fragments end at EOF or the stop names another message | The stream has no completed result. The same fragments followed by a matching stop can complete. |
+| Direct verifier reads sessionless text fragments with no stop | A schema-valid `fail` can provide a diagnostic across partitions. A `pass` supplies no result, including with missing message IDs or late superseded text. |
 
 ## Model and verification scope
 
@@ -110,11 +130,12 @@ specification. CLI fixtures exercise quota classification and resume output.
 
 The Lean theorems apply to the abstract transition system. They do not prove
 the JSON scanner, Unicode handling, byte accounting, filter for plain notices,
-startup-only compatibility, subagent transcript checks or file and process
-scheduling. Those boundaries have executable tests. An unread range may
-contain an unseen reset, so a preserved result attests only to the observed
-records. A valid oversized foreign record whose identity exceeds the
-bounded capture can invalidate the snapshot conservatively.
+startup-only compatibility, direct verifier failure diagnostics, subagent
+transcript checks or file and process scheduling. Those boundaries have
+executable tests. An unread range may contain an unseen reset, so a preserved
+result attests only to the observed records. A valid oversized foreign record
+whose identity exceeds the bounded capture can invalidate the snapshot
+conservatively.
 
 From `runner/`:
 
