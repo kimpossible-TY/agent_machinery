@@ -378,18 +378,23 @@ def collect_changed_paths(
     if env is not None:
         proc = subprocess.run(
             _canonical_git_diff_cmd(repo, *diff_args),
-            capture_output=True, env=env, timeout=30, check=False,
+            capture_output=True, env=_pkg().integrations.review_patch_env(env),
+            timeout=30, check=False,
         )
     elif merge:
         proc = subprocess.run(
             _canonical_git_diff_cmd(repo, *diff_args),
-            capture_output=True, env=_pkg().repo_profile.clean_git_env(), timeout=30, check=False,
+            capture_output=True,
+            env=_pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env()),
+            timeout=30, check=False,
         )
     else:
         with _pkg().integrations.review_git_env(repo) as review_env:
             proc = subprocess.run(
                 _canonical_git_diff_cmd(repo, *diff_args),
-                capture_output=True, env=review_env, timeout=30, check=False,
+                capture_output=True,
+                env=_pkg().integrations.review_patch_env(review_env),
+                timeout=30, check=False,
             )
     proc.check_returncode()
     if merge:
@@ -416,7 +421,7 @@ def _capture_diff_bundle(
         log_dir / _merge_diff_filename(effective_base, run["current_sha"])
         if merge else log_dir / "code-review-diff.patch"
     )
-    git_env = _pkg().repo_profile.clean_git_env()
+    git_env = _pkg().integrations.review_patch_env(_pkg().repo_profile.clean_git_env())
 
     def diff_cmd(*options: str, patch: bool = False) -> list[str]:
         tail = (effective_base, run["current_sha"], "--") if merge else (effective_base, "--")
@@ -450,7 +455,7 @@ def _capture_diff_bundle(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=review_env,
+                env=_pkg().integrations.review_patch_env(review_env),
                 timeout=30,
                 check=False,
             )
