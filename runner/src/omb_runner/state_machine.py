@@ -595,8 +595,11 @@ def _merge_review_identity(config, repo: str, base_sha: str, candidate_sha: str,
     if policy_commit is None:
         raise RunnerError("missing_vm_merge_policy_commit")
     profile = repo_profile.load_merge_policy_profile(Path(repo), policy_commit)
-    if vm is not None and vm_context.digest(profile) != vm["merge_profile_digest"]:
-        raise RunnerError("changed_vm_merge_policy")
+    if vm is not None:
+        try:
+            vm_context.validate_merge_profile(vm, profile)
+        except ValueError as exc:
+            raise RunnerError(str(exc)) from exc
     if "verification_policy" not in profile:
         raise RunnerError("merge_policy_required_at_base")
     profile_bytes = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
@@ -2342,6 +2345,21 @@ def _verification_preflight(conn, config, run, ctx, now_fn):
     )
 
 
+def _invalidate_gui_verification_state(ctx):
+    """Drop GUI build, bound-plan and passed-case caches tied to old verification."""
+    ctx.update({
+        "gui_results_submitted": False,
+        "gui_background_completed": False,
+        "gui_background_failed": False,
+        "gui_background_results_path": None,
+        "gui_passed_cases": {},
+        "gui_deferred_cases": [],
+        "gui_built_sha": None,
+        "gui_bound_acceptance_plan_path": None,
+        "gui_bound_plan_sha": None,
+    })
+
+
 def _invalidate_preflight_after_writable_verifier(ctx, spec):
     if (
         ctx.get("verification_preflight")
@@ -2388,6 +2406,7 @@ def _handle_verifying(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
         for key in ("verification_preflight", "verification_preflight_invalidated",
                     "verification_results", "verifier_substeps", "work_item_role_checkouts"):
             ctx.pop(key, None)
+        _invalidate_gui_verification_state(ctx)
     if not (ctx.get("verification_preflight") or ctx.get("verification_preflight_invalidated")):
         transition = _verification_preflight(conn, config, run, ctx, now_fn)
         if transition is not None:
@@ -2980,6 +2999,7 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for key in ("verification_preflight", "verification_preflight_invalidated",
                         "verification_results", "verifier_substeps", "work_item_role_checkouts"):
                 ctx.pop(key, None)
+            _invalidate_gui_verification_state(ctx)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
 
@@ -3129,8 +3149,10 @@ def _handle_gating(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
             for key in ("verification_preflight", "verification_preflight_invalidated",
                         "verification_results", "verifier_substeps", "work_item_role_checkouts"):
                 ctx.pop(key, None)
+            _invalidate_gui_verification_state(ctx)
             return store.commit_step(conn, run_id, next_state="VERIFYING",
                                      reason="policy_preflight_refresh_required", context=ctx, now=now)
+        _invalidate_gui_verification_state(ctx)
         ctx.pop("verification_preflight", None)
         preflight = None
     if preflight:
@@ -3414,15 +3436,7 @@ def _handle_fix_loop(conn, config: RunnerConfig, run: dict, now_fn) -> dict:
     ctx.pop("work_item_role_checkouts", None)
     ctx.pop("work_item_verified_checkout", None)
     ctx["verifier_substeps"] = {}
-    ctx["gui_results_submitted"] = False
-    ctx["gui_background_completed"] = False
-    ctx["gui_background_failed"] = False
-    ctx["gui_background_results_path"] = None
-    ctx["gui_passed_cases"] = {}
-    ctx["gui_deferred_cases"] = []
-    ctx["gui_built_sha"] = None
-    ctx["gui_bound_acceptance_plan_path"] = None
-    ctx["gui_bound_plan_sha"] = None
+    _invalidate_gui_verification_state(ctx)
     retry_count = run["retry_count"] + 1
     reason = "retry_with_gate_feedback"
     ctx["fix_minimum_tier_override"] = None
