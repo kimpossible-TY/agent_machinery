@@ -1,4 +1,5 @@
 """Configuration and default tool paths for omb-runner."""
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -246,6 +247,7 @@ class RunnerConfig:
     max_subprocess_rss_mb: int = 2560
     block_on_critical_memory_pressure: bool = True
     linux_critical_mem_available_mb: int = 3072
+    verifier_lease_guard: Callable[[int], bool] | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_concurrent_runs) is not int or self.max_concurrent_runs < 1:

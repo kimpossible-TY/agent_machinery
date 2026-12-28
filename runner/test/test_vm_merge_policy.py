@@ -118,3 +118,15 @@ class VMMergeTests(unittest.TestCase):
                 VM["review_or_resume"](*args)
             self.assertEqual(VM["review_or_resume"](*args), (0, self.result))
         gate.run_runner.assert_called_once_with(ROOT, ROOT, ["resume", "--run-id", "r"])
+
+    def test_vm_waits_for_runner_to_commit_outcome_with_transport_keepalive(self):
+        import os
+        with patch.dict(os.environ, OMB_VM_CAPACITY="1"), \
+                patch.dict(GATE.run_runner.__globals__) as namespace:
+            namespace["command"] = Mock(return_value=Mock(stdout="{}", returncode=0))
+            GATE.run_runner(ROOT, ROOT, ["status", "--run-id", "r"])
+            self.assertIsNone(namespace["command"].call_args.kwargs["timeout"])
+        with patch("subprocess.run", return_value=Mock(stdout="{}")) as ssh:
+            VM["dispatch"]("trusted", None, self.req)
+            self.assertIsNone(ssh.call_args.kwargs.get("timeout"))
+            self.assertIn("-oServerAliveInterval=30", ssh.call_args.args[0])

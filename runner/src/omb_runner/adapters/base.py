@@ -1,7 +1,7 @@
 """Base types and shared JSON extraction helpers for CLI execution adapters."""
 from dataclasses import dataclass
 import json
-from typing import Protocol
+from typing import Callable, Protocol
 
 from ..config import RunnerConfig
 from ..utf8_safe import sanitize_utf8_value
@@ -28,6 +28,7 @@ class CliRequest:
     egm_checked_sha: str | None = None
     egm_observe_after_sec: int | None = None
     egm_required_jobs: tuple[str, ...] = ()
+    renew_leases: Callable[[int], bool] | None = None
 
 
 @dataclass(frozen=True)
