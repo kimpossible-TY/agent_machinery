@@ -701,7 +701,7 @@ def commit_step(
     return load_run(conn, safe_run_id)
 
 
-def claim_waiting_run(conn, snapshot, *, pid, now):
+def claim_waiting_run(conn, snapshot, *, pid, now, lease_horizon=0):
     """Register a live owner before any VM admission wait, without stealing a run."""
     with transaction(conn):
         current = load_run(conn, snapshot["run_id"])
@@ -710,6 +710,12 @@ def claim_waiting_run(conn, snapshot, *, pid, now):
             return False
         conn.execute("UPDATE runs SET owner_pid=?, heartbeat_at=? WHERE run_id=?",
                      (pid, now, snapshot["run_id"]))
+        # resume/approve can own task resources before admission. Keep the
+        # normal post-admission lease window, without reviving expired grants.
+        if lease_horizon:
+            conn.execute("""UPDATE resource_leases SET expires_at=max(expires_at,?)
+                            WHERE run_id=? AND expires_at>?""",
+                         (now + lease_horizon, snapshot["run_id"], now))
         return True
 
 

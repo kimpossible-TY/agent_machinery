@@ -3459,7 +3459,10 @@ def drive(conn, config: RunnerConfig, run_id: str, *, now_fn=time.time) -> dict:
         return build_summary(conn, run_id)
     pid = os.getpid()
     vm = os.environ.get("OMB_VM_CAPACITY") == "1"
-    if vm and not store.claim_waiting_run(conn, run, pid=pid, now=int(now_fn())):
+    if vm and not store.claim_waiting_run(
+        conn, run, pid=pid, now=int(now_fn()),
+        lease_horizon=capacity.WAIT_SECONDS + config.default_lease_ttl_sec,
+    ):
         return build_summary(conn, run_id)
     try:
         return _drive_admitted(conn, config, run, pid, vm, now_fn)

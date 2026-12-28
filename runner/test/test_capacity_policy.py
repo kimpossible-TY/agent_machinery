@@ -424,3 +424,40 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
             with patch.object(capacity, "admit", waiting), self.assertRaisesRegex(RuntimeError, "interrupted wait"):
                 state_machine.drive(db, cfg, "r", now_fn=lambda: 0)
             self.assertIsNone(store.load_run(db, "r")["owner_pid"])
+
+    def test_resume_keeps_lease_through_admission_and_candidate_recheck(self):
+        from contextlib import closing, contextmanager
+        from omb_runner import state_machine, store
+        with tempfile.TemporaryDirectory() as home, closing(store.connect(Path(home) / "run.db")) as db, \
+                patch.dict(os.environ, OMB_VM_CAPACITY="1"), patch.object(Path, "home", return_value=Path(home)):
+            cfg = RunnerConfig(state_dir=Path(home) / "state")
+            task = dict(write_paths=["src.py"], resources=["device"])
+            keys = store.build_resource_keys(home, task["write_paths"], task["resources"])
+            ctx = dict(task_snapshot=task, paused_from_state="EXECUTING")
+            store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=home,
+                             base_sha="a"*40, context=ctx, now=0, authorized=True)
+            for state in ["PLAN_VALIDATED", "MODEL_SELECTED", "EXECUTING", "PAUSED_QUOTA"]:
+                store.commit_step(db, "r", next_state=state, reason="fixture", context=ctx, now=0)
+            clock = [10]
+
+            @contextmanager
+            def queue(*args, **kwargs):
+                clock[0] += 1799
+                yield capacity.Ticket()
+
+            def execute(conn, config, run, now_fn):
+                clock[0] += 2
+                self.assertTrue(store.renew_run_leases(
+                    conn, "r", keys, now=now_fn(), ttl_sec=1800))
+                store.commit_step(conn, "r", next_state="GATING", reason="checked",
+                                  context=run["context"], now=now_fn())
+
+            def done(conn, config, run, now_fn):
+                store.commit_step(conn, "r", next_state="DONE", reason="checked",
+                                  context=run["context"], now=now_fn())
+
+            with patch.object(capacity, "admit", queue), \
+                    patch.dict(state_machine.HANDLERS, EXECUTING=execute, GATING=done):
+                result = state_machine.resume_run(db, cfg, "r", now_fn=lambda: clock[0])
+            self.assertEqual(result["state"], "DONE")
+            self.assertEqual(db.execute("SELECT count(*) FROM resource_leases").fetchone()[0], 0)
