@@ -364,3 +364,52 @@ with capacity.admit(RunnerConfig(), 'job', 'worker', 'g') as slot:
                 result = cli_runner.run_cli(req, cfg)
             launch.assert_not_called()
             self.assertEqual(result.error_detail, "resource_lease_lost")
+
+    def test_host_flock_uses_remaining_pool_deadline_then_releases_reservation(self):
+        import fcntl
+        from contextlib import ExitStack, closing
+        from omb_runner import state_machine, store
+        for limit in (1, 2):
+            with self.subTest(limit=limit), ExitStack() as stack:
+                home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                stack.enter_context(patch.object(Path, "home", return_value=home))
+                stack.enter_context(patch.dict(os.environ, OMB_VM_CAPACITY="1"))
+                stack.enter_context(patch.object(capacity, "owner", return_value="boot"))
+                stack.enter_context(patch.object(capacity, "available_mb", return_value=20000))
+                host = home / "Developer/agent_machinery/runner/state/locks"
+                host.mkdir(parents=True)
+                config = RunnerConfig(state_dir=home / "private", max_concurrent_runs=limit)
+                for i in range(limit):
+                    lock = stack.enter_context((host / f"run-slot-{i}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                db = stack.enter_context(closing(store.connect(home / "run.db")))
+                store.create_run(db, run_id="r", plan_id="p", task_id="t", repo_root=str(home),
+                                 base_sha="a"*40, context={"task_snapshot": {}})
+                with patch.object(capacity.time, "monotonic", side_effect=[0, 1799.99, 1800]), \
+                        patch.object(capacity.time, "sleep") as sleep:
+                    result = state_machine.drive(db, config, "r", now_fn=lambda: 100)
+                self.assertEqual(result["state"], "PAUSED_QUOTA")
+                self.assertEqual(result["resume_after"], 160)
+                self.assertAlmostEqual(sleep.call_args.args[0], 0.01)
+                pool = stack.enter_context(closing(capacity.connect(home / ".local/state/omb-capacity")))
+                self.assertEqual(pool.execute("SELECT count(*) FROM tickets").fetchone()[0], 0)
+
+    def test_serial_quota_flock_also_expires(self):
+        import fcntl
+        from omb_runner.adapters import CliRequest
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.dict(os.environ, OMB_VM_CAPACITY="1"), \
+                patch.object(capacity, "owner", return_value="boot"), \
+                patch.object(capacity, "available_mb", return_value=20000):
+            root = Path(home)
+            cfg = RunnerConfig(state_dir=root, opencode_bin="/bin/false")
+            req = CliRequest(run_id="r", step_name="exec", repo_root=home, executor="opencode",
+                             model="example/model", effort=None, prompt="test", quota_group="opengateway")
+            (root / "locks").mkdir()
+            with (root / "locks/qg-opengateway.lock").open("a") as lock, \
+                    patch.object(capacity.time, "monotonic", side_effect=[0, 1800]), \
+                    patch("subprocess.Popen") as launch:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                res = cli_runner.run_cli(req, cfg)
+            self.assertEqual(res.error_detail, "vm_capacity_timeout")
+            launch.assert_not_called()

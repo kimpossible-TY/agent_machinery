@@ -240,6 +240,20 @@ class Ticket:
     cooldown = 0
     expired = False
     key = None
+    deadline = None
+
+    def wait(self, interval):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                self.expired = True
+                return False
+            interval = min(interval, remaining)
+        time.sleep(interval)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.expired = True
+            return False
+        return True
 
     def command(self, argv):
         if self.key is None:
@@ -254,6 +268,7 @@ def admit(config, job, kind="run", group=None):
     if os.environ.get("OMB_VM_CAPACITY") != "1":
         yield ticket
         return
+    ticket.deadline = time.monotonic() + WAIT_SECONDS
     ticket.root = Path.home() / ".local/state/omb-capacity"
     with closing(connect(ticket.root)) as db:
         pid = os.getpid()
@@ -269,7 +284,6 @@ def admit(config, job, kind="run", group=None):
                              (pid, identity, job, kind, group, time.time())).lastrowid
         token = _PEAK.set(0)
         try:
-            since = time.monotonic()
             while True:
                 with transaction(db):
                     now = int(time.time())
@@ -284,10 +298,8 @@ def admit(config, job, kind="run", group=None):
                         db.execute("""UPDATE tickets SET active=1,started=?,reserved=?,generation=?
                                       WHERE id=?""", (now, winner[1], winner[2], key))
                         break
-                if time.monotonic() - since > WAIT_SECONDS:
-                    ticket.expired = True
+                if not ticket.wait(0.25):
                     break
-                time.sleep(0.25)
             yield ticket
         finally:
             peak = _PEAK.get()
