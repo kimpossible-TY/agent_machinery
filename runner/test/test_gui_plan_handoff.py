@@ -966,6 +966,289 @@ class GuiHandoffAttributionRegressionTests(unittest.TestCase):
             self.assertEqual(ctx["gui_background_plan_digest"], plan_source_digest(plan))
 
 
+class GuiHandoffDecisionRegressionTests(unittest.TestCase):
+    def _ambiguous_records(self, root):
+        plan_a = _design_plan(root / "plan-a.json", ["c1"])
+        plan_b = _design_plan(root / "plan-b.json", ["b1"])
+        record_a = {
+            "role": "gui-background-a",
+            "plan_source": str(plan_a),
+            "plan_digest": plan_source_digest(plan_a),
+            "completed": True,
+            "failed": False,
+            "results_path": str(root / "bg-a-results.json"),
+            "passed_cases": {"c1": {"status": "passed"}},
+            "deferred_cases": [],
+            "target_roles": ["gui-live"],
+        }
+        record_b = {
+            "role": "gui-background-b",
+            "plan_source": str(plan_b),
+            "plan_digest": plan_source_digest(plan_b),
+            "completed": True,
+            "failed": False,
+            "results_path": str(root / "bg-b-results.json"),
+            "passed_cases": {},
+            "deferred_cases": ["b1"],
+            "target_roles": ["gui-live"],
+        }
+        return record_a, record_b
+
+    def test_ambiguous_same_role_handoffs_never_skip_or_pass_in_either_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            record_a, record_b = self._ambiguous_records(root)
+            spec = {"role": "gui-live", "strategy": "gui-live"}
+            for order, (first, second) in enumerate((
+                (record_a, record_b),
+                (record_b, record_a),
+            )):
+                with self.subTest(order=order):
+                    ctx = {
+                        "task_snapshot": {},
+                        "verification_results": {},
+                        "verification_specs": [
+                            {"role": "gui-live", "strategy": "gui-live"}],
+                        "live_gui_authorized": True,
+                        "gui_background_handoffs": {
+                            first["role"]: first,
+                            second["role"]: second,
+                        },
+                    }
+                    view = gui_mod._live_handoff_view(ctx, spec, repo_root=root)
+                    self.assertEqual(view["decision"], "ambiguous")
+                    self.assertEqual(view["ambiguity_reason"], (
+                        "gui_ambiguous_background_handoff:"
+                        f"plans={','.join(sorted([str(root / 'plan-a.json'), str(root / 'plan-b.json')]))}"
+                        ";deferred=b1"))
+                    self.assertFalse(view["matches_background"])
+                    self.assertFalse(skip_live_after_background(ctx, spec, repo_root=root))
+                    self.assertFalse(reuse_background_cases(ctx, spec, repo_root=root))
+
+                    runner = _FakeGuiRunner()
+                    _, outcome, _ = _exercise_gui_verify(
+                        root, ctx, spec, runner, run_id=f"r-ambiguous-{order}")
+                    self.assertEqual(outcome, "done")
+                    result = ctx["verification_results"]["gui-live"]
+                    self.assertEqual(result["verdict"], "blocked")
+                    self.assertTrue(any("ambiguous" in f for f in result["findings"]))
+                    self.assertTrue(any("b1" in f for f in result["findings"]))
+                    self.assertEqual(runner.calls, [])
+
+    def test_unrelated_live_role_and_explicit_plan_are_not_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            record_a = {
+                "role": "gui-background-a",
+                "plan_source": str(plan_a),
+                "plan_digest": plan_source_digest(plan_a),
+                "completed": True,
+                "results_path": str(root / "bg-a-results.json"),
+                "passed_cases": {"c1": {"status": "passed"}},
+                "deferred_cases": [],
+                "target_roles": ["gui-live-a"],
+            }
+            record_b = {
+                "role": "gui-background-b",
+                "plan_source": str(plan_b),
+                "plan_digest": plan_source_digest(plan_b),
+                "completed": True,
+                "results_path": str(root / "bg-b-results.json"),
+                "passed_cases": {},
+                "deferred_cases": ["b1"],
+                "target_roles": ["gui-live-b"],
+            }
+            for order, (first, second) in enumerate((
+                (record_a, record_b),
+                (record_b, record_a),
+            )):
+                with self.subTest(order=order):
+                    ctx = {
+                        "verification_results": {},
+                        "verification_specs": [
+                            {"role": "gui-live-a", "strategy": "gui-live",
+                             "acceptance_plan_path": str(plan_a)},
+                            {"role": "gui-live-b", "strategy": "gui-live",
+                             "acceptance_plan_path": str(plan_b)},
+                        ],
+                        "gui_background_handoffs": {
+                            first["role"]: first,
+                            second["role"]: second,
+                        },
+                    }
+                    spec_a = {"role": "gui-live-a", "strategy": "gui-live",
+                              "acceptance_plan_path": str(plan_a)}
+                    view = gui_mod._live_handoff_view(ctx, spec_a, repo_root=root)
+                    self.assertEqual(view["decision"], "unique")
+                    self.assertIs(view["selected_record"], record_a)
+                    self.assertTrue(skip_live_after_background(ctx, spec_a, repo_root=root))
+                    self.assertTrue(reuse_background_cases(ctx, spec_a, repo_root=root))
+
+    def test_explicit_plan_matches_only_one_but_preserves_other_pending_obligation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            record_a, record_b = self._ambiguous_records(root)
+            plan_a = Path(record_a["plan_source"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live", "strategy": "gui-live",
+                     "acceptance_plan_path": str(plan_a)}],
+                "live_gui_authorized": True,
+                "gui_background_handoffs": {
+                    record_b["role"]: record_b,
+                    record_a["role"]: record_a,
+                },
+            }
+            spec = {"role": "gui-live", "strategy": "gui-live",
+                    "acceptance_plan_path": str(plan_a)}
+            view = gui_mod._live_handoff_view(ctx, spec, repo_root=root)
+            self.assertNotEqual(view["decision"], "ambiguous")
+            self.assertIs(view["selected_record"], record_a)
+            self.assertEqual(view["mismatch_deferred"], ["b1"])
+            self.assertFalse(skip_live_after_background(ctx, spec, repo_root=root))
+            self.assertFalse(reuse_background_cases(ctx, spec, repo_root=root))
+
+            runner = _FakeGuiRunner()
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx, spec, runner, run_id="r-explicit-one")
+            self.assertEqual(outcome, "done")
+            result = ctx["verification_results"]["gui-live"]
+            self.assertEqual(result["verdict"], "blocked")
+            self.assertTrue(any(
+                "gui_deferred_cases_plan_mismatch:b1" in f
+                for f in result["findings"]))
+            self.assertFalse(any("ambiguous" in f for f in result["findings"]))
+            self.assertEqual(runner.calls, [])
+
+    def test_explicit_plan_matching_only_one_with_no_pending_obligation_can_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            record_a = {
+                "role": "gui-background-a",
+                "plan_source": str(plan_a),
+                "plan_digest": plan_source_digest(plan_a),
+                "completed": True,
+                "results_path": str(root / "bg-a-results.json"),
+                "passed_cases": {"c1": {"status": "passed"}},
+                "deferred_cases": [],
+                "target_roles": ["gui-live"],
+            }
+            record_b = {
+                "role": "gui-background-b",
+                "plan_source": str(plan_b),
+                "plan_digest": plan_source_digest(plan_b),
+                "completed": True,
+                "results_path": str(root / "bg-b-results.json"),
+                "passed_cases": {"b1": {"status": "passed"}},
+                "deferred_cases": [],
+                "target_roles": ["gui-live"],
+            }
+            ctx = {
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live", "strategy": "gui-live",
+                     "acceptance_plan_path": str(plan_a)}],
+                "gui_background_handoffs": {
+                    record_b["role"]: record_b,
+                    record_a["role"]: record_a,
+                },
+            }
+            spec = {"role": "gui-live", "strategy": "gui-live",
+                    "acceptance_plan_path": str(plan_a)}
+            view = gui_mod._live_handoff_view(ctx, spec, repo_root=root)
+            self.assertEqual(view["decision"], "unique")
+            self.assertIs(view["selected_record"], record_a)
+            self.assertTrue(skip_live_after_background(ctx, spec, repo_root=root))
+
+    def test_background_deferral_rejected_when_pending_live_role_is_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            plan_a = _design_plan(root / "plan-a.json", ["c1"])
+            plan_b = _design_plan(root / "plan-b.json", ["b1"])
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live", "strategy": "gui-live",
+                     "only_unresolved": True, "required": True}],
+                "gui_background_handoffs": {
+                    "gui-background-a": {
+                        "role": "gui-background-a",
+                        "plan_source": str(plan_a),
+                        "plan_digest": plan_source_digest(plan_a),
+                        "completed": True,
+                        "failed": False,
+                        "results_path": str(root / "bg-a-results.json"),
+                        "passed_cases": {"c1": {"status": "passed"}},
+                        "deferred_cases": [],
+                        "target_roles": ["gui-live"],
+                    },
+                },
+            }
+            runner = _FakeGuiRunner()
+            runner.enqueue(lambda role, plan_data, contracts, shot: (
+                [_blocked_row(plan_data, "b1")], "blocked"))
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx,
+                {"role": "gui-background-b", "strategy": "gui-background",
+                 "required": True, "acceptance_plan_path": str(plan_b)},
+                runner, run_id="r-bg-ambiguous-defer",
+            )
+            self.assertEqual(outcome, "done")
+            result = ctx["verification_results"]["gui-background-b"]
+            self.assertEqual(result["verdict"], "blocked")
+            self.assertTrue(any(
+                "gui_cases_unresolved_in_background:b1" in f
+                for f in result["findings"]))
+            self.assertEqual(
+                ctx["gui_background_handoffs"]["gui-background-b"]["deferred_cases"],
+                ["b1"])
+            self.assertEqual(
+                ctx["gui_background_handoffs"]["gui-background-b"]["target_roles"],
+                ["gui-live"])
+
+    def test_scoped_owner_deferred_cases_without_plan_blocked_not_passed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ctx = {
+                "task_snapshot": {},
+                "verification_results": {},
+                "verification_specs": [
+                    {"role": "gui-live", "strategy": "gui-live"}],
+                "live_gui_authorized": True,
+                "gui_background_handoffs": {
+                    "gui-background": {
+                        "role": "gui-background",
+                        "plan_source": None,
+                        "plan_digest": None,
+                        "completed": True,
+                        "failed": False,
+                        "results_path": None,
+                        "passed_cases": {},
+                        "deferred_cases": ["b1"],
+                        "target_roles": ["gui-live"],
+                    },
+                },
+            }
+            runner = _FakeGuiRunner()
+            _, outcome, _ = _exercise_gui_verify(
+                root, ctx, {"role": "gui-live", "strategy": "gui-live"},
+                runner, run_id="r-scoped-no-plan-deferred")
+            self.assertEqual(outcome, "done")
+            result = ctx["verification_results"]["gui-live"]
+            self.assertEqual(result["verdict"], "blocked")
+            self.assertTrue(any(
+                "gui_deferred_cases_without_acceptance_plan:b1" in f
+                for f in result["findings"]))
+            self.assertEqual(runner.calls, [])
+
+
 class GuiLiveLeaseRegressionTests(unittest.TestCase):
     def test_changed_plan_after_skip_selection_acquires_foreground_lease(self):
         with tempfile.TemporaryDirectory() as tmp:

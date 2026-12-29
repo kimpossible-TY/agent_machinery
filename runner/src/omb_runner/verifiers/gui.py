@@ -150,6 +150,23 @@ def _legacy_handoff_record(ctx):
     }
 
 
+def _legacy_record_is_actual(record):
+    """True only when legacy context actually carries background history.
+
+    A bare legacy record synthesized for a standalone ad-hoc live run has no
+    background completion, plan, evidence, or deferred obligations. It must
+    not be mistaken for a real background handoff.
+    """
+    return bool(
+        record.get("completed")
+        or _nonempty_str(record.get("plan_source"))
+        or _nonempty_str(record.get("plan_digest"))
+        or record.get("results_path")
+        or record.get("passed_cases")
+        or record.get("deferred_cases")
+    )
+
+
 def _explicit_live_plan_source(ctx, spec, *, plan_src, repo_root, gui_cfg):
     if plan_src is not None:
         return Path(plan_src)
@@ -265,19 +282,37 @@ def _unique_case_ids(values):
 
 
 def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
-    """Attribute background handoff state to the plan and live role that own it."""
+    """Return one explicit live handoff decision plus its attributed evidence.
+
+    Decisions are deliberately fail-closed and deterministic:
+    - ``none``: no actual/applicable background record exists for this live
+      role (standalone ad-hoc live remains usable).
+    - ``unique``: exactly one compatible background handoff applies, so its
+      evidence and deferred cases may be used.
+    - ``ambiguous``: multiple background records apply to the same live role
+      and no single safe inheritance exists; callers must reject before pass.
+    - ``incompatible``: pending deferred cases exist but their plan/source or
+      role binding no longer matches the live plan; callers must not drop them.
+    """
     ctx = ctx or {}
     spec = spec or {}
     role = spec.get("role")
     scoped_records = _scoped_handoff_records(ctx)
     scoped = bool(scoped_records)
-    records = scoped_records if scoped else [_legacy_handoff_record(ctx)]
+    if scoped:
+        records = scoped_records
+    else:
+        legacy_record = _legacy_handoff_record(ctx)
+        records = [legacy_record] if _legacy_record_is_actual(legacy_record) else []
     try:
         explicit_source = _explicit_live_plan_source(
             ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
     except ValueError:
         return {
             "invalid": True,
+            "decision": "invalid",
+            "ambiguous": False,
+            "ambiguity_reason": None,
             "matches_background": False,
             "background_completed": False,
             "selected_record": None,
@@ -296,7 +331,7 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
         inherit = (
             not scoped
             or owned
-            or (scoped and len(scoped_records) == 1
+            or (scoped and len(records) == 1
                 and not (isinstance(targets, list) and targets))
         )
         if explicit_source is not None:
@@ -313,18 +348,46 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
         if matches:
             matching_records.append((record, owned))
 
-    selected = None
-    for record, owned in matching_records:
-        if owned:
-            selected = record
-            break
-    if selected is None and matching_records:
-        selected = matching_records[0][0]
+    matching_owned = [record for record, owned in matching_records if owned]
+    if len(matching_owned) > 1:
+        ambiguous_records = matching_owned
+    elif not matching_owned and len(matching_records) > 1:
+        ambiguous_records = [record for record, _ in matching_records]
+    else:
+        ambiguous_records = []
 
-    owned_mismatch = [record for record, matches in owned_records if not matches]
     owned_record = owned_records[0][0] if owned_records else None
-    passed_cases = dict(selected.get("passed_cases") or {}) if selected else {}
-    deferred_cases = list(selected.get("deferred_cases") or []) if selected else []
+    owned_mismatch = [record for record, matches in owned_records if not matches]
+
+    if ambiguous_records:
+        selected = None
+        passed_cases = {}
+        ambiguous_cases = _unique_case_ids(
+            [cid for record in ambiguous_records
+             for cid in (record.get("deferred_cases") or [])])
+        deferred_cases = ambiguous_cases
+        ambiguous_sources = sorted({
+            str(record.get("plan_source"))
+            if _nonempty_str(record.get("plan_source")) else "<no-plan>"
+            for record in ambiguous_records
+        })
+        ambiguity_reason = (
+            "gui_ambiguous_background_handoff:"
+            f"plans={','.join(ambiguous_sources)}"
+            + (f";deferred={','.join(str(cid) for cid in ambiguous_cases)}"
+               if ambiguous_cases else "")
+        )
+    else:
+        if matching_owned:
+            selected = matching_owned[0]
+        elif matching_records:
+            selected = matching_records[0][0]
+        else:
+            selected = None
+        passed_cases = dict(selected.get("passed_cases") or {}) if selected else {}
+        deferred_cases = list(selected.get("deferred_cases") or []) if selected else []
+        ambiguity_reason = None
+
     mismatch_deferred = []
     for record in owned_mismatch:
         mismatch_deferred.extend(record.get("deferred_cases") or [])
@@ -345,12 +408,24 @@ def _live_handoff_view(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None
     mismatch_deferred = _unique_case_ids(mismatch_deferred)
     without_plan_deferred = _unique_case_ids(
         [*deferred_cases, *mismatch_deferred])
+
+    if ambiguous_records:
+        decision = "ambiguous"
+    elif mismatch_deferred:
+        decision = "incompatible"
+    elif selected is not None:
+        decision = "unique"
+    else:
+        decision = "none"
     return {
         "invalid": False,
-        "matches_background": selected is not None,
+        "decision": decision,
+        "ambiguous": decision == "ambiguous",
+        "ambiguity_reason": ambiguity_reason,
+        "matches_background": decision == "unique",
         "background_completed": bool(selected and selected.get("completed")),
         "selected_record": selected,
-        "background_source_record": selected or owned_record,
+        "background_source_record": None if ambiguous_records else (selected or owned_record),
         "owned_record": owned_record,
         "passed_cases": passed_cases,
         "deferred_cases": deferred_cases,
@@ -634,7 +709,7 @@ def reuse_background_cases(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=
         return False
     view = _live_handoff_view(
         ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-    return bool(view["matches_background"])
+    return bool(view["decision"] == "unique" and view["matches_background"])
 
 
 def _bound_plan_cache_key(source, digest, sha):
@@ -706,22 +781,25 @@ def _plan_binding_target(ctx, spec, run, *, mode, resolved_plan_src, repo_root, 
     if _scoped_handoff_records(ctx):
         view = _live_handoff_view(
             ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-        matches_background = bool(view["matches_background"])
-        source_record = view["background_source_record"] or view["owned_record"]
+        matches_background = bool(view["decision"] == "unique" and view["matches_background"])
+        source_record = (
+            None if view["decision"] == "ambiguous"
+            else (view["background_source_record"] or view["owned_record"]))
         bg_source_raw = source_record.get("plan_source") if source_record else None
         bg_source = (
             Path(bg_source_raw)
             if isinstance(bg_source_raw, str) and bg_source_raw else None)
         bg_digest = source_record.get("plan_digest") if source_record else None
     else:
+        view = _live_handoff_view(
+            ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+        matches_background = bool(view["decision"] == "unique" and view["matches_background"])
         bg_source_raw = ctx.get("gui_background_plan_source")
-        bg_source = Path(bg_source_raw) if isinstance(bg_source_raw, str) and bg_source_raw else None
-        bg_digest = ctx.get("gui_background_plan_digest")
-        try:
-            matches_background = _pkg()._background_plan_matches_live(
-                ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-        except ValueError:
-            matches_background = False
+        bg_source = (
+            None if view["decision"] == "ambiguous"
+            else (Path(bg_source_raw)
+                  if isinstance(bg_source_raw, str) and bg_source_raw else None))
+        bg_digest = None if view["decision"] == "ambiguous" else ctx.get("gui_background_plan_digest")
     if (
         matches_background
         and bg_source is not None
@@ -765,20 +843,23 @@ def _effective_plan_source(ctx, spec, run, *, mode, resolved_plan_src, repo_root
 
 
 def _has_pending_matching_gui_live(ctx, repo_root, gui_cfg):
-    """True when a pending gui-live verifier inherits/matches the background plan."""
-    if _scoped_handoff_records(ctx):
-        for spec in _pending_live_specs(ctx):
-            view = _live_handoff_view(
-                ctx, spec, repo_root=repo_root, gui_cfg=gui_cfg)
-            if view["matches_background"]:
-                return True
-        return False
-    results = ctx.get("verification_results") or {}
-    for s in ctx.get("verification_specs") or []:
-        if s.get("strategy") != "gui-live" or s.get("role") in results:
-            continue
-        if _pkg()._background_plan_matches_live(
-                ctx, s, repo_root=repo_root, gui_cfg=gui_cfg):
+    """True when a pending gui-live verifier uniquely accepts a handoff."""
+    for spec in _pending_live_specs(ctx):
+        view = _live_handoff_view(
+            ctx, spec, repo_root=repo_root, gui_cfg=gui_cfg)
+        if view["decision"] == "unique" and view["matches_background"]:
+            return True
+    return False
+
+
+def _record_uniquely_targets_pending_live(ctx, repo_root, gui_cfg, *, record):
+    """True only when this exact background record is uniquely inherited."""
+    for spec in _pending_live_specs(ctx):
+        view = _live_handoff_view(
+            ctx, spec, repo_root=repo_root, gui_cfg=gui_cfg)
+        if (view["decision"] == "unique"
+                and view["matches_background"]
+                and view["selected_record"] is record):
             return True
     return False
 
@@ -802,7 +883,9 @@ def _guard_fallback_verifier_leases(conn, config, run, keys, now_fn):
 def skip_live_after_background(ctx, spec, *, plan_src=None, repo_root=None, gui_cfg=None):
     view = _live_handoff_view(
         ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
-    if not (reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
+    if not (view["decision"] == "unique"
+            and view["matches_background"]
+            and reuse_background_cases(ctx, spec, plan_src=plan_src, repo_root=repo_root, gui_cfg=gui_cfg)
             and view["background_completed"]
             and not view["deferred_cases"]
             and not view["mismatch_deferred"]):
@@ -958,6 +1041,10 @@ def _run_gui_verify(
     live_handoff = _live_handoff_view(
         ctx, spec, plan_src=resolved_plan_src, repo_root=repo_root, gui_cfg=gui_cfg,
     ) if mode == "live" else None
+
+    if mode == "live" and live_handoff["decision"] == "ambiguous":
+        return _pkg()._blocked_plan_result(
+            ctx, role, run, [live_handoff["ambiguity_reason"]])
 
     # Explicit operator approval gate before acquiring live foreground OS focus.
     if mode == "live" and not ctx.get("live_gui_authorized"):
@@ -1352,22 +1439,9 @@ def _run_gui_verify(
         failed_case_ids: list[str] = []
         deferred_case_ids: list[str] = []
 
-        # Deferral-with-pass is allowed only when a pending gui-live verifier
-        # resolves to this same plan (or omits its plan to inherit it).
-        background_record_source = (
-            str(plan_source_for_stamp)
-            if plan_source_for_stamp is not None
-            else (str(plan_binding_source) if plan_binding_source is not None else None))
-        background_record_digest = plan_source_stamp_digest
-        if background_record_digest is None and background_record_source is not None:
-            background_record_digest = binding_source_digest
-        has_pending_gui_live = (
-            mode == "background"
-            and bool(_matching_pending_gui_live_roles(
-                ctx, repo_root, gui_cfg,
-                source=background_record_source,
-                digest=background_record_digest))
-        )
+        # Deferral-with-pass is accepted below only after this exact record is
+        # recorded and a pending gui-live verifier uniquely inherits it.
+        has_pending_gui_live = False
 
         if bound_plan_path and bound_plan:
             if tier_results_path.is_file():
@@ -1424,7 +1498,7 @@ def _run_gui_verify(
                         record_digest = binding_source_digest
                     handoffs = ctx.get(_GUI_HANDOFFS_KEY)
                     handoffs = dict(handoffs) if isinstance(handoffs, dict) else {}
-                    handoffs[role] = {
+                    record = {
                         "role": role,
                         "plan_source": record_source,
                         "plan_digest": record_digest,
@@ -1437,7 +1511,10 @@ def _run_gui_verify(
                             ctx, repo_root, gui_cfg,
                             source=record_source, digest=record_digest),
                     }
+                    handoffs[role] = record
                     ctx[_GUI_HANDOFFS_KEY] = handoffs
+                    has_pending_gui_live = _record_uniquely_targets_pending_live(
+                        ctx, repo_root, gui_cfg, record=record)
 
                     if not deferred_case_ids and not failed_case_ids:
                         # All required cases passed in Tier 1 -> run full acceptance-check immediately.
