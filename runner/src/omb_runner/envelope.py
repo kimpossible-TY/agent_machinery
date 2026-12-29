@@ -274,6 +274,48 @@ def _bracket_prose_span(text: str, start: int) -> tuple[int | None, bool]:
     return None, has_object
 
 
+def _brace_prose_span(text: str, start: int) -> tuple[int | None, bool]:
+    """Scan a non-JSON brace span from ``start``.
+
+    Ordinary prose braces such as ``{path}`` are skipped as a whole, while
+    any JSON-shaped object nested in a malformed or unclosed brace wrapper
+    fails closed instead of being promoted as a top-level result.
+    """
+    brace_depth = 0
+    quoted = False
+    escaped = -1
+    has_object = False
+    n = len(text)
+    idx = start
+    while idx < n:
+        char = text[idx]
+        if quoted:
+            if idx == escaped:
+                idx += 1
+                continue
+            if char == "\\":
+                escaped = idx + 1
+            elif char == '"':
+                quoted = False
+            idx += 1
+            continue
+        if char == '"':
+            quoted = True
+        elif char == "{":
+            brace_depth += 1
+            look = idx + 1
+            while look < n and text[look].isspace():
+                look += 1
+            if look < n and text[look] in '"}':
+                has_object = True
+        elif char == "}":
+            brace_depth -= 1
+            if brace_depth == 0:
+                return idx + 1, has_object
+        idx += 1
+    return None, has_object
+
+
 def extract_json_objects(text) -> list[dict] | None:
     """Read top-level objects in prose, rejecting broken JSON and object-bearing arrays."""
     if not isinstance(text, str):
@@ -309,6 +351,12 @@ def extract_json_objects(text) -> list[dict] | None:
         elif first in "{[":
             return None
         elif first not in '"}':
+            end, has_object = _brace_prose_span(text, start)
+            if has_object:
+                return None
+            if end is None:
+                return objects
+            pos = end
             continue
         end = _structured_end(text, start, array=array)
         if end is None:

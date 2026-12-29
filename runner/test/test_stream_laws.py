@@ -116,6 +116,24 @@ class StreamLaws(IsolatedRunnerTestCase):
         ) else []
         self.assertEqual(slot.calls[0][:len(expected) + 1], [*expected, str(binary)])
 
+    def test_unclosed_malformed_brace_wrapper_cannot_promote_report(self):
+        from omb_runner.envelope import extract_json_objects
+        from omb_runner.opencode_stream import _assembled_text_error
+
+        for kind, payload in RESULTS.items():
+            report = json.dumps(payload)
+            for wrapped in ("{draft: " + report, "{draft: " + report + "}",
+                            "{draft: [" + report + "]}"):
+                with self.subTest(kind=kind, wrapped=wrapped[:24]):
+                    self.assertIsNone(extract_json_objects(wrapped))
+                    self.assertIsNotNone(_assembled_text_error(wrapped))
+                    raw = stream(event("step_start"), fragment(wrapped), stop())
+                    self.check_paths(kind, raw, None)
+            prose = f"Checked {{foo}}:\n{report}"
+            self.assertEqual(extract_json_objects(prose), [payload])
+            raw = stream(event("step_start"), fragment(prose), stop())
+            self.check_paths(kind, raw, payload)
+
     def test_verifier_log_paths_distinguish_lone_surrogates(self):
         binary = self.root / "mock-verifier"
         binary.write_text(
