@@ -1785,3 +1785,271 @@ class ExperimentInventory(unittest.TestCase):
         self.assertIn("runner/src/omb_runner/review_shadow.py", report["unscanned"])
         self.assertNotIn(_ident("finder-ranking"), report["missing"])
         self.assertNotIn(_ident("finder-ranking"), report["pending_source"])
+
+    def test_conditional_and_dynamic_shadow_command_names_are_unscanned(self):
+        rel = "arguments.py"
+        source = self.root / rel
+        for body in (
+            'if enabled:\n    name = "shadow-extra"\nelse:\n    name = "other"\nsub.add_parser(name)\n',
+            'if enabled:\n    name = "shadow-a"\nelse:\n    name = "shadow-b"\nsub.add_parser(name)\n',
+            'sub.add_parser("shadow-extra" if enabled else "other")\n',
+            'sub.add_parser((enabled and "shadow-extra") or "other")\n',
+            'name = "shadow-"\nname += suffix\nsub.add_parser(name)\n',
+            'try:\n    name = "shadow-extra"\nexcept RuntimeError:\n    name = "other"\nsub.add_parser(name)\n',
+            'sub.add_parser(f"shadow-{suffix}")\n',
+            'prefix = "shadow"\nsub.add_parser(f"{prefix}-{suffix}")\n',
+            'sub.add_parser(f"shadow-{suffix!r}")\n',
+            'sub.add_parser(f"shadow-{suffix:s}")\n',
+            'sub.add_parser("shadow-" + suffix)\n',
+            'sub.add_parser("shadow-%s" % suffix)\n',
+            'sub.add_parser("shadow-{}".format(suffix))\n',
+            'sub.add_parser("report", aliases=[f"shadow-{suffix}"])\n',
+            'sub.add_parser("report", aliases=["shadow-" + suffix])\n',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\n'
+                    'def make_parser(enabled=True, suffix="extra"):\n'
+                    '    parser = argparse.ArgumentParser()\n'
+                    '    sub = parser.add_subparsers(dest="cmd")\n'
+                    + textwrap.indent(body, "    ")
+                    + '    return parser\n'
+                )
+                parser = runpy.run_path(str(source))["make_parser"]()
+                expected = "shadow-a" if '"shadow-a"' in body else ("shadow-'extra'" if "!r" in body else "shadow-extra")
+                self.assertEqual(parser.parse_args([expected]).cmd, expected)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+
+        # Simple static f-strings resolve cleanly without false unscanned gaps.
+        source.write_text(
+            'import argparse\n'
+            'kind = "extra"\n'
+            'parser = argparse.ArgumentParser()\n'
+            'sub = parser.add_subparsers(dest="cmd")\n'
+            'sub.add_parser(f"shadow-{kind}")\n'
+            'msg = f"shadow-{unknown}"\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertEqual(report["unscanned"], [])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {"shadow-extra": [rel]},
+        )
+
+        # Non-shadow conditional command names do not mark the file unscanned.
+        source.write_text(
+            'import argparse\n'
+            'def make_parser(enabled):\n'
+            '    parser = argparse.ArgumentParser()\n'
+            '    sub = parser.add_subparsers(dest="cmd")\n'
+            '    if enabled:\n'
+            '        name = "alpha"\n'
+            '    else:\n'
+            '        name = "beta"\n'
+            '    sub.add_parser(name)\n'
+            '    return parser\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertEqual(report["unscanned"], [])
+        self.assertEqual(report["unregistered"], [])
+
+        # Static f-string expansion still obeys MAX_STATIC_CHARS.
+        source.write_text('S = "a"\n' + 'S = f"{S}{S}"\n' * 20)
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertIn(rel, report["unscanned"])
+
+    def test_inherited_argparse_parents_and_varargs_mark_shadow_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for decl in (
+            'review = sub.add_parser("shadow-review", parents=[base])\n',
+            'review = command("shadow-review", parents=[base])\n',
+            'review = sub.add_parser("shadow-review")\n'
+            'scopes = review.add_subparsers(dest="scope")\n'
+            'scopes.add_parser("extra", parents=[base])\n',
+            'review = sub.add_parser("shadow-review", parents=[])\n',
+        ):
+            with self.subTest(decl=decl):
+                source.write_text(
+                    'import argparse\n'
+                    'base = argparse.ArgumentParser(add_help=False)\n'
+                    'base.add_argument("domain", choices=("acceptance", "egm", "math", "extra"))\n'
+                    'parser = argparse.ArgumentParser()\n'
+                    'sub = parser.add_subparsers()\n'
+                    'def command(name, **kw):\n'
+                    '    return sub.add_parser(name, **kw)\n'
+                    + decl
+                )
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
+        # Immutable empty parents=() and non-shadow parents=[base] stay clean.
+        source.write_text(
+            'import argparse\n'
+            'base = argparse.ArgumentParser(add_help=False)\n'
+            'parser = argparse.ArgumentParser()\n'
+            'sub = parser.add_subparsers()\n'
+            'review = sub.add_parser("shadow-review", parents=())\n'
+            'review.add_argument("domain", choices=("acceptance", "egm", "math"))\n'
+            'sub.add_parser("export", parents=[base])\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertEqual(report["unscanned"], [])
+        for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+            self.assertNotIn(_ident(experiment_id), report["missing"])
+        self.assertEqual(report["unregistered"], [])
+
+    def test_add_argument_dest_and_kwargs_handling(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+
+        # Valid dest="domain" declarations (with and without positional arg).
+        for call, argv in (
+            ('review.add_argument(dest="domain", choices=("extra",))', ["shadow-review", "extra"]),
+            ('review.add_argument("--target", dest="domain", choices=("extra",))', ["shadow-review", "--target", "extra"]),
+            ('DEST = "domain"\nreview.add_argument(dest=DEST, choices=("extra",))', ["shadow-review", "extra"]),
+        ):
+            with self.subTest(call=call):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + call + '\n'
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(argv).domain, "extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(report["unscanned"], [])
+                self.assertEqual(
+                    {item["marker"]: item["files"] for item in report["unregistered"]},
+                    {"shadow-review": [rel], "shadow-review extra": [rel]},
+                )
+                self.assertIn(_ident("shadow-review-acceptance"), report["missing"])
+
+        # Dynamic dest, **kwargs, and *args mark the file unscanned.
+        for call, argv in (
+            ('review.add_argument(dest=dest_name, choices=("extra",))', ["shadow-review", "extra"]),
+            ('review.add_argument("--target", dest=dest_name, choices=("extra",))', ["shadow-review", "--target", "extra"]),
+            ('review.add_argument(**{"dest": "domain", "choices": ("extra",)})', ["shadow-review", "extra"]),
+            ('review.add_argument("domain", **extra_kwargs)', ["shadow-review", "extra"]),
+            ('review.add_argument(*extra_args, choices=("extra",))', ["shadow-review", "extra"]),
+        ):
+            with self.subTest(unresolved_call=call):
+                source.write_text(
+                    'import argparse\n'
+                    'def make_parser(dest_name="domain", extra_args=("domain",), extra_kwargs=None):\n'
+                    '    extra_kwargs = extra_kwargs or {"choices": ("extra",)}\n'
+                    '    parser = argparse.ArgumentParser()\n'
+                    '    review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + f'    {call}\n'
+                    '    return parser\n'
+                )
+                parser = runpy.run_path(str(source))["make_parser"]()
+                self.assertEqual(parser.parse_args(argv).domain, "extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+
+    def test_domain_action_attribute_writes_invalidate_choices(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for decl, mutation in (
+            ('action = review.add_argument("domain", choices=("acceptance",))', 'action.choices = ("extra",)'),
+            ('action = review.add_argument("domain", choices=["acceptance"])', 'action.choices += ["extra"]'),
+            ('action = review.add_argument("domain", choices=("acceptance",))', 'del action.choices'),
+            ('action = review.add_argument("domain", choices=["acceptance"])', 'action.choices[0] = "extra"'),
+            ('action = review.add_argument(dest="domain", choices=("acceptance",))', 'action.choices = ("extra",)'),
+            ('action = review.add_argument("domain", choices=("acceptance",))', 'def mutate():\n    action.choices = ("extra",)\nmutate()'),
+        ):
+            with self.subTest(mutation=mutation):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + decl + '\n' + mutation + '\n'
+                )
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
+    def test_mutable_set_and_derived_container_dependencies_are_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body in (
+            'S = {"acceptance"}\nreview.add_argument("domain", choices=S)\nS.add("extra")\n',
+            'S = {"acceptance"}\nT = S | {"egm"}\nreview.add_argument("domain", choices=T)\nS.add("extra")\n',
+            'S = {"acceptance"}\nT = S\nreview.add_argument("domain", choices=S)\nT.add("extra")\n',
+            'S = {"acceptance"}\nreview.add_argument("domain", choices=S)\nS |= {"extra"}\n',
+            'S = {"acceptance", "math"}\nT = S - {"math"}\nreview.add_argument("domain", choices=T)\nS.add("extra")\n',
+            'S = {"acceptance", "egm"}\nT = S & {"acceptance", "extra"}\nreview.add_argument("domain", choices=T)\nS.add("extra")\n',
+            'S = {"acceptance"}\nT = S ^ {"egm"}\nreview.add_argument("domain", choices=T)\nS.add("extra")\n',
+            'S = {"acceptance"}\ndef mutate(x):\n    x.add("extra")\nreview.add_argument("domain", choices=S)\nmutate(S)\n',
+            'BASE = ["acceptance"]\nCOPY = (*BASE, "egm")\ndef register():\n    review.add_argument("domain", choices=COPY)\ndef mutate():\n    BASE.append("extra")\nregister()\nmutate()\n',
+            'BASE = ["acceptance"]\nCOPY = BASE + ["egm"]\ndef mutate():\n    BASE.append("extra")\ndef register():\n    review.add_argument("domain", choices=COPY)\nmutate()\nregister()\n',
+            'BASE = ["acceptance"]\nB = [*BASE]\nC = B + ["egm"]\nD = (*C,)\ndef register():\n    review.add_argument("domain", choices=D)\ndef mutate():\n    BASE.append("extra")\nregister()\nmutate()\n',
+            'BASE = {"acceptance"}\nALIAS = BASE\nEXPANDED = {*ALIAS, "egm"}\ndef later():\n    ALIAS.add("extra")\nreview.add_argument("domain", choices=EXPANDED)\nlater()\n',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'review = parser.add_subparsers().add_parser("shadow-review")\n'
+                    + body
+                )
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
+    def test_add_parser_aliases_track_late_container_mutation(self):
+        rel = "arguments.py"
+        source = self.root / rel
+        for body in (
+            'ALIASES = ["shadow-audit"]\n'
+            'def register():\n    sub.add_parser("shadow-review", aliases=ALIASES)\n'
+            'def mutate():\n    ALIASES.append("shadow-extra")\n'
+            'mutate()\nregister()\n',
+            'ALIASES = ["other"]\n'
+            'def register():\n    sub.add_parser("report", aliases=ALIASES)\n'
+            'def mutate():\n    ALIASES.append("shadow-extra")\n'
+            'mutate()\nregister()\n',
+            'ALIASES = {"other"}\n'
+            'def register():\n    sub.add_parser("report", aliases=ALIASES)\n'
+            'def mutate():\n    ALIASES.add("shadow-extra")\n'
+            'mutate()\nregister()\n',
+            'BASE = ["other"]\n'
+            'def mutate():\n    BASE.append("shadow-extra")\n'
+            'def register():\n    ALIASES = [*BASE]\n    sub.add_parser("report", aliases=ALIASES)\n'
+            'mutate()\nregister()\n',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'sub = parser.add_subparsers(dest="command")\n'
+                    + body
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(["shadow-extra"]).command, "shadow-extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+
+        # Top-level mutation after add_parser is also conservatively unscanned.
+        for body in (
+            'ALIASES = ["shadow-audit"]\nsub.add_parser("shadow-review", aliases=ALIASES)\nALIASES.append("shadow-extra")\n',
+            'ALIASES = ["other"]\nsub.add_parser("report", aliases=ALIASES)\nALIASES.append("shadow-extra")\n',
+            'ALIASES = {"other"}\nsub.add_parser("report", aliases=ALIASES)\nALIASES.add("shadow-extra")\n',
+            'BASE = ["other"]\nALIASES = [*BASE]\nsub.add_parser("report", aliases=ALIASES)\nBASE.append("shadow-extra")\n',
+        ):
+            with self.subTest(top_level=body):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'sub = parser.add_subparsers(dest="command")\n'
+                    + body
+                )
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])

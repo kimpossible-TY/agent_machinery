@@ -1,4 +1,21 @@
-"""Bounded static analysis of Python Shadow declarations and version bindings."""
+"""Bounded static analysis of explicit Python Shadow declarations and version bindings.
+
+Supported without executing source code:
+- Parser declarations via `command("shadow-...")`, `add_parser(name, aliases=...)`,
+  `add_subparsers(...)`, and `add_argument("domain" | dest="domain", choices=...)`.
+- Literal strings, simple static f-strings (no conversion or format_spec), tuples,
+  lists, sets (with unpacking), `+` concatenation on strings or matching containers,
+  and set `|`, `&`, `-`, `^`, bounded by MAX_STATIC_CHARS, MAX_STATIC_ITEMS, and
+  MAX_STATIC_WORK.
+
+Any explicit Shadow declaration that cannot be verified statically is reported in
+`unresolved` (-> `unscanned`), including dynamic `dest`, `*args`/`**kwargs`,
+`parents=[...]`, shadow-prefixed dynamic names/aliases/expressions, conflicting
+conditional command names, attribute writes on declaration objects, and mutated,
+aliased, copied, unpacked, escaped, or cross-scope/deferred list and set sources.
+Flag declarations/references and explicit markers remain separate from parser
+subcommand resolution.
+"""
 
 import ast
 import re
@@ -60,6 +77,43 @@ class _ShadowSubparsers:
 @dataclass(frozen=True)
 class _ShadowDomainAction:
     commands: tuple[str, ...]
+
+
+class _ShadowUncertainType:
+    """Marker for an unresolved value that may hold a Shadow command name or alias."""
+
+
+_SHADOW_UNCERTAIN = _ShadowUncertainType()
+
+
+@dataclass(eq=False)
+class _SeqValue:
+    """Static sequence or set value with identity semantics and flat mutable deps."""
+
+    kind: str  # "tuple" | "list" | "set"
+    items: tuple[str, ...]
+    deps: tuple["_SeqValue", ...] = ()
+    invalid: bool = False
+
+    @property
+    def mutable(self) -> bool:
+        return self.kind != "tuple"
+
+
+def _is_shadow_like(value):
+    if value is _SHADOW_UNCERTAIN:
+        return True
+    if isinstance(value, str):
+        return value.startswith("shadow")
+    if isinstance(value, _SeqValue):
+        return any(item.startswith("shadow") for item in value.items)
+    return False
+
+
+def _has_varargs(node):
+    return any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+        kw.arg is None for kw in node.keywords
+    )
 
 
 ESCAPING_DECLARATIONS = (_ShadowParser, _ShadowSubparsers, _ShadowDomainAction)
@@ -329,8 +383,9 @@ class _ShadowChoices(ast.NodeVisitor):
         self.domains = {}
         self.unresolved = set()
         self.commands = set()
-        self.choice_sources = []
-        self.invalid_lists = {}
+        self.choice_commands = defaultdict(set)
+        self.tracked_seqs = {}
+        self.invalid_seqs = {}
         self.uncertain_reads = 0
         self.work = 0
 
@@ -346,41 +401,47 @@ class _ShadowChoices(ast.NodeVisitor):
         if self.work > MAX_STATIC_WORK:
             raise ValueError("static evaluation limit exceeded")
 
+    def _is_invalid(self, value):
+        return isinstance(value, _SeqValue) and (
+            value.invalid or any(dep.invalid for dep in value.deps)
+        )
+
+    def _make_seq(self, kind, items, sources=()):
+        if kind == "set":
+            items = tuple(dict.fromkeys(items))
+        if len(items) > MAX_STATIC_ITEMS:
+            raise ValueError("static evaluation limit exceeded")
+        deps = {}
+        for source in sources:
+            if self._is_invalid(source):
+                return None
+            for dep in source.deps:
+                deps[id(dep)] = dep
+            if source.mutable:
+                deps[id(source)] = source
+        if len(deps) > MAX_STATIC_ITEMS:
+            raise ValueError("static evaluation limit exceeded")
+        self._charge(len(deps))
+        return _SeqValue(kind, items, tuple(deps.values()))
+
+    def _track_source(self, command, value):
+        if not isinstance(value, _SeqValue) or command in self.unresolved:
+            return
+        if value.mutable:
+            self.choice_commands[id(value)].add(command)
+            self.tracked_seqs[id(value)] = value
+        self._charge(len(value.deps))
+        for dep in value.deps:
+            self.choice_commands[id(dep)].add(command)
+            self.tracked_seqs[id(dep)] = dep
+
     def _mark_unresolved(self, command):
         if command in self.unresolved:
             return
         self.unresolved.add(command)
         self.domains.pop(command, None)
-        self._charge(len(self.choice_sources))
-        self.choice_sources = [
-            (source, owner) for source, owner in self.choice_sources if owner != command
-        ]
 
-    def _bind(self, key, value):
-        frame = self.bindings
-        scope = frame.scope
-        if scope.write_owner(key) is not scope:
-            # The lexical pass already marks the owner's key as uncertain.
-            self._escape_value(value)
-            return
-        if any(part in scope.external or part in frame.escaped_attributes for part in (key, *_binding_parents(key))):
-            self._escape_value(value)
-            value = None
-        mapping = frame.values
-        self._charge(len(mapping))
-        # Deferred readers can still have used a parser or mutable choices
-        # before this assignment hid the object from the current namespace.
-        for existing in [item for item in mapping if item == key or key in _binding_parents(item)]:
-            old = mapping.pop(existing)
-            if isinstance(old, (*ESCAPING_DECLARATIONS, list)):
-                self._charge(1)
-                frame.replaced[existing].append(old)
-        mapping[key] = value
-
-    def _lookup(self, key, *, escape_attribute=False):
-        parents = tuple(_binding_parents(key))
-        keys = (key, *parents)
-        root = keys[-1]
+    def _frame_chain(self, root):
         deferred = False
         frame = self.bindings
         while frame is not None:
@@ -392,6 +453,62 @@ class _ShadowChoices(ast.NodeVisitor):
             if scope.class_local(root) and root not in frame.values:
                 frame = self.module_bindings
                 continue
+            yield frame, deferred
+            deferred |= frame.deferred
+            frame = frame.parent
+
+    def _has_external_descendant(self, scope, key):
+        self._charge(len(scope.external))
+        return any(key in _binding_parents(ext_key) for ext_key in scope.external)
+
+    def _escape_parents(self, key):
+        parents = tuple(_binding_parents(key))
+        if not parents:
+            return
+        for frame, _ in self._frame_chain(parents[-1]):
+            self._charge(len(parents))
+            for parent in parents:
+                if parent in frame.values:
+                    self._escape_value(frame.values[parent])
+                previous = frame.replaced.get(parent, ())
+                if previous:
+                    self._charge(len(previous))
+                    for old in previous:
+                        self._escape_value(old)
+
+    def _bind(self, key, value):
+        self._escape_parents(key)
+        frame = self.bindings
+        scope = frame.scope
+        if scope.write_owner(key) is not scope:
+            # The lexical pass already marks the owner's key as uncertain.
+            self._escape_value(value)
+            return
+        if any(part in scope.external or part in frame.escaped_attributes for part in (key, *_binding_parents(key))):
+            self._escape_value(value)
+            value = None
+        elif isinstance(value, ESCAPING_DECLARATIONS) and self._has_external_descendant(scope, key):
+            self._escape_value(value)
+            value = None
+        mapping = frame.values
+        self._charge(len(mapping))
+        # Deferred readers can still have used a parser or mutable choices
+        # before this assignment hid the object from the current namespace.
+        for existing in [item for item in mapping if item == key or key in _binding_parents(item)]:
+            old = mapping.pop(existing)
+            if isinstance(old, ESCAPING_DECLARATIONS) or (
+                isinstance(old, _SeqValue) and (old.mutable or old.deps)
+            ):
+                self._charge(1)
+                frame.replaced[existing].append(old)
+        mapping[key] = value
+
+    def _lookup(self, key, *, escape_attribute=False):
+        parents = tuple(_binding_parents(key))
+        keys = (key, *parents)
+        root = keys[-1]
+        for frame, deferred in self._frame_chain(root):
+            scope = frame.scope
             value = frame.values.get(key)
             if any(part in scope.external or part in frame.escaped_attributes for part in keys):
                 self.uncertain_reads += 1
@@ -407,26 +524,25 @@ class _ShadowChoices(ast.NodeVisitor):
             if any(part in frame.values for part in keys):
                 if escape_attribute:
                     frame.escaped_attributes.add(key)
-                return None if id(value) in self.invalid_lists else value
-            deferred |= frame.deferred
-            frame = frame.parent
+                return None if self._is_invalid(value) else value
         return None
 
     def _mutate(self, value):
-        if id(value) in self.invalid_lists:
+        if value.invalid:
             return
-        self.invalid_lists[id(value)] = value
-        self._charge(len(value) + len(self.choice_sources))
-        for source, command in list(self.choice_sources):
-            if source is value:
-                self._mark_unresolved(command)
+        value.invalid = True
+        self.invalid_seqs[id(value)] = value
+        commands = self.choice_commands.pop(id(value), ())
+        self._charge(len(value.items) + len(commands))
+        for command in commands:
+            self._mark_unresolved(command)
 
     def _escape_value(self, value):
         if isinstance(value, ESCAPING_DECLARATIONS):
             self._charge(len(value.commands))
             for command in value.commands:
                 self._mark_unresolved(command)
-        elif isinstance(value, list):
+        elif isinstance(value, _SeqValue) and value.mutable:
             self._mutate(value)
 
     def _escape(self, node):
@@ -456,56 +572,124 @@ class _ShadowChoices(ast.NodeVisitor):
                 return None
             key = _binding_key(node)
             return self._lookup(key) if key is not None else None
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            total = 0
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    text = part.value
+                elif (
+                    isinstance(part, ast.FormattedValue)
+                    and part.conversion == -1
+                    and part.format_spec is None
+                ):
+                    resolved = self._resolve(part.value)
+                    if not isinstance(resolved, str):
+                        prefix = "".join(parts)
+                        return _SHADOW_UNCERTAIN if (
+                            prefix.startswith("shadow") or _is_shadow_like(resolved)
+                        ) else None
+                    text = resolved
+                else:
+                    prefix = "".join(parts)
+                    value_hint = self._resolve(part.value) if isinstance(part, ast.FormattedValue) else None
+                    return _SHADOW_UNCERTAIN if (
+                        prefix.startswith("shadow") or _is_shadow_like(value_hint)
+                    ) else None
+                total += len(text)
+                if total > MAX_STATIC_CHARS:
+                    raise ValueError("static evaluation limit exceeded")
+                self._charge(len(text))
+                parts.append(text)
+            return "".join(parts)
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
             values = []
+            sources = []
+            saw_shadow = False
+            failed = False
             for element in node.elts:
                 if isinstance(element, ast.Starred):
                     items = self._resolve(element.value)
-                    if not isinstance(items, (tuple, list, frozenset)):
-                        return None
-                    if len(values) + len(items) > MAX_STATIC_ITEMS:
+                    if not isinstance(items, _SeqValue):
+                        saw_shadow |= _is_shadow_like(items)
+                        failed = True
+                        continue
+                    if len(values) + len(items.items) > MAX_STATIC_ITEMS:
                         raise ValueError("static evaluation limit exceeded")
-                    self._charge(len(items))
-                    values.extend(items)
+                    self._charge(len(items.items))
+                    values.extend(items.items)
+                    sources.append(items)
                 else:
                     item = self._resolve(element)
                     if not isinstance(item, str):
-                        return None
+                        saw_shadow |= _is_shadow_like(item)
+                        failed = True
+                        continue
                     if len(values) + 1 > MAX_STATIC_ITEMS:
                         raise ValueError("static evaluation limit exceeded")
                     self._charge(1)
                     values.append(item)
-            if isinstance(node, ast.List):
-                return values
-            if isinstance(node, ast.Set):
-                return frozenset(values)
-            return tuple(values)
+                    saw_shadow |= item.startswith("shadow")
+            if failed:
+                return _SHADOW_UNCERTAIN if saw_shadow else None
+            kind = "list" if isinstance(node, ast.List) else "set" if isinstance(node, ast.Set) else "tuple"
+            return self._make_seq(kind, tuple(values), sources)
         if isinstance(node, ast.BinOp):
             left = self._resolve(node.left)
             right = self._resolve(node.right)
-            if isinstance(node.op, ast.Add) and (
-                (isinstance(left, tuple) and isinstance(right, tuple))
-                or (isinstance(left, list) and isinstance(right, list))
-                or (isinstance(left, str) and isinstance(right, str))
-            ):
-                if isinstance(left, str):
+            if isinstance(node.op, ast.Add):
+                if isinstance(left, str) and isinstance(right, str):
                     size = len(left) + len(right)
                     if size > MAX_STATIC_CHARS:
                         raise ValueError("static evaluation limit exceeded")
                     self._charge(size)
                     return left + right
-                size = len(left) + len(right)
-                if size > MAX_STATIC_ITEMS:
-                    raise ValueError("static evaluation limit exceeded")
-                self._charge(size)
-                return left + right
-            if isinstance(node.op, ast.BitOr) and isinstance(left, frozenset) and isinstance(right, frozenset):
-                size = len(left) + len(right)
-                if size > MAX_STATIC_ITEMS:
-                    raise ValueError("static evaluation limit exceeded")
-                self._charge(size)
-                return left | right
+                if isinstance(left, _SeqValue) and isinstance(right, _SeqValue) and left.kind == right.kind and left.kind in ("tuple", "list"):
+                    size = len(left.items) + len(right.items)
+                    if size > MAX_STATIC_ITEMS:
+                        raise ValueError("static evaluation limit exceeded")
+                    self._charge(size)
+                    return self._make_seq(left.kind, left.items + right.items, (left, right))
+                if _is_shadow_like(left) and not isinstance(left, _SeqValue):
+                    return _SHADOW_UNCERTAIN
+                return None
+            if isinstance(node.op, ast.Mod):
+                if _is_shadow_like(left) and not isinstance(left, _SeqValue):
+                    return _SHADOW_UNCERTAIN
+                return None
+            if (
+                isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor))
+                and isinstance(left, _SeqValue)
+                and isinstance(right, _SeqValue)
+                and left.kind == "set"
+                and right.kind == "set"
+            ):
+                self._charge(len(left.items) + len(right.items))
+                right_set = set(right.items)
+                if isinstance(node.op, ast.BitOr):
+                    items = tuple(dict.fromkeys((*left.items, *right.items)))
+                elif isinstance(node.op, ast.BitAnd):
+                    items = tuple(item for item in left.items if item in right_set)
+                elif isinstance(node.op, ast.Sub):
+                    items = tuple(item for item in left.items if item not in right_set)
+                else:
+                    left_set = set(left.items)
+                    items = tuple(
+                        dict.fromkeys(
+                            (
+                                *(item for item in left.items if item not in right_set),
+                                *(item for item in right.items if item not in left_set),
+                            )
+                        )
+                    )
+                return self._make_seq("set", items, (left, right))
             return None
+        if isinstance(node, ast.IfExp):
+            body = self._resolve(node.body)
+            orelse = self._resolve(node.orelse)
+            return _SHADOW_UNCERTAIN if (_is_shadow_like(body) or _is_shadow_like(orelse)) else None
+        if isinstance(node, ast.BoolOp):
+            return _SHADOW_UNCERTAIN if any(_is_shadow_like(self._resolve(v)) for v in node.values) else None
         if isinstance(node, ast.Call):
             return self.calls.get(node)
         return _string(node)
@@ -553,13 +737,22 @@ class _ShadowChoices(ast.NodeVisitor):
         self.visit(node.value)
         self._escape(node.value)
         target = node.target
+        assigned = None
         if isinstance(target, ast.Subscript):
             self._invalidate_container(target.value)
         elif isinstance(target, ast.Name):
-            self._escape(target)
+            old = self._lookup(target.id)
+            self._escape_value(old)
+            if _is_shadow_like(old) and not isinstance(old, _SeqValue):
+                assigned = _SHADOW_UNCERTAIN
         elif isinstance(target, ast.Attribute):
-            self._escape_value(self._lookup(_binding_key(target)))
-        self._assign([target], None)
+            key = _binding_key(target)
+            if key is not None:
+                old = self._lookup(key)
+                self._escape_value(old)
+                if _is_shadow_like(old) and not isinstance(old, _SeqValue):
+                    assigned = _SHADOW_UNCERTAIN
+        self._assign([target], assigned)
 
     def visit_Delete(self, node):
         self._assign(node.targets, None)
@@ -590,18 +783,31 @@ class _ShadowChoices(ast.NodeVisitor):
             if all(self._same_value(value, other) for other in alternatives):
                 current[key] = value
             else:
-                for possible in (value, *alternatives):
+                possible = (value, *alternatives)
+                for item in possible:
                     # An ambiguous binding can still reach a known declaration
-                    # or mutate the list used by it.
-                    self._escape_value(possible)
-                current[key] = None
+                    # or mutate the container used by it.
+                    self._escape_value(item)
+                current[key] = (
+                    _SHADOW_UNCERTAIN if any(_is_shadow_like(item) for item in possible) else None
+                )
 
     def _same_value(self, left, right):
         if left is right:
             return True
-        if type(left) is type(right) and isinstance(left, (str, tuple, frozenset)):
+        if isinstance(left, str) and isinstance(right, str):
             self._charge(len(left) + len(right))
             return left == right
+        if (
+            isinstance(left, _SeqValue)
+            and isinstance(right, _SeqValue)
+            and not left.mutable
+            and not right.mutable
+            and not left.deps
+            and not right.deps
+        ):
+            self._charge(len(left.items) + len(right.items))
+            return left.items == right.items
         return False
 
     def _visit_and_escape(self, node):
@@ -813,11 +1019,10 @@ class _ShadowChoices(ast.NodeVisitor):
     def _record_values(self, command, values):
         if command in self.unresolved:
             return
-        if isinstance(values, (tuple, list, frozenset)):
-            self._charge(len(values) * (len(command) + 1) + sum(map(len, values)))
-            if isinstance(values, list):
-                self.choice_sources.append((values, command))
-            markers = (f"{command} {value}" for value in values)
+        if isinstance(values, _SeqValue):
+            self._charge(len(values.items) * (len(command) + 1) + sum(map(len, values.items)))
+            self._track_source(command, values)
+            markers = (f"{command} {value}" for value in values.items)
             self.domains.setdefault(command, set()).update(
                 marker for marker in markers if SUBCOMMAND.fullmatch(marker)
             )
@@ -843,6 +1048,15 @@ class _ShadowChoices(ast.NodeVisitor):
                 if isinstance(child, ast.expr):
                     self._escape(child)
 
+    def visit_JoinedStr(self, node):
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                self.visit(part.value)
+                if not isinstance(self._resolve(part.value), str):
+                    self._escape(part.value)
+                if part.format_spec is not None:
+                    self.visit(part.format_spec)
+
     def visit_Attribute(self, node):
         self.visit(node.value)
         # Access to a parser member other than the declarations handled in
@@ -852,15 +1066,16 @@ class _ShadowChoices(ast.NodeVisitor):
     def visit_Subscript(self, node):
         self.visit(node.value)
         self._visit_and_escape(node.slice)
-        if not isinstance(self._resolve(node.value), list):
+        value = self._resolve(node.value)
+        if not (isinstance(value, _SeqValue) and value.kind in ("list", "tuple")):
             self._escape(node.value)
 
     def visit_List(self, node):
         for element in node.elts:
             if isinstance(element, ast.Starred):
                 self.visit(element.value)
-                # A known string collection is copied by unpacking.
-                if not isinstance(self._resolve(element.value), (list, tuple, frozenset)):
+                # A known string collection is copied by unpacking with deps tracked.
+                if not isinstance(self._resolve(element.value), _SeqValue):
                     self._escape(element.value)
             else:
                 self._visit_and_escape(element)
@@ -870,12 +1085,34 @@ class _ShadowChoices(ast.NodeVisitor):
     def visit_BinOp(self, node):
         self.visit(node.left)
         self.visit(node.right)
-        if self._resolve(node) is None:
+        resolved = self._resolve(node)
+        if resolved is None or resolved is _SHADOW_UNCERTAIN:
             self._escape(node.left)
             self._escape(node.right)
 
+    def _register_argument(self, node, receiver):
+        if _has_varargs(node):
+            self._escape_value(receiver)
+            return None, None
+        first_node = node.args[0] if node.args else None
+        dest_node = _keyword(node, "dest")
+        first = self._resolve(first_node) if first_node is not None else None
+        dest = self._resolve(dest_node) if dest_node is not None else None
+        if (first_node is not None and not isinstance(first, str)) or (
+            dest_node is not None and not isinstance(dest, str)
+        ):
+            self._escape_value(receiver)
+            return None, None
+        if first != "domain" and dest != "domain":
+            return None, None
+        choices_node = _keyword(node, "choices")
+        values = self._resolve(choices_node)
+        for command in receiver.commands:
+            self._record_values(command, values)
+        return _ShadowDomainAction(receiver.commands), choices_node
+
     def visit_Call(self, node):
-        # The positional domain or subparsers extend the command identity.
+        # The positional/dest domain or subparsers extend the command identity.
         # Other choices are options or data.
         choices_node = None
         result = None
@@ -892,20 +1129,17 @@ class _ShadowChoices(ast.NodeVisitor):
                 if not isinstance(receiver, _ShadowSubparsers):
                     self._escape(node.func.value)
             elif isinstance(receiver, _ShadowParser) and method == "add_argument":
-                name = self._resolve(node.args[0]) if node.args else None
-                if name == "domain":
-                    choices_node = _keyword(node, "choices")
-                    values = self._resolve(choices_node)
-                    for command in receiver.commands:
-                        self._record_values(command, values)
-                    result = _ShadowDomainAction(receiver.commands)
-                elif node.args and not isinstance(name, str):
-                    self._escape_value(receiver)
+                result, choices_node = self._register_argument(node, receiver)
             elif isinstance(receiver, _ShadowParser) and method == "add_subparsers":
-                for command in receiver.commands:
-                    if command not in self.unresolved:
-                        self.domains.setdefault(command, set())
-                result = _ShadowSubparsers(receiver.commands)
+                if _has_varargs(node):
+                    self._escape_value(receiver)
+                else:
+                    for command in receiver.commands:
+                        if command not in self.unresolved:
+                            self.domains.setdefault(command, set())
+                    result = _ShadowSubparsers(receiver.commands)
+            elif method == "format" and _is_shadow_like(receiver) and not isinstance(receiver, _SeqValue):
+                result = _SHADOW_UNCERTAIN
             elif not (isinstance(receiver, _ShadowParser) and method == "set_defaults"):
                 self._escape(node.func.value)
         elif isinstance(node.func, ast.Name) and node.func.id == "command" and self._lookup("command") is None:
@@ -917,27 +1151,37 @@ class _ShadowChoices(ast.NodeVisitor):
         else:
             self.calls[node] = result
         for arg in (*node.args, *(kw.value for kw in node.keywords)):
-            if arg is not choices_node or not isinstance(self._resolve(arg), list):
+            if arg is not choices_node or not isinstance(self._resolve(arg), _SeqValue):
                 self._escape(arg)
 
     def _register_parser(self, node, receiver):
-        # Detect a name lost through scope invalidation without treating every
-        # unrelated dynamic parser name as a potential Shadow declaration.
+        # Detect a name lost through scope invalidation or shadow-tainted
+        # expressions without treating unrelated dynamic names as Shadow commands.
         previous_reads = self.uncertain_reads
-        name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
-        name_uncertain = previous_reads != self.uncertain_reads
+        name_node = node.args[0] if node.args else _keyword(node, "name")
+        name = self._resolve(name_node) if name_node is not None else None
+        name_uncertain = (previous_reads != self.uncertain_reads) or (name is _SHADOW_UNCERTAIN)
         aliases_node = _keyword(node, "aliases")
-        aliases = self._resolve(aliases_node) if aliases_node is not None else ()
-        known_aliases = isinstance(aliases, (tuple, list, frozenset))
-        names = (name, *aliases) if known_aliases else (name,)
+        aliases = self._resolve(aliases_node) if aliases_node is not None else _SeqValue("tuple", ())
+        known_aliases = isinstance(aliases, _SeqValue)
+        names = (name, *aliases.items) if known_aliases else (name,)
         self._charge(sum(len(item) + 1 for item in names if isinstance(item, str)))
-        aliases_uncertain = not known_aliases or any(kw.arg is None for kw in node.keywords)
+        varargs = _has_varargs(node)
+        aliases_uncertain = not known_aliases or varargs
+        parents_node = _keyword(node, "parents")
+        parents_value = self._resolve(parents_node) if parents_node is not None else None
+        has_parents = parents_node is not None and not (
+            isinstance(parents_value, _SeqValue)
+            and not parents_value.mutable
+            and not parents_value.deps
+            and not parents_value.items
+        )
         if isinstance(receiver, _ShadowSubparsers):
-            if not isinstance(name, str) or aliases_uncertain:
+            if not isinstance(name, str) or aliases_uncertain or has_parents:
                 self._escape_value(receiver)
             else:
                 for command in receiver.commands:
-                    self._record_values(command, (name,))
+                    self._record_values(command, _SeqValue("tuple", (name,)))
                     if aliases_node is not None:
                         self._record_values(command, aliases)
             return None, aliases_node
@@ -946,10 +1190,15 @@ class _ShadowChoices(ast.NodeVisitor):
             item for item in names
             if isinstance(item, str) and item.startswith("shadow") and COMMAND.fullmatch(item)
         ))
-        if name_uncertain or aliases_uncertain:
-            # An unknown alias may hide a Shadow command of its own.
-            for command in commands or ("",):
+        targets = commands or ("",)
+        if name_uncertain or aliases_uncertain or (has_parents and commands):
+            # An unknown name, alias, varargs, or inherited parents may hide
+            # Shadow commands or domain choices of their own.
+            for command in targets:
                 self._mark_unresolved(command)
+        elif aliases_node is not None and known_aliases:
+            for command in targets:
+                self._track_source(command, aliases)
         self.commands.update(commands)
         return (_ShadowParser(commands) if commands else None), aliases_node
 
