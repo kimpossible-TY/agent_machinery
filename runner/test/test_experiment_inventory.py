@@ -706,6 +706,182 @@ class ExperimentInventory(unittest.TestCase):
                 self.assertIn(_ident("shadow-review-math"), report["missing"])
                 self.assertEqual(report["unregistered"], [])
 
+    def test_shadow_registration_with_rebound_closure_dependencies_is_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body in (
+            '''
+            domains = ("extra",)
+            def register():
+                review.add_argument("domain", choices=domains)
+            register()
+            domains = ("acceptance", "egm", "math")
+            ''',
+            '''
+            cfg = SimpleNamespace()
+            cfg.scopes = review.add_subparsers(dest="domain")
+            register = lambda: cfg.scopes.add_parser("extra")
+            register()
+            del cfg.scopes
+            ''',
+            '''
+            def register():
+                review.add_argument("domain", choices=("extra",))
+            register()
+            review = subparsers.add_parser("shadow-domains")
+            ''',
+            '''
+            def register():
+                review.add_argument("domain", choices=("extra",))
+            register()
+            del review
+            ''',
+            '''
+            scopes = review.add_subparsers(dest="domain")
+            def register():
+                scopes.add_parser("extra")
+            register()
+            del scopes
+            ''',
+            '''
+            def outer():
+                domains = ("extra",)
+                def register():
+                    review.add_argument("domain", choices=domains)
+                register()
+                domains = ("acceptance", "egm", "math")
+            outer()
+            ''',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\nfrom types import SimpleNamespace\n'
+                    'parser = argparse.ArgumentParser()\nsubparsers = parser.add_subparsers()\n'
+                    'review = subparsers.add_parser("shadow-review")\n' + cleandoc(body) + '\n'
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(["shadow-review", "extra"]).domain, "extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertFalse(any(" " in item["marker"] for item in report["unregistered"]))
+
+    def test_shadow_registration_with_cross_scope_writes_is_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for body in (
+            '''
+            domains = ("acceptance", "egm", "math")
+            def change_domains():
+                global domains
+                domains = ("extra",)
+            change_domains()
+            review.add_argument("domain", choices=domains)
+            ''',
+            '''
+            domains = ("acceptance", "egm", "math")
+            class Registrar:
+                global domains
+                domains = ("extra",)
+            review.add_argument("domain", choices=domains)
+            ''',
+            '''
+            def outer():
+                domains = ("acceptance", "egm", "math")
+                def change_domains():
+                    nonlocal domains
+                    domains = ("extra",)
+                change_domains()
+                review.add_argument("domain", choices=domains)
+            outer()
+            ''',
+            '''
+            cfg = SimpleNamespace()
+            cfg.domains = ("acceptance", "egm", "math")
+            def change_domains():
+                cfg.domains = ("extra",)
+            change_domains()
+            review.add_argument("domain", choices=cfg.domains)
+            ''',
+            '''
+            cfg = SimpleNamespace()
+            cfg.domains = ("acceptance", "egm", "math")
+            def change_domains(holder):
+                holder.domains = ("extra",)
+            change_domains(cfg)
+            review.add_argument("domain", choices=cfg.domains)
+            ''',
+            '''
+            cfg = SimpleNamespace()
+            cfg.domains = ("acceptance", "egm", "math")
+            _ = [None for cfg.domains in (("extra",),)]
+            review.add_argument("domain", choices=cfg.domains)
+            ''',
+            '''
+            def outer():
+                cfg = SimpleNamespace()
+                cfg.domains = ("acceptance", "egm", "math")
+                class Registrar:
+                    cfg.domains = ("extra",)
+                review.add_argument("domain", choices=cfg.domains)
+            outer()
+            ''',
+            '''
+            def change_review():
+                global review
+                review = subparsers.add_parser("shadow-" + "domains")
+            change_review()
+            review.add_argument("domain", choices=("extra",))
+            ''',
+        ):
+            with self.subTest(body=body):
+                source.write_text(
+                    'import argparse\nfrom types import SimpleNamespace\n'
+                    'parser = argparse.ArgumentParser()\nsubparsers = parser.add_subparsers()\n'
+                    'review = subparsers.add_parser("shadow-review")\n' + cleandoc(body) + '\n'
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                command = "shadow-domains" if "change_review" in body else "shadow-review"
+                self.assertEqual(parser.parse_args([command, "extra"]).domain, "extra")
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+
+    def test_top_level_parser_aliases_track_shadow_commands_and_choices(self):
+        source = self.root / "arguments.py"
+        for declaration, argv, markers in (
+            ('sub.add_parser("report", aliases=["shadow-" + "extra"])',
+             ["shadow-extra"], {"shadow-extra"}),
+            ('review = sub.add_parser(name="report", aliases=["shadow-review", "shadow-audit"])\n'
+             'review.add_argument("domain", choices=("extra",))',
+             ["shadow-review", "extra"],
+             {"shadow-review", "shadow-review extra", "shadow-audit", "shadow-audit extra"}),
+            ('review = sub.add_parser("shadow-review", aliases=["shadow-" + "audit"])\n'
+             'review.add_subparsers(dest="domain").add_parser("extra", aliases=["other"])',
+             ["shadow-audit", "other"],
+             {"shadow-review", "shadow-review extra", "shadow-review other",
+              "shadow-audit", "shadow-audit extra", "shadow-audit other"}),
+            ('review = sub.add_parser("report", aliases=make_aliases())\n'
+             'review.add_argument("domain", choices=("extra",))',
+             ["shadow-audit", "extra"], None),
+            ('review = sub.add_parser("shadow-review", **{"aliases": make_aliases()})\n'
+             'review.add_argument("domain", choices=("extra",))',
+             ["shadow-review", "extra"], None),
+        ):
+            with self.subTest(declaration=declaration):
+                source.write_text(
+                    'import argparse\nparser = argparse.ArgumentParser()\n'
+                    'sub = parser.add_subparsers(dest="command")\n'
+                    'def make_aliases():\n    return ["shadow-" + "audit"]\n'
+                    + declaration + '\n'
+                )
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(argv).command, argv[0])
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(report["unscanned"], ["arguments.py"] if markers is None else [])
+                self.assertEqual({item["marker"] for item in report["unregistered"]}, markers or set())
+
     def test_unrelated_choices_preserve_explicit_markers(self):
         source = self.root / "model-selector/src/model_selector/ops/domains/arguments.py"
         source.parent.mkdir(parents=True)
@@ -1525,6 +1701,34 @@ class ExperimentInventory(unittest.TestCase):
                 report = inventory(self.reg, self.root, project="agent_machinery")
                 self.assertEqual(finder_id in report["version_changed"], expected_changed)
                 self.assertNotIn(finder_id, report["missing"])
+
+    def test_version_writes_in_headers_targets_and_other_scopes(self):
+        source = self.root / "runner/src/omb_runner/review_shadow.py"
+        source.parent.mkdir(parents=True)
+        source.with_name("config.py").write_text('flag = "OMB_FINDER_SHADOW"\n')
+        expected = "mix/ppr-cited-s-0.5@1"
+        for body, changed in (
+            ('_ = [(VERSION := "v2") for _ in (1,)]', True),
+            ('def f(arg=(VERSION := "v2")):\n    pass', True),
+            ('f = lambda arg=(VERSION := "v2"): arg', True),
+            ('def wrap(value):\n    return lambda fn: fn\n@wrap(VERSION := "v2")\ndef f():\n    pass', True),
+            ('class C((VERSION := "v2") and object):\n    pass', True),
+            ('class C(metaclass=(VERSION := "v2") and type):\n    pass', True),
+            ('d = {}\nd[(VERSION := "v2")] = 1', True),
+            ('d = {}\nd[(VERSION := "v2")]: int = 1', True),
+            ('def f():\n    global VERSION\n    VERSION = "v2"\nf()', True),
+            ('class C:\n    global VERSION\n    VERSION = "v2"', True),
+            (f'class C:\n    global VERSION\n    VERSION = "v2"\nVERSION = {expected!r}', False),
+            ('def f():\n    VERSION = "local"\n    def g():\n        nonlocal VERSION\n'
+             '        VERSION = "v2"\n    g()\nf()', False),
+            ('_ = [VERSION for VERSION in ("v2",)]', False),
+        ):
+            with self.subTest(body=body):
+                source.write_text(f'VERSION = {expected!r}\n{body}\n')
+                namespace = runpy.run_path(str(source))
+                self.assertEqual(namespace["VERSION"] != expected, changed)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertEqual(_ident("finder-ranking") in report["version_changed"], changed)
 
     def test_non_regular_and_inaccessible_unlisted_registered_paths_are_unscanned(self):
         replay = self.root / "runner/validation/2026-12-18-finder-scope/replay_shadow.py"
