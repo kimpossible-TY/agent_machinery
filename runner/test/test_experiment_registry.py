@@ -1,10 +1,16 @@
+import io
+import json
 import re
+import subprocess
+import sys
 import tempfile
 import unicodedata
 import unittest
 from collections import Counter
+from contextlib import redirect_stdout
 from pathlib import Path
 
+from omb_runner.experiments import cli
 from omb_runner.experiments import registry as registry_mod
 from omb_runner.experiments.registry import (
     DATA,
@@ -16,6 +22,37 @@ from omb_runner.experiments.registry import (
 
 
 class ExperimentRegistry(unittest.TestCase):
+    def test_status_entrypoint_reports_definition_without_execution(self):
+        for argv, prefix in (
+            (["status", "--id", "finder-ranking"], []),
+            (
+                ["status", "--id", "finder-ranking"],
+                [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "bin" / "experiment-manager")],
+            ),
+        ):
+            with self.subTest(prefix=prefix):
+                if prefix:
+                    result = subprocess.run(
+                        prefix + argv,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    output = result.stdout
+                else:
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        self.assertEqual(cli.main(argv), 0)
+                    output = stdout.getvalue()
+                payload = json.loads(output)
+                self.assertEqual(payload["definition"]["id"], "finder-ranking")
+                self.assertIsNone(payload["current_enabled"])
+                self.assertIsNone(payload["decision"])
+                self.assertIs(payload["owner_confirmed"], False)
+                self.assertIs(payload["execution_authorized"], False)
+                self.assertIs(payload["notifications_enabled"], False)
+                self.assertIs(payload["eligible_for_promotion"], False)
+
     def test_inventory_and_ownership(self):
         reg = Registry.load()
         self.assertEqual(

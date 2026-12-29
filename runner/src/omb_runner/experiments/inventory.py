@@ -19,6 +19,25 @@ CLASS = re.compile(r"Shadow[A-Z][A-Za-z0-9_]*")
 SCOPE = re.compile(r"scope=[a-z][a-z0-9_-]*")
 EXCLUDED = {"test", "tests", "validation", "fixtures", "examples", "vendor", ".venv", "__pycache__"}
 MAX_SOURCE_BYTES = 2**21
+MAX_STATIC_CHARS = 262144
+MAX_STATIC_ITEMS = 8192
+MAX_STATIC_WORK = 4 * 1024 * 1024
+MUTATING_LIST_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "remove",
+        "pop",
+        "clear",
+        "sort",
+        "reverse",
+        "__setitem__",
+        "__delitem__",
+        "__iadd__",
+        "__imul__",
+    }
+)
 
 
 def _docstring_nodes(tree):
@@ -155,6 +174,27 @@ def _module_version(tree):
     return version
 
 
+def _binding_key(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _binding_key(node.value)
+        if base is not None:
+            return ("attr", base, node.attr)
+    return None
+
+
+def _key_is_descendant(key, base):
+    if not isinstance(key, tuple):
+        return False
+    current = key
+    while isinstance(current, tuple) and len(current) == 3 and current[0] == "attr":
+        current = current[1]
+        if current == base:
+            return True
+    return False
+
+
 class _ShadowChoices(ast.NodeVisitor):
     """Resolve local argparse declarations and literal constants without running the source."""
 
@@ -164,6 +204,9 @@ class _ShadowChoices(ast.NodeVisitor):
         self.functions = []
         self.domains = {}
         self.unresolved = set()
+        self.commands = set()
+        self.choice_sources = []
+        self.work = 0
 
     def visit_Module(self, node):
         self.generic_visit(node)
@@ -172,37 +215,134 @@ class _ShadowChoices(ast.NodeVisitor):
         for function, enclosing in self.functions:
             self._visit_function_body(function, enclosing)
 
+    def _charge(self, amount):
+        self.work += amount
+        if self.work > MAX_STATIC_WORK:
+            raise ValueError("static evaluation limit exceeded")
+
+    def _mark_unresolved(self, command):
+        self.unresolved.add(command)
+        self.domains.pop(command, None)
+        self.choice_sources = [
+            (source, owner) for source, owner in self.choice_sources if owner != command
+        ]
+
+    def _drop_descendants(self, key):
+        for mapping in self.bindings.maps:
+            for existing in [item for item in mapping if _key_is_descendant(item, key)]:
+                del mapping[existing]
+
+    def _bind(self, key, value):
+        self._drop_descendants(key)
+        self.bindings[key] = value
+
+    def _invalidate_identity(self, value):
+        for mapping in self.bindings.maps:
+            for key, bound in list(mapping.items()):
+                if bound is value:
+                    mapping[key] = None
+
+    def _mutate(self, value):
+        if isinstance(value, list):
+            for source, command in list(self.choice_sources):
+                if source is value:
+                    self._mark_unresolved(command)
+            self.choice_sources = [
+                (source, command) for source, command in self.choice_sources if source is not value
+            ]
+            self._invalidate_identity(value)
+
+    def _invalidate_key(self, key):
+        if key is None:
+            return
+        for mapping in self.bindings.maps:
+            if key in mapping:
+                mapping[key] = None
+                break
+
+    def _invalidate_container(self, node):
+        key = _binding_key(node)
+        value = self.bindings.get(key) if key is not None else None
+        if isinstance(value, list):
+            self._mutate(value)
+        elif key is not None:
+            self._invalidate_key(key)
+
     def _resolve(self, node):
         if isinstance(node, ast.Name):
             return self.bindings.get(node.id)
+        if isinstance(node, ast.Attribute):
+            if not isinstance(node.ctx, ast.Load):
+                return None
+            key = _binding_key(node)
+            return self.bindings.get(key) if key is not None else None
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
             values = []
             for element in node.elts:
                 if isinstance(element, ast.Starred):
                     items = self._resolve(element.value)
+                    if isinstance(items, _ShadowSubparsers):
+                        self._mark_unresolved(items.command)
+                        return None
                     if not isinstance(items, (tuple, list, frozenset)):
                         return None
+                    if len(values) + len(items) > MAX_STATIC_ITEMS:
+                        raise ValueError("static evaluation limit exceeded")
+                    self._charge(len(items))
                     values.extend(items)
                 else:
                     item = self._resolve(element)
+                    if isinstance(item, _ShadowSubparsers):
+                        self._mark_unresolved(item.command)
+                        return None
                     if not isinstance(item, str):
                         return None
+                    if len(values) + 1 > MAX_STATIC_ITEMS:
+                        raise ValueError("static evaluation limit exceeded")
+                    self._charge(1)
                     values.append(item)
             if isinstance(node, ast.List):
                 return values
             if isinstance(node, ast.Set):
                 return frozenset(values)
             return tuple(values)
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                for part in (key, value):
+                    if part is not None:
+                        resolved = self._resolve(part)
+                        if isinstance(resolved, _ShadowSubparsers):
+                            self._mark_unresolved(resolved.command)
+                            return None
+            return None
         if isinstance(node, ast.BinOp):
             left = self._resolve(node.left)
             right = self._resolve(node.right)
+            for value in (left, right):
+                if isinstance(value, _ShadowSubparsers):
+                    self._mark_unresolved(value.command)
+                    return None
             if isinstance(node.op, ast.Add) and (
                 (isinstance(left, tuple) and isinstance(right, tuple))
                 or (isinstance(left, list) and isinstance(right, list))
                 or (isinstance(left, str) and isinstance(right, str))
             ):
+                if isinstance(left, str):
+                    size = len(left) + len(right)
+                    if size > MAX_STATIC_CHARS:
+                        raise ValueError("static evaluation limit exceeded")
+                    self._charge(size)
+                    return left + right
+                size = len(left) + len(right)
+                if size > MAX_STATIC_ITEMS:
+                    raise ValueError("static evaluation limit exceeded")
+                self._charge(size)
                 return left + right
             if isinstance(node.op, ast.BitOr) and isinstance(left, frozenset) and isinstance(right, frozenset):
+                size = len(left) + len(right)
+                if size > MAX_STATIC_ITEMS:
+                    raise ValueError("static evaluation limit exceeded")
+                self._charge(size)
                 return left | right
             return None
         if isinstance(node, ast.Call):
@@ -215,6 +355,7 @@ class _ShadowChoices(ast.NodeVisitor):
                             return _ShadowSubcommandParser(f"{target.command} {name}")
                         return None
                     if isinstance(name, str) and name.startswith("shadow-") and COMMAND.fullmatch(name):
+                        self.commands.add(name)
                         return _ShadowParser(name)
                     return None
                 if node.func.attr == "add_subparsers":
@@ -229,17 +370,32 @@ class _ShadowChoices(ast.NodeVisitor):
             ):
                 name = self._resolve(node.args[0] if node.args else _keyword(node, "name"))
                 if isinstance(name, str) and name.startswith("shadow-") and COMMAND.fullmatch(name):
+                    self.commands.add(name)
                     return _ShadowParser(name)
         return _string(node)
 
     def _assign(self, targets, value):
         for target in targets:
             if isinstance(target, ast.Name):
-                self.bindings[target.id] = value
+                self._bind(target.id, value)
+            elif isinstance(target, ast.Attribute):
+                key = _binding_key(target)
+                if key is not None:
+                    self._bind(key, value)
+                elif isinstance(value, _ShadowSubparsers):
+                    self._mark_unresolved(value.command)
             elif isinstance(target, (ast.Tuple, ast.List)):
                 self._assign(target.elts, None)
+                if isinstance(value, _ShadowSubparsers):
+                    self._mark_unresolved(value.command)
             elif isinstance(target, ast.Starred):
                 self._assign([target.value], None)
+                if isinstance(value, _ShadowSubparsers):
+                    self._mark_unresolved(value.command)
+            elif isinstance(target, ast.Subscript):
+                self._invalidate_container(target.value)
+                if isinstance(value, _ShadowSubparsers):
+                    self._mark_unresolved(value.command)
 
     def visit_Assign(self, node):
         self.visit(node.value)
@@ -252,10 +408,38 @@ class _ShadowChoices(ast.NodeVisitor):
 
     def visit_AugAssign(self, node):
         self.visit(node.value)
-        self._assign([node.target], None)
+        target = node.target
+        if isinstance(target, ast.Subscript):
+            self._invalidate_container(target.value)
+        elif isinstance(target, ast.Name):
+            old = self.bindings.get(target.id)
+            if isinstance(old, list):
+                self._mutate(old)
+        elif isinstance(target, ast.Attribute):
+            key = _binding_key(target)
+            old = self.bindings.get(key) if key is not None else None
+            if isinstance(old, list):
+                self._mutate(old)
+        self._assign([target], None)
+
+    def _delete_target(self, target):
+        if isinstance(target, ast.Name):
+            self._bind(target.id, None)
+        elif isinstance(target, ast.Attribute):
+            key = _binding_key(target)
+            if key is not None:
+                self._bind(key, None)
+        elif isinstance(target, ast.Subscript):
+            self._invalidate_container(target.value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self._delete_target(element)
+        elif isinstance(target, ast.Starred):
+            self._delete_target(target.value)
 
     def visit_Delete(self, node):
-        self._assign(node.targets, None)
+        for target in node.targets:
+            self._delete_target(target)
 
     def visit_For(self, node):
         self.visit(node.iter)
@@ -285,18 +469,21 @@ class _ShadowChoices(ast.NodeVisitor):
         if node.type is not None:
             self.visit(node.type)
         if node.name is not None:
-            self.bindings[node.name] = None
+            self._bind(node.name, None)
         for stmt in node.body:
             self.visit(stmt)
 
     def visit_Import(self, node):
         for alias in node.names:
-            self.bindings[alias.asname or alias.name.split(".", 1)[0]] = None
+            self._bind(alias.asname or alias.name.split(".", 1)[0], None)
 
     visit_ImportFrom = visit_Import
 
     def visit_FunctionDef(self, node):
-        self.bindings[node.name] = None
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+            self._resolve(decorator)
+        self._bind(node.name, None)
         self.functions.append((node, self.function_bindings))
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -322,28 +509,45 @@ class _ShadowChoices(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
         self.bindings = outer
-        self.bindings[node.name] = None
+        self._bind(node.name, None)
+
+    def _add_command_marker(self, command, marker):
+        if command not in self.unresolved:
+            self.domains.setdefault(command, set()).add(marker)
 
     def _record_values(self, command, values):
+        if command in self.unresolved:
+            return
         if isinstance(values, (tuple, list, frozenset)):
+            if isinstance(values, list):
+                self.choice_sources.append((values, command))
             markers = (f"{command} {value}" for value in values)
-            self.domains[command].update(
+            self.domains.setdefault(command, set()).update(
                 marker for marker in markers if SUBCOMMAND.fullmatch(marker)
             )
         else:
-            self.unresolved.add(command)
+            self._mark_unresolved(command)
+
+    def visit_Expr(self, node):
+        resolved = self._resolve(node.value)
+        if isinstance(resolved, _ShadowSubparsers):
+            self._mark_unresolved(resolved.command)
+        self.generic_visit(node)
 
     def visit_Return(self, node):
         if node.value is not None:
             resolved = self._resolve(node.value)
             if isinstance(resolved, _ShadowSubparsers):
-                self.unresolved.add(resolved.command)
+                self._mark_unresolved(resolved.command)
         self.generic_visit(node)
 
     def visit_Call(self, node):
         # The positional domain or subparsers extend the command identity.
         # Other choices are options or data.
         if isinstance(node.func, ast.Attribute):
+            receiver = self._resolve(node.func.value)
+            if isinstance(receiver, list) and node.func.attr in MUTATING_LIST_METHODS:
+                self._mutate(receiver)
             if (
                 node.func.attr == "add_argument"
                 and node.args
@@ -351,33 +555,34 @@ class _ShadowChoices(ast.NodeVisitor):
             ):
                 parser = self._resolve(node.func.value)
                 if isinstance(parser, _ShadowParser):
-                    self.domains.setdefault(parser.command, set())
                     choices_node = _keyword(node, "choices")
                     values = self._resolve(choices_node) if choices_node is not None else None
                     self._record_values(parser.command, values)
             elif node.func.attr == "add_subparsers":
                 parser = self._resolve(node.func.value)
-                if isinstance(parser, _ShadowParser):
+                if isinstance(parser, _ShadowParser) and parser.command not in self.unresolved:
                     self.domains.setdefault(parser.command, set())
             elif node.func.attr == "add_parser":
                 subparsers = self._resolve(node.func.value)
                 if isinstance(subparsers, _ShadowSubparsers):
-                    self.domains.setdefault(subparsers.command, set())
+                    if subparsers.command not in self.unresolved:
+                        self.domains.setdefault(subparsers.command, set())
                     name_node = node.args[0] if node.args else _keyword(node, "name")
                     name = self._resolve(name_node)
                     if isinstance(name, str):
                         marker = f"{subparsers.command} {name}"
                         if SUBCOMMAND.fullmatch(marker):
-                            self.domains[subparsers.command].add(marker)
+                            self._add_command_marker(subparsers.command, marker)
                     else:
-                        self.unresolved.add(subparsers.command)
+                        self._mark_unresolved(subparsers.command)
                     aliases_node = _keyword(node, "aliases")
                     if aliases_node is not None:
                         self._record_values(subparsers.command, self._resolve(aliases_node))
         for arg in (*node.args, *(kw.value for kw in node.keywords)):
             resolved = self._resolve(arg)
             if isinstance(resolved, _ShadowSubparsers):
-                self.unresolved.add(resolved.command)
+                self._mark_unresolved(resolved.command)
+        self._resolve(node)
         self.generic_visit(node)
 
 
@@ -410,8 +615,10 @@ def _scan_ast(tree):
             or (SUBCOMMAND.fullmatch(marker) and marker.split(" ", 1)[0] in declared_commands)
         ):
             symbols.add(marker)
-    for markers in choices.domains.values():
-        symbols.update(markers)
+    for command, markers in choices.domains.items():
+        if command not in choices.unresolved:
+            symbols.update(markers)
+    symbols.update(command for command in choices.commands if command not in choices.unresolved)
     return symbols, choices.unresolved
 
 

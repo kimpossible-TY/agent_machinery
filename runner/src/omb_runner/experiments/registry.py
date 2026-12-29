@@ -123,11 +123,6 @@ def repo_path_state(root: Path, rel: str) -> str:
     return "regular" if stat.S_ISREG(st.st_mode) else "unverified"
 
 
-def is_regular_repo_file(root: Path, rel: str) -> bool:
-    """Return whether `rel` is a regular file beneath `root` without following symlinks."""
-    return repo_path_state(root, rel) == "regular"
-
-
 def repo_path_is_absent(root: Path, rel: str) -> bool:
     """Return whether the leaf is absent beneath valid parent directories, not an unreadable path."""
     return repo_path_state(root, rel) == "absent"

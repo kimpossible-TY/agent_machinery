@@ -1033,6 +1033,121 @@ class ExperimentInventory(unittest.TestCase):
                     self.assertNotIn(_ident(experiment_id), report["missing"])
                 self.assertEqual(report["unregistered"], [])
 
+    def test_static_evaluation_limits_mark_file_unscanned(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for snippet in (
+            'S = "a"\n' + "S = S + S\n" * 20,
+            'D = ["a"]\n' + "D = D + D\n" * 14,
+            'T = ("a",)\n' + "T = (*T, *T)\n" * 14,
+            'S = "a"\n' + 'S = S + "a"\n' * 3000,
+        ):
+            with self.subTest(size=len(snippet)):
+                source.write_text(snippet)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
+    def test_shadow_choices_invalidated_by_container_mutation(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        base = (
+            'import argparse\n'
+            'parser = argparse.ArgumentParser()\n'
+            'subparsers = parser.add_subparsers()\n'
+            'DOMAINS = ["acceptance", "math"]\n'
+            'review = subparsers.add_parser("shadow-review")\n'
+            'review.add_argument("domain", choices=DOMAINS)\n'
+        )
+        for mutation in (
+            'DOMAINS.remove("math")\nDOMAINS.append("egm")\n',
+            'DOMAINS[1] = "egm"\ndel DOMAINS[0]\n',
+            'ALIAS = DOMAINS\nALIAS.remove("math")\nALIAS.append("egm")\n',
+            'DOMAINS.remove("math")\nDOMAINS += ["egm"]\n',
+            'DOMAINS.pop()\nDOMAINS.append("egm")\n',
+        ):
+            with self.subTest(mutation=mutation):
+                source.write_text(base + mutation)
+                parser = runpy.run_path(str(source))["parser"]
+                self.assertEqual(parser.parse_args(["shadow-review", "egm"]).domain, "egm")
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    parser.parse_args(["shadow-review", "math"])
+                self.assertEqual(error.exception.code, 2)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
+    def test_computed_shadow_command_is_reported_as_observed(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+        for snippet in (
+            'name = "shadow-" + "extra"\nsubparsers.add_parser(name)\n',
+            'def register(command):\n'
+            '    review = command("shadow-" + "extra")\n'
+            '    review.add_argument("--flag")\n',
+            'def register(command):\n'
+            '    @command("shadow-" + "extra")\n'
+            '    def handler():\n'
+            '        pass\n',
+        ):
+            with self.subTest(snippet=snippet):
+                source.write_text(snippet)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertNotIn(rel, report["unscanned"])
+                self.assertEqual(
+                    {item["marker"]: item["files"] for item in report["unregistered"]},
+                    {"shadow-extra": [rel]},
+                )
+
+    def test_subparsers_saved_on_attributes_are_tracked_or_marked_unresolved(self):
+        rel = "model-selector/src/model_selector/ops/domains/arguments.py"
+        source = self.root / rel
+        source.parent.mkdir(parents=True)
+
+        source.write_text(
+            'def register(command):\n'
+            '    review = command("shadow-review")\n'
+            '    self.scopes = review.add_subparsers(required=True, dest="scope")\n'
+            '    self.scopes.add_parser("egm", allow_abbrev=False)\n'
+            '    self.scopes.add_parser("extra", allow_abbrev=False)\n'
+        )
+        report = inventory(self.reg, self.root, project="agent_machinery")
+        self.assertNotIn(rel, report["unscanned"])
+        self.assertNotIn(_ident("shadow-review-egm"), report["missing"])
+        self.assertIn(_ident("shadow-review-acceptance"), report["missing"])
+        self.assertIn(_ident("shadow-review-math"), report["missing"])
+        self.assertEqual(
+            {item["marker"]: item["files"] for item in report["unregistered"]},
+            {"shadow-review extra": [rel]},
+        )
+
+        for snippet in (
+            'def register(command):\n'
+            '    get_holder().scopes = command("shadow-review").add_subparsers(required=True, dest="scope")\n'
+            '    get_holder().scopes.add_parser("egm", allow_abbrev=False)\n',
+            'def register(command, holders):\n'
+            '    holders[0] = command("shadow-review").add_subparsers(required=True, dest="scope")\n'
+            '    holders[0].add_parser("egm", allow_abbrev=False)\n',
+            'def register(command):\n'
+            '    command("shadow-review").add_subparsers(required=True, dest="scope")\n',
+            'def register(command):\n'
+            '    register_all({"scopes": command("shadow-review").add_subparsers(required=True, dest="scope")})\n',
+        ):
+            with self.subTest(untracked=snippet):
+                source.write_text(snippet)
+                report = inventory(self.reg, self.root, project="agent_machinery")
+                self.assertIn(rel, report["unscanned"])
+                self.assertEqual(report["unregistered"], [])
+                for experiment_id in ("shadow-review-acceptance", "shadow-review-egm", "shadow-review-math"):
+                    self.assertNotIn(_ident(experiment_id), report["missing"])
+
     def test_version_annotations_and_final_overwritten_values(self):
         source = self.root / "runner/src/omb_runner/review_shadow.py"
         source.parent.mkdir(parents=True)
